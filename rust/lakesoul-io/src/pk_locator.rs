@@ -2443,9 +2443,11 @@ fn row_selection(
 /// cost per lookup; cache the parsed metadata by location and size.
 const PARQUET_LOOKUP_METADATA_CAPACITY: usize = 256;
 
-static PARQUET_LOOKUP_METADATA: LazyLock<
-    Mutex<HashMap<(String, String, u64), ArrowReaderMetadata>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+type ParquetLookupKey = (String, String, u64);
+type ParquetLookupCache = Mutex<HashMap<ParquetLookupKey, ArrowReaderMetadata>>;
+
+static PARQUET_LOOKUP_METADATA: LazyLock<ParquetLookupCache> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 async fn parquet_lookup_metadata(
     store: &Arc<dyn ObjectStore>,
@@ -2481,10 +2483,10 @@ async fn parquet_lookup_metadata(
         let mut cache = PARQUET_LOOKUP_METADATA
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache.len() >= PARQUET_LOOKUP_METADATA_CAPACITY {
-            if let Some(oldest) = cache.keys().next().cloned() {
-                cache.remove(&oldest);
-            }
+        if cache.len() >= PARQUET_LOOKUP_METADATA_CAPACITY
+            && let Some(oldest) = cache.keys().next().cloned()
+        {
+            cache.remove(&oldest);
         }
         cache.insert(key, metadata.clone());
     }

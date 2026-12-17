@@ -79,8 +79,10 @@ impl LookupSourceCache {
     }
 
     fn insert(&mut self, key: String, value: CachedLookupSource) {
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, value);
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.entries.entry(key.clone())
+        {
+            entry.insert(value);
             return;
         }
         while self.entries.len() >= LOOKUP_SOURCE_CACHE_CAPACITY {

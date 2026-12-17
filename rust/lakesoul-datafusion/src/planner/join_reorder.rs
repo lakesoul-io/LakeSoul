@@ -366,7 +366,7 @@ fn leaf_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             else {
                 return false;
             };
-            let Some(inner) = resolve_column(&projection.input.schema(), inner) else {
+            let Some(inner) = resolve_column(projection.input.schema(), inner) else {
                 return false;
             };
             leaf_unique_on(&projection.input, &inner)
@@ -383,7 +383,7 @@ fn leaf_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             leaf_unique_on(input, &inner)
         }
         LogicalPlan::Filter(Filter { input, .. }) => {
-            let Some(inner) = resolve_column(&input.schema(), key) else {
+            let Some(inner) = resolve_column(input.schema(), key) else {
                 return false;
             };
             leaf_unique_on(input, &inner)

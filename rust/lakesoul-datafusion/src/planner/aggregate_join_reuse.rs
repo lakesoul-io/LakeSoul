@@ -196,7 +196,7 @@ fn rewrite_outer_aggregate(
         column == left_key
             || (column.name == left_key.name
                 && column.relation.is_none()
-                && resolve_column(&top_join.left.schema(), column).is_some())
+                && resolve_column(top_join.left.schema(), column).is_some())
     });
     if !group_has_key {
         return Ok(None);
@@ -215,7 +215,7 @@ fn rewrite_outer_aggregate(
     else {
         return Ok(None);
     };
-    let Some(carried_column) = carried_sum_column(&new_left.schema()) else {
+    let Some(carried_column) = carried_sum_column(new_left.schema()) else {
         return Ok(None);
     };
     if !new_left
@@ -293,7 +293,7 @@ fn inject_carried_sum(
             else {
                 return Ok(None);
             };
-            let Some(carried) = carried_sum_column(&new_input.schema()) else {
+            let Some(carried) = carried_sum_column(new_input.schema()) else {
                 return Ok(None);
             };
             let mut exprs = projection.expr.clone();
@@ -485,9 +485,9 @@ fn build_reused_semi(
     if sum_field.data_type() != result_type {
         return Ok(None);
     }
-    let right_key_column = column_at(&carry_plan.schema(), 0);
+    let right_key_column = column_at(carry_plan.schema(), 0);
 
-    let Some(left_key) = resolve_column(&semi.left.schema(), semi_left_key) else {
+    let Some(left_key) = resolve_column(semi.left.schema(), semi_left_key) else {
         return Ok(None);
     };
     let Ok(inner_join) = Join::try_new(
@@ -534,7 +534,7 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             else {
                 return false;
             };
-            let Some(inner) = resolve_column(&projection.input.schema(), inner) else {
+            let Some(inner) = resolve_column(projection.input.schema(), inner) else {
                 return false;
             };
             plan_unique_on(&projection.input, &inner)
@@ -551,18 +551,18 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             plan_unique_on(input, &inner)
         }
         LogicalPlan::Filter(filter) => {
-            let Some(inner) = resolve_column(&filter.input.schema(), key) else {
+            let Some(inner) = resolve_column(filter.input.schema(), key) else {
                 return false;
             };
             plan_unique_on(&filter.input, &inner)
         }
         LogicalPlan::Join(join) if join.join_type == JoinType::LeftSemi => {
             if !join.left.schema().has_column(key)
-                && resolve_column(&join.left.schema(), key).is_none()
+                && resolve_column(join.left.schema(), key).is_none()
             {
                 return false;
             }
-            let Some(inner) = resolve_column(&join.left.schema(), key) else {
+            let Some(inner) = resolve_column(join.left.schema(), key) else {
                 return false;
             };
             plan_unique_on(&join.left, &inner)
@@ -576,15 +576,15 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             else {
                 return false;
             };
-            let key_in_left = resolve_column(&join.left.schema(), key);
-            let key_in_right = resolve_column(&join.right.schema(), key);
+            let key_in_left = resolve_column(join.left.schema(), key);
+            let key_in_right = resolve_column(join.right.schema(), key);
             match (key_in_left, key_in_right) {
                 (Some(left_key), None) => {
-                    let Some(on_left) = resolve_column(&join.left.schema(), on_left)
+                    let Some(on_left) = resolve_column(join.left.schema(), on_left)
                     else {
                         return false;
                     };
-                    let Some(on_right) = resolve_column(&join.right.schema(), on_right)
+                    let Some(on_right) = resolve_column(join.right.schema(), on_right)
                     else {
                         return false;
                     };
@@ -593,11 +593,11 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
                         && (on_left.name.is_empty() || true)
                 }
                 (None, Some(right_key)) => {
-                    let Some(on_left) = resolve_column(&join.left.schema(), on_left)
+                    let Some(on_left) = resolve_column(join.left.schema(), on_left)
                     else {
                         return false;
                     };
-                    let Some(on_right) = resolve_column(&join.right.schema(), on_right)
+                    let Some(on_right) = resolve_column(join.right.schema(), on_right)
                     else {
                         return false;
                     };

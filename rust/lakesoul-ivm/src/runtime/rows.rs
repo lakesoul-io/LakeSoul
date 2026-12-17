@@ -764,8 +764,7 @@ impl IvmRuntime {
                 self.update_row_scalar_values(view, &scalar_windows).await?
             {
                 scalar_mode = classify_row_scalar_values(
-                    &view
-                        .scalar
+                    view.scalar
                         .as_ref()
                         .map(|scalar| scalar.values.as_slice())
                         .unwrap_or(&[]),
