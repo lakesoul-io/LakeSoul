@@ -2,7 +2,8 @@
 
 ## Project Overview
 
-LakeSoul is a cloud-native Lakehouse framework (LF AI & Data sandbox project, v3.0.0).
+LakeSoul is a cloud-native Lakehouse framework (LF AI & Data sandbox project).
+The current version is in root `Cargo.toml` (`workspace.package.version`) and `pom.xml` (`revision`).
 It provides ACID transactions, LSM-Tree style upserts, schema evolution, CDC ingestion,
 time travel, and unified batch/streaming processing.
 
@@ -16,31 +17,43 @@ The codebase is split across two build systems:
 
 ```
 LakeSoul/
-├── rust/                        # Cargo workspace root (active members below)
-│   ├── proto/                   # Protobuf definitions (entity.proto) + generated Rust types
+├── Cargo.toml                   # Cargo workspace root; `members` lists every crate,
+│                                # `default-members` is what a bare `cargo build` builds
+├── rust/                        # Rust workspace members (target dir: rust/target, set in .cargo/config.toml)
+│   ├── lakesoul-metadata-proto/ # Protobuf definitions (src/entity.proto) + generated Rust types
 │   ├── lakesoul-metadata/       # PostgreSQL metadata client (tokio-postgres, bb8 pool)
 │   ├── lakesoul-metadata-c/     # C FFI shim over lakesoul-metadata (for Java JNI)
-│   ├── lakesoul-io/             # Native IO: Arrow/DataFusion/Parquet read-merge-write
+│   ├── lakesoul-io/             # Native IO: Arrow/DataFusion Parquet and Vortex read-merge-write
 │   ├── lakesoul-io-c/           # C FFI shim over lakesoul-io (for Java JNI)
-│   ├── lakesoul-datafusion/     # DataFusion SQL integration 
-│   ├── lakesoul/                # One `lakesoul` executable: pg_endpoint, worker, subscribe
+│   ├── lakesoul-datafusion/     # DataFusion SQL integration
+│   ├── lakesoul/                # One `lakesoul` executable: pg_endpoint, worker, subscribe,
+│   │                            # index/background maintenance runners
 │   ├── postgres-lakesoul/       # PG wire endpoint library
+│   ├── postgres-pgcompat-visitors/ # SQL-AST rewrites for PostgreSQL compatibility
 │   ├── lakesoul-worker/         # Distributed worker library
-│   ├── lakesoul-flight/         # Arrow Flight server (workspace-disabled, WIP)
-│   ├── lakesoul-s3-proxy/       # S3 proxy (workspace-disabled, WIP)
-│   └── lakesoul-console/        # CLI console (workspace-disabled, WIP)
+│   ├── lakesoul-ivm/            # Incremental materialized view runtime
+│   ├── lakesoul-vector/         # Vector index (IVF + RaBitQ)
+│   ├── lakesoul-text/           # Full-text index core
+│   ├── lakesoul-es-gateway/     # Elasticsearch-compatible gateway
+│   ├── lakesoul-flight/         # Arrow Flight service (experimental, not Core GA)
+│   ├── lakesoul-s3-proxy/       # S3 proxy (experimental, not Core GA)
+│   ├── lakesoul-console/        # CLI console
+│   ├── lakesoul-common/         # Shared Rust utilities
+│   ├── lakesoul-observability/  # Shared observability setup
+│   └── lakesoul-build-info/     # Product version and build provenance
 │
 ├── integrations/                # JVM integrations and shared Java code
 │   ├── lakesoul-common/         # Shared Java utilities (protobuf, config, etc.)
+│   ├── dbt/                     # dbt adapter
 │   ├── lakesoul-spark/          # Apache Spark 3.5 integration (Scala 2.12)
 │   ├── lakesoul-spark-gluten/   # Spark + Gluten/Velox integration (optional Maven profile)
 │   ├── lakesoul-flink/          # Apache Flink integration (Java + Scala)
 │   ├── lakesoul-presto/         # Presto/Trino integration
 │   ├── native-io/
-│   │   └── lakesoul-io-java/    # Java JNI bridge (loads liblakesoul_io_c.so / .dylib)
+│   │   └── lakesoul-io-java/    # Java JNI bridge (loads liblakesoul_io_c.so)
 │   └── javadoc/
 │
-├── python/                      # Python bindings (maturin/PyO3, pyproject.toml)
+├── python/                      # Python bindings (maturin/PyO3, pyproject.toml); also a Cargo workspace member
 │
 ├── script/
 │   ├── meta_init.sql            # PostgreSQL schema DDL
@@ -57,8 +70,8 @@ LakeSoul/
 
 | Component | Technology |
 |---|---|
-| Metadata store | PostgreSQL 14+ (ACID, MVCC, RBAC row-level security) |
-| Native IO/merge | Rust — DataFusion, Arrow, Parquet, object_store|
+| Metadata store | PostgreSQL 14+ supported; devenv and CI run PostgreSQL 18 (ACID, MVCC, RBAC row-level security) |
+| Native IO/merge | Rust — DataFusion, Arrow, Parquet, Vortex, object_store |
 | Async runtime | Tokio (full features) |
 | gRPC | Tonic |
 | Java bridge | JNI via `lakesoul-io-c` / `lakesoul-metadata-c` (C FFI) |
@@ -87,9 +100,9 @@ LakeSoul/
 ### Development Environment
 
 - Linux x86_64 GNU is the supported native development platform. Prefer the pinned Nix shell: `nix develop`; use `nix develop .#jdk11` for Java 11 Maven/Spark/Flink work and `nix develop .#formatter` for formatters only. Do not update `flake.lock` incidentally.
-- `devenv up` starts PostgreSQL 14 at `127.0.0.1:5432` and RustFS at `127.0.0.1:9000` (console `:9001`). PostgreSQL uses database/user/password `lakesoul_test`; RustFS uses access and secret key `rustfsadmin`. State persists in `.devenv/state`.
+- `devenv up` starts PostgreSQL 18 at `127.0.0.1:5432` and RustFS at `127.0.0.1:9000` (console `:9001`). PostgreSQL uses database/user/password `lakesoul_test`; RustFS uses access and secret key `rustfsadmin`. State persists in `.devenv/state`.
 - Multiple jj workspaces / git worktrees: `.cargo/config.toml` sets a relative `target-dir`, so each checkout starts a cold build. To reuse compiled dependencies, point extra checkouts at the primary checkout's cache: `CARGO_TARGET_DIR=<primary-checkout>/rust/target`. Concurrent builds then wait on each other's lock, and top-level outputs (`rust/target/<profile>/` binaries and the `lakesoul-io-c`/`lakesoul-metadata-c` shared libraries) come from whichever checkout built last. Use a separate target dir when testing JVM integrations against native libraries.
-- For manual setups, provide Rust stable (from `rust-toolchain.toml`), `protoc` 23.x, JDK 11, Maven, PostgreSQL 14+ with `psql`, Python 3.10+ with `uv` and Maturin, Node.js 18+ with npm, Clang/LLVM, `pkg-config`, `treefmt`, and Lefthook.
+- For manual setups, provide Rust stable (from `rust-toolchain.toml`), `protoc` 23.x, JDK 11, Maven, PostgreSQL 14+ with `psql`, Python 3.11+ with `uv` and Maturin, Node.js 18+ with npm, Clang/LLVM, `pkg-config`, `treefmt`, and Lefthook.
 - Services initialize the LakeSoul metadata schema from `script/meta_init.sql`; existing service state requires the repository migration tools. Tests may need to create their expected object-store bucket.
 - Set `LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified'`, `LAKESOUL_PG_USERNAME='lakesoul_test'`, and `LAKESOUL_PG_PASSWORD='lakesoul_test'` when using the local services.
 
@@ -98,18 +111,18 @@ LakeSoul/
 ### Rust
 
 ```sh
-# Build all active workspace members
+# Build the workspace `default-members` (use -p for others, e.g. postgres-lakesoul)
 cargo -q build
 
 # Build release
 cargo -q build --release
 
 # Run all tests (requires PostgreSQL)
-RUST_BACKTRACE=full cargo test
+RUST_BACKTRACE=full cargo -q test --profile test-fast
 
 # Run tests for a specific package
-cargo -q test --package lakesoul-io
-cargo -q test --package lakesoul-metadata
+cargo -q test --profile test-fast --package lakesoul-io
+cargo -q test --profile test-fast --package lakesoul-metadata
 
 # Lint
 cargo fmt --all --check
@@ -118,7 +131,7 @@ cargo clippy
 # Build the C FFI libraries (used by Java JNI)
 cargo -q build --release -p lakesoul-io-c
 cargo -q build --release -p lakesoul-metadata-c
-# Output: rust/target/release/liblakesoul_io_c.so (Linux) or .dylib (macOS)
+# Output: rust/target/release/liblakesoul_io_c.so
 ```
 
 The Rust toolchain is pinned to `stable` in `rust-toolchain.toml`.
@@ -188,7 +201,7 @@ uv run maturin build --release
 - Object store abstraction via `object_store` crate (S3, local, HDFS optional via `hdfs` feature).
 - Local disk **data cache** implemented in `src/cache/`.
 - `LakeSoulReader` (`src/reader.rs`) and async writer (`src/writer/`) are the primary public APIs.
-- Parquet is the underlying file format.
+- Data files are Parquet or Vortex (`src/file_format.rs`, `src/file_format/vortex/`).
 
 ### Java JNI Bridge (`integrations/native-io/lakesoul-io-java`)
 - Loads native shared libraries at runtime from the classpath.
@@ -217,7 +230,6 @@ uv run maturin build --release
 
 Local config files:
 - `dev/lakesoul.properties` — local docker-compose test runtime properties
-- `pg.property` — PostgreSQL connection details for local dev
 
 ---
 
@@ -227,7 +239,7 @@ Local config files:
 - Use `cargo test --profile test-fast` (and other heavy Cargo builds with
   `--profile test-fast`); the default debug profile fills the local disk.
 - Use `mvn -q` instead of `mvn`.
-- Always run cargo/mvn/protoc commands inside the Nix shell: `nix develop -c cargo -q check -p <package>` (use `nix develop .#fhs -c mvn -q ...` for Java 11 Maven). On the bare host they fail (e.g. missing `libclang`, `protoc`). If a build fails with a missing tool, retry under `nix develop -c` before reporting an environment problem.
+- Always run cargo/mvn/protoc commands inside the Nix shell: `nix develop -c cargo -q check -p <package>` (use `nix develop .#jdk11 -c mvn -q ...` for Java 11 Maven; the default shell is JDK 17). On the bare host they fail (e.g. missing `libclang`, `protoc`). If a build fails with a missing tool, retry under `nix develop -c` before reporting an environment problem.
 - Prefer quiet command output unless debugging failures.
 
 ## Context budget
@@ -260,11 +272,13 @@ When searching the repository, exclude generated or lock files where possible: `
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `rust-ci.yml` | Push/PR to `rust/**` | Cargo test with PostgreSQL + RustFS services, plus Clippy lint check |
-| `maven-test.yml` | Push/PR (non-rust paths) | Builds Rust `.so`, then runs Spark + Flink Maven tests |
-| `flink-cdc-test.yml` | Scheduled/PR | End-to-end Flink CDC tests |
-| `python-ci.yml` | Push/PR to `python/**` | Python build + pytest |
-| `native-build.yml` | Push to main / dispatch | Linux x64 release native library builds |
+| `rust-ci.yml` | Push/PR touching `rust/**` or root Cargo files; nightly | Cargo test with PostgreSQL + RustFS services, plus Clippy lint check; nightly runs the full IVM suite |
+| `maven-test.yml` | Push/PR touching JVM modules or the native crates they link | Builds Rust `.so`, then runs Spark + Flink Maven tests |
+| `flink-cdc-test.yml` | Nightly / dispatch | End-to-end Flink CDC tests |
+| `python-ci.yml` | Push/PR touching `python/**` or the Rust crates it links | Python build + pytest |
+| `native-build.yml` | Push touching native crates / dispatch | Linux x64 release native library builds |
+
+Other workflows (`pg-client-compat`, `tpch-compat`, `compatibility-ci`, `consistency-ci`, `ivm-bench`, `release-build`, the compaction e2e suites, image and website builds) are in `.github/workflows/`.
 
 ### Rust build cache
 
@@ -365,10 +379,10 @@ Central mirror configured in `.mvn/settings.xml`.
 ## Common Pitfalls
 
 1. **Protoc not installed** — `cargo -q build` will fail with a codegen error. Install `protoc` first.
-2. **Native libraries missing for Maven tests** — `lakesoul-io-java` needs the `.so`/`.dylib` on the classpath or at `rust/target/release/`. Build Rust first.
+2. **Native libraries missing for Maven tests** — `lakesoul-io-java` needs the `.so` on the classpath or at `rust/target/release/`. Build Rust first.
 3. **PostgreSQL not running** — both Rust and JVM tests need a live PostgreSQL instance. Run `meta_init_for_local_test.sh` to initialize the schema.
-4. **Workspace-disabled crates** — `lakesoul-datafusion`, `lakesoul-flight`, etc. are commented out in `Cargo.toml`. Add them back to the `members` list to build them.
-5. **Python maturin build** — must run from the `python/` directory, not the repo root; the root `Cargo.toml` does not include the `python` crate in active members.
+4. **Crates outside `default-members`** — a bare `cargo build`/`cargo test` skips crates such as `postgres-lakesoul`, `lakesoul-ivm`, `lakesoul-io-c` and `lakesoul-metadata-c`. Select them with `-p <crate>`.
+5. **Python maturin build** — run `uv`/`maturin` from the `python/` directory, where `pyproject.toml` lives, even though `python` is a member of the root Cargo workspace.
 
 ## Code Reading Rules
 
