@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1010" viewBox="0 0 1600 1010" role="img" aria-label="Build time (less is better)">
+<defs>
+<filter id="soft" x="-10%" y="-10%" width="120%" height="120%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#111827" flood-opacity="0.06"/></filter>
+</defs>
+<rect width="1600" height="1010" fill="#ffffff"/>
+<text x="64" y="52" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="31" font-weight="750" fill="#111827">Build time (less is better)</text>
+<text x="64" y="82" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="15" fill="#6b7280">4 build workers for every method · one dataset at a time · seconds, log scale</text>
+<circle cx="72" cy="116" r="7" fill="#d97706"/>
+<text x="86" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#b45309">LakeSoul VectorTable (ours)</text>
+<circle cx="335.3" cy="116" r="7" fill="#3b82f6"/>
+<text x="349.3" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">pgvector IVFFlat</text>
+<circle cx="511.70000000000005" cy="116" r="7" fill="#8b5cf6"/>
+<text x="525.7" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">pgvector HNSW</text>
+<circle cx="664.4000000000001" cy="116" r="7" fill="#10b981"/>
+<text x="678.4000000000001" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<g filter="url(#soft)"><rect x="64" y="150" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="88" y="188" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">SIFT-128</text>
+<text x="88" y="210" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.0M × 128 · L2</text>
+<line x1="272.0" y1="226" x2="272.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="272.0" y1="428" x2="272.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="272.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1</text>
+<line x1="380.1" y1="226" x2="380.1" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="380.1" y1="428" x2="380.1" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="380.1" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10</text>
+<line x1="488.3" y1="226" x2="488.3" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="488.3" y1="428" x2="488.3" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="488.3" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="596.4" y1="226" x2="596.4" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="596.4" y1="428" x2="596.4" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="596.4" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<text x="260" y="253.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="272" y="236" width="40.2" height="25" rx="4" fill="#d97706"/>
+<text x="320.2" y="253.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">2.4 s</text>
+<text x="260" y="304.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="272" y="287" width="133.6" height="25" rx="4" fill="#3b82f6"/>
+<text x="413.6" y="304.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">17.2 s</text>
+<text x="260" y="355.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="272" y="338" width="143.4" height="25" rx="4" fill="#10b981"/>
+<text x="423.4" y="355.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">21.2 s</text>
+<text x="260" y="406.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="272" y="389" width="232.2" height="25" rx="4" fill="#8b5cf6"/>
+<text x="512.2" y="406.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">140.3 s</text>
+<line x1="272" y1="428" x2="672" y2="428" stroke="#cbd5e1" stroke-width="1"/>
+<g filter="url(#soft)"><rect x="816" y="150" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="840" y="188" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">GIST-960</text>
+<text x="840" y="210" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.0M × 960 · L2</text>
+<line x1="1024.0" y1="226" x2="1024.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1024.0" y1="428" x2="1024.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1024.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1</text>
+<line x1="1132.1" y1="226" x2="1132.1" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1132.1" y1="428" x2="1132.1" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1132.1" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10</text>
+<line x1="1240.3" y1="226" x2="1240.3" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1240.3" y1="428" x2="1240.3" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1240.3" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="1348.4" y1="226" x2="1348.4" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1348.4" y1="428" x2="1348.4" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1348.4" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<text x="1012" y="253.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="1024" y="236" width="138.3" height="25" rx="4" fill="#d97706"/>
+<text x="1170.3" y="253.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">19.0 s</text>
+<text x="1012" y="304.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="1024" y="287" width="236.6" height="25" rx="4" fill="#10b981"/>
+<text x="1268.6" y="304.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">154.0 s</text>
+<text x="1012" y="355.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="1024" y="338" width="245.6" height="25" rx="4" fill="#3b82f6"/>
+<text x="1277.6" y="355.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">186.9 s</text>
+<text x="1012" y="406.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="1024" y="389" width="319.0" height="25" rx="4" fill="#8b5cf6"/>
+<text x="1351.0" y="406.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">890.5 s</text>
+<line x1="1024" y1="428" x2="1424" y2="428" stroke="#cbd5e1" stroke-width="1"/>
+<g filter="url(#soft)"><rect x="64" y="548" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="88" y="586" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">GloVe-200</text>
+<text x="88" y="608" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.18M × 200 · IP, normalized</text>
+<line x1="272.0" y1="624" x2="272.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="272.0" y1="826" x2="272.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="272.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1</text>
+<line x1="380.1" y1="624" x2="380.1" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="380.1" y1="826" x2="380.1" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="380.1" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10</text>
+<line x1="488.3" y1="624" x2="488.3" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="488.3" y1="826" x2="488.3" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="488.3" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="596.4" y1="624" x2="596.4" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="596.4" y1="826" x2="596.4" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="596.4" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<text x="260" y="651.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="272" y="634" width="107.9" height="25" rx="4" fill="#d97706"/>
+<text x="387.9" y="651.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">9.9 s</text>
+<text x="260" y="702.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="272" y="685" width="202.4" height="25" rx="4" fill="#10b981"/>
+<text x="482.4" y="702.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">74.4 s</text>
+<text x="260" y="753.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="272" y="736" width="220.7" height="25" rx="4" fill="#3b82f6"/>
+<text x="500.7" y="753.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">109.9 s</text>
+<text x="260" y="804.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="272" y="787" width="324.6" height="25" rx="4" fill="#8b5cf6"/>
+<text x="604.6" y="804.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">1003.8 s</text>
+<line x1="272" y1="826" x2="672" y2="826" stroke="#cbd5e1" stroke-width="1"/>
+<g filter="url(#soft)"><rect x="816" y="548" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="840" y="586" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">Deep-96</text>
+<text x="840" y="608" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">9.99M × 96 · IP, normalized</text>
+<line x1="1024.0" y1="624" x2="1024.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1024.0" y1="826" x2="1024.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1024.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1</text>
+<line x1="1132.1" y1="624" x2="1132.1" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1132.1" y1="826" x2="1132.1" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1132.1" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10</text>
+<line x1="1240.3" y1="624" x2="1240.3" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1240.3" y1="826" x2="1240.3" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1240.3" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="1348.4" y1="624" x2="1348.4" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1348.4" y1="826" x2="1348.4" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1348.4" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<text x="1012" y="651.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="1024" y="634" width="183.3" height="25" rx="4" fill="#d97706"/>
+<text x="1215.3" y="651.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">49.5 s</text>
+<text x="1012" y="702.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="1024" y="685" width="238.2" height="25" rx="4" fill="#10b981"/>
+<text x="1270.2" y="702.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">159.6 s</text>
+<text x="1012" y="753.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="1024" y="736" width="264.2" height="25" rx="4" fill="#3b82f6"/>
+<text x="1296.2" y="753.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">277.6 s</text>
+<text x="1012" y="804.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="1024" y="787" width="380.7" height="25" rx="4" fill="#8b5cf6"/>
+<text x="1412.7" y="804.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">3318.5 s</text>
+<line x1="1024" y1="826" x2="1424" y2="826" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="64" y="938" width="1472" height="1" fill="#e5e7eb"/>
+<text x="64" y="970" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="650" fill="#b45309">LakeSoul builds 3.2–8.1× faster than the fastest baseline (FAISS IVFPQ or pgvector IVFFlat) and 46.8–100.9× faster than pgvector HNSW.</text>
+<text x="64" y="994" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">Matched-recall configurations. Build time = CREATE INDEX (pgvector) / train+add (FAISS) / explicit rebuild (LakeSoul); HDF5 load excluded. RSS raw scopes are in §9.7/§10.</text>
+</svg>

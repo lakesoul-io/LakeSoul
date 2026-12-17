@@ -53,7 +53,7 @@ Key deferred behavior: **writes commit data only and the maintenance worker (or 
 
 - A vector query with `WHERE` does not simply take the pre-filter top-k and drop rows: it **recalls a larger candidate set**, applies predicate/tombstone validation through the native reader and expands overfetch until enough rows are found or the cap is reached;
 - Candidate-file coverage must use the commit-level `covered_files` in `index_commit` (source-proof commits no longer copy per-segment `data_files` into every cluster). A per-segment check would misjudge deferred/filtered queries as uncovered and degrade to limit-before-filter; this is fixed (coverage is O(files));
-- CDC tables (`use_cdc` / delete tombstones) are handled by the native MOR reader; the maintenance worker does not auto-publish CDC-table indexes, so CDC tables need an explicit build/dedicated path (see the API reference).
+- CDC tables (`use_cdc` / delete tombstones) are handled by the native MOR reader; the unified maintenance worker auto-publishes CDC-table indexes, and their proofs carry `cdc_visibility_complete`. Uncovered CDC tails fall back to exact scan until caught up; an index commit whose proof is missing or lacks CDC completeness is not used for index-only ordering.
 
 ### 3.3 rerank: index vs exact
 
@@ -121,7 +121,7 @@ Absolute numbers vary with hardware, object store and concurrency; see [Benchmar
 - **p50 grows over rounds**: check for duplicate probing, snapshot reuse and segment count (segK is bounded by the built-in maintenance preset: 2 segments per cluster and the `target_segments` watermark is 8; `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` only applies to the Python incremental build path, not to queries);
 - **p99 spikes**: concurrent GC/rebuild, object-store jitter and L2 misses amplify p99; use `LAKESOUL_VECTOR_*_TIMING`/`VECTOR_READ_PHASE` to break it down;
 - **Too few filtered rows**: check overfetch, tombstone/CDC semantics and candidate coverage; the filtered path never trades correctness for speed;
-- **CDC tables**: the maintenance worker does not auto-publish CDC-table indexes; use an explicit build/dedicated MOR path. Query results still follow the native CDC read.
+- **CDC tables**: the unified maintenance worker auto-publishes CDC-table indexes with `cdc_visibility_complete` proofs. If the proof is missing/incomplete or the CDC tail is not covered, queries fall back to the exact/native reader path; results still follow the native CDC read.
 
 ## 10. Invariants
 

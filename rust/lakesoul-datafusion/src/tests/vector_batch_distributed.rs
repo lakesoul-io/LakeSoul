@@ -56,6 +56,7 @@ fn descriptor() -> NativeBatchSnapshotDescriptor {
         table_id: "pinned-table".into(),
         table_path: "file:///tmp/pinned-table".into(),
         column: "vec".into(),
+        cdc_column: String::new(),
         epoch: 42,
         dim: 8,
         metric: "L2".into(),

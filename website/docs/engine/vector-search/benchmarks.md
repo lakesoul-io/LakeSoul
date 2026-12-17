@@ -11,11 +11,11 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-This page contains the current LakeSoul vector-index measurements (updated 2026-12): four-dataset query benchmarks (python/datafusion/pgwire × index/exact, single/batch, p50/p90/p99/recall/QPS), latest build costs, the 1000-round deferred upsert/compaction run, the cache/mmap fixes, and a native pgvector baseline (§9).
+This page contains the current LakeSoul vector-index measurements (updated 2026-12): four-dataset query benchmarks (python/datafusion/pgwire × index/exact, single/batch, p50/p90/p99/recall/QPS), latest build costs, the 1000-round deferred upsert/compaction run, the cache/mmap fixes, a native pgvector baseline (§9: IVFFlat plus a supplementary HNSW run), including the thread-matched rerun in §9.7, and a FAISS IVFPQ baseline (§10).
 
 See [Configuration](configuration.md), [API reference](api.md), [Architecture and cache](architecture.md), [Cache design](cache-design.md), [Upsert and Compaction](upsert-compaction.md) and [IVF-RaBitQ build optimization](ivf-rabitq-build.md).
 
-> **Measurement scope (important)**: §2–§8 data is from deferred-only tables with explicit proof rebuild. Single-query runs use **20 queries** by default (not 200; the **§4.2 SIFT re-test uses 200**); batch is one native call (nq shown per table). Single latency is the p50/p90/p99 of real per-query API calls; batch p50/p90/p99 come from the harness chunk-normalized sampling, not from the total wall time of one call. **The native pgvector baseline in §9 uses a separate scope** (native PostgreSQL, 200 sequential single-connection queries, backend `VmHWM`); see that section — it must not be compared directly with the LakeSoul data in §2–§8.
+> **Measurement scope (important)**: §2–§8 data is from deferred-only tables with explicit proof rebuild. Single-query runs use **20 queries** by default (not 200; the **§4.2 SIFT re-test uses 200**); batch is one native call (nq shown per table). Single latency is the p50/p90/p99 of real per-query API calls; batch p50/p90/p99 come from the harness chunk-normalized sampling, not from the total wall time of one call. **The native pgvector baseline in §9 uses a separate scope** (native PostgreSQL, 200 sequential single-connection queries, backend `VmHWM`); §9.5 adds an untuned HNSW run with the same query scope; §9.7 is the thread-matched rerun (4 build workers, 16-way query concurrency) used by the article comparison; §10 is the FAISS IVFPQ baseline (4 OpenMP build threads, 16-way batch query; FAISS batch uses OpenMP=16 internally and chunk-normalized P99, matching LakeSoul batch). These sections use separate scopes and must not be compared directly with the LakeSoul data in §2–§8.
 
 ## 1. Latest summary
 
@@ -42,6 +42,9 @@ Highlights:
 - **GIST-960 `top_k=10` (MinIO run, §4.5)**: index recall@10 0.9650 single / 0.9680 batch; exact recall@10 1.0000 / 0.9980.
 - **1000-round deferred upsert/compaction**: recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains; the periodic GC of that historical run (then a direct sweep) reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240–880 MB.
 - **Native pgvector baseline (§9)**: on PostgreSQL 14.5 + pgvector 0.8.0 IVFFlat, sequential single-query p50 (recall@100) is: SIFT 27.3–458.2 ms (0.9761–0.9999), GIST 209.8–722.1 ms (0.9352–0.9993), GloVe 51.5–210.0 ms (0.8629–0.9629), Deep 136.8–568.7 ms (0.9746–0.9932); build 35.1–734.7 s and build RSS 2193–8308 MiB. This is the real PostgreSQL pgvector extension baseline (not LakeSoul's compatibility interface), measured under different algorithm/interface scopes than §4; see §9.
+- **Native pgvector HNSW supplement (§9.5)**: one untuned HNSW configuration (`m=16`, `ef_construction=64`, 4 parallel build workers + leader, `maintenance_work_mem=8GB`, `ef_search=100/200/400`). Build 136.0–3404.2 s, index 782.2–7684.4 MiB, leader VmHWM 2132.4–12372.9 MiB; sequential single-query QPS 8.72–401.11 and recall@100 0.6019–0.9950. The §9.5 run was untuned; §9.7 adds the 4-worker-build / 16-way-query matched HNSW run, including a tuned GloVe configuration (`m=32`, `ef_construction=128`, `ef_search=800` recall 0.90313) and Deep.
+- **Thread-matched rerun (§9.7)**: 4 build workers for both systems and 16-way query concurrency. pgvector IVFFlat build 17.2–277.6 s, index 521.8–3906.7 MiB; matched-recall QPS 32.68–379.77 at recall 0.9709–0.9850. LakeSoul matched run build 2.4–49.5 s, index 151.7–1503.8 MiB; QPS 872.77–2290.13 at recall 0.9517–0.9790. The HNSW matched-run build/query tables and the tuned GloVe HNSW configuration are in §9.7.
+- **FAISS IVFPQ baseline (§10)**: 4 OpenMP build threads; query is a single-process batch with 16 OpenMP threads (`--mode batch`) and chunk-normalized P99; high-m configuration (SIFT 128, GIST 960, GloVe 200, Deep 96; `nbits=8`). Matched-recall QPS 755.12 / 36.46 / 342.59 / 730.40; build 21.2–159.6 s, index 130.0–991.3 MiB, build RSS 787.5–7456.1 MiB, matched-point search RSS 277.5–1290.4 MiB. LakeSoul QPS is 1.2–37.2× at similar recall and build is 3.2–8.1× faster.
 
 ### Why is GloVe's batch QPS lower than GIST's?
 
@@ -329,11 +332,13 @@ Full percentiles, GC logs and the raw JSON were captured by the benchmark run; t
 - Raw benchmark JSON/JSONL artifacts are not committed to the repository; they are archived with the benchmark run.
 - The four-dataset and 1000-round results on this page were produced with the tracked bench sources in `rust/lakesoul-datafusion/benches/` (`vector_upsert_bench.rs`, `vector_rebuild_bench.rs`, `text_index_bench.rs`); rerun those binaries to regenerate the raw files.
 - The §4.5 `top_k=10` run stores data and index objects on MinIO and uses the Python API; its raw JSON is archived with the run as well.
+- The §9.5 HNSW supplement raw JSON is archived with the run; it is not committed to the repository.
+- The §9.7 matched-parallelism raw JSON files are committed under `.bench/pgvector-parallel16/` (`<dataset>_ivfflat.json`, `<dataset>_hnsw.json`) together with the runner and README.
 - Each run cleans its PG tables, MinIO prefixes and local caches before finishing.
 
 ## 9. Native pgvector baseline (PostgreSQL extension)
 
-To provide an external reference for LakeSoul vector search, this section measures the same four HDF5 datasets as §2.2 on **native PostgreSQL with the pgvector extension**. Index builds and searches are executed entirely by PostgreSQL's `ivfflat` access method: this is **not** LakeSoul's pgvector-compatible protocol mode (`pgwire`), and it does not use LakeSoul's IVF+RaBitQ index, L1/L2 caches or native batch path. This section covers pgvector **IVFFlat** only (`lists`/`probes` correspond to the `nlist`/`nprobe` scope in §2.2); HNSW was not tested.
+To provide an external reference for LakeSoul vector search, this section measures the same four HDF5 datasets as §2.2 on **native PostgreSQL with the pgvector extension**. The main measurements use PostgreSQL's `ivfflat` access method; this is **not** LakeSoul's pgvector-compatible protocol mode (`pgwire`), and it does not use LakeSoul's IVF+RaBitQ index or L1/L2 caches. The main tables cover pgvector **IVFFlat** (`lists`/`probes` correspond to the `nlist`/`nprobe` scope in §2.2); §9.5 adds a supplementary, untuned **HNSW** run (`m=16`, `ef_construction=64`, `ef_search=100/200/400`). Sections 9.1–9.6 are exploratory sequential/serial baselines; §9.7 is the thread-matched rerun used by the article comparison.
 
 ### 9.1 Environment and method
 
@@ -355,7 +360,7 @@ To provide an external reference for LakeSoul vector search, this section measur
 | Build time | Wall time of the `CREATE INDEX` statement; excludes load, `ANALYZE` and `DROP INDEX` |
 | Index size | `pg_relation_size(index)` |
 
-- pgvector has no native batch interface, so these QPS values are **sequential single queries on one connection** and are not directly comparable with the native-batch QPS in §4. pgvector IVFFlat stores full-precision float32 vectors, unlike LakeSoul's IVF+RaBitQ index.
+- Sections 9.2/9.3 use **sequential single queries on one connection**; they are the historical serial baseline, not the article comparison. §9.7 is the 4-worker-build / 16-way-query matched rerun. pgvector IVFFlat stores full-precision float32 vectors, unlike LakeSoul's IVF+RaBitQ index.
 - GIST-960 is high-dimensional and slow per query; to bound the total run, GIST only completed `lists=256` with `probes=16/64` (`lists=1024` and `probes=256` were not run). The other three datasets cover multiple `lists` and `probes` combinations.
 - Load time (table creation + binary COPY): sift-128 9.0 s, gist-960 125.4 s, glove-200 25.0 s, deep-image-96 110.8 s; load time is excluded from build time.
 
@@ -399,10 +404,44 @@ Each combination runs 200 queries including the first one; GIST only has the two
 - **Query latency is driven by scan volume and vector dimension**: at the same 25% candidate fraction, GIST-960 (`lists=256, probes=64`, 1M×960) has p50 722.1 ms while GloVe-200 (`lists=256, probes=64`, 1.18M×200) has 210.0 ms; GIST at only 6.25% (`probes=16`) already measures 209.8 ms, close to GloVe at 25%. The full-precision float32 scan cost of 960-d vectors is very visible. pgvector IVFFlat reads full-precision float32 vectors, so dimension and candidate volume translate directly into memory-bandwidth/CPU cost.
 - **Both RSS metrics include shared buffers**: query-backend peaks are about 1.0–1.4 GiB for SIFT/GloVe and 3.9–4.1 GiB for Deep and GIST (more 9.99M-row or 960-d table/index pages resident); build RSS is higher, up to 8308 MiB for Deep and 8157 MiB for GIST. This is not "index-only memory", and it is not directly comparable with LakeSoul's query working-set budget (`LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`, default internal adaptive budget).
 - **Deep (9.99M×96)**: `lists=256, probes=32` gives p50 568.72 ms and recall 0.9932; `lists=1024, probes=32` gives 136.84 ms / 0.9746; `lists=1024, probes=64` gives 266.53 ms / 0.9931; query RSS is about 3.9–4.1 GiB. Although it has 9.99M rows, the 96-d vectors are short enough that its latency is below GIST-960's 722 ms group.
-- **Relationship to LakeSoul §4**: under this sequential-single-query scope, native pgvector IVFFlat p50 is tens to hundreds of milliseconds; LakeSoul's index path for the same datasets in §4 is millisecond-level and supports native batch (materially higher batch QPS). This comes mainly from algorithm and interface differences (full-precision scan vs IVF+RaBitQ compressed codes, L1/L2 caches, native batch, different memory/RSS scopes) and should not be read as a same-algorithm speed ratio; the pgvector numbers provide an external baseline.
-- **Limitations**: IVFFlat only, no HNSW; GIST has only a subset of groups; 200 query samples are suitable for trend-level quantiles; the shared host adds roughly ±10% QPS variation. Raw JSON and the runner are archived outside the repository with the run.
+- **Relationship to LakeSoul §4**: under this sequential-single-query scope, native pgvector IVFFlat p50 is tens to hundreds of milliseconds; LakeSoul's index path for the same datasets in §4 is millisecond-level and supports 16-way batch queries (materially higher batch QPS). This comes mainly from algorithm and interface differences (full-precision scan vs IVF+RaBitQ compressed codes, L1/L2 caches, 16-way batch execution, different memory/RSS scopes) and should not be read as a same-algorithm speed ratio; the pgvector numbers provide an external baseline.
+- **Limitations**: the main run covers IVFFlat only; §9.5 adds one untuned HNSW configuration (`m=16`, `ef_construction=64`, `ef_search=100/200/400`), not an HNSW parameter sweep or an upper bound. GIST has only a subset of groups; 200 query samples are suitable for trend-level quantiles; the shared host adds roughly ±10% QPS variation. Raw JSON and the runner are archived outside the repository with the run. §9.7 is the separate thread-matched rerun used for the article comparison.
 
-### 9.5 Reproduce
+### 9.5 HNSW supplement
+
+To cover the graph-index path, the same four HDF5 datasets were measured against pgvector 0.8.0's `hnsw` access method in the same PostgreSQL 14.5 container and on the same host. This is one supplementary, **untuned** configuration: `m=16`, `ef_construction=64`; build with `max_parallel_maintenance_workers=4` (one leader plus four parallel workers) and `maintenance_work_mem=8GB`; query on one connection with `max_parallel_workers_per_gather=0`, `hnsw.iterative_scan=off`, `ef_search=100/200/400`, 200 queries, `top_k=100`, no warmup, first query included. Build time is the wall time of `CREATE INDEX` (excluding load, `ANALYZE`, and `DROP INDEX`); index size is `pg_relation_size(index)`; query latency, QPS, recall@100 and query RSS use the same client/measurement code as §9.1. HNSW build RSS is reported in two scopes: leader backend `VmHWM` (same scope as IVFFlat build RSS) and the sampled peak sum of `VmRSS` over the `CREATE INDEX` leader and its four parallel workers (5 processes). The latter counts shared pages in multiple processes, so it is a sampled sum rather than physical memory and is not comparable to the single-process RSS scopes of IVFFlat or LakeSoul.
+
+| Dataset | Build s | Leader VmHWM MiB | 5-process VmRSS peak MiB | Index MiB |
+|---|---:|---:|---:|---:|
+| sift-128 | 136.0 | 2132.4 | 6689.0 | 782.2 |
+| gist-960 | 896.5 | 8496.7 | 26267.7 | 7684.4 |
+| glove-200 | 287.0 | 3046.7 | 8525.7 | 1320.9 |
+| deep-image-96 | 3404.2 | 12372.9 | 61857.0 | 6609.4 |
+
+| Dataset | ef_search | QPS | p50 ms | p90 ms | p99 ms | recall@100 | Query RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | 100 | 401.11 | 2.35 | 2.941 | 7.318 | 0.94355 | 1316.2 |
+| sift-128 | 200 | 254.47 | 3.854 | 4.697 | 10.272 | 0.98185 | 1319.5 |
+| sift-128 | 400 | 158.78 | 6.295 | 7.86 | 12.461 | 0.99495 | 1320.5 |
+| gist-960 | 100 | 25.47 | 32.378 | 56.376 | 70.992 | 0.775 | 3967.4 |
+| gist-960 | 200 | 59.21 | 16.701 | 23.102 | 27.742 | 0.8779 | 4141.3 |
+| gist-960 | 400 | 38.77 | 25.632 | 33.556 | 42.44 | 0.93775 | 4179.5 |
+| glove-200 | 100 | 167.21 | 5.49 | 8.142 | 11.314 | 0.6019 | 1515.4 |
+| glove-200 | 200 | 169.26 | 5.676 | 7.872 | 12.823 | 0.6907 | 1532.4 |
+| glove-200 | 400 | 101.39 | 9.841 | 12.505 | 19.33 | 0.75215 | 1544.0 |
+| deep-image-96 | 100 | 8.72 | 35.469 | 142.563 | 842.298 | 0.87045 | 4110.3 |
+| deep-image-96 | 200 | 92.88 | 10.758 | 16.715 | 21.428 | 0.93365 | 4179.4 |
+| deep-image-96 | 400 | 52.71 | 19.041 | 27.021 | 32.068 | 0.96835 | 4179.5 |
+
+Notes:
+
+- The build configuration differs from IVFFlat: HNSW used four parallel workers and `maintenance_work_mem=8GB`, while the IVFFlat baseline used `max_parallel_maintenance_workers=0` and `maintenance_work_mem=4GB`. Build time and RSS are therefore not a same-configuration comparison.
+- The three `ef_search` groups per dataset were run in 100 → 200 → 400 order. GIST and Deep report lower QPS at `ef_search=100` than at `ef_search=200`; this is the raw measured result under first-query cold start and shared-host noise.
+- Under this `m=16`/`ef_construction=64` configuration, HNSW recall@100 is lower than IVFFlat on GIST and GloVe and below 1.0 on all datasets. HNSW recall is sensitive to `m`, `ef_construction`, and `ef_search`; this run was not tuned, so the numbers are one measured configuration and not an HNSW upper bound.
+- Section 9.5 uses sequential single-connection query measurements. §9.7 is the 4-worker-build / 16-way-query matched HNSW rerun used by the article.
+- Raw JSON is archived with the run outside the repository (`sift_hnsw.json`, `gist_hnsw.json`, `glove_hnsw.json`, `deep_hnsw.json`).
+
+### 9.6 Reproduce
 
 ```sql
 CREATE EXTENSION vector;
@@ -417,3 +456,146 @@ SELECT id FROM sift ORDER BY embedding <-> $1 LIMIT 100;
 ```
 
 Start the server with the settings in §9.1; the build, query and RSS measurement scopes are described in §9.1. The pgvector 0.8.0 extension `.so` and SQL files were compiled from source and installed into the PostgreSQL 14 container.
+
+### 9.7 Thread-matched rerun: pgvector IVFFlat and LakeSoul raw data
+
+Sections 9.1–9.6 are sequential/serial exploratory baselines. The article comparison uses a thread-matched rerun: **four build workers** (LakeSoul: four hash buckets; pgvector: `max_parallel_maintenance_workers=4`, `maintenance_work_mem=8GB`, table `parallel_workers=4`, one leader plus four parallel workers) and **16-way query concurrency** (LakeSoul: `batch_search(parallelism=16)`; pgvector: 16 concurrent connections, one sequential query loop per connection). pgvector IVFFlat/HNSW index scans are not parallel-aware (`EXPLAIN` shows no Gather; `max_parallel_workers_per_gather=0`), so 16 concurrent connections are used to match the query concurrency. Query counts match LakeSoul: 10,000 for SIFT/GloVe/Deep and 1,000 for GIST; `top_k=100`; no warmup, first query included; recall@100 over all queries.
+
+Raw JSON lives in `.bench/pgvector-parallel16/` (runner, README, `<dataset>_ivfflat.json`, `<dataset>_hnsw.json`); the LakeSoul raw run record is `.bench/pgvector-parallel16/lakesoul_single1000_final_summary.json` (`lakesoul-single1000-final`, 16-way batch; build and query from the same run). LakeSoul index MiB is converted from raw `index_bytes / 1024²`, matching pgvector's `pg_relation_size / 1024²`; the §3 column was recorded in decimal MB, so use the values below when comparing against pgvector MiB.
+
+#### pgvector IVFFlat build (four parallel workers)
+
+| Dataset | lists | Build s | Leader VmHWM MiB | 5-process VmRSS peak MiB | Index MiB | Table MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| sift-128 | 256 | 17.2 | 1357.3 | 2156.7 | 521.8 | 558.2 |
+| gist-960 | 256 | 186.9 | 7895.7 | 12137.6 | 3907.8 | 4007.6 |
+| glove-200 | 1024 | 109.9 | 2510.8 | 2541.3 | 1031.7 | 1027.6 |
+| deep-image-96 | 1024 | 277.6 | 7926.2 | 6242.4 | 3906.7 | 4108.8 |
+
+Build RSS reports the leader `VmHWM` and the sampled peak sum of `VmRSS` over five build processes (leader + four workers; sampled every 200 ms). The five-process sum counts shared pages multiple times and is not physical memory. Deep's leader `VmHWM` keeps rising to 7926.2 MiB after workers exit, so the five-process peak (6242.4 MiB) is below the leader peak. Build time excludes load, `ANALYZE`, and dropping an old index.
+
+#### pgvector IVFFlat queries (16 concurrent connections; fixed nlist, probes sweep)
+
+| Dataset | lists | probes | QPS | p50 ms | p90 ms | p99 ms | recall@100 | Query RSS single-backend peak MiB | 16-backend sum MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | 256 | 16 | 379.77 | 38.81 | 57.60 | 84.86 | 0.97093 | 1147.7 | 18353.5 |
+| sift-128 | 256 | 32 | 200.26 | 75.39 | 103.42 | 142.43 | 0.99594 | 1156.3 | 18492.1 |
+| sift-128 | 256 | 64 | 101.08 | 157.22 | 193.32 | 251.68 | 0.99977 | 1171.9 | 18739.6 |
+| gist-960 | 256 | 16 | 59.33 | 251.35 | 347.81 | 446.87 | 0.92524 | 4037.0 | 63353.3 |
+| gist-960 | 256 | 32 | 32.68 | 476.91 | 597.10 | 665.81 | 0.98500 | 4149.1 | 65982.4 |
+| gist-960 | 256 | 64 | 17.68 | 890.11 | 1035.10 | 1171.94 | 0.99895 | 4216.0 | 67250.3 |
+| glove-200 | 1024 | 64 | 214.27 | 70.05 | 95.31 | 135.69 | 0.85973 | 2159.0 | 34485.4 |
+| glove-200 | 1024 | 128 | 110.07 | 139.50 | 175.93 | 229.36 | 0.91859 | 2174.2 | 34743.7 |
+| glove-200 | 1024 | 256 | 56.26 | 275.36 | 328.98 | 406.19 | 0.96420 | 2194.8 | 35046.5 |
+| deep-image-96 | 1024 | 32 | 83.75 | 182.53 | 253.09 | 366.35 | 0.97752 | 4236.8 | 67762.3 |
+| deep-image-96 | 1024 | 64 | 42.68 | 360.86 | 474.79 | 644.50 | 0.99284 | 4253.8 | 68057.8 |
+
+Query RSS is the `VmHWM` of the 16 query backends: single-backend peak and 16-backend sum. The sum also double-counts shared buffers and is not physical memory. Each connection executes its queries sequentially; QPS = total queries / group wall time; p50/p90/p99 aggregate all per-query latencies. GIST has 1,000 queries per group; other datasets have 10,000. No warmup; first query included.
+
+#### LakeSoul matched run (16-way batch; build and query from the same run)
+
+| Dataset | Build s | Build RSS MiB | Index MiB | nprobe | recall@100 | QPS | p50 ms | p90 ms | p99 ms | Query RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | 2.4 | 759.5 | 151.7 | 64 | 0.9748 | 2290.13 | 0.51 | 0.53 | 0.55 | 718.5 |
+| gist-960 | 19.0 | 4065.3 | 857.4 | 64 | 0.9790 | 1357.50 | 0.89 | 0.91 | 0.91 | 1311.4 |
+| glove-200 | 9.9 | 2183.6 | 318.6 | 256 | 0.9517 | 997.52 | 1.18 | 1.24 | 1.53 | 983.3 |
+| deep-image-96 | 49.5 | 2220.7 | 1503.8 | 64 | 0.9697 | 872.77 | 1.98 | 2.14 | 2.41 | 3008.6 |
+
+Notes: LakeSoul build is a four-bucket explicit rebuild; query is Python `batch_search(parallelism=16)`. Query RSS is the query process RSS (one process serving 16-way parallelism). The build times/RSS differ from the §3 historical run (different run/host state); build and query here come from the same run. The article `index.md` matches pgvector probes to LakeSoul recall at the same nlist: SIFT probes=16, GIST 32, GloVe 256, Deep 32; LakeSoul GloVe uses nprobe=256.
+
+#### pgvector HNSW build (four parallel workers; GloVe additionally tuned)
+
+| Dataset | m / ef_construction | Build s | Leader VmHWM MiB | 5-process VmRSS peak MiB | Index MiB |
+|---|---|---:|---:|---:|---:|
+| sift-128 | m=16, efc=64 | 140.3 | 2169.2 | 6869.1 | 782.1 |
+| gist-960 | m=16, efc=64 | 890.5 | 8495.1 | 26643.1 | 7684.2 |
+| glove-200 | m=16, efc=64 (untuned) | 294.5 | 3173.5 | 8729.0 | 1320.9 |
+| glove-200 | m=32, efc=128 (tuned) | 1003.8 | 3901.6 | 11623.5 | 1541.4 |
+| deep-image-96 | m=16, efc=64 | 3318.5 | 12372.5 | 61856.2 | 6610.1 |
+
+#### pgvector HNSW queries (16 concurrent connections; valid `ef_search` range)
+
+| Dataset | m / ef_construction | ef_search | recall@100 | QPS | p50 ms | p90 ms | p99 ms | Query RSS single-backend peak MiB | 16-backend sum MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | m=16, efc=64 | 100 | 0.93644 | 3074.87 | 4.54 | 8.09 | 12.56 | 1591.5 | 25363.9 |
+| sift-128 | m=16, efc=64 | 200 | 0.97901 | 2221.22 | 6.19 | 11.18 | 16.85 | 1593.0 | 25393.8 |
+| sift-128 | m=16, efc=64 | 400 | 0.99439 | 1620.22 | 8.91 | 14.30 | 21.77 | 1590.3 | 25373.6 |
+| gist-960 | m=16, efc=64 | 100 | 0.73861 | 53.46 | 43.40 | 901.51 | 925.59 | 3605.9 | 57097.4 |
+| gist-960 | m=16, efc=64 | 200 | 0.84466 | 144.13 | 29.72 | 695.15 | 864.74 | 4028.5 | 64181.2 |
+| gist-960 | m=16, efc=64 | 400 | 0.91876 | 241.29 | 42.17 | 69.31 | 403.68 | 4159.5 | 66484.1 |
+| glove-200 | m=16, efc=64 (untuned) | 100 | 0.61549 | 1086.66 | 6.08 | 11.15 | 261.70 | 2912.2 | 46552.4 |
+| glove-200 | m=16, efc=64 (untuned) | 200 | 0.69961 | 1644.51 | 8.53 | 14.61 | 22.48 | 2938.1 | 46949.5 |
+| glove-200 | m=16, efc=64 (untuned) | 400 | 0.76446 | 1097.44 | 13.59 | 19.82 | 31.30 | 2944.1 | 47074.6 |
+| glove-200 | m=32, efc=128 (tuned) | 100 | 0.73363 | 1954.29 | 7.45 | 10.22 | 17.71 | 2790.5 | 44562.3 |
+| glove-200 | m=32, efc=128 (tuned) | 200 | 0.80204 | 1259.15 | 12.53 | 15.98 | 22.86 | 2809.6 | 44901.3 |
+| glove-200 | m=32, efc=128 (tuned) | 400 | 0.85735 | 704.08 | 22.57 | 29.21 | 41.37 | 2816.9 | 45013.1 |
+| glove-200 | m=32, efc=128 (tuned) | 800 | 0.90313 | 389.36 | 41.30 | 54.20 | 62.16 | 2821.5 | 45096.3 |
+| deep-image-96 | m=16, efc=64 | 100 | 0.87153 | 75.35 | 23.43 | 901.77 | 958.18 | 4178.5 | 66852.6 |
+| deep-image-96 | m=16, efc=64 | 200 | 0.93493 | 805.30 | 16.05 | 21.93 | 80.62 | 4179.2 | 66865.1 |
+| deep-image-96 | m=16, efc=64 | 400 | 0.96996 | 606.57 | 26.02 | 34.52 | 46.79 | 4179.3 | 66868.8 |
+
+Notes:
+
+- HNSW used `m=16`/`ef_construction=64` for SIFT/GIST/Deep and initially GloVe. GloVe at `ef_search=400` reached only 0.76446 recall, so it was rebuilt and rerun with `m=32`/`ef_construction=128`; at `ef_search=800` recall reaches 0.90313, meeting the 0.9 target. Raw files: `glove_hnsw.json` (untuned) and `glove_hnsw_m32_efc128.json` (tuned).
+- The tuned GloVe run also tried `ef_search=1600/3200`; both produced a non-monotonic collapse (recall 0.35018, QPS about 3.8k, p50 about 3.7 ms, below `ef_search=100/800`), likely outside the valid range/fallback of pgvector 0.8.0 in this environment. Those rows are excluded and retained only in `glove_hnsw_m32_efc128.json`.
+- On GIST/Deep the `ef_search=100` group has lower QPS and long p90/p99 tails (GIST p90 901.5 ms, Deep p90 901.8 ms); this is the raw result under first-query cold start and shared-host variance. HNSW was not exhaustively tuned and is not an upper bound.
+- Build RSS reports leader VmHWM and the sampled 5-process VmRSS peak (four workers); query RSS reports single-backend VmHWM and the 16-backend sum. Multi-process sums double-count shared buffers and are not physical memory.
+
+## 10. FAISS IVFPQ baseline (4 build threads, 16-way batch query)
+
+As a third-party compressed-index reference, this section measures FAISS `IndexIVFPQ` (`faiss-cpu 1.13.2`, CPU) on the same four HDF5 datasets. It uses the same `nlist` as LakeSoul and pgvector (256 for SIFT/GIST, 1024 for GloVe/Deep), the same queries (10,000 for SIFT/GloVe/Deep, 1,000 for GIST), `top_k=100`, the same ground truth and recall@100 definition. **One dataset at a time** (SIFT → GIST → GloVe → Deep); each dataset is built and queried before the next starts, and all index files are removed after the run.
+
+**Build scope**: four OpenMP threads (`OMP_NUM_THREADS=4` and `faiss.omp_set_num_threads(4)`); `/proc/self/status` sampled every 200 ms saw at most five threads (main + four OpenMP workers). Build time is `index.train` + `index.add` wall time, excluding HDF5 load and index write; training uses the full train set (FAISS default `max_points_per_centroid=256` sampling), and `add` inserts all rows. Build and query use separate processes; the index is written to disk and read back into memory by the query process. Build RSS is the build process `VmHWM`; query RSS is the query process `VmHWM` (index + test vectors + runtime), the same single-process scope as LakeSoul's query RSS, not the sum over pgvector's 16 backends.
+
+**Query scope (batch, aligned with LakeSoul)**: one process; `faiss.omp_set_num_threads(16)`; one `index.search(test_matrix, 100)` submits the entire query batch, with 16 OpenMP threads inside the call. QPS is total queries / full-batch wall time; P50/P90/P99 use separate 100-query chunk calls after the full-batch timing, normalized by `chunk wall × 1000 / queries in chunk` — a **chunk-normalized** statistic, the same batch scope as LakeSoul's P99, not per-query latency inside the batch. The earlier connection-style mode (16 concurrent query threads, `index.search` with internal OpenMP=1) is kept in `*_search_connections.json` for comparison; the article uses the batch mode.
+
+**Choice of `m`**: to make PQ code bytes comparable to LakeSoul's 7-bit RaBitQ index and obtain comparable recall, a high `m` is used: SIFT 128, GIST 960, GloVe 200, Deep 96 (`nbits=8`; about 1 byte/dimension plus an 8-byte ID). Low-`m` pilots had clearly lower recall: SIFT m=32 reached only 0.765–0.774 at nprobe 16–128; m=64 reached 0.888–0.903; GIST m=480 reached 0.869–0.936. This FAISS IVFPQ configuration is therefore a **high-m (near per-dimension scalar quantization)** configuration, not a low-bit strong-compression point; pilot logs are in `.bench/faiss-ivfpq/pilots/`. Low-m recall ceilings are too low for a same-recall comparison with LakeSoul/pgvector.
+
+### 10.1 Build and space
+
+| Dataset | nlist | m | nbits | Build threads (requested / max sampled) | train s | add s | Build s | Build RSS MiB | Index MiB |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| sift-128 | 256 | 128 | 8 | 4 / 5 | 8.65 | 12.51 | 21.2 | 787.5 | 130.0 |
+| gist-960 | 256 | 960 | 8 | 4 / 5 | 60.63 | 93.36 | 154.0 | 5316.8 | 925.0 |
+| glove-200 | 1024 | 200 | 8 | 4 / 5 | 41.79 | 32.59 | 74.4 | 1877.7 | 235.8 |
+| deep-image-96 | 1024 | 96 | 8 | 4 / 5 | 22.81 | 136.83 | 159.6 | 7456.1 | 991.3 |
+
+The sampler observed at most five threads (main + four workers); effective CPU time / wall time was about 3.5 cores (SIFT), 3.5 (GIST), 2.2 (GloVe), and 2.6 (Deep), since FAISS's train/add internals do not saturate four threads at every stage. Index size is the `faiss.write_index` file size (including 8-byte IDs and centroids), converted to MiB; it is not the same object layout as LakeSoul or pgvector, so treat it as a space reference only.
+
+### 10.2 Query QPS, latency and search RSS (batch, OpenMP=16)
+
+| Dataset | nlist | m | nprobe | recall@100 | QPS | p50 ms | p90 ms | p99 ms (chunk) | Search RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | 256 | 128 | 16 | 0.95126 | 2901.72 | 0.38 | 0.41 | 0.47 | 249.4 |
+| sift-128 | 256 | 128 | 32 | 0.97050 | 1474.28 | 0.72 | 0.76 | 0.78 | 270.9 |
+| sift-128 | 256 | 128 | 64 | 0.97303 | 755.12 | 1.40 | 1.45 | 1.51 | 277.5 |
+| sift-128 | 256 | 128 | 128 | 0.97311 | 391.29 | 2.66 | 2.72 | 2.89 | 316.1 |
+| gist-960 | 256 | 960 | 16 | 0.89405 | 134.76 | 7.79 | 8.25 | 8.27 | 1259.8 |
+| gist-960 | 256 | 960 | 32 | 0.96251 | 64.22 | 15.15 | 15.96 | 16.40 | 1290.4 |
+| gist-960 | 256 | 960 | 64 | 0.98134 | 36.46 | 28.79 | 29.95 | 30.66 | 1290.4 |
+| glove-200 | 1024 | 200 | 64 | 0.85703 | 1325.77 | 0.82 | 0.89 | 1.11 | 361.3 |
+| glove-200 | 1024 | 200 | 128 | 0.91326 | 681.18 | 1.57 | 1.72 | 1.91 | 429.8 |
+| glove-200 | 1024 | 200 | 256 | 0.95550 | 342.59 | 3.09 | 3.25 | 3.31 | 497.9 |
+| deep-image-96 | 1024 | 96 | 32 | 0.96612 | 730.40 | 1.49 | 1.55 | 1.60 | 1108.8 |
+| deep-image-96 | 1024 | 96 | 64 | 0.97658 | 381.41 | 2.83 | 2.98 | 3.12 | 1139.6 |
+| deep-image-96 | 1024 | 96 | 128 | 0.97947 | 195.56 | 5.41 | 5.58 | 5.85 | 1178.7 |
+| deep-image-96 | 1024 | 96 | 256 | 0.98011 | 99.85 | 10.47 | 10.69 | 10.98 | 1238.4 |
+
+`nprobe` increases down each dataset and QPS decreases; GIST/Deep query counts match the other systems (1,000/10,000). p50/p90/p99 are 100-query chunk-normalized samples (separate calls after timing), not per-query latency inside the batch, matching LakeSoul's batch sampling. Search RSS is single-process `VmHWM` with the index resident.
+
+### 10.3 Matched-recall comparison with LakeSoul and pgvector
+
+| Dataset | FAISS m / nprobe | FAISS recall | FAISS QPS | LakeSoul nprobe | LakeSoul recall | LakeSoul QPS | LakeSoul / FAISS QPS | pgvector probes | pgvector recall | pgvector QPS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | m=128 / 64 | 0.97303 | 755.12 | 64 | 0.9748 | 2290.13 | 3.0× | 16 | 0.97093 | 379.77 |
+| gist-960 | m=960 / 64 | 0.98134 | 36.46 | 64 | 0.9790 | 1357.50 | 37.2× | 32 | 0.98500 | 32.68 |
+| glove-200 | m=200 / 256 | 0.95550 | 342.59 | 256 | 0.9517 | 997.52 | 2.9× | 256 | 0.96420 | 56.26 |
+| deep-image-96 | m=96 / 32 | 0.96612 | 730.40 | 64 | 0.9697 | 872.77 | 1.2× | 32 | 0.97752 | 83.75 |
+
+FAISS points are the nprobe whose recall is closest to LakeSoul at the same nlist: SIFT nprobe=64, GIST 64, GloVe 256, Deep 32; the recall difference is 0.0018–0.0038. On SIFT, nprobe=128 and 64 differ by only 0.00008 in recall (0.97311 vs 0.97303); the higher-QPS nprobe=64 is used. At nprobe=128, FAISS QPS is 391.29 and LakeSoul/FAISS is about 5.9×, so the direction is unchanged. At similar recall, LakeSoul QPS is **1.2–37.2×** FAISS; FAISS QPS is higher than pgvector (about 2.0× SIFT, 1.1× GIST, 6.1× GloVe, 8.7× Deep) and its index is much smaller than pgvector's. In exchange, FAISS build time is 3.2–9.0× LakeSoul's (21.2–159.6 s vs 2.4–49.5 s); index size is close to LakeSoul (FAISS is 0.66–1.08× LakeSoul; LakeSoul is 1.17–1.52× on SIFT/GloVe/Deep and 0.93× on GIST); build RSS ranges from slightly lower to about 3.4× (Deep 7456.1 vs 2220.7 MiB); search RSS is below LakeSoul's (277.5–1290.4 MiB vs 718.5–3008.6 MiB), since the FAISS index is resident in one process without LakeSoul's cache/decoded working set.
+
+On P99: LakeSoul and FAISS batch are chunk-normalized; pgvector/HNSW are per-query. LakeSoul is lower on 3 of 4 datasets; on Deep, FAISS is 1.60 ms and LakeSoul is 2.41 ms. The article therefore labels P99 as a mixed scope and does not treat it as the same statistic as pgvector/HNSW's per-query P99.
+
+The FAISS IVFPQ result is: at similar recall and index size it is a stronger compressed-search baseline than pgvector (especially QPS on SIFT/GloVe/Deep), but LakeSoul still wins on build speed, QPS and native lakehouse semantics. The gap is smallest on Deep (LakeSoul QPS 1.2×) and largest on GIST (37.2×).
+
+Raw JSON and scripts: `.bench/faiss-ivfpq/` (`<dataset>_build.json`, `<dataset>_search_batch.json` (article scope), `<dataset>_search_connections.json` (earlier 16-thread × OpenMP=1 connection mode), `bench.py`, `pilots/`, `README.md`).

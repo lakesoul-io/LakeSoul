@@ -472,6 +472,7 @@ table.search_batch(
 
 - A query first `resolve`s to one index commit, and **the index only covers the files of that commit**; active files this query sees that the commit does not cover are exactly scored by the reader per request (`birth_version=u64::MAX`), so a lagging index never misses newly committed rows;
 - The "skip candidate verification" shortcut (`can_skip_candidate_verification` / `can_skip_verification`) applies only when coverage is **complete**, there is no CDC column and the mutation chain is empty; with pending files the verification stays on and recovers missed candidates;
+- A CDC batch is admitted only when every shard commit has a verified source proof with `visibility_complete` and `cdc_visibility_complete`; index-only ranking uses the CDC-aware index, while exact re-rank reads candidate rows through the native merge-on-read reader so CDC delete tombstones are never returned;
 - When the index is unavailable (dropped/never published), the epoch/guard disagrees, the mutation chain is corrupt, or the primary-key schema (`key_kind`) changed, the planner/reader falls back to an exact scan — correctness first;
 - `LAKESOUL_VECTOR_QUERY_TRACE=1` prints per-query `clusters / query_clusters / block_reads / lazy_loads / candidates` plus fallback reasons, for diagnosing performance issues.
 

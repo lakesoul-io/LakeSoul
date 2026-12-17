@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1010" viewBox="0 0 1600 1010" role="img" aria-label="Query QPS at similar recall (more is better)">
+<defs>
+<filter id="soft" x="-10%" y="-10%" width="120%" height="120%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#111827" flood-opacity="0.06"/></filter>
+</defs>
+<rect width="1600" height="1010" fill="#ffffff"/>
+<text x="64" y="52" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="31" font-weight="750" fill="#111827">Query QPS at similar recall (more is better)</text>
+<text x="64" y="82" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="15" fill="#6b7280">16-way query concurrency for every method · matched recall@100 · higher is better</text>
+<circle cx="72" cy="116" r="7" fill="#d97706"/>
+<text x="86" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#b45309">LakeSoul VectorTable (ours)</text>
+<circle cx="335.3" cy="116" r="7" fill="#3b82f6"/>
+<text x="349.3" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">pgvector IVFFlat</text>
+<circle cx="511.70000000000005" cy="116" r="7" fill="#8b5cf6"/>
+<text x="525.7" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">pgvector HNSW</text>
+<circle cx="664.4000000000001" cy="116" r="7" fill="#10b981"/>
+<text x="678.4000000000001" y="121" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<g filter="url(#soft)"><rect x="64" y="150" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="88" y="188" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">SIFT-128</text>
+<text x="88" y="210" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.0M × 128 · L2</text>
+<line x1="272.0" y1="226" x2="272.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="272.0" y1="428" x2="272.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="272.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">0</text>
+<line x1="352.0" y1="226" x2="352.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="352.0" y1="428" x2="352.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="352.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">500</text>
+<line x1="432.0" y1="226" x2="432.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="432.0" y1="428" x2="432.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="432.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<line x1="512.0" y1="226" x2="512.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="512.0" y1="428" x2="512.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="512.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1500</text>
+<line x1="592.0" y1="226" x2="592.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="592.0" y1="428" x2="592.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="592.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2000</text>
+<line x1="672.0" y1="226" x2="672.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="672.0" y1="428" x2="672.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="672.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2500</text>
+<text x="260" y="253.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="272" y="236" width="366.4" height="25" rx="4" fill="#d97706"/>
+<text x="646.4" y="253.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">2,290</text>
+<text x="260" y="304.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="272" y="287" width="355.4" height="25" rx="4" fill="#8b5cf6"/>
+<text x="635.4" y="304.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">2,221</text>
+<text x="260" y="355.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="272" y="338" width="120.8" height="25" rx="4" fill="#10b981"/>
+<text x="400.8" y="355.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">755</text>
+<text x="260" y="406.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="272" y="389" width="60.8" height="25" rx="4" fill="#3b82f6"/>
+<text x="340.8" y="406.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">380</text>
+<line x1="272" y1="428" x2="672" y2="428" stroke="#cbd5e1" stroke-width="1"/>
+<text x="88" y="502" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">Matched points · recall 0.971–0.979</text>
+<g filter="url(#soft)"><rect x="816" y="150" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="840" y="188" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">GIST-960</text>
+<text x="840" y="210" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.0M × 960 · L2</text>
+<line x1="1024.0" y1="226" x2="1024.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1024.0" y1="428" x2="1024.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1024.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">0</text>
+<line x1="1104.0" y1="226" x2="1104.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1104.0" y1="428" x2="1104.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1104.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">500</text>
+<line x1="1184.0" y1="226" x2="1184.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1184.0" y1="428" x2="1184.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1184.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<line x1="1264.0" y1="226" x2="1264.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1264.0" y1="428" x2="1264.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1264.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1500</text>
+<line x1="1344.0" y1="226" x2="1344.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1344.0" y1="428" x2="1344.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1344.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2000</text>
+<line x1="1424.0" y1="226" x2="1424.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1424.0" y1="428" x2="1424.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1424.0" y="454" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2500</text>
+<text x="1012" y="253.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="1024" y="236" width="217.2" height="25" rx="4" fill="#d97706"/>
+<text x="1249.2" y="253.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">1,358</text>
+<text x="1012" y="304.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="1024" y="287" width="38.6" height="25" rx="4" fill="#8b5cf6"/>
+<text x="1070.6" y="304.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">241</text>
+<text x="1012" y="355.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="1024" y="338" width="5.8" height="25" rx="4" fill="#10b981"/>
+<text x="1037.8" y="355.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">36</text>
+<text x="1012" y="406.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="1024" y="389" width="5.2" height="25" rx="4" fill="#3b82f6"/>
+<text x="1037.2" y="406.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">33</text>
+<line x1="1024" y1="428" x2="1424" y2="428" stroke="#cbd5e1" stroke-width="1"/>
+<text x="840" y="502" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">Matched points · recall 0.919–0.985</text>
+<g filter="url(#soft)"><rect x="64" y="548" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="88" y="586" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">GloVe-200</text>
+<text x="88" y="608" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.18M × 200 · IP, normalized</text>
+<line x1="272.0" y1="624" x2="272.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="272.0" y1="826" x2="272.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="272.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">0</text>
+<line x1="352.0" y1="624" x2="352.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="352.0" y1="826" x2="352.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="352.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">500</text>
+<line x1="432.0" y1="624" x2="432.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="432.0" y1="826" x2="432.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="432.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<line x1="512.0" y1="624" x2="512.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="512.0" y1="826" x2="512.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="512.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1500</text>
+<line x1="592.0" y1="624" x2="592.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="592.0" y1="826" x2="592.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="592.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2000</text>
+<line x1="672.0" y1="624" x2="672.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="672.0" y1="826" x2="672.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="672.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2500</text>
+<text x="260" y="651.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="272" y="634" width="159.6" height="25" rx="4" fill="#d97706"/>
+<text x="439.6" y="651.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">998</text>
+<text x="260" y="702.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="272" y="685" width="62.3" height="25" rx="4" fill="#8b5cf6"/>
+<text x="342.3" y="702.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">389</text>
+<text x="260" y="753.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="272" y="736" width="54.8" height="25" rx="4" fill="#10b981"/>
+<text x="334.8" y="753.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">343</text>
+<text x="260" y="804.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="272" y="787" width="9.0" height="25" rx="4" fill="#3b82f6"/>
+<text x="289.0" y="804.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">56</text>
+<line x1="272" y1="826" x2="672" y2="826" stroke="#cbd5e1" stroke-width="1"/>
+<text x="88" y="900" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">Matched points · recall 0.903–0.964</text>
+<g filter="url(#soft)"><rect x="816" y="548" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="840" y="586" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">Deep-96</text>
+<text x="840" y="608" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">9.99M × 96 · IP, normalized</text>
+<line x1="1024.0" y1="624" x2="1024.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1024.0" y1="826" x2="1024.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1024.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">0</text>
+<line x1="1104.0" y1="624" x2="1104.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1104.0" y1="826" x2="1104.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1104.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">500</text>
+<line x1="1184.0" y1="624" x2="1184.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1184.0" y1="826" x2="1184.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1184.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1000</text>
+<line x1="1264.0" y1="624" x2="1264.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1264.0" y1="826" x2="1264.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1264.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1500</text>
+<line x1="1344.0" y1="624" x2="1344.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1344.0" y1="826" x2="1344.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1344.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2000</text>
+<line x1="1424.0" y1="624" x2="1424.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1424.0" y1="826" x2="1424.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1424.0" y="852" text-anchor="middle" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">2500</text>
+<text x="1012" y="651.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="1024" y="634" width="139.6" height="25" rx="4" fill="#d97706"/>
+<text x="1171.6" y="651.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">873</text>
+<text x="1012" y="702.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="1024" y="685" width="116.9" height="25" rx="4" fill="#10b981"/>
+<text x="1148.9" y="702.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">730</text>
+<text x="1012" y="753.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="1024" y="736" width="97.1" height="25" rx="4" fill="#8b5cf6"/>
+<text x="1129.1" y="753.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">607</text>
+<text x="1012" y="804.0" text-anchor="end" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="1024" y="787" width="13.4" height="25" rx="4" fill="#3b82f6"/>
+<text x="1045.4" y="804.2" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">84</text>
+<line x1="1024" y1="826" x2="1424" y2="826" stroke="#cbd5e1" stroke-width="1"/>
+<text x="840" y="900" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">Matched points · recall 0.966–0.978</text>
+<rect x="64" y="938" width="1472" height="1" fill="#e5e7eb"/>
+<text x="64" y="970" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="650" fill="#b45309">At matched recall, LakeSoul delivers 1.2–37.2× the QPS of FAISS IVFPQ, 6.0–41.5× that of pgvector IVFFlat and 1.0–5.6× that of HNSW.</text>
+<text x="64" y="994" font-family="'Inter', 'Noto Sans', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">Query counts: 10,000 (SIFT/GloVe/Deep), 1,000 (GIST); top_k=100; first query included. HNSW GIST/GloVe recall is 0.919/0.903 at its best tested ef_search; all other matched points are 0.95–0.985.</text>
+</svg>

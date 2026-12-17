@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="660" viewBox="0 0 1600 660" role="img" aria-label="GenSwitch：原子换代与读租约保护的 GC">
+<style>
+  .layer { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 26px; font-weight: 700; fill: #111827; }
+  .title { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 21px; font-weight: 600; fill: #111827; }
+  .sub   { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 16px; font-weight: 400; fill: #374151; }
+  .tiny  { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 13.5px; font-weight: 400; fill: #4b5563; }
+  .tiny-i{ font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 13.5px; font-style: italic; fill: #4b5563; }
+  .mono  { font-family: 'Noto Sans Mono CJK SC', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 15px; fill: #1f2937; }
+  .mono-s{ font-family: 'Noto Sans Mono CJK SC', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13.5px; fill: #374151; }
+  .big   { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 22px; font-weight: 700; fill: #111827; }
+  .pane  { fill: #f3f4f6; stroke: #111827; stroke-width: 2; }
+  .group { fill: #ffffff; stroke: #374151; stroke-width: 1.7; stroke-dasharray: 7 5; }
+  .box   { fill: #ffffff; stroke: #111827; stroke-width: 1.8; }
+  .blue  { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.8; }
+  .orange{ fill: #fff7ed; stroke: #d97706; stroke-width: 1.8; }
+  .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.8; }
+  .purple{ fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.8; }
+  .core  { fill: #dbeafe; stroke: #2563eb; stroke-width: 1.7; }
+  .ex    { fill: #ffedd5; stroke: #d97706; stroke-width: 1.7; }
+  .softgray { fill: #f8fafc; stroke: #64748b; stroke-width: 1.6; }
+  .arrow { fill: none; stroke: #374151; stroke-width: 2; }
+  .hair  { fill: none; stroke: #6b7280; stroke-width: 1.3; }
+  .dash  { stroke-dasharray: 6 5; }
+  .hline { fill: none; stroke: #cbd5e1; stroke-width: 1; }
+  .tick  { fill: none; stroke: #94a3b8; stroke-width: 1.2; }
+  .cellB { fill: #93c5fd; stroke: #2563eb; stroke-width: 0.6; }
+  .cellO { fill: #fdba74; stroke: #d97706; stroke-width: 0.6; }
+  .cellG { fill: #86efac; stroke: #059669; stroke-width: 0.6; }
+  .cellP { fill: #c4b5fd; stroke: #7c3aed; stroke-width: 0.6; }
+  .cellN { fill: #e5e7eb; stroke: #9ca3af; stroke-width: 0.6; }
+</style>
+
+  <defs>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#374151"/>
+    </marker>
+    <marker id="arB" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arO" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arG" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#059669"/>
+    </marker>
+    <marker id="arP" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+<rect width="1600" height="660" fill="#ffffff"/>
+  <line x1="230" y1="52" x2="1544" y2="52" class="arrow" marker-end="url(#ar)"/>
+  <text x="1510" y="30" class="sub" text-anchor="end" style="font-size:13px">时间</text>
+  <line x1="260" y1="42" x2="260" y2="62" class="tick" />
+  <text x="260" y="26" class="tiny" text-anchor="middle" >t0</text>
+  <line x1="760" y1="42" x2="760" y2="62" class="tick" />
+  <text x="760" y="26" class="tiny" text-anchor="middle" >VCP 提交</text>
+  <line x1="1100" y1="42" x2="1100" y2="62" class="tick" />
+  <text x="1100" y="26" class="tiny" text-anchor="middle" >读租约释放</text>
+  <line x1="1320" y1="42" x2="1320" y2="62" class="tick" />
+  <text x="1320" y="26" class="tiny" text-anchor="middle" >grace 结束</text>
+  <line x1="224" y1="72" x2="224" y2="630" class="hline" />
+  <rect x="224" y="74" width="1318" height="62" fill="#ffffff"/>
+  <line x1="224" y1="136" x2="1542" y2="136" class="hline" />
+  <rect x="224" y="150" width="1318" height="90" fill="#f8fafc"/>
+  <line x1="224" y1="240" x2="1542" y2="240" class="hline" />
+  <rect x="224" y="254" width="1318" height="90" fill="#ffffff"/>
+  <line x1="224" y1="344" x2="1542" y2="344" class="hline" />
+  <rect x="224" y="358" width="1318" height="128" fill="#f8fafc"/>
+  <line x1="224" y1="486" x2="1542" y2="486" class="hline" />
+  <rect x="224" y="500" width="1318" height="108" fill="#ffffff"/>
+  <line x1="224" y1="608" x2="1542" y2="608" class="hline" />
+  <line x1="760" y1="66" x2="760" y2="630" class="hair" stroke-dasharray="6 5"/>
+  <line x1="1100" y1="66" x2="1100" y2="630" class="hair" stroke-dasharray="6 5"/>
+  <line x1="1320" y1="66" x2="1320" y2="630" class="hair" stroke-dasharray="6 5"/>
+  <text x="40" y="96" class="mono" text-anchor="start" style="font-size:15px;font-weight:600;fill:#111827">index_commit</text>
+  <text x="40" y="119" class="tiny" text-anchor="start" >head 指针</text>
+  <text x="40" y="188" class="title" text-anchor="start" >generation g</text>
+  <text x="40" y="211" class="tiny" text-anchor="start" >不可变对象</text>
+  <text x="40" y="292" class="title" text-anchor="start" >generation g+1</text>
+  <text x="40" y="315" class="tiny" text-anchor="start" >新对象</text>
+  <text x="40" y="408" class="mono" text-anchor="start" style="font-size:14px;font-weight:600;fill:#111827">index_read_lease</text>
+  <text x="40" y="431" class="tiny" text-anchor="start" >固定 commit_id</text>
+  <text x="40" y="548" class="title" text-anchor="start" >GC 登记表</text>
+  <text x="40" y="572" class="mono-s" text-anchor="start" style="font-size:11.5px">vector_gc_object_registry</text>
+  <rect x="260" y="84" width="500" height="40" rx="5" class="blue"/>
+  <text x="276" y="110" class="sub" text-anchor="start" style="font-size:15px;font-weight:700;fill:#111827">C1</text>
+  <text x="320" y="110" class="sub" text-anchor="start" style="font-size:13px">generation g</text>
+  <rect x="760" y="84" width="650" height="40" rx="5" class="green"/>
+  <text x="776" y="110" class="sub" text-anchor="start" style="font-size:15px;font-weight:700;fill:#111827">C2</text>
+  <text x="820" y="110" class="sub" text-anchor="start" style="font-size:13px">generation g+1</text>
+  <rect x="260" y="164" width="1060" height="62" rx="6" class="blue"/>
+  <text x="276" y="190" class="sub" text-anchor="start" style="font-size:13px;font-weight:600">旧 generation 段</text>
+  <rect x="276" y="198" width="96" height="12" rx="2" fill="#bfdbfe" stroke="#3b82f6" stroke-width="0.8"/>
+  <rect x="388" y="198" width="96" height="12" rx="2" fill="#bfdbfe" stroke="#3b82f6" stroke-width="0.8"/>
+  <rect x="500" y="198" width="96" height="12" rx="2" fill="#bfdbfe" stroke="#3b82f6" stroke-width="0.8"/>
+  <rect x="612" y="198" width="96" height="12" rx="2" fill="#bfdbfe" stroke="#3b82f6" stroke-width="0.8"/>
+  <rect x="724" y="198" width="96" height="12" rx="2" fill="#bfdbfe" stroke="#3b82f6" stroke-width="0.8"/>
+  <rect x="760" y="268" width="660" height="62" rx="6" class="green"/>
+  <text x="776" y="294" class="sub" text-anchor="start" style="font-size:13px;font-weight:600">新 base 段 + selector</text>
+  <rect x="776" y="302" width="90" height="12" rx="2" fill="#a7f3d0" stroke="#059669" stroke-width="0.8"/>
+  <rect x="882" y="302" width="90" height="12" rx="2" fill="#a7f3d0" stroke="#059669" stroke-width="0.8"/>
+  <rect x="988" y="302" width="90" height="12" rx="2" fill="#a7f3d0" stroke="#059669" stroke-width="0.8"/>
+  <rect x="260" y="374" width="840" height="36" rx="5" class="purple"/>
+  <text x="276" y="398" class="sub" text-anchor="start" style="font-size:13px;font-weight:600">R1 · 提交 C1</text>
+  <text x="1040" y="398" class="tiny" text-anchor="end" >旧查询</text>
+  <rect x="760" y="426" width="360" height="36" rx="5" class="purple"/>
+  <text x="776" y="450" class="sub" text-anchor="start" style="font-size:13px;font-weight:600">R2 · 提交 C2</text>
+  <text x="1120" y="450" class="tiny" text-anchor="end" >新查询</text>
+  <rect x="1100" y="520" width="220" height="34" rx="5" class="box" stroke-dasharray="6 4"/>
+  <text x="1210" y="542" class="sub" text-anchor="middle" style="font-size:13px">grace</text>
+  <rect x="1320" y="520" width="200" height="34" rx="5" class="orange"/>
+  <text x="1420" y="542" class="sub" text-anchor="middle" style="font-size:13px;font-weight:600">GC</text>
+  <line x1="1320" y1="226" x2="1320" y2="520" class="hair" stroke-dasharray="2 4"/>
+</svg>

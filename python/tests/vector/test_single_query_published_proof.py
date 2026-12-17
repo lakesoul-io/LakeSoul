@@ -14,6 +14,7 @@ shards), a partition-scoped rebuild, and CDC tables with tombstones.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -523,14 +524,33 @@ def test_incremental_cdc_build_publishes_cdc_complete_proof() -> None:
         ).to_pylist()
         assert rows == [{"id": 1}]
 
-        # CDC tables cannot use the native snapshot batch (it requires no CDC
-        # column), so search_batch must keep the same visibility via the SQL
-        # fallback. Three queries, two per chunk.
+        # CDC tables use the native snapshot batch in both modes when the
+        # source proof attests CDC visibility completeness. Three queries with
+        # batch_size=2 exercise more than one window.
         queries = [
             [0.0] * DIM,
             [1.0] + [0.0] * (DIM - 1),
             [0.0, 1.0] + [0.0] * (DIM - 2),
         ]
+        for exact in (False, True):
+            native = session.batch_search(
+                name,
+                queries,
+                column="vec",
+                top_k=5,
+                nprobe=4,
+                batch_size=2,
+                exact=exact,
+                exact_overfetch=10,
+                metric="L2",
+            )
+            assert len(native.ids) == len(queries)
+            assert native.ids[0][0] == 63
+            assert all(0 not in ids for ids in native.ids), (
+                f"deleted CDC row must not appear in native "
+                f"{'exact' if exact else 'index'} batch results: {native.ids}"
+            )
+
         for rerank in ("index", "exact"):
             batch = table.search_batch(
                 queries,
@@ -544,6 +564,147 @@ def test_incremental_cdc_build_publishes_cdc_complete_proof() -> None:
             assert all(0 not in ids for ids in batch.ids), (
                 f"deleted CDC row must not appear in {rerank} batch results"
             )
+
+            # The SQL table function used by DataFusion and pgwire goes through
+            # VectorBatchSearchExec, which has no SQL fallback: success here
+            # proves the native CDC batch path itself.
+            queries_json = json.dumps(queries)
+            rows = session.sql(
+                "SELECT query_id, rank, id FROM lakesoul_vector_search_batch("
+                f"'lakesoul.default.{name}', 'vec', '{queries_json}', "
+                f"5, 4, 'L2', '{rerank}'"
+                ") ORDER BY query_id, rank"
+            ).to_pylist()
+            assert len(rows) == len(queries) * 5
+            assert rows[0]["id"] == 63
+            assert all(row["id"] != 0 for row in rows), (
+                f"deleted CDC row must not appear in SQL {rerank} batch results: {rows}"
+            )
+    finally:
+        try:
+            catalog.drop_table(name, if_exists=True)
+        except Exception:
+            pass
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_partitioned_cdc_batch_covers_pure_delete_partition() -> None:
+    """A delete-only CDC file must stay in the shard's published coverage."""
+    catalog = _catalog()
+    name = "py_cdc_partition_batch_proof"
+    path = f"/tmp/lakesoul_test/{name}"
+    try:
+        catalog.drop_table(name, if_exists=True)
+    except Exception:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
+    rng = np.random.default_rng(43)
+    count = 64
+    dim = 8
+    vectors = rng.normal(size=(count, dim)).astype(np.float32)
+    days = ["2026-01-01", "2026-01-02"]
+    day_values = [days[index % len(days)] for index in range(count)]
+
+    def cdc_table(
+        ids: np.ndarray, values: np.ndarray, ops: list[str], dts: list[str]
+    ) -> pa.Table:
+        return pa.table(
+            {
+                "id": pa.array(np.asarray(ids, dtype=np.int64), type=pa.int64()),
+                "dt": pa.array(dts),
+                "vec": pa.FixedSizeListArray.from_arrays(
+                    pa.array(
+                        np.asarray(values, dtype=np.float32).reshape(-1),
+                        type=pa.float32(),
+                    ),
+                    dim,
+                ),
+                "op": pa.array(ops),
+            }
+        )
+
+    schema = cdc_table(np.arange(count), vectors, ["insert"] * count, day_values).schema
+    table = catalog.create_table(
+        name,
+        path=f"file://{path}",
+        schema=schema,
+        primary_keys=["id"],
+        partition_by=["dt"],
+        hash_bucket_num=1,
+        vector_index=[
+            {"column": "vec", "dim": dim, "nlist": 4, "total_bits": 7, "metric": "L2"}
+        ],
+        properties={
+            "use_cdc": "true",
+            "lakesoul_cdc_change_column": "op",
+        },
+    )
+    try:
+        table.write_arrow(
+            cdc_table(np.arange(count), vectors, ["insert"] * count, day_values),
+            format="parquet",
+        )
+        table.build_vector_index(column="vec")
+        # id 63 (dt=2026-01-02) moves to the query point; id 0 (dt=2026-01-01)
+        # is deleted and id 1 is reinserted.  The delete-only partition has no
+        # new vector segment; its file must still be covered by the index proof.
+        table.write_arrow(
+            cdc_table(
+                np.array([63]),
+                np.zeros((1, dim), dtype=np.float32),
+                ["update"],
+                [day_values[63]],
+            ),
+            format="parquet",
+        )
+        table.write_arrow(
+            cdc_table(
+                np.array([0]),
+                vectors[0:1],
+                ["delete"],
+                [day_values[0]],
+            ),
+            format="parquet",
+        )
+        table.write_arrow(
+            cdc_table(
+                np.array([1]),
+                np.full((1, dim), 0.1, dtype=np.float32),
+                ["insert"],
+                [day_values[1]],
+            ),
+            format="parquet",
+        )
+        table.build_vector_index(column="vec")
+
+        session = catalog.session(reuse=False)
+        queries = [[0.0] * dim, [1.0] + [0.0] * (dim - 1)]
+        for exact in (False, True):
+            native = session.batch_search(
+                name,
+                queries,
+                column="vec",
+                top_k=5,
+                nprobe=4,
+                batch_size=2,
+                exact=exact,
+                exact_overfetch=10,
+                metric="L2",
+            )
+            assert native.ids[0][0] == 63, native.ids
+            assert all(0 not in ids for ids in native.ids), native.ids
+
+        queries_json = json.dumps(queries)
+        for rerank in ("index", "exact"):
+            rows = session.sql(
+                "SELECT query_id, rank, id FROM lakesoul_vector_search_batch("
+                f"'lakesoul.default.{name}', 'vec', '{queries_json}', "
+                f"5, 4, 'L2', '{rerank}'"
+                ") ORDER BY query_id, rank"
+            ).to_pylist()
+            assert len(rows) == len(queries) * 5
+            assert rows[0]["id"] == 63
+            assert all(row["id"] != 0 for row in rows), rows
     finally:
         try:
             catalog.drop_table(name, if_exists=True)
