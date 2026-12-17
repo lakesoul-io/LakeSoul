@@ -5609,6 +5609,23 @@ impl IvmRuntime {
         self.metadata.upsert_view(&view.view_id, &spec).await
     }
 
+    /// Collect a bounded incremental refresh frame once into a memory table,
+    /// so downstream branches (replay guards, delete collapses and mirrored
+    /// state/index writes) do not re-execute its keyed lookups per reference.
+    async fn materialize_refresh_frame(
+        &self,
+        context: &SessionContext,
+        frame: DataFrame,
+    ) -> Result<DataFrame> {
+        let schema = Arc::new(frame.schema().as_arrow().clone());
+        let batches = frame.collect().await?;
+        if batches.is_empty() {
+            dataframe(context, Vec::new(), &schema)
+        } else {
+            Ok(context.read_batches(batches)?)
+        }
+    }
+
     /// Refresh an inner equi-join view over two append-only sources.
     ///
     /// Returns the epoch written, or `None` when neither source had new rows.
@@ -5809,16 +5826,26 @@ impl IvmRuntime {
         self.checkpoint_epoch_states(&record).await?;
         let context = refresh_session_local();
         if keyed {
-            let delta_left = self.groups_table_frame(
-                &context,
-                &view.left,
-                left_window.added_files.clone(),
-            )?;
-            let delta_right = self.groups_table_frame(
-                &context,
-                &view.right,
-                right_window.added_files.clone(),
-            )?;
+            let delta_left = self
+                .materialize_refresh_frame(
+                    &context,
+                    self.groups_table_frame(
+                        &context,
+                        &view.left,
+                        left_window.added_files.clone(),
+                    )?,
+                )
+                .await?;
+            let delta_right = self
+                .materialize_refresh_frame(
+                    &context,
+                    self.groups_table_frame(
+                        &context,
+                        &view.right,
+                        right_window.added_files.clone(),
+                    )?,
+                )
+                .await?;
             let left_changed = !left_window.added_files.is_empty();
             let right_changed = !right_window.added_files.is_empty();
             let left_delta = apply_side_filter(
@@ -5940,25 +5967,24 @@ impl IvmRuntime {
                 } else {
                     empty_left.clone()
                 };
-                Some(
-                    keyed_join_projection(
-                        &context,
-                        left_changed_rows,
-                        right_for_left,
-                        &view.parts(),
-                        JoinType::Inner,
-                        false,
-                    )?
-                    .union(keyed_join_projection(
-                        &context,
-                        left_for_right,
-                        right_changed_rows,
-                        &view.parts(),
-                        JoinType::Inner,
-                        false,
-                    )?)?
-                    .distinct()?,
-                )
+                let current = keyed_join_projection(
+                    &context,
+                    left_changed_rows,
+                    right_for_left,
+                    &view.parts(),
+                    JoinType::Inner,
+                    false,
+                )?
+                .union(keyed_join_projection(
+                    &context,
+                    left_for_right,
+                    right_changed_rows,
+                    &view.parts(),
+                    JoinType::Inner,
+                    false,
+                )?)?
+                .distinct()?;
+                Some(self.materialize_refresh_frame(&context, current).await?)
             } else {
                 None
             };
@@ -6082,6 +6108,7 @@ impl IvmRuntime {
                     pair_index.as_ref(),
                 )
                 .await?;
+            let pairs = self.materialize_refresh_frame(&context, pairs).await?;
             let current = if let Some(current) = fast_current {
                 current
             } else {
