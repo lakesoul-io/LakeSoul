@@ -99,6 +99,10 @@ impl Harness {
                 "0",
             ])
             .args(["--memory-limit", "0", "--vortex-decode-budget", "0"])
+            // Background maintenance has its own tests; a peer child would
+            // otherwise run metadata transactions through a fault proxy and
+            // consume injected COMMIT faults meant for the test block.
+            .args(["--index-maintenance-executor", "off"])
             .arg("--warehouse-prefix")
             .arg(&self.state.warehouse_url)
             .env("TZ", "UTC")
