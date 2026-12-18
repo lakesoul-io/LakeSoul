@@ -257,6 +257,7 @@ mod tests {
             added_files: vec![PartitionFiles {
                 partition_desc: "-5".to_string(),
                 files: vec!["a.vortex".to_string()],
+                total_bytes: 0,
             }],
             cursors: Vec::new(),
             identity: vec![(table.table_id.clone(), "-5".to_string(), 0, 1)],

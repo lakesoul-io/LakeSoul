@@ -342,6 +342,28 @@ pub struct PartitionFiles {
     pub partition_desc: String,
     /// The data file paths.
     pub files: Vec<String>,
+    /// The total recorded size in bytes of the group's files, or `0` when the
+    /// sizes are not known.  Refresh scans expose it as an inexact
+    /// `total_byte_size` statistic so DataFusion's join selection builds the
+    /// smaller side first.
+    #[serde(default)]
+    pub total_bytes: u64,
+}
+
+impl PartitionFiles {
+    /// Build a group from metadata file descriptors, summing recorded sizes.
+    pub(crate) fn from_infos(partition_desc: String, infos: Vec<DataFileInfo>) -> Self {
+        let total_bytes = infos
+            .iter()
+            .filter(|info| info.size > 0)
+            .map(|info| info.size as u64)
+            .sum();
+        Self {
+            partition_desc,
+            files: infos.into_iter().map(|info| info.path).collect(),
+            total_bytes,
+        }
+    }
 }
 
 /// The hash bucket encoded in a LakeSoul data file name.
@@ -2080,13 +2102,13 @@ impl IvmTable {
                 continue;
             }
             let files = client
-                .get_data_files_of_single_partition(&partition)
+                .get_data_file_infos_of_single_partition(&partition)
                 .await?;
             if !files.is_empty() {
-                groups.push(PartitionFiles {
-                    partition_desc: partition.partition_desc.clone(),
+                groups.push(PartitionFiles::from_infos(
+                    partition.partition_desc.clone(),
                     files,
-                });
+                ));
             }
         }
         Ok(groups)
@@ -2099,13 +2121,13 @@ impl IvmTable {
         let mut groups = Vec::new();
         for partition in client.get_all_partition_info(&self.table_id).await? {
             let files = client
-                .get_data_files_of_single_partition(&partition)
+                .get_data_file_infos_of_single_partition(&partition)
                 .await?;
             if !files.is_empty() {
-                groups.push(PartitionFiles {
-                    partition_desc: partition.partition_desc.clone(),
+                groups.push(PartitionFiles::from_infos(
+                    partition.partition_desc.clone(),
                     files,
-                });
+                ));
             }
         }
         Ok(groups)
@@ -2123,12 +2145,12 @@ impl IvmTable {
             .await?
         {
             let files = client
-                .get_data_files_of_single_partition(&partition)
+                .get_data_file_infos_of_single_partition(&partition)
                 .await?;
-            groups.push(PartitionFiles {
-                partition_desc: partition.partition_desc.clone(),
+            groups.push(PartitionFiles::from_infos(
+                partition.partition_desc.clone(),
                 files,
-            });
+            ));
         }
         Ok(groups)
     }
@@ -2154,12 +2176,12 @@ impl IvmTable {
                 .await?
             {
                 let files = client
-                    .get_data_files_of_single_partition(&partition)
+                    .get_data_file_infos_of_single_partition(&partition)
                     .await?;
-                groups.push(PartitionFiles {
-                    partition_desc: version.partition_desc.clone(),
+                groups.push(PartitionFiles::from_infos(
+                    version.partition_desc.clone(),
                     files,
-                });
+                ));
             }
         }
         Ok(groups)
@@ -2472,6 +2494,7 @@ impl IvmTable {
             groups.push(PartitionFiles {
                 partition_desc: partition.partition_desc.clone(),
                 files,
+                total_bytes: 0,
             });
         }
         self.read_groups_with_options(groups, filters, projection)
@@ -2541,6 +2564,7 @@ impl IvmTable {
             groups.push(PartitionFiles {
                 partition_desc: partition.partition_desc.clone(),
                 files,
+                total_bytes: 0,
             });
         }
         self.read_groups_with_options(groups, filters, projection)
@@ -2598,6 +2622,7 @@ impl IvmTable {
                 groups.push(PartitionFiles {
                     partition_desc: version.partition_desc.clone(),
                     files,
+                    total_bytes: 0,
                 });
             }
         }
