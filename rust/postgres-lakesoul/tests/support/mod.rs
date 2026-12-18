@@ -1564,6 +1564,57 @@ fn simple_rows(messages: &[tokio_postgres::SimpleQueryMessage]) -> usize {
         .count()
 }
 
+/// The value of the Prometheus series `name` whose labels include every
+/// `labels` pair, scraped from `address`, or `None` when no such series is
+/// exported. Other labels (the exporter's global `service` /
+/// `service_version`) are ignored.
+pub async fn scrape_metric(
+    address: SocketAddr,
+    name: &str,
+    labels: &[(&str, &str)],
+) -> Result<Option<f64>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream =
+        tokio::time::timeout(OPERATION_TIMEOUT, tokio::net::TcpStream::connect(address))
+            .await
+            .context("metrics connect timed out")?
+            .with_context(|| format!("connect to metrics listener {address}"))?;
+    stream
+        .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .await
+        .context("send metrics request")?;
+    let mut body = String::new();
+    tokio::time::timeout(OPERATION_TIMEOUT, stream.read_to_string(&mut body))
+        .await
+        .context("metrics read timed out")?
+        .context("read metrics response")?;
+    let wanted: Vec<String> = labels
+        .iter()
+        .map(|(key, value)| format!("{key}=\"{value}\""))
+        .collect();
+    body.lines()
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| {
+            let (series, value) = line.rsplit_once(' ')?;
+            let (metric, series_labels) = match series.split_once('{') {
+                Some((metric, rest)) => (metric, rest.strip_suffix('}')?),
+                None => (series, ""),
+            };
+            let present: Vec<&str> = series_labels.split(',').collect();
+            (metric == name
+                && wanted.iter().all(|label| present.contains(&label.as_str())))
+            .then_some(value)
+        })
+        .map(|value| {
+            value
+                .trim()
+                .parse::<f64>()
+                .with_context(|| format!("parse {name} value {value:?}"))
+        })
+        .transpose()
+}
+
 async fn check_metrics(address: SocketAddr) -> std::result::Result<(), String> {
     match tokio::time::timeout(
         Duration::from_millis(750),

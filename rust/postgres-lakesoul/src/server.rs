@@ -271,6 +271,14 @@ fn map_statement_error(error: PgWireError) -> PgWireError {
         if let Some(acl) = cause.downcast_ref::<crate::policy_rules::AclError>() {
             return Some(acl.to_pg_error());
         }
+        if let Some(invalid) =
+            cause.downcast_ref::<crate::pg_error::InvalidParameterValue>()
+        {
+            return Some(sqlstate_error(
+                &SqlState::INVALID_PARAMETER_VALUE,
+                invalid.to_string(),
+            ));
+        }
         use lakesoul_metadata::LakeSoulMetaDataError;
         if let Some(metadata) = cause.downcast_ref::<LakeSoulMetaDataError>() {
             let code = match metadata {
@@ -542,7 +550,7 @@ impl LakeSoulQueryRouter {
                 // not a transaction: undo it (and delete what it staged)
                 // before this statement can stage into it.
                 crate::transaction::reconcile(&state, client.transaction_status()).await;
-                crate::transaction::expire_idle_block(&state).await?;
+                let _activity = crate::transaction::expire_idle_block(&state).await?;
                 // The SQL text is only known here: `RUST_LOG=info,lakesoul_sql=debug`
                 // turns it on without enabling debug for every target.
                 debug!(
@@ -1111,6 +1119,10 @@ impl LakeSoulStartupHandler {
                 session.parameters.set_default(name, value);
             }
         }
+        crate::transaction::apply_startup_idle_timeout(
+            &session.parameters,
+            client.metadata(),
+        )?;
         // Seed the metadata the `SHOW`/`SET` paths read from the settings the
         // session was actually created with, and report the real time zone:
         // pgwire's own startup `ParameterStatus` is a fixed `Etc/UTC`.
@@ -1936,7 +1948,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // See the simple-query path: a block the client never learned about
         // must not receive this statement.
         crate::transaction::reconcile(&state, client.transaction_status()).await;
-        crate::transaction::expire_idle_block(&state).await?;
+        let _activity = crate::transaction::expire_idle_block(&state).await?;
         let portal = message
             .name
             .clone()

@@ -33,6 +33,63 @@ async fn commit_outcome_contract() -> Result<()> {
     .await
 }
 
+/// A `COMMIT` whose metadata reply is lost answers `40003`, and
+/// `lakesoul_transaction_commits_total` must count it as `unknown`, the
+/// outcome the README defines for it, not as `failure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_commit_reply_counts_as_unknown_outcome() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            create(h, "commit_metric_unknown", false).await?;
+            // Fault windows on the shared metadata database are serialized.
+            let _faults = METADATA_FAULTS.lock().await;
+            let config: Config =
+                pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
+            let proxy = MetadataProxy::start(&config).await?;
+            let writer = h
+                .connect_peer_with_metadata(Some((proxy.addr, &config)))
+                .await?;
+            let metrics = h
+                .last_peer_metrics_addr()
+                .context("the peer coordinator exports metrics")?;
+            const COMMITS: &str = "lakesoul_transaction_commits_total";
+            let before_unknown = support::scrape_metric(metrics, COMMITS, &[("outcome", "unknown")])
+                .await?
+                .context("register_metrics exports outcome=unknown at zero")?;
+            let before_failure = support::scrape_metric(metrics, COMMITS, &[("outcome", "failure")])
+                .await?
+                .context("register_metrics exports outcome=failure at zero")?;
+
+            writer.batch_execute("BEGIN").await.context("BEGIN")?;
+            writer
+                .execute("INSERT INTO commit_metric_unknown VALUES (1, 1)", &[])
+                .await
+                .context("the block stages a row")?;
+            proxy.drop_next_commit_reply();
+            let error = writer
+                .batch_execute("COMMIT")
+                .await
+                .expect_err("a lost metadata COMMIT reply must fail the client's COMMIT");
+            ensure!(proxy.saw_commit(), "the metadata COMMIT reached the proxy");
+            ensure_unknown_outcome(&error)?;
+
+            let unknown = support::scrape_metric(metrics, COMMITS, &[("outcome", "unknown")])
+                .await?
+                .context("outcome=unknown is still exported")?;
+            let failure = support::scrape_metric(metrics, COMMITS, &[("outcome", "failure")])
+                .await?
+                .context("outcome=failure is still exported")?;
+            ensure!(
+                unknown - before_unknown == 1.0 && failure == before_failure,
+                "a 40003 COMMIT must count as outcome=unknown: \
+                 unknown {before_unknown} -> {unknown}, failure {before_failure} -> {failure}"
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// `(partition, versions, data commits, committed data commits)` per
 /// partition, read by the table's id from the primary metadata.
 type Publication = Vec<(String, i64, i64, i64)>;

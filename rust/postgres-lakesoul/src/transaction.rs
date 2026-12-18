@@ -42,7 +42,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    DiscardObject, Set, Statement, TransactionAccessMode, TransactionMode,
+    DiscardObject, Set, Statement, TransactionAccessMode, TransactionMode, UtilityOption,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
@@ -99,10 +99,17 @@ fn idle_timeout_error() -> PgWireError {
     )))
 }
 
+/// The largest value PostgreSQL accepts for an integer GUC (`INT_MAX`).
+const MAX_TIMEOUT_MILLIS: u64 = i32::MAX as u64;
+
 /// Parses a PostgreSQL time value (bare milliseconds, `ms`, `us`, `s`, `min`,
 /// `h`, `d`) into milliseconds; `0` disables the timeout.
+///
+/// As in PostgreSQL, unit names are case-sensitive and the result must fit an
+/// `int` (at most `INT_MAX` milliseconds); anything else is `None`, which
+/// every caller reports as `22023`.
 pub(crate) fn parse_timeout_millis(raw: &str) -> Option<u64> {
-    let text = raw.trim().to_ascii_lowercase();
+    let text = raw.trim();
     let (number, factor) = if let Some(value) = text.strip_suffix("ms") {
         (value, 1.0)
     } else if let Some(value) = text.strip_suffix("us") {
@@ -116,13 +123,64 @@ pub(crate) fn parse_timeout_millis(raw: &str) -> Option<u64> {
     } else if let Some(value) = text.strip_suffix('d') {
         (value, 86_400_000.0)
     } else {
-        (text.as_str(), 1.0)
+        (text, 1.0)
     };
     let number: f64 = number.trim().parse().ok()?;
     if !number.is_finite() || number < 0.0 {
         return None;
     }
-    Some((number * factor).round() as u64)
+    let millis = (number * factor).round();
+    (millis <= MAX_TIMEOUT_MILLIS as f64).then_some(millis as u64)
+}
+
+/// The value as PostgreSQL displays a millisecond GUC: `0`, or the largest
+/// unit (`d`, `h`, `min`, `s`, `ms`) that divides it exactly, so `5000` shows
+/// as `5s` and `100` as `100ms`.
+pub(crate) fn format_timeout_millis(millis: u64) -> String {
+    if millis == 0 {
+        return "0".to_string();
+    }
+    const UNITS: [(u64, &str); 5] = [
+        (86_400_000, "d"),
+        (3_600_000, "h"),
+        (60_000, "min"),
+        (1_000, "s"),
+        (1, "ms"),
+    ];
+    let (size, unit) = UNITS
+        .into_iter()
+        .find(|(size, _)| millis.is_multiple_of(*size))
+        .unwrap_or((1, "ms"));
+    format!("{}{unit}", millis / size)
+}
+
+/// Seeds the connection's `idle_in_transaction_session_timeout` default from
+/// its startup packet: a direct startup parameter, or `-c name=value` in the
+/// libpq `options` string. `SHOW`, `RESET` and the timeout check then all see
+/// it, as in PostgreSQL. An invalid value is PostgreSQL's `FATAL 22023`.
+pub(crate) fn apply_startup_idle_timeout(
+    parameters: &crate::pg_settings::PgParameters,
+    metadata: &std::collections::HashMap<String, String>,
+) -> PgWireResult<()> {
+    let raw = metadata.get(IDLE_TIMEOUT_PARAMETER).cloned().or_else(|| {
+        metadata.get("options").and_then(|options| {
+            crate::read_only::libpq_option(IDLE_TIMEOUT_PARAMETER, options)
+        })
+    });
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let millis = parse_timeout_millis(&raw).ok_or_else(|| {
+        PgWireError::UserError(Box::new(ErrorInfo::new(
+            "FATAL".to_string(),
+            "22023".to_string(),
+            format!(
+                "invalid value for parameter \"{IDLE_TIMEOUT_PARAMETER}\": \"{raw}\""
+            ),
+        )))
+    })?;
+    parameters.set_default(IDLE_TIMEOUT_PARAMETER, &format_timeout_millis(millis));
+    Ok(())
 }
 
 /// Exports the transaction metrics at zero, so the first block shows up in
@@ -258,6 +316,9 @@ pub(crate) struct Savepoint {
     pub staged_files: usize,
     pub staged_bytes: u64,
     pub settings: SettingsMark,
+    /// The block's access mode at the savepoint: `ROLLBACK TO` restores it,
+    /// as PostgreSQL restores `transaction_read_only` with the subtransaction.
+    pub read_only: bool,
 }
 
 impl TransactionState {
@@ -293,6 +354,7 @@ impl TransactionState {
             staged_files: self.gauges.staged_files(),
             staged_bytes: self.staged_bytes,
             settings: self.settings.mark(settings),
+            read_only: self.read_only,
         }
     }
 
@@ -306,6 +368,7 @@ impl TransactionState {
         self.pending_acl = savepoint.pending_acl;
         self.gauges.restore_staged(savepoint.staged_files);
         self.staged_bytes = savepoint.staged_bytes;
+        self.read_only = savepoint.read_only;
         let settings = self.settings.rollback_to(&savepoint.settings);
         self.savepoints.truncate(index + 1);
         (discarded, settings)
@@ -623,26 +686,21 @@ pub(crate) async fn reconcile(session: &ConnectionSession, status: TransactionSt
 /// client that never sends another message keeps its block - and its files -
 /// until it disconnects, where `Drop for ConnectionSession` deletes them.
 ///
-/// The same boundary also touches the block's last activity whenever the
-/// timeout is off or has not expired, so the idle time measured at the next
-/// boundary is the wait between statements.
-pub(crate) async fn expire_idle_block(session: &ConnectionSession) -> PgWireResult<()> {
+/// Idle time is the wait between statements, as in PostgreSQL, whose timer
+/// runs only while the backend waits for the client: the returned
+/// [`StatementActivity`] restarts the block's clock when the statement that
+/// holds it finishes, so a statement's own run time never counts.
+pub(crate) async fn expire_idle_block(
+    session: &ConnectionSession,
+) -> PgWireResult<StatementActivity> {
+    let activity = StatementActivity(Arc::clone(&session.transaction));
     let timeout = idle_timeout(session);
-    let expired = {
-        let mut block = session.transaction.lock();
-        match block.as_mut() {
-            Some(state) => match timeout {
-                Some(timeout) if state.last_activity.elapsed() > timeout => true,
-                _ => {
-                    state.last_activity = Instant::now();
-                    false
-                }
-            },
-            None => false,
-        }
+    let expired = match (timeout, session.transaction.lock().as_ref()) {
+        (Some(timeout), Some(state)) => state.last_activity.elapsed() > timeout,
+        _ => false,
     };
     if !expired {
-        return Ok(());
+        return Ok(activity);
     }
     warn!(
         parameter = IDLE_TIMEOUT_PARAMETER,
@@ -663,12 +721,37 @@ pub(crate) async fn expire_idle_block(session: &ConnectionSession) -> PgWireResu
     Err(idle_timeout_error())
 }
 
-/// The connection's `idle_in_transaction_session_timeout`, if non-zero.
+/// Restarts the idle clock of the connection's block when dropped.
+///
+/// Held by a statement from its idle check until it finishes: from then on
+/// the server is waiting for the client again. A statement that ended the
+/// block (`COMMIT`, `ROLLBACK`) finds no block to touch.
+#[must_use = "hold it until the statement finishes, so its run time is not idle time"]
+pub(crate) struct StatementActivity(SharedTransaction);
+
+impl Drop for StatementActivity {
+    fn drop(&mut self) {
+        touch(&self.0);
+    }
+}
+
+/// Restarts the idle clock of the block in `transaction`, if there is one.
+fn touch(transaction: &SharedTransaction) {
+    if let Some(state) = transaction.lock().as_mut() {
+        state.last_activity = Instant::now();
+    }
+}
+
+/// Restarts the block's idle clock after a message that is part of a running
+/// statement, such as `CopyData`: the client is sending, not idle.
+pub(crate) fn touch_block_activity(session: &ConnectionSession) {
+    touch(&session.transaction);
+}
+
+/// The connection's effective `idle_in_transaction_session_timeout` (a `SET`
+/// or `set_config` value, else the startup value, else off), if non-zero.
 fn idle_timeout(session: &ConnectionSession) -> Option<Duration> {
-    let raw = session
-        .session
-        .parameters
-        .override_value(IDLE_TIMEOUT_PARAMETER)?;
+    let raw = session.session.parameters.get(IDLE_TIMEOUT_PARAMETER)?;
     let millis = parse_timeout_millis(&raw)?;
     (millis > 0).then(|| Duration::from_millis(millis))
 }
@@ -1154,7 +1237,8 @@ impl LakeSoulTransactionHook {
                     client.metadata(),
                 ));
                 let mut state = TransactionState::new(Self::ISOLATION, settings);
-                state.read_only = access_mode(modes) == Some(true);
+                state.read_only = access_mode(modes)
+                    .unwrap_or_else(|| default_transaction_read_only(&session, &*client));
                 *session.transaction.lock() = Some(state);
                 install_sink(&session);
                 Ok(Some(Response::TransactionStart(Tag::new("BEGIN"))))
@@ -1386,22 +1470,34 @@ impl LakeSoulTransactionHook {
                         Ok(Some(Response::TransactionEnd(Tag::new("COMMIT"))))
                     }
                     Ok(Err(error)) => {
+                        // A lost metadata COMMIT reply is the unknown outcome
+                        // (`40003`), not a failure: the block may be published.
+                        // Counted before anything below can return early.
+                        Self::count_end(
+                            if matches!(
+                                error,
+                                LakeSoulMetaDataError::InsertCommitOutcomeUnknown(_)
+                            ) {
+                                "unknown"
+                            } else {
+                                "failure"
+                            },
+                        );
                         if has_ddl {
                             session.settings.bump();
                         }
                         abort_settings(client)?;
-                        Self::count_end("failure");
                         Err(commit_error(error))
                     }
                     Err(join) => {
                         // The publication task panicked: the block's outcome is
                         // unknown, so its files are not deleted here either.
                         warn!(%join, "the COMMIT publication task failed");
+                        Self::count_end("unknown");
                         if has_ddl {
                             session.settings.bump();
                         }
                         abort_settings(client)?;
-                        Self::count_end("unknown");
                         Err(unknown_outcome(format!(
                             "the publication task failed: {join}"
                         )))
@@ -1447,9 +1543,11 @@ impl LakeSoulTransactionHook {
                 &SqlState::ACTIVE_SQL_TRANSACTION,
                 "DISCARD ALL cannot run inside a transaction block",
             )),
-            Statement::Set(Set::SetTransaction { modes, .. })
-                if access_mode(modes).is_some() =>
-            {
+            Statement::Set(Set::SetTransaction {
+                modes,
+                session: false,
+                ..
+            }) if access_mode(modes).is_some() => {
                 // `SET TRANSACTION READ ONLY` / `READ WRITE`. Outside a block
                 // PostgreSQL only warns and changes nothing; inside it sets
                 // the block's access mode. LakeSoul has no statement-level
@@ -1461,10 +1559,39 @@ impl LakeSoulTransactionHook {
                 }
                 let mut block = session.transaction.lock();
                 if let Some(state) = block.as_mut() {
+                    // PostgreSQL's `check_transaction_read_only`: a
+                    // subtransaction cannot make a read-only block writable.
+                    if !read_only && state.read_only && !state.savepoints.is_empty() {
+                        return Err(sqlstate_error(
+                            &SqlState::ACTIVE_SQL_TRANSACTION,
+                            "cannot set transaction read-write mode inside a read-only transaction",
+                        ));
+                    }
                     state.read_only = read_only;
                     return Ok(Some(Response::Execution(Tag::new("SET"))));
                 }
                 Ok(None)
+            }
+            Statement::Set(Set::SetTransaction {
+                modes,
+                session: true,
+                ..
+            }) if access_mode(modes).is_some() => {
+                // `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` sets
+                // `default_transaction_read_only` for the transactions that
+                // follow and leaves an open block's mode alone, as in
+                // PostgreSQL. It is stored where `SET
+                // default_transaction_read_only` stores it, so either spelling
+                // (and `RESET`) is what the next `BEGIN` reads.
+                let value = if access_mode(modes) == Some(true) {
+                    "on"
+                } else {
+                    "off"
+                };
+                client
+                    .metadata_mut()
+                    .insert(DEFAULT_READ_ONLY_PARAMETER.to_string(), value.to_string());
+                Ok(Some(Response::Execution(Tag::new("SET"))))
             }
             _ => Ok(None),
         }
@@ -1546,6 +1673,42 @@ fn savepoint_name(name: &datafusion::sql::sqlparser::ast::Ident) -> String {
     }
 }
 
+/// The GUC a `BEGIN` without an access mode reads.
+const DEFAULT_READ_ONLY_PARAMETER: &str = "default_transaction_read_only";
+
+/// Whether a block opened without `READ ONLY`/`READ WRITE` starts read-only:
+/// the connection's `default_transaction_read_only`, whichever way it was set
+/// (`SET`, `SET SESSION CHARACTERISTICS`, `set_config`, startup).
+fn default_transaction_read_only(
+    session: &ConnectionSession,
+    client: &(impl ClientInfo + ?Sized),
+) -> bool {
+    let value = session
+        .session
+        .parameters
+        .display_value(client, DEFAULT_READ_ONLY_PARAMETER);
+    parse_bool_setting(&value).unwrap_or(false)
+}
+
+/// A PostgreSQL boolean setting: `on`/`off`, `true`/`false`, `yes`/`no`,
+/// `1`/`0`, case-insensitive, with PostgreSQL's unique-prefix spellings.
+pub(crate) fn parse_bool_setting(raw: &str) -> Option<bool> {
+    let value = raw.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "on" | "1" => return Some(true),
+        "off" | "of" | "0" => return Some(false),
+        "" | "o" => return None,
+        _ => {}
+    }
+    if "true".starts_with(&value) || "yes".starts_with(&value) {
+        Some(true)
+    } else if "false".starts_with(&value) || "no".starts_with(&value) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The access mode a transaction statement asks for: `Some(true)` for
 /// `READ ONLY`, `Some(false)` for `READ WRITE`, `None` when it sets neither.
 fn access_mode(modes: &[TransactionMode]) -> Option<bool> {
@@ -1596,7 +1759,35 @@ fn write_command(statement: &Statement) -> Option<String> {
         Statement::Drop { object_type, .. } => format!("DROP {object_type}"),
         Statement::Copy { to: false, .. } => "COPY FROM".to_string(),
         Statement::Merge { .. } => "MERGE".to_string(),
+        // Catalog changes the DDL hooks stage with the block.
+        Statement::Comment { .. } => "COMMENT".to_string(),
+        Statement::AlterView { .. } => "ALTER VIEW".to_string(),
+        Statement::AlterSchema(_) => "ALTER SCHEMA".to_string(),
+        Statement::CreateDatabase { .. } => "CREATE DATABASE".to_string(),
+        Statement::Grant(_) => "GRANT".to_string(),
+        Statement::Revoke(_) => "REVOKE".to_string(),
+        // `EXPLAIN ANALYZE` runs its statement; PostgreSQL names the inner
+        // command in the error.
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } if *analyze || explain_option_analyze(options.as_deref()) => {
+            return write_command(statement);
+        }
         _ => return None,
+    })
+}
+
+/// Whether PostgreSQL-style `EXPLAIN (ANALYZE [true|on|1])` options ask to
+/// run the statement.
+fn explain_option_analyze(options: Option<&[UtilityOption]>) -> bool {
+    options.unwrap_or_default().iter().any(|option| {
+        option.name.value.eq_ignore_ascii_case("analyze")
+            && option.arg.as_ref().is_none_or(|arg| {
+                parse_bool_setting(arg.to_string().trim_matches('\'')).unwrap_or(false)
+            })
     })
 }
 
@@ -1849,8 +2040,33 @@ mod staged_limit_tests {
             ("-1", None),
             ("soon", None),
             ("", None),
+            // Units are case-sensitive, as in PostgreSQL.
+            ("5S", None),
+            ("1MIN", None),
+            // The value must fit an `int` of milliseconds.
+            ("2147483647", Some(2_147_483_647)),
+            ("2147483648", None),
+            ("100d", None),
+            ("24d", Some(2_073_600_000)),
         ] {
             assert_eq!(parse_timeout_millis(raw), expected, "{raw}");
+        }
+    }
+
+    /// `SHOW` uses PostgreSQL's display form: the largest exact unit.
+    #[test]
+    fn timeout_values_display_as_in_postgresql() {
+        for (millis, expected) in [
+            (0, "0"),
+            (100, "100ms"),
+            (1_500, "1500ms"),
+            (5_000, "5s"),
+            (90_000, "90s"),
+            (120_000, "2min"),
+            (3_600_000, "1h"),
+            (86_400_000, "1d"),
+        ] {
+            assert_eq!(format_timeout_millis(millis), expected, "{millis}");
         }
     }
 }

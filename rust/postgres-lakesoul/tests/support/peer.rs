@@ -52,6 +52,13 @@ impl Harness {
         Ok(self.spawn_peer(metadata).await?.1)
     }
 
+    /// Prometheus listen address of the most recently started peer
+    /// coordinator, so a contract can read the metrics of the process its
+    /// fault-injected client talks to.
+    pub fn last_peer_metrics_addr(&self) -> Option<SocketAddr> {
+        self.state.peers.lock().last().map(|peer| peer.metrics)
+    }
+
     /// Start one peer coordinator and open two connections to it.
     pub async fn connect_peer_pair(
         &self,
