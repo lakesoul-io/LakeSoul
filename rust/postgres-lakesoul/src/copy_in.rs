@@ -619,7 +619,7 @@ where
     // not receive this write. The write now starts on the first batch, so
     // reconcile before the COPY can plan it rather than at CopyDone.
     crate::transaction::reconcile(&connection, client.transaction_status()).await;
-    crate::transaction::expire_idle_block(&connection).await?;
+    let _activity = crate::transaction::expire_idle_block(&connection).await?;
     let mut state = plan_copy_state(request, session_context, client).await?;
     let execution = connection
         .cancellation
@@ -2645,7 +2645,12 @@ impl CopyHandler for LakeSoulQueryRouter {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        push_copy_data(client, &copy_data.data).await
+        let result = push_copy_data(client, &copy_data.data).await;
+        // The client is uploading, not idle in the block.
+        if let Ok(session) = connection_session(client) {
+            crate::transaction::touch_block_activity(&session);
+        }
+        result
     }
 
     async fn on_copy_done<C>(&self, client: &mut C, _done: CopyDone) -> PgWireResult<()>
@@ -2654,7 +2659,12 @@ impl CopyHandler for LakeSoulQueryRouter {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        finish_copy(client).await
+        let result = finish_copy(client).await;
+        // The idle clock restarts when the COPY's write has finished.
+        if let Ok(session) = connection_session(client) {
+            crate::transaction::touch_block_activity(&session);
+        }
+        result
     }
 
     async fn on_copy_fail<C>(&self, client: &mut C, fail: CopyFail) -> PgWireError

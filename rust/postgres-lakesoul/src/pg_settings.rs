@@ -327,7 +327,12 @@ impl PgParameters {
             } else {
                 format!("{value}ms")
             }),
-            ("TimeZone", _) => self.value(canonical),
+            // The startup value is validated and seeded as the connection's
+            // default in its displayed form; the raw startup text in the
+            // metadata is not what `SHOW` reports.
+            ("TimeZone" | "idle_in_transaction_session_timeout", _) => {
+                self.value(canonical)
+            }
             (_, Some(value)) => Some(value.clone()),
             (_, None) => self.value(canonical),
         }

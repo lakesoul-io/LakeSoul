@@ -1321,3 +1321,6 @@ mod keyed_delete_contract;
 
 #[path = "keyed_delete_subqueries.rs"]
 mod keyed_delete_subqueries;
+
+#[path = "transaction_regressions.rs"]
+mod transaction_regressions;

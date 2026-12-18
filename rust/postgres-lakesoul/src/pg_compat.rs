@@ -564,6 +564,22 @@ impl ScalarUDFImpl for PgSetConfig {
                         )));
                     }
                 }
+            } else if name
+                .eq_ignore_ascii_case(crate::transaction::IDLE_TIMEOUT_PARAMETER)
+            {
+                // Validated like `SET`, and stored in the same display form, so
+                // the timeout check never reads a value it cannot parse.
+                let millis =
+                    crate::transaction::parse_timeout_millis(value).ok_or_else(|| {
+                        DataFusionError::External(Box::new(
+                            crate::pg_error::InvalidParameterValue(format!(
+                                "invalid value for parameter \"{}\": \"{value}\"",
+                                crate::transaction::IDLE_TIMEOUT_PARAMETER
+                            )),
+                        ))
+                    })?;
+                canonical = crate::transaction::format_timeout_millis(millis);
+                canonical.as_str()
             } else {
                 value
             };
