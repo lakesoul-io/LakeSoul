@@ -402,10 +402,10 @@ Two follow-ups from the state-read experiment:
 
 `--shape compaction` seeds synthetic mirror tables (`partition_info`,
 `data_commit_info`, `table_info`) at `P` partitions × `H` commits × `K` ops
-and maintains the coordinator's nine discovery views (heads top-k, refs and
-ops fan-outs, ops projection, readiness anti-join/distinct chain, joined
-multi-join, del-max aggregate, lookup, active row projection) with the
-executor. Each round applies one scenario delta (`noop`, `append`, `flip`,
+and maintains the coordinator's eleven discovery views (heads top-k, refs and
+ops fan-outs, readiness anti-join/distinct chain, joined multi-join, del-max
+aggregate, lookup, active row projection) with the executor. Each round
+applies one scenario delta (`noop`, `append`, `flip`,
 `deletepath`, `newpartition`) touching a single partition, refreshes the
 active statement (upstream chain included), and asserts the active view
 agrees row-for-row with the plain-SQL replay. `--profile test-fast`, local
@@ -440,6 +440,10 @@ follows; the disk cache then bounds the remaining probes:
 | 4 buckets, cache off (pre-change chain) | 6.6 s | 0.15 s | 1.1 s |
 | 64 buckets, cache off, ops fused | 3.4 s | 0.17 s | 1.2 s |
 | 64 buckets, cache on (pre-change chain) | 1.9 s warm (2.5 s cold) | 0.16 s | 1.1 s |
+
+The cache-on row is the pre-change chain; the fused chain has not been
+re-measured with the cache on. At the default 4 buckets the pre-change chain
+was ~6.6 s with the cache off and ~3.5 s with it on.
 
 Per-view epochs at 64 buckets (ops view fused away): heads 431, refs 53,
 ops_raw 78, refs_keys 176, bad_refs 721, ready 86, joined 478, del_max

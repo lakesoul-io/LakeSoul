@@ -6215,6 +6215,103 @@ fn test_compaction_ivm_discovery_matches_sql_scan_and_publishes() {
             t.append_batch(runtime.client(), b).await?;
         }
 
+        // A synthetic partition whose snapshot has a deleted add, a
+        // delete-then-re-add in one commit, and an add deleted by a later
+        // commit. The folded chain derives delete markers from file_op; its
+        // compaction_active must match the SQL replay exactly.
+        let synthetic_id = format!("synthetic_{suffix}");
+        let synthetic_root = format!("{}/synthetic", dir.display());
+        let synthetic_commits = [
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        ];
+        let a = format!("{synthetic_root}/a_0000.parquet");
+        let b_path = format!("{synthetic_root}/b_0001.parquet");
+        let c = format!("{synthetic_root}/c_0000.parquet");
+        let add = |path: &str, size: i64| {
+            serde_json::json!({
+                "path": path,
+                "file_op": "add",
+                "size": size,
+                "file_exist_cols": "id",
+            })
+        };
+        let del = |path: &str| {
+            serde_json::json!({
+                "path": path,
+                "file_op": "del",
+                "size": null,
+                "file_exist_cols": null,
+            })
+        };
+        let synthetic_ops = [
+            serde_json::json!([add(&a, 10), add(&b_path, 20)]),
+            serde_json::json!([del(&a), add(&c, 30), del(&b_path), add(&b_path, 20)]),
+            serde_json::json!([del(&c)]),
+        ];
+        {
+            let t = &mirror_tables_created[0];
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&synthetic_id]),
+                    text(&["sales"]),
+                    text(&["synthetic"]),
+                    text(&[&synthetic_root]),
+                    text(&["{}"]),
+                    text(&["{\"hashBucketNum\":\"4\",\"file_format\":\"parquet\"}"]),
+                    text(&[";id"]),
+                    text(&["public"]),
+                    Arc::new(arrow::array::BinaryArray::from(vec![None::<&[u8]>])),
+                    text(&[""]),
+                    text(&["lakesoul_test"]),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+        }
+        {
+            let t = &mirror_tables_created[1];
+            let snapshot_json = serde_json::to_string(&synthetic_commits)?;
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&synthetic_id]),
+                    text(&["-5"]),
+                    Arc::new(arrow::array::Int32Array::from(vec![1])),
+                    text(&["AppendCommit"]),
+                    Arc::new(Int64Array::from(vec![300i64])),
+                    text(&[&snapshot_json]),
+                    text(&[""]),
+                    text(&["public"]),
+                    Arc::new(BooleanArray::from(vec![false])),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+        }
+        for (index, ops) in synthetic_ops.iter().enumerate() {
+            let ops_json = serde_json::to_string(ops)?;
+            let t = &mirror_tables_created[2];
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&synthetic_id]),
+                    text(&["-5"]),
+                    text(&[&synthetic_commits[index]]),
+                    text(&[&ops_json]),
+                    text(&["AppendCommit"]),
+                    Arc::new(BooleanArray::from(vec![true])),
+                    Arc::new(Int64Array::from(vec![100 + 100 * index as i64])),
+                    text(&["public"]),
+                    Arc::new(BooleanArray::from(vec![false])),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+        }
+
         let (urls, mut workers) = spawn_workers(1).await;
         let factory =
             LakeSoulSessionFactory::new(source.clone(), &Default::default()).unwrap();
@@ -6278,12 +6375,49 @@ fn test_compaction_ivm_discovery_matches_sql_scan_and_publishes() {
             sql_snapshots.len(),
             "snapshot counts differ"
         );
-        assert_eq!(ivm_snapshots.len(), 1, "exactly the seeded partition");
-        assert_eq!(ivm_snapshots[0].partition(), sql_snapshots[0].partition());
         assert_eq!(
-            ivm_snapshots[0].active_files(),
-            sql_snapshots[0].active_files(),
-            "IVM discovery must reproduce the SQL replay file for file"
+            ivm_snapshots.len(),
+            2,
+            "exactly the real and synthetic partitions"
+        );
+        for ivm in &ivm_snapshots {
+            let sql = sql_snapshots
+                .iter()
+                .find(|sql| {
+                    sql.table().table_id == ivm.table().table_id
+                        && sql.partition().partition_desc
+                            == ivm.partition().partition_desc
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing SQL snapshot for {}", ivm.table().table_id)
+                });
+            assert_eq!(ivm.partition(), sql.partition());
+            assert_eq!(
+                ivm.active_files(),
+                sql.active_files(),
+                "IVM discovery must reproduce the SQL replay file for file ({})",
+                ivm.table().table_id
+            );
+        }
+        let synthetic = ivm_snapshots
+            .iter()
+            .find(|snapshot| snapshot.table().table_id == synthetic_id)
+            .expect("synthetic snapshot");
+        let active: Vec<_> = synthetic
+            .active_files()
+            .iter()
+            .map(|file| {
+                (
+                    file.file.path.as_str(),
+                    file.file.size,
+                    file.file.modification_time,
+                )
+            })
+            .collect();
+        assert_eq!(
+            active,
+            vec![(b_path.as_str(), 20, 200)],
+            "folded file_op deletes must drop deleted adds and keep the re-add"
         );
 
         // One coordinator run loop publishes the compaction through the

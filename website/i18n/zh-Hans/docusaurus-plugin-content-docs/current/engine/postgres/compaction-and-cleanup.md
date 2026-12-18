@@ -137,12 +137,12 @@ execute 模式必须带对象存储参数。没有 `--warehouse-prefix` 和对�
 
 压缩发现（10,000 分区 × 20 commit × 5 op，约 100 万 active 文件；增量为追加 1 个 commit）：
 
-| 模式 | 增量刷新 | 全量 SQL 回放 |
+| 配置 | 增量刷新 | 全量 SQL 回放 |
 | --- | --- | --- |
-| 磁盘缓存关 | ~3.4 s | ~1.1 s |
-| 磁盘缓存开（`LAKESOUL_CACHE`，Helm 默认） | ~1.9 s | ~1.1 s |
+| 64 buckets，磁盘缓存关，融合链路 | ~3.4 s | ~1.2 s |
+| 64 buckets，磁盘缓存开（`LAKESOUL_CACHE`，Helm 默认），改动前链路 | ~1.9 s | ~1.1 s |
 
-链路已去掉原 `compaction_ops` 投影视图（`is_del` 改为在下游从 `file_op` 推导）；已有视图表需要重建才能采用新的链路。发现视图默认使用 4 个 hash bucket，可通过 `--discovery-view-buckets` 配置；上表数字使用 64 个 bucket 与融合后的链路测量。用 4 个 bucket 与未融合的旧链测量时，同一刷新 cache 关约 6.0 s、cache 开约 3.5 s。
+链路已去掉原 `compaction_ops` 投影视图（`is_del` 改为在下游从 `file_op` 推导）；已有视图表需要重建才能采用新的链路。发现视图默认使用 4 个 hash bucket，可通过 `--discovery-view-buckets`（或 `LAKESOUL_DISCOVERY_VIEW_BUCKETS`）配置；使用默认的 4 个 bucket 与改动前链路时，同一刷新 cache 关约 6.6 s、cache 开约 3.5 s，大镜像应提高 bucket 数。表中 cache 开一行是改动前链路的测量结果；融合链路开启 cache 后尚未重新测量。
 
 清理发现（镜像 `partition_info` 行数；增量为单个分区新增 1 个版本）：
 
