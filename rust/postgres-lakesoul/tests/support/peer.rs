@@ -99,6 +99,10 @@ impl Harness {
                 "0",
             ])
             .args(["--memory-limit", "0", "--vortex-decode-budget", "0"])
+            // The coordinator fixture owns no background maintenance; a local
+            // child would scan the shared metadata database and race the
+            // caller's scoped vector catch-up on unrelated tables.
+            .args(["--index-maintenance-executor", "off"])
             .arg("--warehouse-prefix")
             .arg(&self.state.warehouse_url)
             .env("TZ", "UTC")
