@@ -146,7 +146,8 @@ pub async fn merge_pk_winners(
     let mut inputs = Vec::with_capacity(scan_configs.len());
     for (file, scan_config) in scan_configs.into_iter().enumerate() {
         let path = scan_config.file_groups[0].files()[0].path();
-        let source = MergeSource::from_file_path(file, path.as_ref(), config.is_compacted());
+        let source =
+            MergeSource::from_file_path(file, path.as_ref(), config.is_compacted());
         let input = merge_input_scan(scan_config, primary_keys);
         inputs.push(MergeInput {
             plan: Arc::new(SourceTagExec::new(input, file as i64)),

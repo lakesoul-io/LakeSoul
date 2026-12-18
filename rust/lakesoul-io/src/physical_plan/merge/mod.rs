@@ -305,9 +305,10 @@ impl MergeParquetExec {
             let versions = &mut inputs[unit.input_range.clone()];
             if !versions.is_sorted_by(|a, b| a.source.precedence < b.source.precedence) {
                 versions.sort_by_key(|input| input.source.precedence);
-                if versions.windows(2).any(|pair| {
-                    pair[0].source.precedence == pair[1].source.precedence
-                }) {
+                if versions
+                    .windows(2)
+                    .any(|pair| pair[0].source.precedence == pair[1].source.precedence)
+                {
                     return Err(DataFusionError::Internal(
                         "duplicate merge precedence within work unit".into(),
                     ));
@@ -939,10 +940,15 @@ mod tests {
         let mut work_units = Vec::new();
         for (index, versions) in units.into_iter().enumerate() {
             let start = inputs.len();
-            inputs.extend(versions.into_iter().enumerate().map(|(i, plan)| MergeInput {
-                plan,
-                source: MergeSource::from_file_path(i, "", false),
-            }));
+            inputs.extend(
+                versions
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, plan)| MergeInput {
+                        plan,
+                        source: MergeSource::from_file_path(i, "", false),
+                    }),
+            );
             work_units.push(MergeWorkUnit {
                 input_range: start..inputs.len(),
                 default_column_value: Arc::new(HashMap::new()),
@@ -1007,7 +1013,9 @@ mod tests {
         MergeParquetExec::new_with_inputs(
             kv_schema(),
             inputs,
-            LakeSoulIOConfigBuilder::new().with_primary_key("id").build(),
+            LakeSoulIOConfigBuilder::new()
+                .with_primary_key("id")
+                .build(),
             Arc::new(HashMap::new()),
         )
     }
@@ -1035,7 +1043,9 @@ mod tests {
             for (input, original) in replaced.inputs.iter().zip(&versions) {
                 assert_eq!(input.source, original.source);
             }
-            let batches = collect_lane(replaced, 0, task_context(&pool)).await.unwrap();
+            let batches = collect_lane(replaced, 0, task_context(&pool))
+                .await
+                .unwrap();
             assert_eq!(rows(&batches), [(1, 5)]);
         }
         let duplicate = vec![paired_version(7, &[1], "a"), paired_version(7, &[2], "b")];
@@ -1046,7 +1056,9 @@ mod tests {
     async fn proven_unique_still_requires_merge_key_validation() {
         let input = paired_version(1, &[1], "/compactdir/c");
         assert_eq!(input.source.dedup, DedupPolicy::ProvenUnique);
-        let config = LakeSoulIOConfigBuilder::new().with_primary_key("missing").build();
+        let config = LakeSoulIOConfigBuilder::new()
+            .with_primary_key("missing")
+            .build();
         let exec = MergeParquetExec::new_with_inputs(
             kv_schema(),
             vec![input],

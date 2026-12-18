@@ -844,27 +844,25 @@ async fn initialize_unit(
                 .iter()
                 .map(|scan| scan.config.clone())
                 .collect();
-            if let Some(leaf) = append_only_scan_exec(
-                session,
-                format.as_ref(),
-                &configs,
-                output_schema,
-            )
-            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?
+            if let Some(leaf) =
+                append_only_scan_exec(session, format.as_ref(), &configs, output_schema)
+                    .map_err(|error| DataFusionError::External(error.into_boxed_error()))?
             {
                 return Ok(leaf);
             }
         }
     }
     let inputs = match config.key_constraint.as_ref() {
-        Some(constraint) => try_build_key_inputs(
-            session,
-            &config.io_config,
-            &per_file_configs,
-            constraint,
-            config.min_index_rows,
-        )
-        .await?,
+        Some(constraint) => {
+            try_build_key_inputs(
+                session,
+                &config.io_config,
+                &per_file_configs,
+                constraint,
+                config.min_index_rows,
+            )
+            .await?
+        }
         None => None,
     }
     .unwrap_or_else(|| {

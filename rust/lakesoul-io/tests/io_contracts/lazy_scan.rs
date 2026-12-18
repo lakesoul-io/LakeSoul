@@ -28,8 +28,8 @@ use futures::stream::BoxStream;
 use lakesoul_io::config::LakeSoulIOConfig;
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::physical_plan::{
-    LakeSoulScanConfig, LakeSoulScanExec, MIN_PARQUET_RANGE_BYTES,
-    MergeSource, PARQUET_READ_OPTION_PREFIX, ScanFile, ScanWorkUnit, capture_read_options,
+    LakeSoulScanConfig, LakeSoulScanExec, MIN_PARQUET_RANGE_BYTES, MergeSource,
+    PARQUET_READ_OPTION_PREFIX, ScanFile, ScanWorkUnit, capture_read_options,
     restore_read_options,
 };
 use lakesoul_io::pk_locator::{KeyConstraint, KeyValue};

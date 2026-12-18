@@ -5511,7 +5511,11 @@ mod tests {
         let values: Vec<_> = batches
             .iter()
             .flat_map(|batch| {
-                batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap()
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
             })
             .collect();
         assert_eq!(values, [Some(11), Some(21), Some(30)]);

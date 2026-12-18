@@ -766,7 +766,9 @@ async fn parquet_constructor_and_native_reader_keep_partial_update_nullability()
                 configs
                     .iter()
                     .cloned()
-                    .map(|config| merge_input_scan(config, io_config.primary_keys_slice()))
+                    .map(|config| {
+                        merge_input_scan(config, io_config.primary_keys_slice())
+                    })
                     .collect(),
             ),
             io_config.clone(),

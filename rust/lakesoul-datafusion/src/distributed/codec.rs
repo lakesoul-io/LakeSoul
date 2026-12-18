@@ -2032,7 +2032,9 @@ mod tests {
             table_schema: schema.clone(),
             output_schema: schema,
             partition_schema: Arc::new(Schema::empty()),
-            io_config: LakeSoulIOConfigBuilder::new().with_primary_key("id").build(),
+            io_config: LakeSoulIOConfigBuilder::new()
+                .with_primary_key("id")
+                .build(),
             predicate: None,
             key_constraint: None,
             parquet_force_view_types: false,
@@ -2063,7 +2065,11 @@ mod tests {
             batches
                 .iter()
                 .flat_map(|batch| {
-                    batch.column(i).as_any().downcast_ref::<Int32Array>().unwrap()
+                    batch
+                        .column(i)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
                 })
                 .collect::<Vec<_>>()
         };
@@ -2110,11 +2116,21 @@ mod tests {
             ("lane outside output partitions", |p| {
                 p.work_units[0].lane = 3
             }),
-            ("missing precedence", |p| p.work_units[0].files[0].precedence = None),
-            ("duplicate precedence", |p| p.work_units[0].files[1].precedence = Some(2)),
-            ("unspecified dedup", |p| p.work_units[0].files[0].dedup_policy = 0),
-            ("unknown dedup", |p| p.work_units[0].files[0].dedup_policy = 99),
-            ("missing bypass", |p| p.work_units[0].files[0].single_input_bypass = None),
+            ("missing precedence", |p| {
+                p.work_units[0].files[0].precedence = None
+            }),
+            ("duplicate precedence", |p| {
+                p.work_units[0].files[1].precedence = Some(2)
+            }),
+            ("unspecified dedup", |p| {
+                p.work_units[0].files[0].dedup_policy = 0
+            }),
+            ("unknown dedup", |p| {
+                p.work_units[0].files[0].dedup_policy = 99
+            }),
+            ("missing bypass", |p| {
+                p.work_units[0].files[0].single_input_bypass = None
+            }),
             ("missing table schema", |p| p.table_schema = None),
             ("missing output schema", |p| p.output_schema = None),
             ("missing partition schema", |p| p.partition_schema = None),

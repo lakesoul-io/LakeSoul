@@ -337,12 +337,13 @@ pub(crate) fn build_sorted_stream_merger(
             .map(|sorted| {
                 let schema = sorted.stream.schema();
                 let ledger = ledger.clone();
-                let tracked = sorted.stream.map(move |batch| {
-                    batch.and_then(|batch| ledger.track_batch(batch))
-                });
-                let stream = datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(
-                    schema, tracked,
-                );
+                let tracked = sorted
+                    .stream
+                    .map(move |batch| batch.and_then(|batch| ledger.track_batch(batch)));
+                let stream =
+                    datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(
+                        schema, tracked,
+                    );
                 SortedStream::new(Box::pin(stream), sorted.dedup)
             })
             .collect()
@@ -480,7 +481,10 @@ impl<C: CursorValues, R: RangeCombinerTrait<C>> SortedStreamMerger<C, R> {
             range_finished: vec![true; streams_num],
             // The row-wise combiner handles equal keys itself.
             streams: MergingStreams::new(
-                streams.into_iter().map(|(stream, _)| stream.fuse()).collect(),
+                streams
+                    .into_iter()
+                    .map(|(stream, _)| stream.fuse())
+                    .collect(),
             ),
             aborted: false,
             range_combiner,
