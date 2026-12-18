@@ -219,8 +219,14 @@ active files; delta = 1 appended commit):
 
 | Mode | Incremental refresh | Full SQL replay |
 | --- | --- | --- |
-| Disk cache off | ~6.0 s | ~1.1 s |
-| Disk cache on (`LAKESOUL_CACHE`, the Helm default) | ~3.5 s | ~1.1 s |
+| Disk cache off | ~3.4 s | ~1.1 s |
+| Disk cache on (`LAKESOUL_CACHE`, the Helm default) | ~1.9 s | ~1.1 s |
+
+The discovery views are created with 64 hash buckets and the chain folds
+the former `compaction_ops` projection away (`is_del` is derived from
+`file_op` downstream); recreate existing view tables to pick up the new
+layout.  Measured with 4 buckets and the unfused chain, the same refresh
+took ~6.0 s (cache off) and ~3.5 s (cache on).
 
 Cleanup discovery (mirror `partition_info` rows; delta = 1 new version in
 one partition):
@@ -248,8 +254,7 @@ Reading these numbers:
   Helm chart does this by default via the cache PVC (see
   `backgroundMaintenance.cache`). With the cache on, the first round
   after bootstrap also builds pk-locator indexes for new files;
-  steady-state rounds are stable (compaction: ~3.3–3.5 s at 1M rows
-  across rounds 1–4). At 2M active files the cache-on refresh is
+  steady-state rounds are stable. At 2M active files the cache-on refresh is
   ~6.9 s against a ~2.1 s replay: rows scanned stay constant, but
   locator take cost grows mildly with file size, so the wall-clock
   crossover against a local full scan is at larger mirrors than

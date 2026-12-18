@@ -139,8 +139,10 @@ execute 模式必须带对象存储参数。没有 `--warehouse-prefix` 和对�
 
 | 模式 | 增量刷新 | 全量 SQL 回放 |
 | --- | --- | --- |
-| 磁盘缓存关 | ~6.0 s | ~1.1 s |
-| 磁盘缓存开（`LAKESOUL_CACHE`，Helm 默认） | ~3.5 s | ~1.1 s |
+| 磁盘缓存关 | ~3.4 s | ~1.1 s |
+| 磁盘缓存开（`LAKESOUL_CACHE`，Helm 默认） | ~1.9 s | ~1.1 s |
+
+发现视图现以 64 个 hash bucket 创建，且链路已去掉原 `compaction_ops` 投影视图（`is_del` 改为在下游从 `file_op` 推导）；已有视图表需要重建才能采用新布局。用 4 个 bucket 与未融合的旧链测量时，同一刷新 cache 关约 6.0 s、cache 开约 3.5 s。
 
 清理发现（镜像 `partition_info` 行数；增量为单个分区新增 1 个版本）：
 
@@ -154,7 +156,7 @@ execute 模式必须带对象存储参数。没有 `--warehouse-prefix` 和对�
 - 每轮增量扫描/写入的行数恒定（compaction 在各测量规模均为扫描 1,875 行、写入 840 行），与镜像大小无关；全量回放扫描全部 1,000,010 行。
 - IVM 刷新耗时取决于增量大小加固定的每轮刷新开销（零增量 tick 在任何镜像规模下约 130 ms，两个循环相同）。清理镜像扩大 5 倍（200k → 1M 行）时，增量刷新仅增长约 1.5 倍（1.20 s → 1.83 s），而 SQL 扫描增长约 3.4 倍。
 - 在本地磁盘 1M 行规模下，全量 SQL 回放/扫描的墙钟时间仍低于一次 IVM 刷新。IVM 的优势是每 tick 的 IO 有界：镜像位于远程对象存储时，SQL 后端每 tick 都要重读整个镜像 JSON，成本随元数据总量线性增长，而 IVM 成本在镜像增长时保持近似恒定。
-- 打开磁盘缓存后压缩刷新约减半。Helm chart 通过 cache PVC 默认打开（见 `backgroundMaintenance.cache`）。cache 开启时，bootstrap 后的第一轮还会为新文件构建 pk locator 索引；稳态轮次稳定（compaction 在 1M 行时第 1–4 轮约 3.3–3.5 s）。2M active 文件时，cache 开启的刷新约 6.9 s，vs 全量回放约 2.1 s：扫描行数保持恒定，但 locator take 成本随文件大小温和增长，因此在本地全量扫描面前的墙钟交叉点在大于 1–2M 行的镜像规模；镜像位于远程对象存储时，交叉点会早得多，因为回放每次都要重读整个镜像。
+- 打开磁盘缓存后压缩刷新约减半。Helm chart 通过 cache PVC 默认打开（见 `backgroundMaintenance.cache`）。cache 开启时，bootstrap 后的第一轮还会为新文件构建 pk locator 索引；稳态轮次稳定。2M active 文件时，cache 开启的刷新约 6.9 s，vs 全量回放约 2.1 s：扫描行数保持恒定，但 locator take 成本随文件大小温和增长，因此在本地全量扫描面前的墙钟交叉点在大于 1–2M 行的镜像规模；镜像位于远程对象存储时，交叉点会早得多，因为回放每次都要重读整个镜像。
 
 ## retention 配置
 
