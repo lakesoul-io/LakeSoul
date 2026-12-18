@@ -617,6 +617,7 @@ async fn epoch_writes(
             groups.push(PartitionFiles {
                 partition_desc: partition.partition_desc.clone(),
                 files,
+                total_bytes: 0,
             });
         }
     }

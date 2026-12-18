@@ -776,6 +776,7 @@ mod tests {
             Arc::new(vec![PartitionFiles {
                 partition_desc: "-5".to_string(),
                 files: vec!["file.vortex".to_string()],
+                total_bytes: 0,
             }]),
             Arc::new(vec![vec![col("k").eq(lit(1i64))]]),
             None,
