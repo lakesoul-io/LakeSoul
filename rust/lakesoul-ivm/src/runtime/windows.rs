@@ -2693,7 +2693,7 @@ impl IvmRuntime {
             let state = self.open_table_by_id(&existing.table_id).await?;
             if state.schema == schema
                 && state.primary_keys == keys
-                && state.hash_bucket_num == view.mv.hash_bucket_num
+                && state.hash_bucket_num == view.source.hash_bucket_num
             {
                 let empty = state.current_files(&self.client).await?.is_empty();
                 if empty && !view.source.current_files(&self.client).await?.is_empty() {
@@ -2720,7 +2720,9 @@ impl IvmRuntime {
         .with_bucket_columns(vec![IVM_MW_PARTITION.to_string()])
         .with_file_format(crate::table::internal_file_format())
         .with_cdc_column(IVM_ROW_KINDS_COLUMN);
-        options.hash_bucket_num = view.mv.hash_bucket_num.clone();
+        // Multi-window indexes mirror the source rows bucketed by the window
+        // partition key, so their layout follows the source.
+        options.hash_bucket_num = view.source.hash_bucket_num.clone();
         let state = self.create_table(options).await?;
         self.metadata()
             .register_state(&view.view_id, role, &state)

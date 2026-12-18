@@ -1035,7 +1035,6 @@ impl IvmRuntime {
                 StateRole::JoinLeft,
                 view.null_safe,
                 left_natural,
-                &view.mv,
             )
             .await?
         } else {
@@ -1049,7 +1048,6 @@ impl IvmRuntime {
                 StateRole::JoinRight,
                 view.null_safe,
                 right_natural,
-                &view.mv,
             )
             .await?
         } else {
@@ -1799,7 +1797,6 @@ impl IvmRuntime {
                     StateRole::JoinLeft,
                     view.null_safe,
                     left_natural,
-                    &view.mv,
                 )
                 .await?;
             if let Some(state) = left_state {
@@ -1826,7 +1823,6 @@ impl IvmRuntime {
                     StateRole::JoinRight,
                     view.null_safe,
                     right_natural,
-                    &view.mv,
                 )
                 .await?;
             if let Some(state) = right_state {
@@ -2476,7 +2472,6 @@ impl IvmRuntime {
                 StateRole::JoinLeft,
                 false,
                 false,
-                &view.mv,
             )
             .await?
         } else {
@@ -2490,7 +2485,6 @@ impl IvmRuntime {
                 StateRole::JoinRight,
                 false,
                 false,
-                &view.mv,
             )
             .await?
         } else {
@@ -2899,7 +2893,6 @@ impl IvmRuntime {
                     &left_columns,
                     &right_columns,
                     false,
-                    &view.mv,
                 )
                 .await?,
             );

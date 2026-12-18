@@ -1133,7 +1133,6 @@ impl IvmRuntime {
         view_id: &str,
         source: &IvmTable,
         spec: &MultiJoinIndexSpec,
-        target: &IvmTable,
     ) -> Result<IvmTable> {
         let role = StateRole::MultiJoinKeyIndex(spec.position);
         let schema = multi_join_key_index_schema_for(source)?;
@@ -1142,7 +1141,7 @@ impl IvmRuntime {
             let table = self.open_table_by_id(&existing.table_id).await?;
             if table.schema == schema
                 && table.primary_keys == primary_keys
-                && table.hash_bucket_num == target.hash_bucket_num
+                && table.hash_bucket_num == source.hash_bucket_num
             {
                 return Ok(table);
             }
@@ -1170,7 +1169,9 @@ impl IvmRuntime {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
-        options.hash_bucket_num = target.hash_bucket_num.clone();
+        // Key indexes are bucketed by the encoded join key and sized by their
+        // source rows, so keep the source bucket layout.
+        options.hash_bucket_num = source.hash_bucket_num.clone();
         let table = create_ivm_table(self.client(), options).await?;
         self.metadata()
             .register_state(view_id, role, &table)
@@ -1315,7 +1316,6 @@ impl IvmRuntime {
                         &view.view_id,
                         &view.sources[spec.source],
                         spec,
-                        &view.mv,
                     )
                     .await?;
                 index_states.push((spec.clone(), index));
@@ -1796,7 +1796,6 @@ impl IvmRuntime {
                         &view.view_id,
                         &view.sources[spec.source],
                         spec,
-                        &view.mv,
                     )
                     .await?;
                 index.truncate(self.client()).await?;

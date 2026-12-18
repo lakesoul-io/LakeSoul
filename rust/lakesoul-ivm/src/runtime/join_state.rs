@@ -379,10 +379,9 @@ impl super::IvmRuntime {
         source: &IvmTable,
         join_keys: &[String],
         role: crate::metadata::StateRole,
-        target: &IvmTable,
     ) -> crate::error::Result<Option<IvmTable>> {
         self.ensure_join_side_state_with_force(
-            view_id, source, join_keys, role, false, false, target,
+            view_id, source, join_keys, role, false, false,
         )
         .await
     }
@@ -397,10 +396,9 @@ impl super::IvmRuntime {
         source: &IvmTable,
         join_keys: &[String],
         role: crate::metadata::StateRole,
-        target: &IvmTable,
     ) -> crate::error::Result<Option<IvmTable>> {
         self.ensure_join_side_state_with_force(
-            view_id, source, join_keys, role, true, false, target,
+            view_id, source, join_keys, role, true, false,
         )
         .await
     }
@@ -413,10 +411,9 @@ impl super::IvmRuntime {
         join_keys: &[String],
         role: crate::metadata::StateRole,
         force: bool,
-        target: &IvmTable,
     ) -> crate::error::Result<Option<IvmTable>> {
         self.ensure_join_side_state_with_force(
-            view_id, source, join_keys, role, force, true, target,
+            view_id, source, join_keys, role, force, true,
         )
         .await
     }
@@ -430,20 +427,19 @@ impl super::IvmRuntime {
         role: crate::metadata::StateRole,
         null_safe: bool,
         natural: bool,
-        target: &IvmTable,
     ) -> crate::error::Result<Option<IvmTable>> {
         if natural {
             return self
                 .ensure_join_side_state_with_force(
-                    view_id, source, join_keys, role, null_safe, true, target,
+                    view_id, source, join_keys, role, null_safe, true,
                 )
                 .await;
         }
         if null_safe {
-            self.ensure_join_side_state_forced(view_id, source, join_keys, role, target)
+            self.ensure_join_side_state_forced(view_id, source, join_keys, role)
                 .await
         } else {
-            self.ensure_join_side_state(view_id, source, join_keys, role, target)
+            self.ensure_join_side_state(view_id, source, join_keys, role)
                 .await
         }
     }
@@ -456,7 +452,6 @@ impl super::IvmRuntime {
         role: crate::metadata::StateRole,
         force: bool,
         natural: bool,
-        target: &IvmTable,
     ) -> crate::error::Result<Option<IvmTable>> {
         if !force && !join_side_needs_state(source, join_keys) {
             return Ok(None);
@@ -475,7 +470,7 @@ impl super::IvmRuntime {
             let table = self.open_table_by_id(&existing.table_id).await?;
             if table.schema == schema
                 && table.primary_keys == primary_keys
-                && table.hash_bucket_num == target.hash_bucket_num
+                && table.hash_bucket_num == source.hash_bucket_num
             {
                 return Ok(Some(table));
             }
@@ -507,7 +502,11 @@ impl super::IvmRuntime {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
-        options.hash_bucket_num = target.hash_bucket_num.clone();
+        // Side states are bucketed by the join key, so their row count follows
+        // this source, not the output view. Keep the source bucket layout so a
+        // large source keeps bucket pruning and a small dimension is not split
+        // into the target's (possibly 64) bucket files.
+        options.hash_bucket_num = source.hash_bucket_num.clone();
         if let Some(cdc) = join_side_state_cdc_column(source) {
             options = options.with_cdc_column(cdc);
         }

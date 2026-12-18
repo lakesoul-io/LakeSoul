@@ -406,9 +406,17 @@ async fn states_are_registered_for_each_view_kind() {
     assert!(join_states.contains(&("state", join_state.table_id.clone())));
     for (role, table_id) in &join_states {
         let table = runtime.open_table_by_id(table_id).await.unwrap();
+        // Join side states are bucketed by the join key and sized by their
+        // own source, so they keep the source layout; the pair index mirrors
+        // the output rows, and the output MV keeps the target layout.
+        let expected = match *role {
+            "join_left" | "join_right" => "4",
+            "mv" | "state" | "join_pair_index" => "8",
+            other => panic!("unexpected join state role {other}"),
+        };
         assert_eq!(
-            table.hash_bucket_num, "8",
-            "join state {role} must inherit the target bucket count"
+            table.hash_bucket_num, expected,
+            "join state {role} bucket layout"
         );
     }
     let pair_index = join_states

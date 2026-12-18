@@ -929,7 +929,6 @@ impl IvmRuntime {
                             &index_source,
                             &step.keys,
                             role,
-                            &view.mv,
                         )
                         .await?
                         .ok_or_else(|| {
