@@ -69,6 +69,17 @@
 //! the surviving tombstones are excluded from rebuilds and from the retraction
 //! lookup. Sources without one fall back to the internal `rowKinds` column.
 //!
+//! # Keyed lookups and the local disk cache
+//!
+//! A keyed refresh probes state tables by primary key.  The persistent lookup
+//! builds a sorted per-file key index and keeps it in the process-wide local
+//! disk cache, enabled with `LAKESOUL_CACHE` (`LAKESOUL_CACHE_PATH`,
+//! `LAKESOUL_CACHE_SIZE`).  Without the cache the index is unavailable and
+//! every keyed probe falls back to reading the whole state table (the runtime
+//! logs a warning when that happens), so an incremental refresh can read the
+//! full source instead of the changed keys.  Enable the cache wherever
+//! incremental views are maintained.
+//!
 //! # Retention
 //!
 //! A refresh can only consume a source commit window while its history is
