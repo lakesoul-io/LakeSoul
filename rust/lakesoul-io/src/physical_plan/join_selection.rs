@@ -17,9 +17,10 @@
 //!   would not fit stay sort-merge, where DataFusion can spill; this keeps
 //!   large joins from exhausting a bounded memory pool.
 //! * Existence joins (semi/anti) prefer building their preserved input when
-//!   it fits, so they filter the streaming side without sorting it.  Their
-//!   output estimate is bounded by the smaller side when the preserved join
-//!   key is a primary key.
+//!   it fits, so they filter the streaming side without sorting it.  Semi
+//!   join output is bounded by the smaller side when the preserved join key
+//!   is a global primary key; anti join output stays close to the preserved
+//!   side.
 //! * Scan byte estimates use the projected columns and a conservative
 //!   compression-to-memory factor, so a narrow projection is not budgeted as
 //!   its whole table file size.
@@ -315,11 +316,18 @@ fn primary_key_matches(plan: &Arc<dyn ExecutionPlan>, keys: &[&PhysicalExprRef])
         };
         key_names.push(column.name());
     }
-    let primary_keys = scan.scan_config().io_config.primary_keys_slice();
+    let io_config = &scan.scan_config().io_config;
+    let primary_keys = io_config.primary_keys_slice();
+    // LakeSoul primary keys are unique only inside one range partition, so a
+    // global unique key must also cover every range-partition column.
     !primary_keys.is_empty()
         && primary_keys
             .iter()
             .all(|primary| key_names.iter().any(|key| *key == primary))
+        && io_config
+            .range_partitions_slice()
+            .iter()
+            .all(|partition| key_names.iter().any(|key| *key == partition))
 }
 
 fn existence_join_bytes(
@@ -348,7 +356,8 @@ fn existence_join_bytes(
     let preserved_rows =
         (preserved_bytes as u128 / preserved_width as u128).max(1) as usize;
     let mut output_bytes = preserved_rows.saturating_mul(output_width);
-    if primary_key_matches(preserved, &preserved_keys)
+    if matches!(join_type, JoinType::LeftSemi | JoinType::RightSemi)
+        && primary_key_matches(preserved, &preserved_keys)
         && let Some(other_bytes) = estimated_plan_bytes(other)
     {
         let other_width = estimated_schema_width(other.schema().as_ref()).max(1);
@@ -529,8 +538,12 @@ impl PhysicalOptimizerRule for LakeSoulJoinRule {
                 return Ok(Transformed::no(node));
             };
             let mode = *join.partition_mode();
-            if !matches!(mode, PartitionMode::Auto | PartitionMode::Partitioned)
-                || !join.join_type().supports_swap()
+            if !matches!(
+                mode,
+                PartitionMode::Auto
+                    | PartitionMode::Partitioned
+                    | PartitionMode::CollectLeft
+            ) || !join.join_type().supports_swap()
                 || join.null_aware
                 || join.dynamic_filter_expr().is_some()
             {
@@ -542,6 +555,15 @@ impl PhysicalOptimizerRule for LakeSoulJoinRule {
             ) else {
                 return Ok(Transformed::no(node));
             };
+            if mode == PartitionMode::CollectLeft {
+                // Single-partition sessions plan hash joins as CollectLeft
+                // directly.  An inner join still should not build the larger
+                // side; swapping keeps the smaller input in the build table.
+                if *join.join_type() == JoinType::Inner && left > right && right > 0 {
+                    return join.swap_inputs(mode).map(Transformed::yes);
+                }
+                return Ok(Transformed::no(node));
+            }
             if let Some(broadcast) = self.try_broadcast(join, left, right)? {
                 return Ok(Transformed::yes(broadcast));
             }

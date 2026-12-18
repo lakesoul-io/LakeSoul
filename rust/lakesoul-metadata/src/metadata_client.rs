@@ -4965,6 +4965,86 @@ impl MetaDataClient {
         Ok(active_added_files(&data_commit_info_list))
     }
 
+    /// Approximate compressed bytes of the table's currently active files.
+    ///
+    /// Two primary metadata queries resolve the latest partition snapshots
+    /// and then only the commits they reference, replaying file operations in
+    /// commit order like [`active_files_from_commits`].  This keeps optimizer
+    /// cardinality hints independent of partition count instead of issuing one
+    /// query per partition.
+    pub async fn active_file_size_hint(&self, table_id: &str) -> Result<u64> {
+        let client = self.client.lock().await.primary_only();
+        let partitions = client
+            .query(
+                "select distinct on (partition_desc) partition_desc, snapshot \
+                 from partition_info \
+                 where table_id = $1 \
+                 order by partition_desc, version desc",
+                QueryType::RO,
+                &[&table_id],
+            )
+            .await?;
+        let mut latest: Vec<(String, Vec<uuid::Uuid>)> =
+            Vec::with_capacity(partitions.len());
+        let mut commit_ids: Vec<uuid::Uuid> = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for row in partitions {
+            let partition: String = row.try_get(0)?;
+            let snapshot: Vec<uuid::Uuid> = row.try_get(1)?;
+            for id in &snapshot {
+                if seen_ids.insert(*id) {
+                    commit_ids.push(*id);
+                }
+            }
+            latest.push((partition, snapshot));
+        }
+        if commit_ids.is_empty() {
+            return Ok(0);
+        }
+        let commits = client
+            .query(
+                "select partition_desc, commit_id, file_ops \
+                 from data_commit_info \
+                 where table_id = $1 and commit_id = any($2)",
+                QueryType::RO,
+                &[&table_id, &commit_ids],
+            )
+            .await?;
+        let mut operations: HashMap<(String, uuid::Uuid), Vec<DataFileOp>> =
+            HashMap::with_capacity(commits.len());
+        for row in commits {
+            let partition: String = row.try_get(0)?;
+            let commit_id: uuid::Uuid = row.try_get(1)?;
+            let ops: Vec<DataFileOp> = row.try_get(2)?;
+            operations.insert((partition, commit_id), ops);
+        }
+        let mut total = 0u64;
+        for (partition, snapshot) in latest {
+            let mut deleted: HashSet<String> = HashSet::new();
+            for commit_id in snapshot.iter().rev() {
+                let ops = operations
+                    .get(&(partition.clone(), *commit_id))
+                    .ok_or_else(|| {
+                        LakeSoulMetaDataError::CommitConflict(format!(
+                            "partition snapshot '{table_id}'/{partition} references \
+                             missing data commit {commit_id}"
+                        ))
+                    })?;
+                for operation in ops.iter().rev() {
+                    if operation.file_op == "del" {
+                        deleted.insert(operation.path.clone());
+                    } else if operation.file_op == "add"
+                        && !deleted.contains(&operation.path)
+                        && operation.size > 0
+                    {
+                        total = total.saturating_add(operation.size as u64);
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
     async fn get_data_commit_info_of_single_partition(
         &self,
         partition_info: &PartitionInfo,

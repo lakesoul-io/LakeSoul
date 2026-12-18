@@ -398,6 +398,10 @@ fn leaf_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             if let Some(provider) = provider.downcast_ref::<LakeSoulTableProvider>()
                 && provider.primary_keys.len() == 1
                 && provider.primary_keys[0] == column.name
+                && provider
+                    .range_partitions
+                    .iter()
+                    .all(|partition| partition == &column.name)
             {
                 return true;
             }

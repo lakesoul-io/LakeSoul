@@ -418,12 +418,6 @@ impl LakeSoulTable {
         .build();
         let format_registry =
             Arc::new(LakeSoulFormatRegistry::new(io_config.clone(), false)?);
-        let estimated_bytes = crate::datasource::table_provider::load_table_size_hint(
-            &self.client(),
-            self.table_info().table_id.as_str(),
-        )
-        .await;
-
         Ok(Arc::new(LakeSoulTableProvider {
             listing_options: ListingOptions::new(Arc::new(LakeSoulMetaDataFormat::new(
                 self.client(),
@@ -454,7 +448,7 @@ impl LakeSoulTable {
             format_registry,
             deferred_commit: None,
             pending_definition: false,
-            estimated_bytes,
+            estimated_bytes: None,
             read_snapshot: None,
             read_snapshot_explicit: false,
             read_snapshot_strict: false,

@@ -916,6 +916,14 @@ impl LakeSoulSessionFactory {
                 lakesoul_ivm::distributed::IvmDualSinkRule,
             ));
         }
+        if distributed.is_some() {
+            // Distributed stages cannot ship `MaterializedCteExec`.  Inline
+            // deterministic materialized CTEs before planning stages; the
+            // logical rewrite also preserves per-branch partition pruning.
+            builder = builder.with_optimizer_rule(Arc::new(
+                crate::planner::inline_materialized_cte::InlineMaterializedCteRule,
+            ));
+        }
         if let (Some(dist), Some(resolver)) = (&distributed, &resolver) {
             // A stage needs at least two tasks to keep the producer/consumer
             // network boundary from being elided. The library default caps a

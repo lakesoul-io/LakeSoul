@@ -65,6 +65,8 @@ mod mor_filter_tests;
 #[cfg(test)]
 mod mor_nullability_tests;
 #[cfg(test)]
+mod planner_review_regressions;
+#[cfg(test)]
 mod session_factory_tests;
 #[cfg(test)]
 mod sql_upsert_tests;
