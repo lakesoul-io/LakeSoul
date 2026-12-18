@@ -27,6 +27,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::provider_as_source;
+use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, SubqueryAlias};
 use datafusion::prelude::{Expr, SessionContext};
 use datafusion::sql::parser::DFParser;
@@ -332,6 +333,79 @@ fn rewrite_filter_columns(filter: &str, mapping: &HashMap<String, String>) -> St
         index += ch.len_utf8();
     }
     out
+}
+
+/// Structural identity of a derived join step ignoring which of its output
+/// columns this consumer needs.  The same join analyzed for an outer query
+/// and for a subquery over it (Q11's aggregate source and HAVING lookup)
+/// prunes different payload columns, so their specs differ only in the
+/// output column set; the wider step's table then serves both consumers
+/// (reuse re-checks that the cached schema exposes the mapped columns).
+/// Returns `None` for shapes whose output set is part of their identity.
+fn spec_dedup_key(spec: &ViewSpec) -> Option<String> {
+    let mut normalized = spec.clone();
+    let supported = match &mut normalized {
+        ViewSpec::Join {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::LookupJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::CrossJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::LeftJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::FullJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        } => {
+            output_columns.clear();
+            left_value.clear();
+            right_value.clear();
+            payload_names.clear();
+            true
+        }
+        ViewSpec::MultiJoin { columns, .. } => {
+            columns.clear();
+            true
+        }
+        ViewSpec::MultiLookupJoin { output_columns, .. } => {
+            output_columns.clear();
+            true
+        }
+        ViewSpec::SemiAnti { output_columns, .. } => {
+            output_columns.clear();
+            true
+        }
+        _ => false,
+    };
+    if !supported {
+        return None;
+    }
+    definition_hash(&normalized)
+        .ok()
+        .map(|hash| format!("specdup:{hash}"))
 }
 
 fn plan_key(plan: &LogicalPlan) -> String {
@@ -723,32 +797,156 @@ fn derived_scan(table: &IvmTable, runtime: &IvmRuntime) -> Result<LogicalPlan> {
     .build()?)
 }
 
+/// Every relation qualifier inside a plan (table scans and subquery
+/// aliases, subquery plans included).  Used to drop a replaced subplan's
+/// stale qualifiers from column references without touching unrelated
+/// sources that happen to share a column name.
+///
+/// A column's qualifier renders the full `TableReference`, including a
+/// schema prefix (`public.partsupp.ps_partkey`), so keep the schema and
+/// catalog parts of the scan/alias name instead of only the table name.
+fn plan_qualifiers(plan: &LogicalPlan) -> Vec<String> {
+    let mut qualifiers: Vec<String> = Vec::new();
+    let _ = plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::TableScan(scan) => {
+                qualifiers.push(scan.table_name.to_string());
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                qualifiers.push(alias.alias.to_string());
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    qualifiers.sort();
+    qualifiers.dedup();
+    qualifiers
+}
+
 /// Rename the column references of a rewritten plan: the materialized
 /// column of a derived view can differ from the subplan output it replaces
 /// (the aggregate layouts), so every reference to a subplan field is pointed
-/// at the MV column.  The mapping covers every source field the derived scan
-/// exposes; identity entries drop a qualifier that the replacement moved.
+/// at the MV column.
 fn rename_derived_columns(
     plan: LogicalPlan,
     mapping: &HashMap<String, String>,
 ) -> Result<LogicalPlan> {
+    // Renaming a column inside an aggregate or window expression also
+    // changes that expression's output name (`sum(c.w)` becomes `sum(w)`),
+    // while the projection above it still references the old name.  Keep the
+    // old name as an alias on the renamed expression so every parent
+    // reference stays valid.
     let transformed = plan
-        .transform_up(|node| {
-            node.map_expressions(|expr| {
+        .transform_up_with_subqueries(|node| {
+            let before = aggregate_output_names(&node);
+            let renamed = node.map_expressions(|expr| {
                 let renamed = expr.transform_down(|node| match &node {
-                    Expr::Column(column) => match mapping.get(&column.name) {
-                        Some(name) => Ok(Transformed::yes(Expr::Column(
-                            datafusion::common::Column::from_name(name),
-                        ))),
-                        None => Ok(Transformed::no(node)),
-                    },
+                    Expr::Column(column) => {
+                        // A qualified mapping key (`n1.n_name`) wins over the
+                        // bare name, so two sources carrying one column name
+                        // rename to their own materialized columns.
+                        let qualified = column.to_string();
+                        match mapping
+                            .get(&qualified)
+                            .or_else(|| mapping.get(&column.name))
+                        {
+                            Some(name) => Ok(Transformed::yes(Expr::Column(
+                                datafusion::common::Column::from_name(name),
+                            ))),
+                            None => Ok(Transformed::no(node)),
+                        }
+                    }
                     _ => Ok(Transformed::no(node)),
                 })?;
                 Ok(renamed)
-            })
+            })?;
+            keep_output_names(renamed, &before)
         })
-        .map_err(|error| rootcause::report!("renaming the derived columns: {error}"))?;
-    Ok(transformed.data)
+        .map_err(|error| rootcause::report!("renaming the derived columns: {error}"))?
+        .data;
+    Ok(transformed)
+}
+
+/// The schema names of the aggregate/window expressions of one plan node,
+/// positionally, so a rename pass can notice that they changed.
+fn aggregate_output_names(plan: &LogicalPlan) -> Vec<(usize, String)> {
+    match plan {
+        LogicalPlan::Aggregate(aggregate) => aggregate
+            .aggr_expr
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| (index, expr.schema_name().to_string()))
+            .collect(),
+        LogicalPlan::Window(window) => window
+            .window_expr
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| (index, expr.schema_name().to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Wrap a renamed aggregate/window expression in an alias carrying the name
+/// it had before the rename, so parents that reference the old output name
+/// keep resolving.
+fn keep_output_names(
+    transformed: Transformed<LogicalPlan>,
+    before: &[(usize, String)],
+) -> std::result::Result<Transformed<LogicalPlan>, datafusion::error::DataFusionError> {
+    if before.is_empty() {
+        return Ok(transformed);
+    }
+    let plan = transformed.data;
+    let alias_changed = |exprs: &mut Vec<Expr>| {
+        for (index, old) in before {
+            let Some(expr) = exprs.get(*index) else {
+                continue;
+            };
+            if expr.schema_name().to_string() == *old {
+                continue;
+            }
+            exprs[*index] = Expr::Alias(Alias {
+                name: old.clone(),
+                expr: Box::new(expr.clone()),
+                relation: None,
+                metadata: None,
+            });
+        }
+    };
+    let renamed = match plan {
+        LogicalPlan::Aggregate(aggregate) => {
+            let mut aggr = aggregate.aggr_expr.clone();
+            alias_changed(&mut aggr);
+            let group = aggregate.group_expr.clone();
+            let input = aggregate.input.clone();
+            LogicalPlan::Aggregate(
+                datafusion::logical_expr::Aggregate::try_new(input, group, aggr)
+                    .map_err(|error| {
+                        datafusion::error::DataFusionError::Plan(format!(
+                            "rebuilding a renamed aggregate: {error}"
+                        ))
+                    })?,
+            )
+        }
+        LogicalPlan::Window(window) => {
+            let mut exprs = window.window_expr.clone();
+            alias_changed(&mut exprs);
+            let input = window.input.clone();
+            LogicalPlan::Window(
+                datafusion::logical_expr::Window::try_new(exprs, input).map_err(
+                    |error| {
+                        datafusion::error::DataFusionError::Plan(format!(
+                            "rebuilding a renamed window: {error}"
+                        ))
+                    },
+                )?,
+            )
+        }
+        other => other,
+    };
+    Ok(Transformed::yes(renamed))
 }
 
 /// Whether a subplan can be materialized as a derived view: the join shapes
@@ -788,6 +986,12 @@ fn derived_step_supported(subplan: &LogicalPlan) -> Result<()> {
 
 /// The materialized column of one aggregate output of a sum-count step.
 fn sum_count_column(expr: &Expr) -> Result<&'static str> {
+    // A select alias can survive on the aggregate expression (`SUM(x) AS
+    // revenue`); the mapping cares about the function, not the alias.
+    let mut expr = expr;
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
     let Expr::AggregateFunction(function) = expr else {
         return Err(rootcause::report!(
             "a derived view over a non-aggregate output is not materialized yet"
@@ -813,6 +1017,44 @@ fn sum_count_column(expr: &Expr) -> Result<&'static str> {
     }
 }
 
+/// An aggregate output name without identifier qualifiers and whitespace:
+/// `substr(c.phone, 1, 2)` and `substr(phone, 1, 2)` compare equal.  Used to
+/// match a projection reference against the aggregate schema name a column
+/// rename rewrote inside the expression.
+fn normalize_output_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut index = 0;
+    while index < name.len() {
+        let ch = name[index..].chars().next().unwrap_or('\0');
+        if ch.is_whitespace() {
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = index;
+            index += ch.len_utf8();
+            while index < name.len() {
+                let next = name[index..].chars().next().unwrap_or('\0');
+                if next.is_alphanumeric() || next == '_' {
+                    index += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if name[index..].starts_with('.') {
+                // A qualifier: drop `ident.` and keep the name after it.
+                index += 1;
+                continue;
+            }
+            out.push_str(&name[start..index]);
+            continue;
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
 /// The rename mapping of a derived step: every subplan output field and the
 /// MV column that materializes it.
 fn derived_output_mapping(
@@ -820,24 +1062,41 @@ fn derived_output_mapping(
     subplan: &LogicalPlan,
 ) -> Result<Vec<(String, String)>> {
     let fields = subplan.schema().fields();
-    if matches!(spec, ViewSpec::SumCount { .. }) {
+    if let ViewSpec::SumCount { group_keys, .. } = spec {
         // The optimizer may prune a group key above the aggregate while the
         // MV still materializes it; peel plain projections and map fields by
         // their aggregate output name.
         let mut node = peel(subplan);
         let mut projection: Option<&datafusion::logical_expr::Projection> = None;
-        while let LogicalPlan::Projection(inner) = node {
-            if !inner.expr.iter().all(|expr| {
-                let mut value = expr;
-                while let Expr::Alias(alias) = value {
-                    value = &alias.expr;
+        loop {
+            match node {
+                LogicalPlan::Projection(inner) => {
+                    if !inner.expr.iter().all(|expr| {
+                        let mut value = expr;
+                        while let Expr::Alias(alias) = value {
+                            value = &alias.expr;
+                        }
+                        matches!(value, Expr::Column(_))
+                    }) {
+                        // An aliased aggregate-output projection between
+                        // the filter and the aggregate: record it for
+                        // source resolution and peel to the aggregate.
+                        if matches!(peel(&inner.input), LogicalPlan::Aggregate(_)) {
+                            projection = Some(inner);
+                            node = peel(&inner.input);
+                            continue;
+                        }
+                        break;
+                    }
+                    projection = Some(inner);
+                    node = peel(&inner.input);
                 }
-                matches!(value, Expr::Column(_))
-            }) {
-                break;
+                // A HAVING clause plans as a Filter over the aggregate.
+                LogicalPlan::Filter(filter) => {
+                    node = peel(&filter.input);
+                }
+                _ => break,
             }
-            projection = Some(inner);
-            node = peel(&inner.input);
         }
         let LogicalPlan::Aggregate(aggregate) = node else {
             return Err(rootcause::report!(
@@ -847,8 +1106,15 @@ fn derived_output_mapping(
         };
         let groups = aggregate.group_expr.len();
         let mut targets = HashMap::new();
-        for field in aggregate.schema.fields().iter().take(groups) {
-            targets.insert(field.name().clone(), field.name().clone());
+        for (index, field) in aggregate.schema.fields().iter().take(groups).enumerate() {
+            // The materialized key column carries the spec's group key
+            // name, which may be a synthesized identifier when the
+            // aggregate output field is named by its expression text.
+            let column = group_keys
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| field.name().clone());
+            targets.insert(field.name().clone(), column);
         }
         for (index, expr) in aggregate.aggr_expr.iter().enumerate() {
             targets.insert(
@@ -870,6 +1136,10 @@ fn derived_output_mapping(
                         }
                         match value {
                             Expr::Column(column) => column.name.clone(),
+                            // An aliased aggregate output resolves by its
+                            // aggregate schema name, which is how the
+                            // targets map above is keyed.
+                            Expr::AggregateFunction(_) => value.schema_name().to_string(),
                             _ => field.name().clone(),
                         }
                     }
@@ -878,6 +1148,19 @@ fn derived_output_mapping(
             let column = targets
                 .get(&source)
                 .cloned()
+                .or_else(|| {
+                    // A computed group key's output name carried a relation
+                    // qualifier that the derived-column rename dropped
+                    // inside the aggregate (`substr(c.phone, 1, 2)` vs
+                    // `substr(phone, 1, 2)`); compare names without
+                    // identifiers or whitespace so the materialized key
+                    // still resolves.
+                    let normalized = normalize_output_name(&source);
+                    targets
+                        .iter()
+                        .find(|(key, _)| normalize_output_name(key) == normalized)
+                        .map(|(_, value)| value.clone())
+                })
                 .unwrap_or_else(|| source.clone());
             mapping.push((field.name().clone(), column));
         }
@@ -988,6 +1271,183 @@ fn derived_output_mapping(
         }
         return Ok(mapping);
     }
+    if let ViewSpec::SemiAnti {
+        join_keys,
+        right_keys,
+        right_aggregate,
+        ..
+    } = spec
+    {
+        // A semi/anti join analyzed after its left side (or inner join) was
+        // rewritten as a derived step keeps the original subplan's field
+        // names.  Map the old left key spelling onto the rewritten key, and
+        // map a matched right key onto the materialized left key.
+        let mut key_aliases: HashMap<String, String> = HashMap::new();
+        if right_aggregate.is_some()
+            && let LogicalPlan::Join(join) = peel(subplan)
+        {
+            let simple_column = |expr: &Expr| -> Option<String> {
+                let mut value = expr;
+                while let Expr::Alias(alias) = value {
+                    value = &alias.expr;
+                }
+                match value {
+                    Expr::Column(column) => Some(column.name.clone()),
+                    _ => None,
+                }
+            };
+            let mut key_index = 0;
+            for (left_expr, right_expr) in &join.on {
+                let Some(right_name) = simple_column(right_expr) else {
+                    continue;
+                };
+                if !right_keys.contains(&right_name) {
+                    continue;
+                }
+                if let (Some(left_name), Some(new_left)) =
+                    (simple_column(left_expr), join_keys.get(key_index))
+                    && &left_name != new_left
+                {
+                    key_aliases.insert(left_name, new_left.clone());
+                }
+                key_index += 1;
+            }
+        }
+        return Ok(fields
+            .iter()
+            .map(|field| {
+                let name = field.name();
+                let column = if let Some(renamed) = key_aliases.get(name) {
+                    renamed.clone()
+                } else if right_aggregate.is_none() && !right_keys.is_empty() {
+                    right_keys
+                        .iter()
+                        .position(|right| right == name)
+                        .filter(|_| !join_keys.contains(name))
+                        .and_then(|index| join_keys.get(index).cloned())
+                        .unwrap_or_else(|| name.clone())
+                } else {
+                    name.clone()
+                };
+                (name.clone(), column)
+            })
+            .collect());
+    }
+    if let ViewSpec::LeftJoin { right_keys, .. }
+    | ViewSpec::FullJoin { right_keys, .. }
+    | ViewSpec::LookupJoin { right_keys, .. } = spec
+        && !right_keys.is_empty()
+    {
+        // An outer/lookup join output stores the join key once, under the
+        // left name.  A differently named right key is not materialized (it
+        // would be NULL on padded rows for an outer join), so a reference to
+        // it must stay unmapped and fail naturally if a consumer selects it.
+        return Ok(fields
+            .iter()
+            .filter(|field| !right_keys.contains(&field.name().clone()))
+            .map(|field| (field.name().clone(), field.name().clone()))
+            .collect());
+    }
+    if let ViewSpec::Join {
+        join_keys,
+        right_keys,
+        left_value,
+        right_value,
+        output_columns,
+        payload_names,
+        ..
+    } = spec
+    {
+        // An inner join materializes each key pair once, under the left
+        // name; the right name the subplan carries is the same value on
+        // every matched row, so map it onto the left name's column.
+        let mut mapping = Vec::with_capacity(fields.len());
+        for field in fields.iter() {
+            let name = field.name();
+            let column = match right_keys
+                .iter()
+                .position(|right| right == name)
+                .filter(|_| !join_keys.contains(name))
+            {
+                Some(index) => join_keys
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| name.clone()),
+                None => name.clone(),
+            };
+            mapping.push((name.clone(), column));
+        }
+        if output_columns.is_empty() {
+            // The compact shape materializes its two payloads under the
+            // literal `left_value`/`right_value` column names (or the
+            // select aliases in `payload_names` at a derived step, but
+            // those are widened before mapping).  A top-level compact
+            // join's sink must resolve its select aliases onto them.
+            let left_alias = payload_names
+                .first()
+                .map_or(left_value.as_str(), String::as_str);
+            let right_alias = payload_names
+                .get(1)
+                .map_or(right_value.as_str(), String::as_str);
+            for (field, column) in mapping.iter_mut() {
+                if field == left_alias {
+                    *column = "left_value".to_string();
+                } else if field == right_alias {
+                    *column = "right_value".to_string();
+                }
+            }
+        }
+        return Ok(mapping);
+    }
+    if let ViewSpec::MultiJoin { columns, .. } = spec {
+        // The multi-join materializes the join's fields in order; the
+        // subplan may still carry the computed projection above it (whose
+        // aliased outputs have a different count), so zip against the join
+        // schema when the top schema does not line up.  A field whose
+        // unqualified name collided with an earlier source's carries its
+        // qualified name (`n1.n_name`), which the rename matches on.
+        let mut schemas = vec![subplan.schema().clone()];
+        let mut node = subplan;
+        while let LogicalPlan::Projection(projection) = peel(node) {
+            node = &projection.input;
+        }
+        if let LogicalPlan::Join(join) = peel(node) {
+            schemas.push(join.schema.clone());
+        }
+        for schema in &schemas {
+            // A coincidental length match is not alignment: the columns
+            // must carry each field's name (the projection branch) or its
+            // source column name (the bare-join branch).
+            let aligned = schema.fields().len() == columns.len()
+                && schema.iter().zip(columns).all(|((_, field), column)| {
+                    column.name == *field.name() || column.column == *field.name()
+                });
+            if aligned {
+                // Only a name two sources share needs its qualified key to
+                // disambiguate the rename; every other field keeps the
+                // plain identity mapping, so a collision-free join derives
+                // exactly as before.
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for (_, field) in schema.iter() {
+                    *counts.entry(field.name().clone()).or_default() += 1;
+                }
+                return Ok(schema
+                    .iter()
+                    .zip(columns)
+                    .map(|((qualifier, field), column)| {
+                        let name = match qualifier {
+                            Some(_) if counts.get(field.name().as_str()) == Some(&1) => {
+                                field.name().clone()
+                            }
+                            Some(qualifier) => format!("{qualifier}.{}", field.name()),
+                            None => field.name().clone(),
+                        };
+                        (name, column.name.clone())
+                    })
+                    .collect());
+            }
+        }
+    }
     if let ViewSpec::LookupChain { output_columns, .. } = spec
         && fields.len() == output_columns.len()
     {
@@ -1043,9 +1503,13 @@ fn replace_plan(
     target: &LogicalPlan,
     replacement: &LogicalPlan,
 ) -> Result<LogicalPlan> {
+    // A derived source inside a scalar subquery (a HAVING/WHERE comparison)
+    // lives in an expression, not in the plan tree `transform_up` walks;
+    // descend into subquery plans as well or the replacement silently
+    // no-ops and the retry loop spins on the same error forever.
     let transformed = plan
         .clone()
-        .transform_up(|node| {
+        .transform_up_with_subqueries(|node| {
             if &node == target {
                 // A marker may cover a subquery alias (`(SELECT ...) x`);
                 // keep the alias around the replacement so the parent's
@@ -1363,6 +1827,10 @@ impl IvmSqlExecutor {
             .state()
             .optimize(&plan)
             .map_err(|error| rootcause::report!("optimize `{select_sql}`: {error}"))?;
+        // The optimizer hoists common expressions under `__common_expr_N`
+        // aliases, a name DataFusion 56 reserves for plans; a derived step
+        // would materialize it and the refresh SQL could no longer plan.
+        let plan = crate::sql::rename_reserved_columns(&plan)?;
 
         let request = AnalyzeRequest {
             view_id: view_id.clone(),
@@ -2619,19 +3087,41 @@ impl IvmSqlExecutor {
                     };
                     let scan = derived_scan(&table, &self.runtime)?;
                     let uses = plan_occurrences(&plan, &source);
-                    plan = replace_plan(&plan, &source, &scan)?;
-                    // Every source field the derived scan exposes is
-                    // rewritten, including the ones that keep their name:
-                    // their qualifier belonged to the replaced subplan and no
-                    // longer resolves against the scan.  Fields the MV does
-                    // not keep stay unmapped so a consumer still fails
-                    // naturally.
-                    let mut renames = mapping.into_iter().collect::<HashMap<_, _>>();
+                    let replaced = replace_plan(&plan, &source, &scan)?;
+                    if replaced == plan {
+                        // The marker did not match any node (e.g. it sits
+                        // inside an expression the replacement cannot
+                        // reach): retrying would spin on the same error,
+                        // because a reused step does not count against
+                        // the step limit either.
+                        return Err(rootcause::report!(
+                            "a derived source could not be replaced in the \
+                             plan; split the statement into explicit views"
+                        )
+                        .attach(UnsupportedShape));
+                    }
+                    plan = replaced;
+                    // Fields the MV materializes under another name are
+                    // rewritten by their bare name.  A field that keeps its
+                    // name only needs the stale qualifier of the replaced
+                    // subplan dropped: rewriting every reference with that
+                    // bare name would strip the qualifier of unrelated
+                    // sources (a HAVING subquery's `s2.nk = n2.nk` became an
+                    // ambiguous `nk = nk`).  Fields the MV does not keep stay
+                    // unmapped so a consumer still fails naturally.
+                    let mut renames = mapping
+                        .into_iter()
+                        .filter(|(field, column)| field != column)
+                        .collect::<HashMap<_, _>>();
                     let scan_schema = scan.schema();
+                    let stale_qualifiers = plan_qualifiers(&source);
                     for field in source.schema().fields() {
-                        if scan_schema.field_with_name(None, field.name()).is_ok() {
+                        if scan_schema.field_with_name(None, field.name()).is_err() {
+                            continue;
+                        }
+                        for qualifier in &stale_qualifiers {
                             renames
-                                .entry(field.name().clone())
+                                .entry(format!("{qualifier}.{}", field.name()))
                                 .or_insert_with(|| field.name().clone());
                         }
                     }
@@ -2701,11 +3191,28 @@ impl IvmSqlExecutor {
         }
         // Two occurrences of the same CTE may differ only in relation aliases;
         // their normalized specs are identical, so reuse the step table (and
-        // skip creating a new one).
+        // skip creating a new one).  The structural key additionally ignores
+        // the output column set: the same join analyzed for the outer query
+        // and for a HAVING/IN subquery over it (Q11) prunes different payload
+        // columns, but the wider step's table serves both — reuse is gated
+        // on the cached schema exposing every column this context maps to.
         let spec_key = format!("spec:{}", definition_hash(&spec)?);
-        if let Some(step) = caches.derived.get(&spec_key).cloned() {
+        let dedup_key = spec_dedup_key(&spec);
+        let cached = caches.derived.get(&spec_key).cloned().or_else(|| {
+            dedup_key
+                .as_ref()
+                .and_then(|key| caches.derived.get(key).cloned())
+        });
+        if let Some(step) = cached {
             let mapping = derived_output_mapping(&spec, subplan)?;
-            return Ok((step.table, step.view_id, mapping));
+            if mapping
+                .iter()
+                .all(|(_, column)| step.table.schema.field_with_name(column).is_ok())
+            {
+                return Ok((step.table, step.view_id, mapping));
+            }
+            // The cached step does not expose this context's columns;
+            // fall through and materialize a dedicated one.
         }
         // The materialized columns must cover every subplan output field
         // (the replacement projection renames them back).
@@ -2867,6 +3374,13 @@ impl IvmSqlExecutor {
                 mapping: mapping.clone(),
             },
         );
+        if let Some(key) = &dedup_key {
+            caches.derived.entry(key.clone()).or_insert(CachedDerived {
+                table: table.clone(),
+                view_id: view_id.clone(),
+                mapping: mapping.clone(),
+            });
+        }
         Ok((table, view_id, mapping))
     }
 
@@ -3061,8 +3575,20 @@ impl IvmSqlExecutor {
             }
             ViewSpec::SumCount { group_keys, .. }
             | ViewSpec::MinMax { group_keys, .. }
-            | ViewSpec::DistinctAgg { group_keys, .. }
-            | ViewSpec::MultiAgg { group_keys, .. } => group_keys.clone(),
+            | ViewSpec::DistinctAgg { group_keys, .. } => group_keys.clone(),
+            ViewSpec::MultiAgg {
+                group_keys,
+                mv_state,
+                ..
+            } => {
+                if *mv_state && group_keys.is_empty() {
+                    // A global MV-as-state view keys its single accumulator
+                    // row by the synthesized constant group column.
+                    vec![crate::runtime::IVM_GLOBAL_GROUP_COLUMN.to_string()]
+                } else {
+                    group_keys.clone()
+                }
+            }
             ViewSpec::LeftJoin {
                 left_table_id,
                 right_table_id,
@@ -3695,7 +4221,9 @@ impl IvmSqlExecutor {
             .await?
         {
             let table = self.runtime.open_table_by_id(&existing.table_id).await?;
-            if schema_matches(&table.schema, &schema) {
+            if schema_matches(&table.schema, &schema)
+                && table.hash_bucket_num == mv.hash_bucket_num
+            {
                 return Ok(Some(table.table_id));
             }
             self.runtime
@@ -3727,6 +4255,7 @@ impl IvmSqlExecutor {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
+        options.hash_bucket_num = mv.hash_bucket_num.clone();
         let table = create_ivm_table(self.runtime.client(), options).await?;
         Ok(Some(table.table_id))
     }
@@ -5357,6 +5886,91 @@ mod tests {
         let mut consumer = filtered_multi_agg("sum(extra2)");
         assert!(
             inline_filtered_multi_agg(&mut consumer, &rows, &uses, &tables).is_empty()
+        );
+    }
+
+    #[test]
+    fn derived_rename_keeps_schema_qualified_aggregate_columns() {
+        use datafusion::common::TableReference;
+        use datafusion::datasource::MemTable;
+        use datafusion::functions_aggregate::expr_fn::min;
+        use datafusion::logical_expr::col;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ps_partkey", DataType::Int64, false),
+            Field::new("ps_supplycost", DataType::Int64, false),
+        ]));
+        let source = LogicalPlanBuilder::scan(
+            TableReference::partial("public", "partsupp"),
+            provider_as_source(Arc::new(
+                MemTable::try_new(schema.clone(), vec![vec![]]).unwrap(),
+            )),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let aggregate_plan = LogicalPlanBuilder::from(source.clone())
+            .aggregate(
+                vec![col("public.partsupp.ps_partkey")],
+                vec![min(col("public.partsupp.ps_supplycost"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            plan_qualifiers(&source),
+            vec!["public.partsupp".to_string()]
+        );
+        let mut renames = HashMap::new();
+        for field in source.schema().fields() {
+            for qualifier in plan_qualifiers(&source) {
+                renames.insert(
+                    format!("{qualifier}.{}", field.name()),
+                    field.name().clone(),
+                );
+            }
+        }
+        let derived = LogicalPlanBuilder::scan(
+            "tpch_ivm_q02_inc__ivm_step2",
+            provider_as_source(Arc::new(
+                MemTable::try_new(schema, vec![vec![]]).unwrap(),
+            )),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let replaced = aggregate_plan
+            .transform_up(|node| match node {
+                LogicalPlan::TableScan(scan) if scan.table_name.table() == "partsupp" => {
+                    Ok(Transformed::yes(derived.clone()))
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            .unwrap()
+            .data;
+        let renamed = rename_derived_columns(replaced, &renames).unwrap();
+        let LogicalPlan::Aggregate(aggregate) = renamed else {
+            panic!("expected an aggregate");
+        };
+        assert_eq!(
+            aggregate.group_expr,
+            vec![Expr::Column(datafusion::common::Column::from_name(
+                "ps_partkey"
+            ))]
+        );
+        let Expr::Alias(alias) = &aggregate.aggr_expr[0] else {
+            panic!(
+                "expected the old aggregate output name to be kept: {:?}",
+                aggregate.aggr_expr
+            );
+        };
+        assert_eq!(alias.name, "min(public.partsupp.ps_supplycost)");
+        assert!(
+            !format!("{:?}", alias.expr).contains("public.partsupp"),
+            "{:?}",
+            alias.expr
         );
     }
 

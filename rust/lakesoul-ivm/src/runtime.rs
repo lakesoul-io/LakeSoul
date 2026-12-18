@@ -99,7 +99,7 @@ pub use self::sink::*;
 pub use self::unions::*;
 pub use self::windows::*;
 
-pub(crate) use self::joins::wide_pair_alias;
+pub(crate) use self::joins::{join_side_alias, wide_pair_alias};
 
 /// The `SUM` column of a [`sum_count_mv_schema`] materialized view.
 pub const IVM_SUM_COLUMN: &str = "sum_v";
@@ -443,6 +443,9 @@ pub enum ViewSpec {
         /// The non-equality pair conditions.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conditions: Vec<MultiJoinCondition>,
+        /// The residual predicates over the joined rows.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pair_filters: Vec<MultiJoinPairFilter>,
         /// Every key comparison matches NULL with NULL (`IS NOT DISTINCT
         /// FROM`); the optimizer keeps the marker uniform across a chain.
         #[serde(default)]
@@ -2021,6 +2024,12 @@ pub struct HavingLookupSpec {
     /// The name the joined lookup value carries in the recompute SQL; the
     /// rendered `having` references it.
     pub column: String,
+    /// Whether the HAVING predicate's passing set shrinks as the lookup
+    /// value grows (every comparison against the lookup column is
+    /// monotonic in the same direction).  Lets a global lookup change that
+    /// only raises the bar skip the full source re-evaluation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decreasing: bool,
     /// An optional filter the lookup rows must satisfy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -2413,6 +2422,67 @@ pub(crate) fn expression_type(
     Ok((data_type, nullable))
 }
 
+/// The type and nullability of a materialized key or row-projection
+/// expression.
+///
+/// [`expression_type`] reports every scalar function's result as nullable,
+/// even a strict one over NOT NULL inputs (`extract(year FROM d)` over a
+/// `NOT NULL` date).  A group key becomes a primary key, and a keyed table
+/// cannot hold a nullable key column, so tighten the nullability when the
+/// expression is provably strict: every referenced column is non-nullable
+/// and the tree contains only strict constructs (casts, binary operators,
+/// `LIKE`, `BETWEEN`, null-safe comparisons and `date_part`).
+pub(crate) fn key_expression_type(
+    source_schema: &Schema,
+    expression: &str,
+) -> Result<(DataType, bool)> {
+    let (data_type, nullable) = expression_type(source_schema, expression)?;
+    if !nullable {
+        return Ok((data_type, nullable));
+    }
+    let context = refresh_session();
+    let df_schema = DFSchema::try_from(source_schema.clone())
+        .map_err(|error| report!("invalid source schema: {error}"))?;
+    let Ok(parsed) = context.state().create_logical_expr(expression, &df_schema) else {
+        return Ok((data_type, nullable));
+    };
+    let mut strict = true;
+    let _ = parsed.apply(|node| {
+        use datafusion::prelude::Expr;
+        match node {
+            Expr::Column(column) => {
+                if !source_schema
+                    .field_with_name(&column.name)
+                    .is_ok_and(|field| !field.is_nullable())
+                {
+                    strict = false;
+                }
+            }
+            Expr::Literal(value, _) => {
+                if value.is_null() {
+                    strict = false;
+                }
+            }
+            Expr::Alias(_)
+            | Expr::Cast(_)
+            | Expr::BinaryExpr(_)
+            | Expr::Like(_)
+            | Expr::Negative(_)
+            | Expr::Between(_) => {}
+            Expr::ScalarFunction(function) => {
+                if function.func.name() != "date_part" {
+                    strict = false;
+                }
+            }
+            _ => {
+                strict = false;
+            }
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    Ok((data_type, nullable && !strict))
+}
+
 /// The non-nullable group key fields taken from the source schema.
 fn key_fields(source_schema: &Schema, group_keys: &[String]) -> Result<Vec<Arc<Field>>> {
     group_keys
@@ -2454,7 +2524,7 @@ fn group_key_fields(
             {
                 return Ok(Arc::new(field.clone()) as arrow_schema::FieldRef);
             }
-            let (data_type, nullable) = expression_type(source_schema, expression)?;
+            let (data_type, nullable) = key_expression_type(source_schema, expression)?;
             Ok(Arc::new(Field::new(key, data_type, nullable)) as arrow_schema::FieldRef)
         })
         .collect()
@@ -2773,6 +2843,18 @@ pub struct IvmRuntime {
     /// It is deliberately scoped to one source window: a right change starts
     /// a new window and invalidates every previous answer.
     semi_anti_right_keys: Mutex<SemiAntiRightKeyCache>,
+    /// Partition-version snapshots of mirror pairs (join pair index / output
+    /// state vs. their output MV) that were already verified in sync.  A
+    /// steady-state refresh usually appends the same epoch to both tables, so
+    /// checking the cheap metadata versions avoids a full scan of both tables
+    /// just to compare their maximum epoch.
+    mirror_sync: Mutex<HashMap<(String, String), MirrorSyncEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MirrorSyncEntry {
+    output_versions: Vec<PartitionVersion>,
+    mirror_versions: Vec<PartitionVersion>,
 }
 
 /// The shared right-key answers of one source window.
@@ -3261,7 +3343,7 @@ pub(crate) fn refresh_session() -> SessionContext {
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                     "refresh session created"
                 );
-                return context;
+                return with_join_build_side_rule(context);
             }
             Err(error) => {
                 tracing::error!(
@@ -3272,12 +3354,54 @@ pub(crate) fn refresh_session() -> SessionContext {
             }
         }
     }
-    template_session(crate::config::template())
+    with_join_build_side_rule(template_session(crate::config::template()))
+}
+
+/// Ensure a refresh session has the generic LakeSoul join rule before
+/// DataFusion's `JoinSelection`.  Sessions created through the coordinator
+/// factory already install it; embedded refresh sessions add it here so
+/// composite join outputs still pick the smaller hash build side.
+fn with_join_build_side_rule(context: SessionContext) -> SessionContext {
+    let state = context.state();
+    let mut rules = state.physical_optimizers().to_vec();
+    if rules.iter().any(|rule| {
+        rule.name() == "lakesoul_join_selection" || rule.name() == "ivm_join_build_side"
+    }) {
+        return context;
+    }
+    let position = rules
+        .iter()
+        .position(|rule| rule.name() == "join_selection")
+        .unwrap_or(2.min(rules.len()));
+    let memory_limit = match context.runtime_env().memory_pool.memory_limit() {
+        datafusion::execution::memory_pool::MemoryLimit::Finite(bytes) => Some(bytes),
+        datafusion::execution::memory_pool::MemoryLimit::Infinite
+        | datafusion::execution::memory_pool::MemoryLimit::Unknown => None,
+    };
+    rules.insert(
+        position,
+        std::sync::Arc::new(
+            lakesoul_io::physical_plan::LakeSoulJoinRule::for_memory_limit(memory_limit)
+                .enforce_hash_budget(),
+        ),
+    );
+    let state = datafusion::execution::SessionStateBuilder::new_from_existing(state)
+        .with_physical_optimizer_rules(rules)
+        .build();
+    SessionContext::new_with_state(state)
 }
 
 /// A refresh session built from `config`'s template, for when no factory is
 /// installed or the factory fails.
-fn template_session(config: crate::config::IvmRuntimeConfig) -> SessionContext {
+fn template_session(mut config: crate::config::IvmRuntimeConfig) -> SessionContext {
+    // Refresh plans join wide state rows (for example the eight source row
+    // identities) on internal streams.  The host session disables hash joins
+    // for its range-scan writer, but refresh inputs are streaming providers:
+    // SortMergeJoin would force a multi-column sort on every branch and make
+    // physical optimization and execution scale with the key width.  The
+    // distributed refresh factory already forces hash joins for the same
+    // reason.
+    config.session.options_mut().optimizer.prefer_hash_join = true;
     let context = SessionContext::new_with_config_rt(config.session, config.runtime);
     // Stored expressions were planned in the embedder's session and may call
     // its functions.
@@ -3364,6 +3488,42 @@ fn ensure_memory_default_catalog(context: &SessionContext) {
     }
 }
 
+/// Register a temporary relation under the name rendered SQL uses.  A plan
+/// produced from a PostgreSQL session can carry a search_path qualifier
+/// (`public.customer`), so create the catalog and schema first when the
+/// refresh session does not have them yet.
+pub(crate) fn register_relation(
+    context: &SessionContext,
+    name: &str,
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Result<()> {
+    let reference = datafusion::common::TableReference::from(name);
+    let config = context.copied_config();
+    let catalog_name = &config.options().catalog.default_catalog;
+    let schema_name = reference
+        .schema()
+        .unwrap_or(config.options().catalog.default_schema.as_str());
+    let catalog = match context.catalog(catalog_name) {
+        Some(catalog) => catalog,
+        None => {
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            context.register_catalog(catalog_name, catalog.clone());
+            catalog
+        }
+    };
+    if catalog.schema(schema_name).is_none() {
+        catalog
+            .register_schema(schema_name, Arc::new(MemorySchemaProvider::new()))
+            .map_err(|error| {
+                report!("cannot register relation schema {schema_name}: {error}")
+            })?;
+    }
+    context
+        .register_table(reference, provider)
+        .map_err(|error| report!("cannot register relation table {name}: {error}"))?;
+    Ok(())
+}
+
 /// A refresh session without the distributed planner, for keyed lookup
 /// subplans that the pinned distributed range shuffle cannot nest safely.
 pub(crate) fn refresh_session_local() -> SessionContext {
@@ -3376,7 +3536,7 @@ pub(crate) fn refresh_session_local() -> SessionContext {
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                     "local refresh session created"
                 );
-                return context;
+                return with_join_build_side_rule(context);
             }
             Err(error) => {
                 tracing::error!(
@@ -3814,6 +3974,58 @@ impl IvmRuntime {
             repaired_tables.push(state.table_id);
         }
         Ok((commit_ids, repaired_tables))
+    }
+
+    /// Whether a mirror/output pair is still at the partition versions the
+    /// runtime last verified as in sync.  Metadata versions are cheap to
+    /// refresh and change on every append, so a crash or an external writer
+    /// invalidates the cached verification.
+    pub(crate) async fn mirror_is_synced(
+        &self,
+        mirror: &IvmTable,
+        output: &IvmTable,
+    ) -> Result<bool> {
+        let mirror_versions = output_partition_versions(&self.client, mirror).await?;
+        let output_versions = output_partition_versions(&self.client, output).await?;
+        let key = (mirror.table_id.clone(), output.table_id.clone());
+        let cached = self
+            .mirror_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned();
+        Ok(cached.is_some_and(|entry| {
+            entry.output_versions == output_versions
+                && entry.mirror_versions == mirror_versions
+        }))
+    }
+
+    /// Remember that a mirror/output pair just received the same write and is
+    /// known to be in sync.  Best effort: a metadata failure only means the
+    /// next refresh falls back to the epoch scan.
+    pub(crate) async fn remember_mirror_synced(
+        &self,
+        mirror: &IvmTable,
+        output: &IvmTable,
+    ) {
+        let Ok(mirror_versions) = output_partition_versions(&self.client, mirror).await
+        else {
+            return;
+        };
+        let Ok(output_versions) = output_partition_versions(&self.client, output).await
+        else {
+            return;
+        };
+        self.mirror_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                (mirror.table_id.clone(), output.table_id.clone()),
+                MirrorSyncEntry {
+                    output_versions,
+                    mirror_versions,
+                },
+            );
     }
 
     /// Record the current auxiliary state versions on a pending epoch.
@@ -4805,6 +5017,114 @@ async fn row_filter_predicate(
     parse_scalar_filter(context, view, filter).await.map(Some)
 }
 
+/// A row filter whose scalar subqueries are replaced by their maintained
+/// values, so evaluating it no longer re-scans the scalar inputs.
+async fn row_filter_predicate_with_values(
+    context: &SessionContext,
+    view: &RowView,
+    values: Option<&[f64]>,
+) -> Result<Option<Expr>> {
+    let Some(filter) = view.filter.as_deref() else {
+        return Ok(None);
+    };
+    if let (Some(scalar), Some(values)) = (&view.scalar, values)
+        && !scalar.values.is_empty()
+        && scalar.values.len() == values.len()
+    {
+        let mut rewritten = filter.to_string();
+        let mut complete = true;
+        for (spec, value) in scalar.values.iter().zip(values) {
+            if !value.is_finite() {
+                complete = false;
+                break;
+            }
+            let needle = format!("({})", spec.sql);
+            if !rewritten.contains(&needle) {
+                complete = false;
+                break;
+            }
+            let Some(literal) = row_scalar_sql_literal(spec, *value) else {
+                complete = false;
+                break;
+            };
+            rewritten = rewritten.replace(&needle, &literal);
+        }
+        if complete {
+            return Ok(Some(parse_filter(
+                context,
+                &view.source.schema,
+                &rewritten,
+            )?));
+        }
+    }
+    row_filter_predicate(context, view).await
+}
+
+/// Render a maintained scalar value as a SQL literal of the subquery's result
+/// type, so a rewritten filter compares in the same type as the subquery.
+fn row_scalar_sql_literal(spec: &RowScalarValueSpec, value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let result_type = spec
+        .aggregate
+        .as_ref()
+        .map(|aggregate| aggregate.result.as_str())
+        .filter(|result| !result.is_empty())
+        .map(decode_data_type)
+        .transpose()
+        .ok()
+        .flatten();
+    Some(match result_type {
+        Some(DataType::Decimal128(precision, scale)) => {
+            format!("CAST({value} AS DECIMAL({precision},{scale}))")
+        }
+        Some(DataType::Float64) | None => format!("CAST({value} AS DOUBLE)"),
+        Some(other) => {
+            tracing::debug!(
+                result_type = ?other,
+                "row scalar literal type not supported; using double"
+            );
+            format!("CAST({value} AS DOUBLE)")
+        }
+    })
+}
+
+/// The SQL predicate selecting the MV rows that fail the new scalar bounds.
+/// A shrinking scalar change can only retract rows in this set; `None` falls
+/// back to re-evaluating every MV row.
+fn row_scalar_failure_sql(view: &RowView, values: Option<&[f64]>) -> Option<String> {
+    let (Some(scalar), Some(values)) = (&view.scalar, values) else {
+        return None;
+    };
+    if scalar.values.is_empty() || scalar.values.len() != values.len() {
+        return None;
+    }
+    let mut clauses = Vec::with_capacity(scalar.values.len());
+    for (spec, value) in scalar.values.iter().zip(values) {
+        let comparison = spec.comparison.as_ref()?;
+        if comparison
+            .columns
+            .iter()
+            .any(|column| view.mv.schema.field_with_name(column).is_err())
+        {
+            return None;
+        }
+        let literal = row_scalar_sql_literal(spec, *value)?;
+        clauses.push(format!(
+            "NOT (({}) {} {literal})",
+            comparison.expr, comparison.operator
+        ));
+    }
+    Some(
+        clauses
+            .iter()
+            .map(|clause| format!("({clause})"))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
+}
+
 /// Plan a row filter that contains scalar subqueries.
 ///
 /// The source is registered under a temporary name so the subquery tables
@@ -4884,6 +5204,7 @@ impl IvmRuntime {
             metadata,
             view_rows: Mutex::new(HashMap::new()),
             semi_anti_right_keys: Mutex::new(SemiAntiRightKeyCache::default()),
+            mirror_sync: Mutex::new(HashMap::new()),
         }
     }
 
@@ -5148,6 +5469,7 @@ impl IvmRuntime {
                         right_keys: lookup.right_keys.clone(),
                         column: lookup.column.clone(),
                         filter: lookup.filter.clone(),
+                        decreasing: lookup.decreasing,
                     }),
                     None => None,
                 },
@@ -5164,6 +5486,7 @@ impl IvmRuntime {
                 keys,
                 columns,
                 conditions,
+                pair_filters,
                 null_safe,
             } => {
                 let mut tables = Vec::with_capacity(sources.len());
@@ -5178,6 +5501,7 @@ impl IvmRuntime {
                     keys: keys.clone(),
                     columns: columns.clone(),
                     conditions: conditions.clone(),
+                    pair_filters: pair_filters.clone(),
                     null_safe: *null_safe,
                 })
             }
@@ -5756,7 +6080,10 @@ impl IvmRuntime {
                                 self.open_table_by_id(&table.table_id).await?,
                             ));
                         }
-                        Some(RowScalarView { tables })
+                        Some(RowScalarView {
+                            tables,
+                            values: spec.values.clone(),
+                        })
                     }
                     None => None,
                 };
@@ -6619,13 +6946,13 @@ impl IvmRuntime {
         for partition in self.client.get_all_partition_info(&source.table_id).await? {
             let files = self
                 .client
-                .get_data_files_of_single_partition(&partition)
+                .get_data_file_infos_of_single_partition(&partition)
                 .await?;
             if !files.is_empty() {
-                groups.push(PartitionFiles {
-                    partition_desc: partition.partition_desc.clone(),
+                groups.push(PartitionFiles::from_infos(
+                    partition.partition_desc.clone(),
                     files,
-                });
+                ));
             }
             cursors.push(Cursor {
                 source_table_id: source.table_id.clone(),
@@ -7129,6 +7456,12 @@ impl IvmRuntime {
                 continue;
             }
 
+            let total_bytes = partition
+                .added_files
+                .iter()
+                .filter(|file| file.size > 0)
+                .map(|file| file.size as u64)
+                .sum();
             added_files.push(PartitionFiles {
                 partition_desc: partition.partition_desc.clone(),
                 files: partition
@@ -7136,6 +7469,7 @@ impl IvmRuntime {
                     .iter()
                     .map(|file| file.path.clone())
                     .collect(),
+                total_bytes,
             });
             before_versions.insert(
                 partition.partition_desc.clone(),
@@ -7649,6 +7983,44 @@ mod type_encoding_tests {
         .unwrap();
         assert_eq!(fields[0].name(), "spec_name");
         assert_eq!(fields[0].data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn a_strict_key_expression_over_not_null_columns_is_not_nullable() {
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Date32, false),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let fields = group_key_fields(
+            &schema,
+            &["yr".to_string()],
+            &["extract(year FROM d)".to_string()],
+        )
+        .unwrap();
+        assert!(!fields[0].is_nullable(), "{fields:?}");
+
+        // A nullable input keeps the key nullable.
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Date32, true),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let fields = group_key_fields(
+            &schema,
+            &["yr".to_string()],
+            &["extract(year FROM d)".to_string()],
+        )
+        .unwrap();
+        assert!(fields[0].is_nullable(), "{fields:?}");
+
+        // A CASE can produce NULL, so it stays nullable even over NOT NULL
+        // inputs.
+        let fields = group_key_fields(
+            &schema,
+            &["k".to_string()],
+            &["CASE WHEN v > 0 THEN v END".to_string()],
+        )
+        .unwrap();
+        assert!(fields[0].is_nullable(), "{fields:?}");
     }
 }
 

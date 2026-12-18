@@ -119,6 +119,9 @@ mod tls_contract;
 #[path = "contracts/tpch_contract.rs"]
 mod tpch_contract;
 
+#[path = "contracts/tpch_ivm_bench.rs"]
+mod tpch_ivm_bench;
+
 #[path = "contracts/transaction_contract.rs"]
 mod transaction_contract;
 

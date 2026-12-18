@@ -203,8 +203,8 @@ pub(super) fn analyze_join(
     let right = right_input.table;
     let (left_alias, right_alias) =
         (left_input.alias.as_deref(), right_input.alias.as_deref());
-    let left_filter = left_input.filter.clone();
-    let right_filter = right_input.filter.clone();
+    let mut left_filter = left_input.filter.clone();
+    let mut right_filter = right_input.filter.clone();
     // An external table can only be the right side of a `LEFT JOIN`.
     let left_external = request.external_sources.contains_key(&left.table_id);
     let right_external = request.external_sources.contains_key(&right.table_id);
@@ -220,6 +220,7 @@ pub(super) fn analyze_join(
     let mut key_pairs = Vec::new();
     let mut expression_pairs: Vec<(String, String)> = Vec::new();
     let mut conditions = Vec::new();
+    let mut residual_filters: Vec<Expr> = Vec::new();
     for (left_expr, right_expr) in &join.on {
         match (column_of(left_expr), column_of(right_expr)) {
             (Some(left_column), Some(right_column)) => {
@@ -268,15 +269,21 @@ pub(super) fn analyze_join(
                     op,
                     is_not_true: true,
                 });
-            } else {
-                let (left_column, right_column, op) =
-                    column_compare(conjunct, left_alias, right_alias, left, right)?;
+            } else if let Ok((left_column, right_column, op)) =
+                column_compare(conjunct, left_alias, right_alias, left, right)
+            {
                 conditions.push(SemiAntiCondition {
                     left_column,
                     right_column,
                     op,
                     is_not_true: false,
                 });
+            } else {
+                // A general residual predicate (for example the disjunction
+                // of branch filters the optimizer leaves on the join) is
+                // evaluated by the pair join over materialized columns.
+                validate_filter(conjunct)?;
+                residual_filters.push(conjunct.clone());
             }
         }
     }
@@ -395,6 +402,32 @@ pub(super) fn analyze_join(
                     .iter()
                     .all(|key| effective_right_keys.contains(key));
             let mut payloads = payloads;
+            let mut residual_pair_filters = Vec::new();
+            for residual in &residual_filters {
+                let (uses_left, uses_right) =
+                    expression_sides(residual, left_alias, right_alias, left, right)?;
+                if !uses_left || !uses_right {
+                    let rendered = render_filter(residual)?;
+                    if uses_right && !uses_left {
+                        right_filter =
+                            Some(combine_filter(right_filter.take(), rendered));
+                    } else {
+                        left_filter = Some(combine_filter(left_filter.take(), rendered));
+                    }
+                    continue;
+                }
+                residual_pair_filters.push(render_residual_pair_filter(
+                    residual,
+                    left_alias,
+                    right_alias,
+                    left,
+                    right,
+                    &join_keys,
+                    effective_right_keys,
+                    &key_exprs,
+                    &mut payloads,
+                )?);
+            }
             let synthetic = if payloads.left_count > 0
                 && payloads.right_count == 0
                 && !right_is_keyed
@@ -434,7 +467,8 @@ pub(super) fn analyze_join(
             // columns under their select names.  A non-equality condition over
             // a column the select list does not carry materializes that column
             // as a hidden payload too, so the pair filter can compare it.
-            let compact = payloads.left_count == 1
+            let compact = residual_pair_filters.is_empty()
+                && payloads.left_count == 1
                 && payloads.right_count == 1
                 && conditions.iter().all(|condition| {
                     pair_compatible(
@@ -466,7 +500,7 @@ pub(super) fn analyze_join(
                         // have one - the semi shape, which the semi/anti view
                         // already maintains.
                         if payloads.left_count > 0 && right_is_keyed {
-                            let output_columns = semi_anti_output_columns(
+                            let mut output_columns = semi_anti_output_columns(
                                 join,
                                 projection,
                                 left_alias,
@@ -474,6 +508,14 @@ pub(super) fn analyze_join(
                                 left,
                                 right,
                             )?;
+                            // As in the plain semi/anti path: the MV is keyed
+                            // by the left primary key, which a membership
+                            // projection may not carry.
+                            for key in &left.primary_keys {
+                                if !output_columns.contains(key) {
+                                    output_columns.push(key.clone());
+                                }
+                            }
                             return Ok(ViewSpec::SemiAnti {
                                 view_id: request.view_id.clone(),
                                 left_table_id: left.table_id.clone(),
@@ -488,7 +530,11 @@ pub(super) fn analyze_join(
                                 null_safe: false,
                                 count_mode: false,
                                 right_aggregate: None,
-                                right_keys: Vec::new(),
+                                // Differently named keys (s_nationkey vs
+                                // n_nationkey) must keep their right names;
+                                // `right_keys` is already empty when the
+                                // names coincide.
+                                right_keys,
                                 match_predicate: None,
                             });
                         }
@@ -503,11 +549,20 @@ pub(super) fn analyze_join(
                     let mut output_columns = payloads.output_columns;
                     materialize_condition_columns(&mut output_columns, &conditions);
                     check_wide_output_names(&output_columns, &key_names)?;
-                    let pair_filter = render_wide_pair_conditions(
+                    let mut pair_filters = Vec::new();
+                    if let Some(conditions_filter) = render_wide_pair_conditions(
                         &conditions,
                         &output_columns,
                         "inner join",
-                    )?;
+                    )? {
+                        pair_filters.push(conditions_filter);
+                    }
+                    pair_filters.extend(residual_pair_filters);
+                    let pair_filter = if pair_filters.is_empty() {
+                        None
+                    } else {
+                        Some(pair_filters.join(" AND "))
+                    };
                     (
                         left_value,
                         right_value,
@@ -536,7 +591,7 @@ pub(super) fn analyze_join(
             })
         }
         JoinType::Left => {
-            if !conditions.is_empty() {
+            if !conditions.is_empty() || !residual_filters.is_empty() {
                 return Err(unsupported("left join with non-equality conditions"));
             }
             if right_external {
@@ -594,7 +649,7 @@ pub(super) fn analyze_join(
             )
         }
         JoinType::Right => {
-            if !conditions.is_empty() {
+            if !conditions.is_empty() || !residual_filters.is_empty() {
                 return Err(unsupported("right join with non-equality conditions"));
             }
             if let Some(projection) = projection
@@ -644,7 +699,7 @@ pub(super) fn analyze_join(
             )
         }
         JoinType::Full => {
-            if !conditions.is_empty() {
+            if !conditions.is_empty() || !residual_filters.is_empty() {
                 return Err(unsupported("full join with non-equality conditions"));
             }
             if left.primary_keys.is_empty() || right.primary_keys.is_empty() {
@@ -710,6 +765,11 @@ pub(super) fn analyze_join(
             })
         }
         JoinType::LeftSemi | JoinType::LeftAnti => {
+            if !residual_filters.is_empty() {
+                return Err(unsupported(
+                    "a semi/anti join with a general residual condition",
+                ));
+            }
             let mut output_columns = semi_anti_output_columns(
                 join,
                 projection,
@@ -718,17 +778,18 @@ pub(super) fn analyze_join(
                 left,
                 right,
             )?;
-            if request.derived {
-                // A `SELECT *` over a derived step also sees the step's
-                // internal bookkeeping columns; they are not user output.
-                output_columns.retain(|column| {
-                    column != crate::runtime::IVM_ROW_KINDS_COLUMN
-                        && column != crate::runtime::IVM_EPOCH_COLUMN
-                });
-                for key in &left.primary_keys {
-                    if !output_columns.contains(key) {
-                        output_columns.push(key.clone());
-                    }
+            // A `SELECT *` over a derived step also sees the step's
+            // internal bookkeeping columns; they are not user output.  The
+            // left keys are retained unconditionally: after the left side
+            // materializes as a step, its (aliased) keys are the MV's
+            // identity even when this semi join is the top-level view.
+            output_columns.retain(|column| {
+                column != crate::runtime::IVM_ROW_KINDS_COLUMN
+                    && column != crate::runtime::IVM_EPOCH_COLUMN
+            });
+            for key in &left.primary_keys {
+                if !output_columns.contains(key) {
+                    output_columns.push(key.clone());
                 }
             }
             Ok(ViewSpec::SemiAnti {
@@ -902,10 +963,6 @@ fn analyze_correlated_scalar(
     tables: &HashMap<String, IvmTable>,
     request: &AnalyzeRequest,
 ) -> Result<ViewSpec> {
-    let filter = join
-        .filter
-        .as_ref()
-        .ok_or_else(|| unsupported("a scalar subquery comparison needs a filter"))?;
     if subtree_has_distinct_aggregate(&join.right) {
         return Err(unsupported(
             "a correlated scalar subquery with a DISTINCT aggregate",
@@ -948,24 +1005,47 @@ fn analyze_correlated_scalar(
              maintained (a key without rows counts zero)",
         ));
     }
-    // The join pairs the correlated keys.
+    // The join pairs the correlated keys.  An equality against the
+    // aggregate value (Q02's `cost = min(cost)`) decorrelates into the ON
+    // clause instead of the residual filter; fold those into the match
+    // predicate.
     let mut join_keys = Vec::new();
     let mut on_right_keys = Vec::new();
     let mut right_qualifier = None;
+    let mut value_pairs: Vec<(Expr, Expr)> = Vec::new();
     for (left_expr, right_expr) in &join.on {
         let left_column = column_of(left_expr)
             .ok_or_else(|| unsupported("a scalar-subquery key must be a column"))?;
         let right_column = column_of(right_expr)
             .ok_or_else(|| unsupported("a scalar-subquery key must be a column"))?;
-        join_keys.push(left_column.name.clone());
-        on_right_keys.push(right_column.name.clone());
         if right_column.relation.is_some() {
             right_qualifier = right_column.relation.clone();
+        }
+        if right_keys.contains(&right_column.name) {
+            join_keys.push(left_column.name.clone());
+            on_right_keys.push(right_column.name.clone());
+        } else {
+            value_pairs.push((left_expr.clone(), right_expr.clone()));
         }
     }
     if join_keys.is_empty() {
         return Err(unsupported("a scalar subquery needs a correlated key"));
     }
+    let mut conjuncts: Vec<Expr> = Vec::new();
+    if let Some(filter) = &join.filter {
+        conjuncts.push(filter.clone());
+    }
+    for (left_expr, right_expr) in value_pairs {
+        conjuncts.push(Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+            Box::new(left_expr),
+            datafusion::logical_expr::Operator::Eq,
+            Box::new(right_expr),
+        )));
+    }
+    let filter = conjuncts
+        .into_iter()
+        .reduce(|left, right| left.and(right))
+        .ok_or_else(|| unsupported("a scalar subquery comparison needs a filter"))?;
     let mut sorted_group = right_keys.clone();
     sorted_group.sort();
     sorted_group.dedup();
@@ -985,20 +1065,33 @@ fn analyze_correlated_scalar(
         (left_input.alias.as_deref(), right_input.alias.as_deref());
     let (value_call, value_reference) =
         scalar_value_forms(value_expression, aggregate, right_qualifier.as_ref())?;
-    let call = if several {
-        value_call
-    } else {
-        render_expression(&aggregate.aggr_expr[0])?
-    };
-    let value_form = if several { Some(value_reference) } else { None };
+    // Even a single aggregate can be wrapped by a computed expression in the
+    // subquery projection (Q17's `0.2 * avg(l_quantity)`); materialize the
+    // whole projection value, not just the raw aggregate call.
+    let call = value_call;
     let predicate = render_match_predicate(
-        filter,
+        &filter,
         &aggregate_columns,
         right_qualifier.as_ref(),
-        value_form.as_ref(),
+        Some(&value_reference),
     )?;
-    let output_columns =
+    let mut output_columns =
         semi_anti_output_columns(join, projection, left_alias, right_alias, left, right)?;
+    // The MV is keyed by the left primary key; a decorrelated projection
+    // may not carry it (the outer aggregate reads only the measure
+    // columns), and after the left side materializes as a step its
+    // (aliased) keys are the identity even for a top-level semi view.
+    // Bookkeeping columns the left schema happens to carry are not output
+    // columns: the MV schema adds its own.
+    output_columns.retain(|column| {
+        column != crate::runtime::IVM_ROW_KINDS_COLUMN
+            && column != crate::runtime::IVM_EPOCH_COLUMN
+    });
+    for key in &left.primary_keys {
+        if !output_columns.contains(key) {
+            output_columns.push(key.clone());
+        }
+    }
     Ok(ViewSpec::SemiAnti {
         view_id: request.view_id.clone(),
         left_table_id: left.table_id.clone(),
@@ -1757,21 +1850,59 @@ pub(super) fn semi_anti_output_columns(
                 return Err(unsupported("computed columns in a semi/anti join output"));
             }
             let mut columns = Vec::new();
+            // A correlated key keeps its left name in the output even when
+            // both sides carry it (the aggregate's group column has the
+            // same name); on matched semi rows the values are equal.
+            let left_key_names = join
+                .on
+                .iter()
+                .filter_map(|(left_expr, _)| column_of(left_expr))
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
+            // A matched right key equals its left join key, so a projection
+            // that carries the right key name (an inner join collapsed to a
+            // semi join) materializes the left key column instead.
+            let right_key_to_left = join
+                .on
+                .iter()
+                .filter_map(|(left_expr, right_expr)| {
+                    Some((
+                        column_of(right_expr)?.name.clone(),
+                        column_of(left_expr)?.name.clone(),
+                    ))
+                })
+                .collect::<Vec<_>>();
             for expr in &projection.expr {
                 let column = column_of(expr).ok_or_else(|| {
                     unsupported("semi/anti output must be plain columns")
                 })?;
-                let on_left = side_of(column, left_alias, right_alias, left, right)
-                    == Some(Side::Left)
+                let side = side_of(column, left_alias, right_alias, left, right);
+                let renamed_key = (side == Some(Side::Right))
+                    .then(|| {
+                        right_key_to_left
+                            .iter()
+                            .find(|(right_key, left_key)| {
+                                right_key == &column.name
+                                    && left.schema.field_with_name(left_key).is_ok()
+                            })
+                            .map(|(_, left_key)| left_key.clone())
+                    })
+                    .flatten();
+                let on_left = side == Some(Side::Left)
                     || (left.schema.field_with_name(&column.name).is_ok()
-                        && right.schema.field_with_name(&column.name).is_err());
-                if !on_left {
+                        && right.schema.field_with_name(&column.name).is_err())
+                    || (left_key_names.contains(&column.name)
+                        && left.schema.field_with_name(&column.name).is_ok());
+                if !on_left && renamed_key.is_none() {
                     return Err(unsupported(format!(
                         "semi/anti join output column {} is not a left column",
                         column.name
                     )));
                 }
-                columns.push(column.name.clone());
+                let name = renamed_key.unwrap_or_else(|| column.name.clone());
+                if !columns.contains(&name) {
+                    columns.push(name);
+                }
             }
             Ok(columns)
         }
@@ -2186,10 +2317,14 @@ fn analyze_outer_join(
             }
         }
     }
-    // A single-sided payload is only safe when the other side matches at
-    // most once (a lookup keyed by the join keys); otherwise the outer join
-    // would duplicate or drop rows.
-    if !lookup && (payloads.left_count == 0 || payloads.right_count == 0) {
+    // A single-sided payload is safe for a pair-keyed outer join: the wide
+    // output still carries both hidden row identities (and the join key), so
+    // unmatched or duplicate pairs remain distinguishable.  Only a layout
+    // with no payload at all is impossible.
+    if !lookup
+        && (payloads.left_count == 0 || payloads.right_count == 0)
+        && payloads.output_columns.is_empty()
+    {
         return Err(unsupported(format!(
             "a {kind} needs at least one column from each side"
         )));
@@ -2273,6 +2408,13 @@ pub(super) fn join_input<'a>(
                 node = &inner.input;
             }
             LogicalPlan::Filter(predicate) => {
+                // A HAVING-style filter over an aggregate carries its scalar
+                // subquery in the predicate; that is the aggregate step's
+                // own analysis (the having-lookup path), not a side filter
+                // this join can render.  Cut the whole side as a step.
+                if crate::sql::aggregates::has_scalar_subquery(&predicate.predicate) {
+                    return Err(derived_source_error("a join side", plan));
+                }
                 filter =
                     Some(combine_filter(filter, render_filter(&predicate.predicate)?));
                 node = &predicate.input;
@@ -2439,6 +2581,157 @@ fn materialize_condition_columns(
     }
 }
 
+/// Which join sides an expression references.
+fn expression_sides(
+    expr: &Expr,
+    left_alias: Option<&str>,
+    right_alias: Option<&str>,
+    left: &IvmTable,
+    right: &IvmTable,
+) -> Result<(bool, bool)> {
+    let mut uses_left = false;
+    let mut uses_right = false;
+    let mut failure = None;
+    let _ = expr.apply(|node| {
+        if let Expr::Column(column) = node {
+            match side_of(column, left_alias, right_alias, left, right) {
+                Some(Side::Left) => uses_left = true,
+                Some(Side::Right) => uses_right = true,
+                None => {
+                    failure = Some(unsupported(format!(
+                        "join filter column {} does not belong to either side",
+                        column.name
+                    )));
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok((uses_left, uses_right))
+}
+
+/// Render a general residual join predicate over the wide pair frame's
+/// `__left_*` / `__right_*` columns, materializing any columns the select
+/// list did not carry as hidden output columns.
+#[allow(clippy::too_many_arguments)]
+fn render_residual_pair_filter(
+    expr: &Expr,
+    left_alias: Option<&str>,
+    right_alias: Option<&str>,
+    left: &IvmTable,
+    right: &IvmTable,
+    join_keys: &[String],
+    right_keys: &[String],
+    key_exprs: &JoinKeyExprs,
+    payloads: &mut JoinPayloads,
+) -> Result<String> {
+    let mut columns: Vec<Column> = Vec::new();
+    expr.apply(|node| {
+        if let Expr::Column(column) = node
+            && !columns.contains(column)
+        {
+            columns.push(column.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map_err(|error| unsupported(format!("join filter {error}")))?;
+    let mut mappings: Vec<(Side, String, String)> = Vec::new();
+    for column in &columns {
+        let side =
+            side_of(column, left_alias, right_alias, left, right).ok_or_else(|| {
+                unsupported(format!(
+                    "join filter column {} does not belong to either side",
+                    column.name
+                ))
+            })?;
+        let (join_side, key_alias) = match side {
+            Side::Left => {
+                let key = join_keys
+                    .iter()
+                    .position(|key| key == &column.name)
+                    .filter(|index| {
+                        key_exprs
+                            .left
+                            .get(*index)
+                            .is_none_or(|expr| expr.is_empty())
+                    })
+                    .map(|_| column.name.clone());
+                (JoinSide::Left, key)
+            }
+            Side::Right => {
+                let key = right_keys
+                    .iter()
+                    .position(|key| key == &column.name)
+                    .filter(|index| {
+                        key_exprs
+                            .right
+                            .get(*index)
+                            .is_none_or(|expr| expr.is_empty())
+                    })
+                    .map(|index| format!("__right_{}", join_keys[index]));
+                (JoinSide::Right, key)
+            }
+        };
+        let pair_name =
+            match key_alias {
+                Some(alias) => alias,
+                None => match payloads.output_columns.iter().find(|output| {
+                    output.side == join_side && output.column == column.name
+                }) {
+                    Some(output) => join_side_alias(output.side, &output.name),
+                    None => {
+                        let base = join_condition_column_name(join_side, &column.name);
+                        let mut name = base.clone();
+                        let mut suffix = 1;
+                        while payloads
+                            .output_columns
+                            .iter()
+                            .any(|output| output.name == name)
+                        {
+                            name = format!("{base}_{suffix}");
+                            suffix += 1;
+                        }
+                        payloads.push(side, column.name.clone(), name.clone());
+                        join_side_alias(join_side, &name)
+                    }
+                },
+            };
+        mappings.push((side, column.name.clone(), pair_name));
+    }
+    let renamed = expr
+        .clone()
+        .transform_down(|node| match &node {
+            Expr::Column(column) => {
+                let side = side_of(column, left_alias, right_alias, left, right)
+                    .ok_or_else(|| {
+                        datafusion::error::DataFusionError::Plan(format!(
+                            "join filter column {} does not belong to either side",
+                            column.name
+                        ))
+                    })?;
+                let pair_name = mappings
+                    .iter()
+                    .find(|(existing_side, name, _)| {
+                        *existing_side == side && name == &column.name
+                    })
+                    .map(|(_, _, pair_name)| pair_name.clone())
+                    .ok_or_else(|| {
+                        datafusion::error::DataFusionError::Plan(format!(
+                            "join filter column {} was not mapped",
+                            column.name
+                        ))
+                    })?;
+                Ok(Transformed::yes(Expr::Column(Column::from_name(pair_name))))
+            }
+            _ => Ok(Transformed::no(node)),
+        })
+        .map_err(|error| unsupported(format!("join filter {error}")))?;
+    render_expression(&renamed.data)
+}
+
 /// `col = col` equality, used for join keys.
 fn equi_columns(expr: &Expr) -> Option<(&Column, &Column)> {
     let Expr::BinaryExpr(binary) = expr else {
@@ -2471,11 +2764,31 @@ fn column_compare(
     let op = compare_op(binary.op)?;
     let first_side = side_of(first, left_alias, right_alias, left, right);
     let second_side = side_of(second, left_alias, right_alias, left, right);
+    let ambiguous = |column: &Column| {
+        column.relation.is_none()
+            && left.schema.field_with_name(&column.name).is_ok()
+            && right.schema.field_with_name(&column.name).is_ok()
+    };
     match (first_side, second_side) {
         (Some(Side::Left), Some(Side::Right)) => {
             Ok((first.name.clone(), second.name.clone(), op))
         }
         (Some(Side::Right), Some(Side::Left)) => {
+            Ok((second.name.clone(), first.name.clone(), flip(op)))
+        }
+        // A derived step's column loses its old qualifier when the join is
+        // rewritten; an unqualified name present on both sides is the side
+        // opposite the other operand.
+        (None, Some(Side::Right)) if ambiguous(first) => {
+            Ok((first.name.clone(), second.name.clone(), op))
+        }
+        (None, Some(Side::Left)) if ambiguous(first) => {
+            Ok((second.name.clone(), first.name.clone(), flip(op)))
+        }
+        (Some(Side::Left), None) if ambiguous(second) => {
+            Ok((first.name.clone(), second.name.clone(), op))
+        }
+        (Some(Side::Right), None) if ambiguous(second) => {
             Ok((second.name.clone(), first.name.clone(), flip(op)))
         }
         _ => Err(unsupported(
@@ -2509,6 +2822,18 @@ fn side_of(
     match (on_left, on_right) {
         (true, false) => Some(Side::Left),
         (false, true) => Some(Side::Right),
+        (true, true) if column.relation.is_some() => {
+            // Both sides carry the name (two scans of one table, as in
+            // Q21's self-anti-join).  A qualified column whose relation
+            // matches neither alias belongs to the side that lost its
+            // alias when it was materialized as a derived step: its scan
+            // carries no alias, while the other side kept its own.
+            match (left_alias, right_alias) {
+                (None, Some(_)) => Some(Side::Left),
+                (Some(_), None) => Some(Side::Right),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -4254,6 +4579,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn analyzes_a_left_join_with_only_a_right_payload() {
+        let analyzed = analyze_multi(
+            "select a.k, b.v from a left join b on a.k = b.k",
+            vec![source_table("a"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        // The right side is keyed by the join key, so the outer join uses the
+        // lookup layout and carries the left primary keys itself.
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(output_columns.len(), 1);
+        assert_eq!(output_columns[0].side, JoinSide::Right);
+        assert_eq!(output_columns[0].column, "v");
+    }
+
+    #[tokio::test]
+    async fn analyzes_a_disjunctive_join_residual_as_a_pair_filter() {
+        let analyzed = analyze_multi(
+            "select a.k, a.v, b.v as bv from a join b on a.k = b.k \
+             where (a.g = 'x' and b.g = 'y') or (a.v > 1 and b.v < 3)",
+            vec![source_table("a"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::Join {
+            pair_filter,
+            output_columns,
+            ..
+        } = analyzed.spec
+        else {
+            panic!("expected an inner join spec");
+        };
+        let filter = normalized(pair_filter.as_deref()).unwrap_or_default();
+        assert!(filter.contains(" OR "), "{filter}");
+        assert!(
+            output_columns
+                .iter()
+                .any(|column| column.name
+                    == join_condition_column_name(JoinSide::Left, "g")),
+            "{output_columns:?}"
+        );
+        assert!(
+            output_columns
+                .iter()
+                .any(|column| column.name
+                    == join_condition_column_name(JoinSide::Right, "g")),
+            "{output_columns:?}"
+        );
+    }
+
+    #[test]
+    fn resolves_an_unqualified_ambiguous_join_column_from_the_other_side() {
+        let left = source_table("a");
+        let right = source_table("b");
+        let left_expr = Expr::Column(Column::from_name("v"));
+        let right_expr = Expr::Column(Column::new(Some(TableReference::bare("r")), "g"));
+        let expr = Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+            Box::new(left_expr),
+            Operator::NotEq,
+            Box::new(right_expr),
+        ));
+        let (left_column, right_column, op) =
+            column_compare(&expr, None, Some("r"), &left, &right).unwrap();
+        assert_eq!(left_column, "v");
+        assert_eq!(right_column, "g");
+        assert_eq!(op, CompareOp::Ne);
+    }
+
+    #[tokio::test]
     async fn analyzes_theta_joins() {
         // An inner join's non-equality condition over the payloads becomes a
         // pair filter on the joined pair.
@@ -4648,6 +5044,20 @@ mod tests {
             analyzed.spec,
             ViewSpec::SemiAnti { anti: false, .. }
         ));
+
+        // A membership projection that selects no left primary key still
+        // materializes that key: the semi/anti MV is keyed by it.
+        let analyzed = analyze_multi(
+            "select a.v from src a join src b on a.k = b.k",
+            vec![source_table("src"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::SemiAnti { output_columns, .. } = analyzed.spec else {
+            panic!("expected a membership semi spec");
+        };
+        assert!(output_columns.contains(&"k".to_string()));
+        assert!(output_columns.contains(&"v".to_string()));
     }
 
     #[tokio::test]

@@ -71,6 +71,17 @@ pub struct MultiJoinColumn {
     pub name: String,
 }
 
+/// A residual predicate over the joined rows of a multi-way join: rendered
+/// over the intermediate `__c{source}_{column}` aliases, with the columns
+/// it reads so the frame builder projects them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiJoinPairFilter {
+    /// The rendered predicate over the intermediate column aliases.
+    pub expr: String,
+    /// The `(source, column)` pairs the predicate reads.
+    pub columns: Vec<(usize, String)>,
+}
+
 /// One non-equality condition between two sources of a multi-way join.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiJoinCondition {
@@ -209,6 +220,8 @@ pub struct MultiJoinView {
     pub columns: Vec<MultiJoinColumn>,
     /// The non-equality pair conditions.
     pub conditions: Vec<MultiJoinCondition>,
+    /// The residual predicates over the joined rows.
+    pub pair_filters: Vec<MultiJoinPairFilter>,
     /// Every key comparison matches NULL with NULL.
     pub null_safe: bool,
 }
@@ -230,6 +243,7 @@ impl MultiJoinView {
             keys,
             columns,
             conditions: Vec::new(),
+            pair_filters: Vec::new(),
             null_safe: false,
         }
     }
@@ -243,6 +257,12 @@ impl MultiJoinView {
     /// The non-equality pair conditions.
     pub fn with_conditions(mut self, conditions: Vec<MultiJoinCondition>) -> Self {
         self.conditions = conditions;
+        self
+    }
+
+    /// The residual predicates over the joined rows.
+    pub fn with_pair_filters(mut self, pair_filters: Vec<MultiJoinPairFilter>) -> Self {
+        self.pair_filters = pair_filters;
         self
     }
 
@@ -267,14 +287,88 @@ impl MultiJoinView {
             keys: self.keys.clone(),
             columns: self.columns.clone(),
             conditions: self.conditions.clone(),
+            pair_filters: self.pair_filters.clone(),
             null_safe: self.null_safe,
         }
     }
 }
 
 /// The intermediate column name of a source column in a multi-way join.
-fn multi_join_column_alias(source: usize, column: &str) -> String {
+pub(crate) fn multi_join_column_alias(source: usize, column: &str) -> String {
     format!("__c{source}_{column}")
+}
+
+/// Whether the join columns on a source include every one of its primary-key
+/// columns, so each row of the already-connected input matches at most one
+/// row of the new source.
+fn join_columns_cover_primary_key(
+    primary_keys: &[String],
+    join_columns: &[&str],
+) -> bool {
+    !primary_keys.is_empty()
+        && primary_keys
+            .iter()
+            .all(|primary| join_columns.iter().any(|column| *column == primary))
+}
+
+/// Pick a connected join order rooted at the largest source.  Each later
+/// source can be joined to the already-connected set.  Prefer steps whose
+/// join columns cover the new source's primary key (many-to-one) over joins
+/// that can multiply rows on both sides; within a class prefer the smaller
+/// source.
+fn multi_join_source_order(
+    source_count: usize,
+    weights: &[u64],
+    primary_keys: &[Vec<String>],
+    keys: &[MultiJoinKey],
+) -> Option<Vec<usize>> {
+    if source_count < 2 || weights.len() != source_count {
+        return None;
+    }
+    let mut root = 0;
+    for source in 1..source_count {
+        if weights[source] > weights[root] {
+            root = source;
+        }
+    }
+    let mut used = vec![false; source_count];
+    used[root] = true;
+    let mut order = vec![root];
+    while order.len() < source_count {
+        // (unconstrained, weight, source): false sorts before true.
+        let mut next: Option<(bool, u64, usize)> = None;
+        for source in 0..source_count {
+            if used[source] {
+                continue;
+            }
+            let mut connected = false;
+            let mut join_columns = Vec::new();
+            for key in keys {
+                if key.left_source == source && used[key.right_source] {
+                    connected = true;
+                    join_columns.push(key.left_column.as_str());
+                } else if key.right_source == source && used[key.left_source] {
+                    connected = true;
+                    join_columns.push(key.right_column.as_str());
+                }
+            }
+            if !connected {
+                continue;
+            }
+            let unique = join_columns_cover_primary_key(
+                primary_keys.get(source).map(Vec::as_slice).unwrap_or(&[]),
+                &join_columns,
+            );
+            let candidate = (!unique, weights[source], source);
+            if next.is_none_or(|best| candidate < best) {
+                next = Some(candidate);
+            }
+        }
+        let (_, _, source) = next?;
+        used[source] = true;
+        order.push(source);
+    }
+    Some(order)
 }
 
 /// Join the source frames of a multi-way inner join, apply the pair
@@ -288,9 +382,11 @@ fn multi_join_frame(
     primary_keys: &[Vec<String>],
     keys: &[MultiJoinKey],
     conditions: &[MultiJoinCondition],
+    pair_filters: &[MultiJoinPairFilter],
     columns: &[MultiJoinColumn],
     keyed: bool,
     null_safe: bool,
+    source_weights: Option<&[u64]>,
 ) -> Result<DataFrame> {
     let source_count = schemas.len();
     let mut needed: Vec<Vec<String>> = vec![Vec::new(); source_count];
@@ -308,6 +404,11 @@ fn multi_join_frame(
         push(condition.left_source, &condition.left_column);
         push(condition.right_source, &condition.right_column);
     }
+    for filter in pair_filters {
+        for (source, column) in &filter.columns {
+            push(*source, column);
+        }
+    }
     for column in columns {
         push(column.source, &column.column);
     }
@@ -319,7 +420,7 @@ fn multi_join_frame(
         }
     }
 
-    let mut projected = Vec::with_capacity(source_count);
+    let mut projected: Vec<Option<DataFrame>> = Vec::with_capacity(source_count);
     for (source, frame) in frames.into_iter().enumerate() {
         // A computed key is materialized on its own source before the
         // projection: its expression reads the source's columns.
@@ -352,71 +453,142 @@ fn multi_join_frame(
                 col(column.as_str()).alias(multi_join_column_alias(source, column))
             })
             .collect::<Vec<_>>();
-        projected.push(frame.select(expressions)?);
+        projected.push(Some(frame.select(expressions)?));
     }
 
-    let mut current = projected
-        .drain(..1)
-        .next()
-        .ok_or_else(|| report!("multi join view has no sources"))?;
-    for source in 1..source_count {
-        let right = projected
+    let order = source_weights.and_then(|weights| {
+        multi_join_source_order(source_count, weights, primary_keys, keys)
+    });
+    let mut current = if let Some(order) = order {
+        // Rebuild joins start from the largest source and grow through
+        // connected sources.  DataFusion flattens inner joins in this order,
+        // and the physical build-side rule picks the smaller input per step;
+        // the largest source therefore stays on the streaming probe side.
+        let mut used = vec![false; source_count];
+        let first = order[0];
+        used[first] = true;
+        let mut current = projected[first]
+            .take()
+            .ok_or_else(|| report!("multi join view has no sources"))?;
+        for &next in &order[1..] {
+            let right = projected[next]
+                .take()
+                .ok_or_else(|| report!("multi join view has too few sources"))?;
+            let mut left_names = Vec::new();
+            let mut right_names = Vec::new();
+            for key in keys {
+                if key.left_source == next && used[key.right_source] {
+                    right_names.push(multi_join_column_alias(next, &key.left_column));
+                    left_names.push(multi_join_column_alias(
+                        key.right_source,
+                        &key.right_column,
+                    ));
+                } else if key.right_source == next && used[key.left_source] {
+                    right_names.push(multi_join_column_alias(next, &key.right_column));
+                    left_names
+                        .push(multi_join_column_alias(key.left_source, &key.left_column));
+                }
+            }
+            if left_names.is_empty() {
+                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
+                    .cross_join(right.logical_plan().clone())?
+                    .build()?;
+                current = DataFrame::new(context.state(), plan);
+            } else if null_safe {
+                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
+                    .join_detailed(
+                        right.logical_plan().clone(),
+                        JoinType::Inner,
+                        (left_names, right_names),
+                        None,
+                        NullEquality::NullEqualsNull,
+                    )?
+                    .build()?;
+                current = DataFrame::new(context.state(), plan);
+            } else {
+                let left_refs = left_names.iter().map(String::as_str).collect::<Vec<_>>();
+                let right_refs =
+                    right_names.iter().map(String::as_str).collect::<Vec<_>>();
+                current = current.join(
+                    right,
+                    JoinType::Inner,
+                    &left_refs,
+                    &right_refs,
+                    None,
+                )?;
+            }
+            used[next] = true;
+        }
+        current
+    } else {
+        let mut remaining = projected
+            .into_iter()
+            .map(|frame| {
+                frame.ok_or_else(|| report!("multi join view has too few sources"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut current = remaining
             .drain(..1)
             .next()
-            .ok_or_else(|| report!("multi join view has too few sources"))?;
-        let mut left_names = Vec::new();
-        let mut right_names = Vec::new();
-        for key in keys.iter().filter(|key| key.right_source == source) {
-            left_names.push(multi_join_column_alias(key.left_source, &key.left_column));
-            right_names.push(multi_join_column_alias(source, &key.right_column));
+            .ok_or_else(|| report!("multi join view has no sources"))?;
+        for source in 1..source_count {
+            let right = remaining
+                .drain(..1)
+                .next()
+                .ok_or_else(|| report!("multi join view has too few sources"))?;
+            let mut left_names = Vec::new();
+            let mut right_names = Vec::new();
+            for key in keys.iter().filter(|key| key.right_source == source) {
+                left_names
+                    .push(multi_join_column_alias(key.left_source, &key.left_column));
+                right_names.push(multi_join_column_alias(source, &key.right_column));
+            }
+            if left_names.is_empty() {
+                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
+                    .cross_join(right.logical_plan().clone())?
+                    .build()?;
+                current = DataFrame::new(context.state(), plan);
+                continue;
+            }
+            let left_refs = left_names.iter().map(String::as_str).collect::<Vec<_>>();
+            let right_refs = right_names.iter().map(String::as_str).collect::<Vec<_>>();
+            current = if null_safe {
+                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
+                    .join_detailed(
+                        right.logical_plan().clone(),
+                        JoinType::Inner,
+                        (left_names.clone(), right_names.clone()),
+                        None,
+                        NullEquality::NullEqualsNull,
+                    )?
+                    .build()?;
+                DataFrame::new(context.state(), plan)
+            } else {
+                current.join(right, JoinType::Inner, &left_refs, &right_refs, None)?
+            };
         }
-        if left_names.is_empty() {
-            // A keyless step is a cross join.
-            let plan = datafusion::logical_expr::LogicalPlanBuilder::new(
-                current.logical_plan().clone(),
-            )
-            .cross_join(right.logical_plan().clone())?
-            .build()?;
-            current = DataFrame::new(context.state(), plan);
-            continue;
-        }
-        let left_refs = left_names.iter().map(String::as_str).collect::<Vec<_>>();
-        let right_refs = right_names.iter().map(String::as_str).collect::<Vec<_>>();
-        current = if null_safe {
-            // A NULL join key matches another NULL join key.
-            let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
-                .join_detailed(
-                    right.logical_plan().clone(),
-                    JoinType::Inner,
-                    (left_names.clone(), right_names.clone()),
-                    None,
-                    NullEquality::NullEqualsNull,
-                )?
-                .build()?;
-            DataFrame::new(context.state(), plan)
-        } else {
-            current.join(right, JoinType::Inner, &left_refs, &right_refs, None)?
-        };
-    }
+        current
+    };
 
-    if !conditions.is_empty() {
-        let clauses = conditions
-            .iter()
-            .map(|condition| {
-                format!(
-                    "{} {} {}",
-                    quote_ident(&multi_join_column_alias(
-                        condition.left_source,
-                        &condition.left_column
-                    )),
-                    crate::sql::compare_op_sql(condition.op),
-                    quote_ident(&multi_join_column_alias(
-                        condition.right_source,
-                        &condition.right_column
-                    ))
-                )
-            })
-            .collect::<Vec<_>>();
+    let mut clauses = conditions
+        .iter()
+        .map(|condition| {
+            format!(
+                "{} {} {}",
+                quote_ident(&multi_join_column_alias(
+                    condition.left_source,
+                    &condition.left_column
+                )),
+                crate::sql::compare_op_sql(condition.op),
+                quote_ident(&multi_join_column_alias(
+                    condition.right_source,
+                    &condition.right_column
+                ))
+            )
+        })
+        .collect::<Vec<_>>();
+    clauses.extend(pair_filters.iter().map(|filter| filter.expr.clone()));
+    if !clauses.is_empty() {
         current = apply_pair_filter(current, Some(&clauses.join(" AND ")))?;
     }
 
@@ -559,6 +731,27 @@ fn validate_multi_join_view(view: &MultiJoinView) -> Result<()> {
             {
                 return Err(report!(
                     "multi join view {}: condition column {column} is not in source {source}",
+                    view.view_id
+                ));
+            }
+        }
+    }
+    for filter in &view.pair_filters {
+        if filter.expr.trim().is_empty() {
+            return Err(report!(
+                "multi join view {}: a pair filter has no expression",
+                view.view_id
+            ));
+        }
+        for (source, column) in &filter.columns {
+            if *source >= source_count
+                || view.sources[*source]
+                    .schema
+                    .field_with_name(column)
+                    .is_err()
+            {
+                return Err(report!(
+                    "multi join view {}: pair filter column {column} is not in source {source}",
                     view.view_id
                 ));
             }
@@ -977,7 +1170,10 @@ impl IvmRuntime {
         schemas: &[SchemaRef],
         primary_keys: &[Vec<String>],
         edges: &[MultiJoinEdge],
-        index_states: &[(MultiJoinIndexSpec, IvmTable)],
+        index_specs: &[MultiJoinIndexSpec],
+        index_states: &mut Vec<(MultiJoinIndexSpec, IvmTable)>,
+        commit_ids: &mut Vec<String>,
+        epoch: i64,
     ) -> Result<Option<(DataFrame, Vec<Option<DataFrame>>)>> {
         if view
             .sources
@@ -1039,15 +1235,32 @@ impl IvmRuntime {
                             .collect::<Vec<_>>(),
                     )?
                     .distinct()?;
-                let rows = if let Some((spec, index)) = index_states
+                let rows = if let Some(spec) = index_specs
                     .iter()
-                    .find(|(spec, _)| spec.source == to && &spec.keys == to_keys)
+                    .find(|spec| spec.source == to && &spec.keys == to_keys)
                 {
+                    let index = match index_states.iter().find(|(existing, _)| {
+                        existing.source == spec.source
+                            && existing.keys == spec.keys
+                            && existing.exprs == spec.exprs
+                    }) {
+                        Some((_, index)) => index.clone(),
+                        None => {
+                            let (index, ids) = self
+                                .ensure_or_seed_multi_join_key_index(
+                                    context, view, spec, epoch,
+                                )
+                                .await?;
+                            commit_ids.extend(ids);
+                            index_states.push((spec.clone(), index.clone()));
+                            index
+                        }
+                    };
                     self.lookup_multi_join_index_rows(
                         context,
                         &view.sources[to],
                         spec,
-                        index,
+                        &index,
                         view.null_safe,
                         contribution,
                     )
@@ -1118,13 +1331,41 @@ impl IvmRuntime {
             primary_keys,
             &view.keys,
             &view.conditions,
+            &view.pair_filters,
             &view.columns,
             true,
             view.null_safe,
+            None,
         )?;
         let mut affected_sources = vec![None; view.sources.len()];
         affected_sources[changed] = Some(affected);
         Ok(Some((current_rows, affected_sources)))
+    }
+
+    /// Create and seed one join-key index on demand from the source's current
+    /// state.  Existing populated indexes are refreshed incrementally.
+    async fn ensure_or_seed_multi_join_key_index(
+        &self,
+        context: &SessionContext,
+        view: &MultiJoinView,
+        spec: &MultiJoinIndexSpec,
+        epoch: i64,
+    ) -> Result<(IvmTable, Vec<String>)> {
+        let source = &view.sources[spec.source];
+        let index = self
+            .ensure_multi_join_key_index(&view.view_id, source, spec)
+            .await?;
+        if index.has_current_files(&self.client).await? {
+            return Ok((index, Vec::new()));
+        }
+        let current = filter_deletes(
+            self.current_table_frame(context, source)?,
+            change_column(source),
+        )?;
+        let ids = self
+            .seed_multi_join_key_index(context, &index, source, spec, current, epoch)
+            .await?;
+        Ok((index, ids))
     }
 
     /// Ensure one narrow join-key index of a keyed multi-join edge.
@@ -1303,17 +1544,30 @@ impl IvmRuntime {
             .as_ref()
             .map(|edges| multi_join_index_specs(view, edges))
             .unwrap_or_default();
+        // Key indexes are created and seeded lazily the first time a delta
+        // walk actually probes that source through a non-PK join key.  Until
+        // then the source's current state is authoritative, so no eager
+        // 80M-row index copy is needed for a source that never changes.
         let mut index_states = Vec::with_capacity(index_specs.len());
         if keyed {
             for spec in &index_specs {
-                let index = self
-                    .ensure_multi_join_key_index(
-                        &view.view_id,
-                        &view.sources[spec.source],
-                        spec,
-                    )
-                    .await?;
-                index_states.push((spec.clone(), index));
+                if let Some(existing) = self
+                    .metadata
+                    .get_state(&view.view_id, StateRole::MultiJoinKeyIndex(spec.position))
+                    .await?
+                {
+                    let index = self.open_table_by_id(&existing.table_id).await?;
+                    let expected_schema =
+                        multi_join_key_index_schema_for(&view.sources[spec.source])?;
+                    let expected_keys =
+                        multi_join_key_index_primary_keys(&view.sources[spec.source]);
+                    if index.schema == expected_schema
+                        && index.primary_keys == expected_keys
+                        && index.has_current_files(&self.client).await?
+                    {
+                        index_states.push((spec.clone(), index));
+                    }
+                }
             }
         }
         let identity = windows
@@ -1337,18 +1591,7 @@ impl IvmRuntime {
         let context = refresh_session();
         for (spec, index) in &index_states {
             let source = &view.sources[spec.source];
-            if !index.has_current_files(&self.client).await? {
-                let current = filter_deletes(
-                    self.current_table_frame(&context, source)?,
-                    change_column(source),
-                )?;
-                commit_ids.extend(
-                    self.seed_multi_join_key_index(
-                        &context, index, source, spec, current, epoch,
-                    )
-                    .await?,
-                );
-            } else if !windows[spec.source].added_files.is_empty() {
+            if !windows[spec.source].added_files.is_empty() {
                 let window = &windows[spec.source];
                 let delta = self.groups_table_frame(
                     &context,
@@ -1375,9 +1618,6 @@ impl IvmRuntime {
                     .await?,
                 );
             }
-        }
-        if !index_states.is_empty() {
-            self.checkpoint_epoch_states(&record).await?;
         }
         let schemas = view
             .sources
@@ -1465,9 +1705,11 @@ impl IvmRuntime {
                         &primary_keys,
                         &view.keys,
                         &view.conditions,
+                        &view.pair_filters,
                         &view.columns,
                         true,
                         view.null_safe,
+                        None,
                     )?);
                 }
                 let mut current_rows = terms
@@ -1488,7 +1730,10 @@ impl IvmRuntime {
                         &schemas,
                         &primary_keys,
                         edges.as_deref().unwrap_or(&[]),
-                        &index_states,
+                        &index_specs,
+                        &mut index_states,
+                        &mut commit_ids,
+                        epoch,
                     )
                     .await?
                 {
@@ -1514,7 +1759,10 @@ impl IvmRuntime {
                             &schemas,
                             &primary_keys,
                             edges.as_deref().unwrap_or(&[]),
-                            &index_states,
+                            &index_specs,
+                            &mut index_states,
+                            &mut commit_ids,
+                            epoch,
                         )
                         .await?
                     {
@@ -1545,6 +1793,9 @@ impl IvmRuntime {
                 }
             };
 
+            if !index_states.is_empty() {
+                self.checkpoint_epoch_states(&record).await?;
+            }
             let identity_names = multi_join_primary_keys(&primary_keys);
             let identity_refs = identity_names
                 .iter()
@@ -1730,9 +1981,11 @@ impl IvmRuntime {
                     &primary_keys,
                     &view.keys,
                     &view.conditions,
+                    &view.pair_filters,
                     &view.columns,
                     false,
                     view.null_safe,
+                    None,
                 )?);
             }
             if let Some(first) = terms.pop() {
@@ -1783,18 +2036,18 @@ impl IvmRuntime {
             .as_ref()
             .map(|edges| multi_join_index_specs(view, edges))
             .unwrap_or_default();
-        let mut index_states = Vec::with_capacity(index_specs.len());
-        if keyed {
-            for spec in &index_specs {
-                let index = self
-                    .ensure_multi_join_key_index(
-                        &view.view_id,
-                        &view.sources[spec.source],
-                        spec,
-                    )
-                    .await?;
-                index.truncate(self.client()).await?;
-                index_states.push((spec.clone(), index));
+        // Join-key indexes are seeded lazily on the first refresh that needs
+        // them; a rebuilt view drops any previous index state so the lazy
+        // seeder sees the rebuilt source snapshot.
+        for spec in &index_specs {
+            let role = StateRole::MultiJoinKeyIndex(spec.position);
+            if let Some(existing) = self.metadata.get_state(&view.view_id, role).await? {
+                let table = self.open_table_by_id(&existing.table_id).await?;
+                self.metadata.unregister_state(&view.view_id, role).await?;
+                let _ = self
+                    .client
+                    .drop_table(&table.table_name, &table.namespace)
+                    .await;
             }
         }
 
@@ -1833,26 +2086,6 @@ impl IvmRuntime {
         let epoch = record.epoch;
         let mut commit_ids = Vec::new();
         let context = refresh_session();
-        for (spec, index) in &index_states {
-            let source = &view.sources[spec.source];
-            let current = filter_deletes(
-                self.groups_table_frame(
-                    &context,
-                    source,
-                    baselines[spec.source].groups.clone(),
-                )?,
-                change_column(source),
-            )?;
-            commit_ids.extend(
-                self.seed_multi_join_key_index(
-                    &context, index, source, spec, current, epoch,
-                )
-                .await?,
-            );
-        }
-        if !index_states.is_empty() {
-            self.checkpoint_epoch_states(&record).await?;
-        }
 
         if !baselines
             .iter()
@@ -1867,6 +2100,16 @@ impl IvmRuntime {
                 .sources
                 .iter()
                 .map(|source| source.primary_keys.clone())
+                .collect::<Vec<_>>();
+            let source_weights = baselines
+                .iter()
+                .map(|baseline| {
+                    baseline
+                        .groups
+                        .iter()
+                        .map(|group| group.total_bytes)
+                        .sum::<u64>()
+                })
                 .collect::<Vec<_>>();
             let mut frames = Vec::with_capacity(view.sources.len());
             for (index, (source, baseline)) in
@@ -1893,9 +2136,11 @@ impl IvmRuntime {
                 &primary_keys,
                 &view.keys,
                 &view.conditions,
+                &view.pair_filters,
                 &view.columns,
                 keyed,
                 view.null_safe,
+                Some(&source_weights),
             )?;
             let joined = if keyed {
                 joined
@@ -1904,18 +2149,11 @@ impl IvmRuntime {
             } else {
                 joined.with_column(IVM_EPOCH_COLUMN, lit(epoch))?
             };
-            // The writer requires rows ordered by the MV primary keys (the
-            // join output order is not); sort by the identity columns like
-            // the incremental path does.
-            let joined = if keyed {
-                let sort_exprs = multi_join_primary_keys(&primary_keys)
-                    .iter()
-                    .map(|name| col(name.as_str()))
-                    .collect::<Vec<_>>();
-                joined.sort_by(sort_exprs)?
-            } else {
-                joined
-            };
+            // The keyed writer's bounded sort orders the output by the MV
+            // primary keys and spills under its write pool.  Do not add a
+            // session-level SortExec here: the session memory pool may be
+            // unbounded, so rebuilding a 600M-row multi-join would try to keep
+            // the whole result in memory before the writer can stream it.
             commit_ids.extend(
                 append_dataframe(&view.mv, &self.client, joined)
                     .await?
@@ -2077,5 +2315,88 @@ mod key_filter_tests {
             "only the affected key should be read, scanned {} rows",
             io.rows_scanned()
         );
+    }
+}
+
+#[cfg(test)]
+mod join_order_tests {
+    use super::*;
+
+    fn key_columns(
+        left: usize,
+        left_column: &str,
+        right: usize,
+        right_column: &str,
+    ) -> MultiJoinKey {
+        MultiJoinKey {
+            left_source: left,
+            left_column: left_column.to_string(),
+            left_expr: None,
+            right_source: right,
+            right_column: right_column.to_string(),
+            right_expr: None,
+        }
+    }
+
+    fn key(left: usize, right: usize) -> MultiJoinKey {
+        key_columns(left, &format!("k{left}"), right, &format!("k{right}"))
+    }
+
+    #[test]
+    fn source_order_roots_at_largest_and_grows_through_keys() {
+        let keys = vec![key(0, 1), key(1, 2), key(2, 3)];
+        let primary_keys = vec![
+            vec!["k0".to_string()],
+            vec!["k1".to_string()],
+            vec!["k2".to_string()],
+            vec!["k3".to_string()],
+        ];
+        let order = multi_join_source_order(4, &[10, 1_000, 20, 5], &primary_keys, &keys)
+            .expect("connected graph has a join order");
+        assert_eq!(order, vec![1, 0, 2, 3]);
+    }
+
+    #[test]
+    fn source_order_prefers_a_primary_key_edge_over_a_many_to_many_edge() {
+        // Q05-like graph: the largest source joins supplier/nation/region
+        // first.  Customer is smaller than orders but its only edge before
+        // orders is joined is customer.nationkey = supplier.nationkey, which
+        // multiplies rows; orders is connected through orders.orderkey =
+        // lineitem.orderkey and must come first.
+        let keys = vec![
+            key_columns(0, "c_custkey", 1, "o_custkey"),
+            key_columns(1, "o_orderkey", 2, "l_orderkey"),
+            key_columns(2, "l_suppkey", 3, "s_suppkey"),
+            key_columns(0, "c_nationkey", 3, "s_nationkey"),
+            key_columns(3, "s_nationkey", 4, "n_nationkey"),
+            key_columns(4, "n_regionkey", 5, "r_regionkey"),
+        ];
+        let primary_keys = vec![
+            vec!["c_custkey".to_string()],
+            vec!["o_orderkey".to_string()],
+            vec!["l_orderkey".to_string(), "l_linenumber".to_string()],
+            vec!["s_suppkey".to_string()],
+            vec!["n_nationkey".to_string()],
+            vec!["r_regionkey".to_string()],
+        ];
+        let order = multi_join_source_order(
+            6,
+            &[839, 4_200, 19_000, 53, 1, 1],
+            &primary_keys,
+            &keys,
+        )
+        .expect("connected graph has a join order");
+        assert_eq!(order, vec![2, 3, 4, 5, 1, 0]);
+    }
+
+    #[test]
+    fn source_order_requires_a_connected_key_graph() {
+        let keys = vec![key(0, 1)];
+        let primary_keys = vec![
+            vec!["k0".to_string()],
+            vec!["k1".to_string()],
+            vec!["k2".to_string()],
+        ];
+        assert!(multi_join_source_order(3, &[1, 2, 3], &primary_keys, &keys).is_none());
     }
 }

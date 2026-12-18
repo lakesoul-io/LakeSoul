@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Int64Array, StringArray,
-    UInt32Array, UInt32Builder, new_null_array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float64Array,
+    Int64Array, StringArray, UInt32Array, UInt32Builder, new_null_array,
 };
 use arrow::compute::{SortOptions, cast, take};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -72,8 +72,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::{
-    IVM_EPOCH_COLUMN, IVM_GROUP_ROW_COLUMN, IVM_ROW_COUNT_COLUMN, IVM_ROW_KINDS_COLUMN,
-    MinMaxKind, MvStateIndicator,
+    IVM_EPOCH_COLUMN, IVM_GLOBAL_GROUP_COLUMN, IVM_GROUP_ROW_COLUMN,
+    IVM_ROW_COUNT_COLUMN, IVM_ROW_KINDS_COLUMN, MinMaxKind, MvStateAverage,
+    MvStateIndicator,
 };
 use crate::error::Result;
 use crate::table::{IvmTable, PartitionFiles, file_bucket, partition_matches};
@@ -780,6 +781,7 @@ pub(crate) fn groups_by_bucket(
                 out[bucket].push(PartitionFiles {
                     partition_desc: group.partition_desc.clone(),
                     files,
+                    total_bytes: 0,
                 });
             }
         }
@@ -1288,6 +1290,7 @@ async fn open_lookup_sources(
     groups: &[PartitionFiles],
     key: &PkLookupKey,
     state_schema: &SchemaRef,
+    memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<Option<Vec<GroupLookupSource>>> {
     // The persistent lookup streams each file through the sorted merge and
     // joins that stream by the lookup key.  That ordering only agrees with
@@ -1310,11 +1313,10 @@ async fn open_lookup_sources(
         // A data-file read failure is a query error, not a reason to fall
         // back to the regular reader path.  Only `None` (locator not
         // applicable) falls back.
-        let source_and_config =
-            table
-                .open_lookup_source(group, &columns, &types)
-                .await
-                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let source_and_config = table
+            .open_lookup_source(group, &columns, &types, Arc::clone(&memory_pool))
+            .await
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
         let Some((source, config)) = source_and_config else {
             tracing::warn!(
                 table = %table.table_name,
@@ -2201,11 +2203,14 @@ impl IvmPkLookupExec {
                     loop {
                         match state {
                             PersistentLookupState::Unopened => {
+                                let memory_pool =
+                                    context.runtime_env().memory_pool.clone();
                                 let opened = open_lookup_sources(
                                     &table,
                                     groups.as_slice(),
                                     &key,
                                     &state_schema,
+                                    memory_pool,
                                 )
                                 .await?;
                                 let Some(sources) =
@@ -2920,6 +2925,8 @@ pub(crate) struct IvmStateMergeSpec {
     measure_columns: Vec<String>,
     scalar_columns: Vec<String>,
     indicators: Vec<MvStateIndicator>,
+    averages: Vec<MvStateAverage>,
+    count_columns: Vec<String>,
     key: PkLookupKey,
     epoch: i64,
 }
@@ -2928,12 +2935,14 @@ impl std::fmt::Debug for IvmStateMergeSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "IvmStateMergeSpec(table={}, buckets={}, measures={}, scalars={}, indicators={})",
+            "IvmStateMergeSpec(table={}, buckets={}, measures={}, scalars={}, indicators={}, averages={}, counts={})",
             self.state.table_name,
             self.bucket_count,
             self.measure_columns.join(","),
             self.scalar_columns.join(","),
             self.indicators.len(),
+            self.averages.len(),
+            self.count_columns.len(),
         )
     }
 }
@@ -3039,6 +3048,8 @@ pub(crate) fn state_merge_dataframe(
     measure_columns: Vec<String>,
     scalar_columns: Vec<String>,
     indicators: Vec<MvStateIndicator>,
+    averages: Vec<MvStateAverage>,
+    count_columns: Vec<String>,
     key: PkLookupKey,
     epoch: i64,
 ) -> DataFusionResult<DataFrame> {
@@ -3052,6 +3063,8 @@ pub(crate) fn state_merge_dataframe(
             measure_columns,
             scalar_columns,
             indicators,
+            averages,
+            count_columns,
             key,
             epoch,
         }),
@@ -3197,6 +3210,8 @@ impl ExtensionPlanner for IvmKeyedLookupExtensionPlanner {
                 spec.measure_columns.clone(),
                 spec.scalar_columns.clone(),
                 spec.indicators.clone(),
+                spec.averages.clone(),
+                spec.count_columns.clone(),
                 spec.epoch,
             )?)));
         }
@@ -3258,6 +3273,8 @@ pub(crate) struct IvmStateMergeExec {
     measure_columns: Vec<String>,
     scalar_columns: Vec<String>,
     indicators: Vec<MvStateIndicator>,
+    averages: Vec<MvStateAverage>,
+    count_columns: Vec<String>,
     epoch: i64,
     properties: Arc<PlanProperties>,
 }
@@ -3284,6 +3301,14 @@ impl IvmStateMergeExec {
         &self.indicators
     }
 
+    pub(crate) fn averages(&self) -> &[MvStateAverage] {
+        &self.averages
+    }
+
+    pub(crate) fn count_columns(&self) -> &[String] {
+        &self.count_columns
+    }
+
     pub(crate) fn epoch(&self) -> i64 {
         self.epoch
     }
@@ -3300,6 +3325,8 @@ impl IvmStateMergeExec {
         measure_columns: Vec<String>,
         scalar_columns: Vec<String>,
         indicators: Vec<MvStateIndicator>,
+        averages: Vec<MvStateAverage>,
+        count_columns: Vec<String>,
         epoch: i64,
     ) -> DataFusionResult<Self> {
         let partitions = input.output_partitioning().partition_count();
@@ -3316,6 +3343,8 @@ impl IvmStateMergeExec {
             measure_columns,
             scalar_columns,
             indicators,
+            averages,
+            count_columns,
             epoch,
             properties,
         })
@@ -3336,10 +3365,12 @@ impl DisplayAs for IvmStateMergeExec {
     ) -> std::fmt::Result {
         write!(
             f,
-            "IvmStateMergeExec measures={} scalars={} indicators={}",
+            "IvmStateMergeExec measures={} scalars={} indicators={} averages={} counts={}",
             self.measure_columns.join(","),
             self.scalar_columns.join(","),
-            self.indicators.len()
+            self.indicators.len(),
+            self.averages.len(),
+            self.count_columns.len()
         )
     }
 }
@@ -3406,6 +3437,8 @@ impl ExecutionPlan for IvmStateMergeExec {
             self.measure_columns.clone(),
             self.scalar_columns.clone(),
             self.indicators.clone(),
+            self.averages.clone(),
+            self.count_columns.clone(),
             self.epoch,
         )?))
     }
@@ -3427,6 +3460,8 @@ impl ExecutionPlan for IvmStateMergeExec {
         let measures = self.measure_columns.clone();
         let scalars = self.scalar_columns.clone();
         let indicators = self.indicators.clone();
+        let averages = self.averages.clone();
+        let count_columns = self.count_columns.clone();
         let epoch = self.epoch;
         let output_schema = self.state_schema.clone();
         let stream = input.map(move |batch| {
@@ -3438,6 +3473,8 @@ impl ExecutionPlan for IvmStateMergeExec {
                 &measures,
                 &scalars,
                 &indicators,
+                &averages,
+                &count_columns,
                 epoch,
             )
         });
@@ -3490,6 +3527,35 @@ fn add_accumulator(
                     value.wrapping_add(change)
                 },
             ))))
+        }
+        DataType::Float64 => {
+            let old = old.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
+                DataFusionError::Execution("old state is not double".to_string())
+            })?;
+            let delta =
+                delta
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("delta is not double".to_string())
+                    })?;
+            let values = (0..old.len()).map(|row| {
+                let value = if old.is_null(row) {
+                    0.0
+                } else {
+                    old.value(row)
+                };
+                if already_applied[row] {
+                    return value;
+                }
+                let change = if delta.is_null(row) {
+                    0.0
+                } else {
+                    delta.value(row)
+                };
+                value + change
+            });
+            Ok(Arc::new(Float64Array::from_iter(values)))
         }
         DataType::Decimal128(precision, scale) => {
             let old =
@@ -3557,6 +3623,156 @@ pub(crate) fn indicator_value(
     Ok(Arc::new(Int64Array::from(values)))
 }
 
+/// `numerator / denominator` truncated toward zero, matching DataFusion's
+/// decimal division (and therefore its decimal `AVG` finalization) at the
+/// result scale.  The denominator is a count and therefore positive.
+fn trunc_div(numerator: i128, denominator: i128) -> Option<i128> {
+    numerator.checked_div(denominator)
+}
+
+/// The visible `AVG` value from merged sum/count accumulators.  A group
+/// whose count is zero (or absent) has no average.  Decimal division
+/// truncates toward zero at the result scale, like DataFusion's.
+pub(crate) fn avg_value(
+    sum: &ArrayRef,
+    count: &ArrayRef,
+    result: &DataType,
+) -> DataFusionResult<ArrayRef> {
+    let count = count.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
+        DataFusionError::Execution("average count is not bigint".to_string())
+    })?;
+    match result {
+        DataType::Float64 => {
+            let sum = cast(sum.as_ref(), &DataType::Float64)
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            let sum = sum.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
+                DataFusionError::Execution("average sum is not double".to_string())
+            })?;
+            let values = (0..count.len()).map(|row| {
+                if count.is_null(row) || count.value(row) == 0 || sum.is_null(row) {
+                    None
+                } else {
+                    Some(sum.value(row) / count.value(row) as f64)
+                }
+            });
+            Ok(Arc::new(Float64Array::from_iter(values)))
+        }
+        DataType::Decimal128(precision, scale) => {
+            let DataType::Decimal128(_, sum_scale) = sum.data_type().clone() else {
+                return Err(DataFusionError::Execution(format!(
+                    "average sum is not decimal: {}",
+                    sum.data_type()
+                )));
+            };
+            let sum =
+                sum.as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "average sum is not decimal".to_string(),
+                        )
+                    })?;
+            // The result keeps `scale - sum_scale` more fractional digits than
+            // the accumulator, so scale the sum up before dividing (or the
+            // divisor down when the accumulator is finer than the result).
+            let shift = i32::from(*scale) - i32::from(sum_scale);
+            let pow10 = |exponent: i32| -> DataFusionResult<i128> {
+                10i128.checked_pow(exponent.unsigned_abs()).ok_or_else(|| {
+                    DataFusionError::Execution("average overflow".to_string())
+                })
+            };
+            let mut values = Vec::with_capacity(count.len());
+            for row in 0..count.len() {
+                if count.is_null(row) || count.value(row) == 0 || sum.is_null(row) {
+                    values.push(None);
+                    continue;
+                }
+                let total = sum.value(row);
+                let divisor = i128::from(count.value(row));
+                let (numerator, denominator) = if shift >= 0 {
+                    (
+                        total.checked_mul(pow10(shift)?).ok_or_else(|| {
+                            DataFusionError::Execution("average overflow".to_string())
+                        })?,
+                        divisor,
+                    )
+                } else {
+                    (
+                        total,
+                        divisor.checked_mul(pow10(shift)?).ok_or_else(|| {
+                            DataFusionError::Execution("average overflow".to_string())
+                        })?,
+                    )
+                };
+                let scaled = trunc_div(numerator, denominator).ok_or_else(|| {
+                    DataFusionError::Execution("average overflow".to_string())
+                })?;
+                values.push(Some(scaled));
+            }
+            let array = Decimal128Array::from(values)
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            Ok(Arc::new(array))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported average result type {other}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod avg_value_tests {
+    use super::*;
+
+    #[test]
+    fn decimal_average_truncates_toward_zero_at_the_result_scale() {
+        // Sum accumulator Decimal128(25, 2).
+        let sum: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(4500), Some(2000), Some(1500), None])
+                .with_precision_and_scale(25, 2)
+                .unwrap(),
+        );
+        let count: ArrayRef =
+            Arc::new(Int64Array::from(vec![Some(3), Some(3), Some(0), Some(2)]));
+        let out = avg_value(&sum, &count, &DataType::Decimal128(19, 6)).unwrap();
+        let out = out.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        // 45.00 / 3 = 15 exactly.
+        assert_eq!(out.value(0), 15_000_000);
+        // 20.00 / 3 = 6.666666... truncated at the sixth fractional digit,
+        // like DataFusion's decimal AVG.
+        assert_eq!(out.value(1), 6_666_666);
+        // No non-null values: NULL, like SQL AVG over an empty set.
+        assert!(out.is_null(2));
+        assert!(out.is_null(3));
+    }
+
+    #[test]
+    fn decimal_average_handles_a_coarser_result_scale() {
+        // Accumulator Decimal128(25, 4), result Decimal128(19, 2): the sum
+        // is scaled down, not the divisor.
+        let sum: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(1_234_567)])
+                .with_precision_and_scale(25, 4)
+                .unwrap(),
+        );
+        let count: ArrayRef = Arc::new(Int64Array::from(vec![Some(2)]));
+        let out = avg_value(&sum, &count, &DataType::Decimal128(19, 2)).unwrap();
+        let out = out.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        // 123.4567 / 2 = 61.72835 -> 61.72 at scale 2 (truncated).
+        assert_eq!(out.value(0), 6172);
+    }
+
+    #[test]
+    fn integer_average_is_a_double_ratio() {
+        let sum: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(-5)]));
+        let count: ArrayRef = Arc::new(Int64Array::from(vec![Some(4), Some(2)]));
+        let out = avg_value(&sum, &count, &DataType::Float64).unwrap();
+        let out = out.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(out.value(0), 2.5);
+        assert_eq!(out.value(1), -2.5);
+    }
+}
+
 fn merge_state_batch(
     batch: &RecordBatch,
     state_schema: &SchemaRef,
@@ -3564,6 +3780,8 @@ fn merge_state_batch(
     measures: &[String],
     scalars: &[String],
     indicators: &[MvStateIndicator],
+    averages: &[MvStateAverage],
+    count_columns: &[String],
     epoch: i64,
 ) -> DataFusionResult<RecordBatch> {
     let rows = batch.num_rows();
@@ -3638,11 +3856,35 @@ fn merge_state_batch(
             .map(|count| (indicator.clone(), count))
         })
         .collect::<DataFusionResult<Vec<_>>>()?;
-    let kinds = StringArray::from_iter_values(
-        counts
-            .iter()
-            .map(|count| if *count > 0 { "insert" } else { "delete" }),
-    );
+    let average_values = averages
+        .iter()
+        .map(|average| {
+            let sum = add_accumulator(
+                batch,
+                IVM_STATE_COLUMN_PREFIX,
+                &average.sum_column,
+                &average.sum_type,
+                &already_applied,
+            )?;
+            let count = add_accumulator(
+                batch,
+                IVM_STATE_COLUMN_PREFIX,
+                &average.count_column,
+                &DataType::Int64,
+                &already_applied,
+            )?;
+            Ok::<_, DataFusionError>((average.clone(), sum, count))
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    // A global view always has its one row, even over an empty source.
+    let global = group_keys.len() == 1 && group_keys[0] == IVM_GLOBAL_GROUP_COLUMN;
+    let kinds = StringArray::from_iter_values(counts.iter().map(|count| {
+        if global || *count > 0 {
+            "insert"
+        } else {
+            "delete"
+        }
+    }));
     let epochs = Int64Array::from(
         (0..rows)
             .map(|row| {
@@ -3681,14 +3923,41 @@ fn merge_state_batch(
             .find(|(indicator, _)| indicator.count_column == *name)
         {
             Arc::clone(count)
+        } else if let Some((_, sum, count)) = average_values
+            .iter()
+            .find(|(average, _, _)| average.output == *name)
+        {
+            avg_value(sum, count, field.data_type())?
+        } else if let Some((_, sum, _)) = average_values
+            .iter()
+            .find(|(average, _, _)| average.sum_column == *name)
+        {
+            Arc::clone(sum)
+        } else if let Some((_, _, count)) = average_values
+            .iter()
+            .find(|(average, _, _)| average.count_column == *name)
+        {
+            Arc::clone(count)
         } else if measures.iter().any(|measure| measure == name) {
-            add_accumulator(
+            let merged = add_accumulator(
                 batch,
                 IVM_STATE_COLUMN_PREFIX,
                 name,
                 field.data_type(),
                 &already_applied,
-            )?
+            )?;
+            // A global SUM over an empty source is NULL, not the coalesced
+            // accumulator zero; COUNT measures stay 0.
+            if global && !count_columns.contains(name) {
+                let mask = BooleanArray::from(
+                    counts.iter().map(|count| *count > 0).collect::<Vec<_>>(),
+                );
+                let nulls = new_null_array(field.data_type(), merged.len());
+                arrow::compute::kernels::zip::zip(&mask, &merged, &nulls)
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
+            } else {
+                merged
+            }
         } else if scalars.iter().any(|scalar| scalar == name) {
             let old = batch
                 .column_by_name(&format!("{IVM_STATE_COLUMN_PREFIX}{name}"))
@@ -3739,6 +4008,7 @@ mod tests {
                 "file:///tmp/part-a_0000.parquet".to_string(),
                 "file:///tmp/part-b_0003.parquet".to_string(),
             ],
+            total_bytes: 0,
         }];
         let split = groups_by_bucket(groups, 4);
         assert_eq!(split.len(), 4);
@@ -3911,6 +4181,8 @@ mod tests {
             &state_schema,
             &["k".to_string()],
             &["v_sum".to_string()],
+            &[],
+            &[],
             &[],
             &[],
             3,
@@ -4215,6 +4487,7 @@ mod bucket_ownership_tests {
                 vec![PartitionFiles {
                     partition_desc: "-5".to_string(),
                     files: vec![format!("bucket-{bucket}.vortex")],
+                    total_bytes: 0,
                 }]
             })
             .collect();

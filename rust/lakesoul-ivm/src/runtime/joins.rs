@@ -3650,106 +3650,6 @@ impl LeftJoinView {
     }
 }
 
-async fn latest_table_timestamp(
-    runtime: &IvmRuntime,
-    table: &IvmTable,
-) -> Result<Option<i64>> {
-    Ok(runtime
-        .client
-        .get_all_partition_info(&table.table_id)
-        .await?
-        .into_iter()
-        .map(|partition| partition.timestamp)
-        .max())
-}
-
-/// Whether a mirror state that is older than its output is still current
-/// because the output's newer versions are only compactions.
-///
-/// The output is written before its mirror, so a state timestamp older than
-/// the output means either a missed state write or an external compaction of
-/// the output.  If every output partition's latest commit is a compaction and
-/// the state is at least as new as the version before that compaction, the
-/// state already contains the same rows and does not need a full rewrite.
-async fn mirror_state_compaction_only(
-    runtime: &IvmRuntime,
-    state: &IvmTable,
-    output: &IvmTable,
-) -> Result<bool> {
-    let Some(state_timestamp) = latest_table_timestamp(runtime, state).await? else {
-        return Ok(false);
-    };
-    let Some(output_timestamp) = latest_table_timestamp(runtime, output).await? else {
-        return Ok(false);
-    };
-    if state_timestamp >= output_timestamp {
-        return Ok(true);
-    }
-    let versions = super::output_partition_versions(&runtime.client, output).await?;
-    if versions.is_empty() {
-        return Ok(false);
-    }
-    for version in versions {
-        if version.version <= 0 {
-            return Ok(false);
-        }
-        let Some(current) = runtime
-            .client
-            .get_partition_info_by_version(
-                &output.table_id,
-                &version.partition_desc,
-                version.version as i32,
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
-        if current.commit_op
-            != lakesoul_metadata_proto::entity::CommitOp::CompactionCommit as i32
-        {
-            return Ok(false);
-        }
-        let Some(previous) = runtime
-            .client
-            .get_partition_info_by_version(
-                &output.table_id,
-                &version.partition_desc,
-                (version.version - 1) as i32,
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
-        // A sequence of compactions may have run since the state was written.
-        // Walk back to the last non-compaction commit; the state only has to
-        // be at least as new as that data version.
-        let mut previous = previous;
-        let mut previous_version = version.version - 1;
-        while previous.commit_op
-            == lakesoul_metadata_proto::entity::CommitOp::CompactionCommit as i32
-            && previous_version > 0
-        {
-            previous_version -= 1;
-            let Some(earlier) = runtime
-                .client
-                .get_partition_info_by_version(
-                    &output.table_id,
-                    &version.partition_desc,
-                    previous_version as i32,
-                )
-                .await?
-            else {
-                return Ok(false);
-            };
-            previous = earlier;
-        }
-        if previous.timestamp > state_timestamp {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Whether a join view takes the keyed (upsert) path.
 fn join_is_keyed(view: &JoinView) -> bool {
     !view.left.primary_keys.is_empty() || !view.right.primary_keys.is_empty()
@@ -3969,8 +3869,16 @@ impl IvmRuntime {
         {
             return Ok(frame);
         }
+        let right_prefix = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty())
+            && super::join_state::join_keys_form_pk_prefix(&view.right, right_join_keys);
         if view.right.primary_keys.is_empty()
             || !super::join_state::join_side_needs_state(&view.right, right_join_keys)
+            || right_prefix
         {
             let keys = view
                 .join_keys
@@ -3978,8 +3886,8 @@ impl IvmRuntime {
                 .map(|key| col(key.as_str()))
                 .collect::<Vec<_>>();
             let contribution = delta_left.clone().select(keys)?.distinct()?;
-            return self
-                .lookup_source_by_join_keys(
+            return if view.null_safe {
+                self.lookup_source_by_join_keys_null_safe(
                     context,
                     &view.right,
                     contribution,
@@ -3987,7 +3895,18 @@ impl IvmRuntime {
                     right_join_keys,
                     true,
                 )
-                .await;
+                .await
+            } else {
+                self.lookup_source_by_join_keys(
+                    context,
+                    &view.right,
+                    contribution,
+                    &view.join_keys,
+                    right_join_keys,
+                    true,
+                )
+                .await
+            };
         }
         Err(report!("right join state lookup is unavailable"))
     }
@@ -4141,15 +4060,42 @@ impl IvmRuntime {
         if view.left.primary_keys.is_empty() {
             return Err(report!("left join state lookup is unavailable"));
         }
-        self.lookup_source_by_join_keys(
-            context,
-            &view.left,
-            contribution,
-            &view.join_keys,
-            &view.left.primary_keys,
-            true,
-        )
-        .await
+        // A plain PK-prefix join key needs no side state: probe the source's
+        // own locator by the prefix columns.  Otherwise the source can only
+        // serve the lookup when its primary key equals the join key set.
+        let left_prefix = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty())
+            && super::join_state::join_keys_form_pk_prefix(&view.left, &view.join_keys);
+        let table_columns = if left_prefix {
+            view.join_keys.clone()
+        } else {
+            view.left.primary_keys.clone()
+        };
+        if view.null_safe {
+            self.lookup_source_by_join_keys_null_safe(
+                context,
+                &view.left,
+                contribution,
+                &view.join_keys,
+                &table_columns,
+                true,
+            )
+            .await
+        } else {
+            self.lookup_source_by_join_keys(
+                context,
+                &view.left,
+                contribution,
+                &view.join_keys,
+                &table_columns,
+                true,
+            )
+            .await
+        }
     }
 }
 
@@ -5417,6 +5363,53 @@ impl IvmRuntime {
     }
 }
 
+/// The largest epoch among a table's current logical rows.
+///
+/// A mirror state (the join pair index, the split-target state) holds
+/// the same rows as its output MV, epochs included, and every refresh
+/// appends the same delta frame to both (mirror first, output last).
+/// The mirror is therefore current exactly when its max epoch reaches
+/// the output's: a crash between the two appends leaves the output
+/// ahead, which the next refresh repairs with a full sync.  A
+/// timestamp comparison cannot express this: the mirror is always
+/// written just before the output, so its newest partition always
+/// looks older after a successful refresh.
+async fn max_table_epoch(runtime: &IvmRuntime, table: &IvmTable) -> Result<Option<i64>> {
+    let context = refresh_session_local();
+    let frame = runtime.current_table_frame(&context, table)?;
+    if frame
+        .schema()
+        .field_with_name(None, IVM_EPOCH_COLUMN)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    // The epoch column is Int64 in every MV schema this crate builds.
+    let frame = frame.select(vec![col(IVM_EPOCH_COLUMN)])?;
+    let mut maximum: Option<i64> = None;
+    for batch in frame.collect().await? {
+        if let Some(values) = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+        {
+            for value in values.values() {
+                maximum = Some(maximum.map_or(*value, |current| current.max(*value)));
+            }
+        }
+    }
+    Ok(maximum)
+}
+
+/// Whether a mirror's epoch watermark lags its output's.
+fn mirror_epoch_stale(mirror: Option<i64>, output: Option<i64>) -> bool {
+    match (mirror, output) {
+        (Some(mirror), Some(output)) => mirror < output,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
 impl IvmRuntime {
     /// Write a join refresh output and, when configured, its keyed output
     /// state table.  The state table has the same schema and primary keys as
@@ -5452,7 +5445,16 @@ impl IvmRuntime {
             commit_ids.extend(state_written.commit_ids);
         }
         let written = append_dataframe(output, &self.client, frame).await?;
+        let wrote_output = !written.commit_ids.is_empty();
         commit_ids.extend(written.commit_ids);
+        if wrote_output {
+            if let Some(index) = pair_index {
+                self.remember_mirror_synced(index, output).await;
+            }
+            if let Some(state) = state {
+                self.remember_mirror_synced(state, output).await;
+            }
+        }
         Ok(commit_ids)
     }
 
@@ -5465,9 +5467,11 @@ impl IvmRuntime {
         let context = refresh_session_local();
         let frame = self.current_table_frame(&context, output)?;
         state.truncate(&self.client).await?;
-        Ok(append_dataframe(state, &self.client, frame)
+        let commit_ids = append_dataframe(state, &self.client, frame)
             .await?
-            .commit_ids)
+            .commit_ids;
+        self.remember_mirror_synced(state, output).await;
+        Ok(commit_ids)
     }
 
     async fn ensure_join_state(
@@ -5481,28 +5485,21 @@ impl IvmRuntime {
         let output_files = output.current_files(&self.client).await?;
         let state_files = state.current_files(&self.client).await?;
         let mut state_stale = state_files.is_empty() && !output_files.is_empty();
-        // The MV is written before its optional mirror state.  If the state
-        // commit failed after the MV commit, the state's latest partition
-        // timestamp is behind the MV's; repair it from the MV before applying
-        // the next window.  Equal timestamps are left alone.  A newer output
-        // compaction is not a missing state write: the compaction preserves
-        // the rows, so the mirror is still current.
+        // The mirror is written before the MV in the same refresh; if that
+        // commit failed after the MV commit, the mirror's epoch watermark
+        // lags the MV's.  Repair it from the MV before applying the next
+        // window.  (A partition-timestamp comparison cannot see this: the
+        // mirror's newest partition always predates the MV's last write.)
         if !state_stale
             && !output_files.is_empty()
-            && latest_table_timestamp(self, state).await?
-                < latest_table_timestamp(self, output).await?
+            && !self.mirror_is_synced(state, output).await?
         {
-            let compaction_only = mirror_state_compaction_only(self, state, output)
-                .await
-                .unwrap_or(false);
-            if compaction_only {
-                tracing::debug!(
-                    state = %state.table_name,
-                    output = %output.table_name,
-                    "join mirror timestamp difference is compaction only"
-                );
-            } else {
-                state_stale = true;
+            state_stale = mirror_epoch_stale(
+                max_table_epoch(self, state).await?,
+                max_table_epoch(self, output).await?,
+            );
+            if !state_stale {
+                self.remember_mirror_synced(state, output).await;
             }
         }
         if state_stale {
@@ -5569,21 +5566,17 @@ impl IvmRuntime {
                 let mut stale = index_files.is_empty() && !output_files.is_empty();
                 if !stale
                     && !output_files.is_empty()
-                    && latest_table_timestamp(self, &table).await?
-                        < latest_table_timestamp(self, output).await?
+                    && !self.mirror_is_synced(&table, output).await?
                 {
-                    let compaction_only =
-                        mirror_state_compaction_only(self, &table, output)
-                            .await
-                            .unwrap_or(false);
-                    if compaction_only {
-                        tracing::debug!(
-                            index = %table.table_name,
-                            output = %output.table_name,
-                            "join pair index timestamp difference is compaction only"
-                        );
-                    } else {
-                        stale = true;
+                    // The index is appended before the MV in the same
+                    // refresh, so its partitions always look older; the
+                    // epoch watermark is the reliable currency signal.
+                    stale = mirror_epoch_stale(
+                        max_table_epoch(self, &table).await?,
+                        max_table_epoch(self, output).await?,
+                    );
+                    if !stale {
+                        self.remember_mirror_synced(&table, output).await;
                     }
                 }
                 if stale {
@@ -5644,9 +5637,11 @@ impl IvmRuntime {
             .collect::<Vec<_>>();
         let frame = project_frame(frame, &fields)?;
         index.truncate(&self.client).await?;
-        Ok(append_dataframe(index, &self.client, frame)
+        let commit_ids = append_dataframe(index, &self.client, frame)
             .await?
-            .commit_ids)
+            .commit_ids;
+        self.remember_mirror_synced(index, output).await;
+        Ok(commit_ids)
     }
 
     /// Persist a join view spec (idempotent).
@@ -5658,6 +5653,23 @@ impl IvmRuntime {
         self.register_state_tables(&view.view_id, &tables).await?;
         let spec = serde_json::to_value(view.to_spec())?;
         self.metadata.upsert_view(&view.view_id, &spec).await
+    }
+
+    /// Collect a bounded incremental refresh frame once into a memory table,
+    /// so downstream branches (replay guards, delete collapses and mirrored
+    /// state/index writes) do not re-execute its keyed lookups per reference.
+    async fn materialize_refresh_frame(
+        &self,
+        context: &SessionContext,
+        frame: DataFrame,
+    ) -> Result<DataFrame> {
+        let schema = Arc::new(frame.schema().as_arrow().clone());
+        let batches = frame.collect().await?;
+        if batches.is_empty() {
+            dataframe(context, Vec::new(), &schema)
+        } else {
+            Ok(context.read_batches(batches)?)
+        }
     }
 
     /// Refresh an inner equi-join view over two append-only sources.
@@ -5757,7 +5769,9 @@ impl IvmRuntime {
                 JoinSide::Right,
                 view.right_filter.as_deref(),
             )?)?;
-        let left_side_state = if keyed {
+        let left_changed = !left_window.added_files.is_empty();
+        let right_changed = !right_window.added_files.is_empty();
+        let mut left_side_state = if keyed {
             self.ensure_join_side_state(
                 &view.view_id,
                 &left_state_source,
@@ -5768,7 +5782,7 @@ impl IvmRuntime {
         } else {
             None
         };
-        let right_side_state = if keyed {
+        let mut right_side_state = if keyed {
             self.ensure_join_side_state(
                 &view.view_id,
                 &right_state_source,
@@ -5779,16 +5793,34 @@ impl IvmRuntime {
         } else {
             None
         };
-        if let Some(state) = &left_side_state {
-            let ids = if state.current_files(&self.client).await?.is_empty() {
-                self.sync_join_side_state(
-                    &left_state_source,
-                    state,
-                    &view.join_keys,
-                    &view.key_exprs.left,
-                )
-                .await?
-            } else {
+        // A side state is only consulted when the opposite side changes: a
+        // left delta probes the right state, and vice versa.  Seeding an
+        // empty side state from its full source is therefore unnecessary on a
+        // window that never changes the opposite side, and can be deferred
+        // until such a window actually arrives.  Once a side state exists it
+        // stays current by applying its own deltas.
+        let left_state_empty = match &left_side_state {
+            Some(state) => state.current_files(&self.client).await?.is_empty(),
+            None => false,
+        };
+        if left_state_empty && !right_changed {
+            left_side_state = None;
+        } else if let Some(state) = &left_side_state {
+            let ids = if left_state_empty {
+                let ids = self
+                    .sync_join_side_state(
+                        &left_state_source,
+                        state,
+                        &view.join_keys,
+                        &view.key_exprs.left,
+                    )
+                    .await?;
+                if left_changed {
+                    self.warm_join_side_source_index(&left_state_source, &left_window)
+                        .await?;
+                }
+                ids
+            } else if left_changed {
                 self.apply_join_side_delta(
                     &left_state_source,
                     state,
@@ -5797,19 +5829,33 @@ impl IvmRuntime {
                     &view.key_exprs.left,
                 )
                 .await?
+            } else {
+                Vec::new()
             };
             commit_ids.extend(ids);
         }
-        if let Some(state) = &right_side_state {
-            let ids = if state.current_files(&self.client).await?.is_empty() {
-                self.sync_join_side_state(
-                    &right_state_source,
-                    state,
-                    right_join_keys,
-                    &view.key_exprs.right,
-                )
-                .await?
-            } else {
+        let right_state_empty = match &right_side_state {
+            Some(state) => state.current_files(&self.client).await?.is_empty(),
+            None => false,
+        };
+        if right_state_empty && !left_changed {
+            right_side_state = None;
+        } else if let Some(state) = &right_side_state {
+            let ids = if right_state_empty {
+                let ids = self
+                    .sync_join_side_state(
+                        &right_state_source,
+                        state,
+                        right_join_keys,
+                        &view.key_exprs.right,
+                    )
+                    .await?;
+                if right_changed {
+                    self.warm_join_side_source_index(&right_state_source, &right_window)
+                        .await?;
+                }
+                ids
+            } else if right_changed {
                 self.apply_join_side_delta(
                     &right_state_source,
                     state,
@@ -5818,22 +5864,34 @@ impl IvmRuntime {
                     &view.key_exprs.right,
                 )
                 .await?
+            } else {
+                Vec::new()
             };
             commit_ids.extend(ids);
         }
         self.checkpoint_epoch_states(&record).await?;
         let context = refresh_session_local();
         if keyed {
-            let delta_left = self.groups_table_frame(
-                &context,
-                &view.left,
-                left_window.added_files.clone(),
-            )?;
-            let delta_right = self.groups_table_frame(
-                &context,
-                &view.right,
-                right_window.added_files.clone(),
-            )?;
+            let delta_left = self
+                .materialize_refresh_frame(
+                    &context,
+                    self.groups_table_frame(
+                        &context,
+                        &view.left,
+                        left_window.added_files.clone(),
+                    )?,
+                )
+                .await?;
+            let delta_right = self
+                .materialize_refresh_frame(
+                    &context,
+                    self.groups_table_frame(
+                        &context,
+                        &view.right,
+                        right_window.added_files.clone(),
+                    )?,
+                )
+                .await?;
             let left_changed = !left_window.added_files.is_empty();
             let right_changed = !right_window.added_files.is_empty();
             let left_delta = apply_side_filter(
@@ -5955,25 +6013,24 @@ impl IvmRuntime {
                 } else {
                     empty_left.clone()
                 };
-                Some(
-                    keyed_join_projection(
-                        &context,
-                        left_changed_rows,
-                        right_for_left,
-                        &view.parts(),
-                        JoinType::Inner,
-                        false,
-                    )?
-                    .union(keyed_join_projection(
-                        &context,
-                        left_for_right,
-                        right_changed_rows,
-                        &view.parts(),
-                        JoinType::Inner,
-                        false,
-                    )?)?
-                    .distinct()?,
-                )
+                let current = keyed_join_projection(
+                    &context,
+                    left_changed_rows,
+                    right_for_left,
+                    &view.parts(),
+                    JoinType::Inner,
+                    false,
+                )?
+                .union(keyed_join_projection(
+                    &context,
+                    left_for_right,
+                    right_changed_rows,
+                    &view.parts(),
+                    JoinType::Inner,
+                    false,
+                )?)?
+                .distinct()?;
+                Some(self.materialize_refresh_frame(&context, current).await?)
             } else {
                 None
             };
@@ -6097,6 +6154,7 @@ impl IvmRuntime {
                     pair_index.as_ref(),
                 )
                 .await?;
+            let pairs = self.materialize_refresh_frame(&context, pairs).await?;
             let current = if let Some(current) = fast_current {
                 current
             } else {
