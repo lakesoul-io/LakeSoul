@@ -15,7 +15,8 @@
 //! (`lakesoul.ivm.bucket_columns`), which join state tables use to bucket by
 //! the join key while merging on the full row identity.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
 
 use arrow::compute::concat_batches;
@@ -24,6 +25,7 @@ use arrow::row::{RowConverter, SortField};
 use arrow_array::Array;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::prelude::Expr;
 use lakesoul_common::schema_evolution::{ColumnChange, TableLayout, check_evolution};
 use lakesoul_common::ser::arrow_java::{
@@ -53,6 +55,75 @@ use crate::provider::IvmTableProvider;
 /// The channel a streaming scan sends its batches through.
 type BatchSender =
     tokio::sync::mpsc::Sender<std::result::Result<RecordBatch, DataFusionError>>;
+
+/// Bound the process-wide cache of opened lookup handle sets.  One entry is
+/// one file group for one table and key layout; eviction only drops the
+/// template's shared handles, never the immutable files or indexes.
+const LOOKUP_SOURCE_CACHE_CAPACITY: usize = 256;
+
+#[derive(Clone)]
+struct CachedLookupSource {
+    template: Arc<lakesoul_io::pk_locator::LookupSourceTemplate>,
+    config: LakeSoulIOConfig,
+}
+
+#[derive(Default)]
+struct LookupSourceCache {
+    entries: HashMap<String, CachedLookupSource>,
+    order: VecDeque<String>,
+}
+
+impl LookupSourceCache {
+    fn get(&self, key: &str) -> Option<CachedLookupSource> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, value: CachedLookupSource) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.entries.entry(key.clone())
+        {
+            entry.insert(value);
+            return;
+        }
+        while self.entries.len() >= LOOKUP_SOURCE_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
+static LOOKUP_SOURCE_CACHE: LazyLock<Mutex<LookupSourceCache>> =
+    LazyLock::new(|| Mutex::new(LookupSourceCache::default()));
+
+fn lookup_source_cache() -> &'static Mutex<LookupSourceCache> {
+    &LOOKUP_SOURCE_CACHE
+}
+
+/// Single-flight locks for opening one lookup source.  Parallel operators
+/// resolving the same state bucket must not each create a session and rebuild
+/// the file handles/indexes before the first result enters the cache.
+static LOOKUP_SOURCE_LOCKS: LazyLock<
+    Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lookup_source_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = LOOKUP_SOURCE_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    if locks.len() >= 4096 {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key.to_string(), Arc::downgrade(&lock));
+    lock
+}
 
 /// The largest state write (in rows) a refresh coalesces before appending.
 /// State batches above this size are split so one append stays bounded in
@@ -1747,14 +1818,36 @@ impl IvmTable {
     /// (file paths and default partition values) for the merge plan.  `None`
     /// means the locator is unavailable and the caller must fall back to the
     /// regular reader path.
+    ///
+    /// The opened file/index handles are cached by table, file set, key and
+    /// table schema.  A refresh runs many lookup operators over the same state
+    /// files; re-creating their sessions and re-opening every file/index for
+    /// each operator made warm refreshes scale with the number of accumulated
+    /// delta files instead of the changed rows.
     pub(crate) async fn open_lookup_source(
         &self,
         group: &PartitionFiles,
         columns: &[String],
         types: &[DataType],
+        memory_pool: Arc<dyn MemoryPool>,
     ) -> Result<Option<(lakesoul_io::pk_locator::LookupSource, LakeSoulIOConfig)>> {
         if group.files.is_empty() {
             return Ok(None);
+        }
+        let cache_key = self.lookup_source_cache_key(group, columns, types);
+        if let Some(cached) = lookup_source_cache().lock().unwrap().get(&cache_key) {
+            return Ok(Some((
+                cached.template.instantiate(memory_pool),
+                cached.config.clone(),
+            )));
+        }
+        let build_lock = lookup_source_lock(&cache_key);
+        let _build_guard = build_lock.lock().await;
+        if let Some(cached) = lookup_source_cache().lock().unwrap().get(&cache_key) {
+            return Ok(Some((
+                cached.template.instantiate(memory_pool),
+                cached.config.clone(),
+            )));
         }
         let session = lakesoul_io::session::LakeSoulIOSession::try_new(
             self.lookup_reader_io(group),
@@ -1771,7 +1864,52 @@ impl IvmTable {
             &defaults,
         )
         .await?;
-        Ok(source.map(|source| (source, session.io_config().clone())))
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let config = session.io_config().clone();
+        let template = Arc::new(source.into_template());
+        let result = (
+            template.instantiate(Arc::clone(&memory_pool)),
+            config.clone(),
+        );
+        lookup_source_cache()
+            .lock()
+            .unwrap()
+            .insert(cache_key, CachedLookupSource { template, config });
+        Ok(Some(result))
+    }
+
+    fn lookup_source_cache_key(
+        &self,
+        group: &PartitionFiles,
+        columns: &[String],
+        types: &[DataType],
+    ) -> String {
+        let schema = self
+            .schema
+            .fields()
+            .iter()
+            .map(|field| {
+                format!(
+                    "{}:{:?}:{}:{:?}",
+                    field.name(),
+                    field.data_type(),
+                    field.is_nullable(),
+                    field.metadata()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        format!(
+            "{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{:?}\u{1e}{}",
+            self.table_id,
+            group.partition_desc,
+            group.files.join("\u{1f}"),
+            columns.join("\u{1f}"),
+            types,
+            schema,
+        )
     }
 
     /// Read explicit partition groups with pushed primary-key filters.
