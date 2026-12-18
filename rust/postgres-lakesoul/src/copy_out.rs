@@ -47,6 +47,7 @@ use datafusion_postgres::pgwire::api::results::{
 use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::copy::CopyData;
 use datafusion_postgres::pgwire::types::ToSqlText;
+use datafusion_postgres::pgwire::types::format::FormatOptions;
 use futures::stream::{self, StreamExt};
 use tokio_postgres::types::{IsNull, ToSql};
 
@@ -92,6 +93,8 @@ where
     C: ClientInfo + ?Sized,
 {
     let request = parse_copy_out(statement, session_context, client).await?;
+    let extra_float_digits =
+        FormatOptions::from_client_metadata(client.metadata()).extra_float_digits;
     let dataframe: DataFrame = session_context
         .sql(&request.sql)
         .await
@@ -146,6 +149,7 @@ where
         binary_fields,
         binary_encoder,
         binary_rows: 0,
+        extra_float_digits,
     };
     let data_stream = stream::unfold(Some((batches, state)), |state| async move {
         let (mut batches, mut state) = state?;
@@ -163,11 +167,16 @@ where
                     state.binary_rows += 1;
                     return Some((Ok(data), Some((batches, state))));
                 }
-                let mut bytes =
-                    match encode_row(&batch, state.row, &state.schema, &state.options) {
-                        Ok(bytes) => bytes,
-                        Err(error) => return Some((Err(error), None)),
-                    };
+                let mut bytes = match encode_row(
+                    &batch,
+                    state.row,
+                    &state.schema,
+                    &state.options,
+                    state.extra_float_digits,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Some((Err(error), None)),
+                };
                 if state.header_pending {
                     state.header_pending = false;
                     let header = encode_header(&state.schema, &state.options);
@@ -357,6 +366,7 @@ struct CopyOutState {
     binary_fields: Option<Arc<Vec<FieldInfo>>>,
     binary_encoder: Option<CopyEncoder>,
     binary_rows: usize,
+    extra_float_digits: i8,
 }
 
 fn encode_binary_row(
@@ -539,13 +549,14 @@ fn encode_row(
     row: usize,
     schema: &SchemaRef,
     options: &CopyOptions,
+    extra_float_digits: i8,
 ) -> PgWireResult<Bytes> {
     let mut out = BytesMut::new();
     for (index, field) in schema.fields().iter().enumerate() {
         if index > 0 {
             out.extend_from_slice(&[options.delimiter]);
         }
-        let value = field_text(batch.column(index), row, field)?;
+        let value = field_text(batch.column(index), row, field, extra_float_digits)?;
         match options.format {
             CopyFormat::Text => encode_text_field(&mut out, value.as_deref(), options),
             CopyFormat::Csv => encode_csv_field(&mut out, value.as_deref(), options),
@@ -633,6 +644,7 @@ fn field_text(
     array: &ArrayRef,
     row: usize,
     field: &Field,
+    extra_float_digits: i8,
 ) -> PgWireResult<Option<String>> {
     let data_type = field.data_type();
     if let Some(kind) = crate::pg_types::pg_type_name(field) {
@@ -669,8 +681,14 @@ fn field_text(
         DataType::UInt16 => downcast::<UInt16Array>(array).value(row).to_string(),
         DataType::UInt32 => downcast::<UInt32Array>(array).value(row).to_string(),
         DataType::UInt64 => downcast::<UInt64Array>(array).value(row).to_string(),
-        DataType::Float32 => float_text32(downcast::<Float32Array>(array).value(row)),
-        DataType::Float64 => float_text64(downcast::<Float64Array>(array).value(row)),
+        DataType::Float32 => crate::pg_float::format_pg_f32(
+            downcast::<Float32Array>(array).value(row),
+            extra_float_digits,
+        ),
+        DataType::Float64 => crate::pg_float::format_pg_f64(
+            downcast::<Float64Array>(array).value(row),
+            extra_float_digits,
+        ),
         DataType::Utf8 => downcast::<StringArray>(array).value(row).to_string(),
         DataType::LargeUtf8 => downcast::<LargeStringArray>(array).value(row).to_string(),
         DataType::Utf8View => downcast::<StringViewArray>(array).value(row).to_string(),
@@ -736,7 +754,7 @@ fn field_text(
                 }
                 _ => unreachable!(),
             };
-            array_text(&values, inner)?
+            array_text(&values, inner, extra_float_digits)?
         }
         DataType::Date32 => date_text(downcast::<Date32Array>(array).value(row))?,
         DataType::Date64 => {
@@ -840,7 +858,11 @@ fn decimal256_text(
     Ok(text)
 }
 
-fn array_text(array: &ArrayRef, element: &Field) -> PgWireResult<String> {
+fn array_text(
+    array: &ArrayRef,
+    element: &Field,
+    extra_float_digits: i8,
+) -> PgWireResult<String> {
     let mut out = String::from("{");
     for index in 0..array.len() {
         if index > 0 {
@@ -850,7 +872,8 @@ fn array_text(array: &ArrayRef, element: &Field) -> PgWireResult<String> {
             out.push_str("NULL");
             continue;
         }
-        let value = field_text(array, index, element)?.unwrap_or_default();
+        let value =
+            field_text(array, index, element, extra_float_digits)?.unwrap_or_default();
         let needs_quote = value.is_empty()
             || value.trim() != value
             || value.eq_ignore_ascii_case("NULL")
@@ -879,34 +902,6 @@ fn downcast<T: Array + 'static>(array: &ArrayRef) -> &T {
         .as_any()
         .downcast_ref::<T>()
         .expect("the Arrow array matches its declared type")
-}
-
-fn float_text32(value: f32) -> String {
-    if value.is_nan() {
-        "NaN".to_string()
-    } else if value.is_infinite() {
-        if value.is_sign_positive() {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        }
-    } else {
-        value.to_string()
-    }
-}
-
-fn float_text64(value: f64) -> String {
-    if value.is_nan() {
-        "NaN".to_string()
-    } else if value.is_infinite() {
-        if value.is_sign_positive() {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        }
-    } else {
-        value.to_string()
-    }
 }
 
 fn bytea_text(bytes: &[u8]) -> String {
@@ -1020,7 +1015,7 @@ mod tests {
             Some("plain"),
         ]));
         assert_eq!(
-            array_text(&array, &element).unwrap(),
+            array_text(&array, &element, 1).unwrap(),
             r#"{"a,b","NULL",NULL," lead","{}",plain}"#
         );
     }
@@ -1029,11 +1024,11 @@ mod tests {
     fn text_escapes_delimiters_and_nulls() {
         let (schema, batch) = batch();
         let options = text_options();
-        let first = encode_row(&batch, 0, &schema, &options).unwrap();
+        let first = encode_row(&batch, 0, &schema, &options, 1).unwrap();
         assert_eq!(first.as_ref(), b"1\ta\\tb\n");
-        let second = encode_row(&batch, 1, &schema, &options).unwrap();
+        let second = encode_row(&batch, 1, &schema, &options, 1).unwrap();
         assert_eq!(second.as_ref(), b"2\tx,y\n");
-        let third = encode_row(&batch, 2, &schema, &options).unwrap();
+        let third = encode_row(&batch, 2, &schema, &options, 1).unwrap();
         assert_eq!(third.as_ref(), b"\\N\t\\N\n");
     }
 
@@ -1042,11 +1037,11 @@ mod tests {
         let (schema, batch) = batch();
         let options = csv_options();
         assert_eq!(encode_header(&schema, &options).as_ref(), b"id,label\n");
-        let first = encode_row(&batch, 0, &schema, &options).unwrap();
+        let first = encode_row(&batch, 0, &schema, &options, 1).unwrap();
         assert_eq!(first.as_ref(), b"1,a\tb\n");
-        let second = encode_row(&batch, 1, &schema, &options).unwrap();
+        let second = encode_row(&batch, 1, &schema, &options, 1).unwrap();
         assert_eq!(second.as_ref(), b"2,\"x,y\"\n");
-        let third = encode_row(&batch, 2, &schema, &options).unwrap();
+        let third = encode_row(&batch, 2, &schema, &options, 1).unwrap();
         assert_eq!(third.as_ref(), b",\n");
     }
 
@@ -1055,8 +1050,64 @@ mod tests {
         let (schema, batch) = batch();
         let mut options = csv_options();
         options.null = b"NULL".to_vec();
-        let third = encode_row(&batch, 2, &schema, &options).unwrap();
+        let third = encode_row(&batch, 2, &schema, &options, 1).unwrap();
         assert_eq!(third.as_ref(), b"NULL,NULL\n");
+    }
+
+    #[test]
+    fn floats_match_postgresql_text_and_extra_float_digits() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f4", DataType::Float32, true),
+            Field::new("f8", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Float32Array::from(vec![
+                    Some(1.0),
+                    Some(f32::INFINITY),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![Some(1.0e13), Some(-0.0), None])),
+            ],
+        )
+        .unwrap();
+        let options = text_options();
+        assert_eq!(
+            encode_row(&batch, 0, &schema, &options, 1)
+                .unwrap()
+                .as_ref(),
+            b"1\t10000000000000\n"
+        );
+        assert_eq!(
+            encode_row(&batch, 0, &schema, &options, -3)
+                .unwrap()
+                .as_ref(),
+            b"1\t1e+13\n"
+        );
+        assert_eq!(
+            encode_row(&batch, 1, &schema, &options, 1)
+                .unwrap()
+                .as_ref(),
+            b"Infinity\t-0\n"
+        );
+        assert_eq!(
+            encode_row(&batch, 2, &schema, &options, 1)
+                .unwrap()
+                .as_ref(),
+            b"\\N\t\\N\n"
+        );
+
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(1.0),
+            Some(f64::INFINITY),
+            None,
+        ]));
+        let element = Field::new("item", DataType::Float64, true);
+        assert_eq!(
+            array_text(&floats, &element, 1).unwrap(),
+            "{1,Infinity,NULL}"
+        );
     }
 
     #[test]
