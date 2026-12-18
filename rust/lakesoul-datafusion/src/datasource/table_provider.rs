@@ -14,6 +14,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder, SchemaRef};
 use arrow::error::ArrowError;
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::stats::Precision;
 use datafusion::common::{Constraint, DFSchema, Statistics, ToDFSchema, project_schema};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::file_format::FileFormat;
@@ -226,6 +227,41 @@ pub enum TableReadSnapshot {
     AsOfMs(i64),
 }
 
+/// Approximate total compressed size of a table's active files.
+///
+/// Used only for optimizer cardinality estimates (join ordering); unknown or
+/// unavailable metadata simply yields `None`.
+pub(crate) async fn load_table_size_hint(
+    client: &MetaDataClientRef,
+    table_id: &str,
+) -> Option<usize> {
+    if table_id.is_empty() {
+        return None;
+    }
+    let partitions = client.get_all_partition_info(table_id).await.ok()?;
+    let mut total: u64 = 0;
+    let mut known = false;
+    let mut stream = futures::stream::iter(partitions.into_iter().map(|partition| {
+        let client = client.clone();
+        async move {
+            client
+                .get_data_file_infos_of_single_partition(&partition)
+                .await
+        }
+    }))
+    .buffer_unordered(8);
+    while let Some(result) = stream.next().await {
+        let files = result.ok()?;
+        for file in files {
+            if file.file_op == "add" && file.size > 0 {
+                total = total.saturating_add(file.size as u64);
+                known = true;
+            }
+        }
+    }
+    known.then(|| usize::try_from(total).ok()).flatten()
+}
+
 #[derive(Debug)]
 pub struct LakeSoulTableProvider {
     pub(crate) listing_options: ListingOptions,
@@ -271,6 +307,9 @@ pub struct LakeSoulTableProvider {
     /// definition. The planner must use it as-is instead of re-reading the
     /// published metadata row.
     pub(crate) pending_definition: bool,
+    /// Approximate total compressed bytes of the table's active files, used
+    /// as an input-size estimate by logical join ordering.
+    pub(crate) estimated_bytes: Option<usize>,
 }
 
 // SAFETY: every field is `Send + Sync`, enforced by the test below. Hand-written
@@ -326,6 +365,7 @@ impl LakeSoulTableProvider {
             format_registry: Arc::clone(&self.format_registry),
             deferred_commit: self.deferred_commit.clone(),
             pending_definition: self.pending_definition,
+            estimated_bytes: self.estimated_bytes,
             read_snapshot: Some(snapshot),
             read_snapshot_explicit: true,
             read_snapshot_strict: false,
@@ -356,6 +396,7 @@ impl LakeSoulTableProvider {
             format_registry: Arc::clone(&self.format_registry),
             deferred_commit: self.deferred_commit.clone(),
             pending_definition: self.pending_definition,
+            estimated_bytes: self.estimated_bytes,
             read_snapshot: Some(snapshot),
             read_snapshot_explicit: false,
             read_snapshot_strict: true,
@@ -1026,6 +1067,7 @@ impl LakeSoulTableProvider {
                 &table_info.properties,
             )
             .unwrap_or_default();
+        let estimated_bytes = load_table_size_hint(&client, &table_info.table_id).await;
         Ok(Self {
             listing_options,
             listing_table_paths,
@@ -1043,6 +1085,7 @@ impl LakeSoulTableProvider {
             format_registry,
             deferred_commit: provider_options.deferred_commit,
             pending_definition: false,
+            estimated_bytes,
             read_snapshot: None,
             read_snapshot_explicit: false,
             read_snapshot_strict: false,
@@ -1440,6 +1483,7 @@ impl LakeSoulTableProvider {
             // connection installed, so no block can be tracked through it.
             deferred_commit: None,
             pending_definition: false,
+            estimated_bytes: None,
             read_snapshot: None,
             read_snapshot_explicit: false,
             read_snapshot_strict: false,
@@ -2803,6 +2847,13 @@ impl TableProvider for LakeSoulTableProvider {
 
     fn table_type(&self) -> TableType {
         TableType::Base
+    }
+
+    fn statistics(&self) -> Option<Statistics> {
+        let bytes = self.estimated_bytes?;
+        let mut statistics = Statistics::new_unknown(&self.logical_schema);
+        statistics.total_byte_size = Precision::Inexact(bytes);
+        Some(statistics)
     }
 
     fn supports_filters_pushdown(
