@@ -31,6 +31,9 @@ mod metadata_fetch_budget;
 #[path = "io_contracts/mor_filter_pushdown_test.rs"]
 mod mor_filter_pushdown_test;
 
+#[path = "io_contracts/partitioning_writer.rs"]
+mod partitioning_writer;
+
 #[path = "io_contracts/mor_nullability.rs"]
 mod mor_nullability;
 

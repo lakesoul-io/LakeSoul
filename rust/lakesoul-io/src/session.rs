@@ -31,7 +31,7 @@ use datafusion_execution::cache::cache_manager::CacheManagerConfig;
 use datafusion_execution::cache::cache_manager::{CachedFileList, CachedFileMetadata};
 use datafusion_execution::cache::default_cache::DefaultCache;
 use datafusion_execution::config::SessionConfig;
-use datafusion_execution::memory_pool::{FairSpillPool, MemoryPool};
+use datafusion_execution::memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool};
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 use datafusion_execution::{TaskContext, runtime_env::RuntimeEnv};
@@ -322,12 +322,9 @@ impl LakeSoulIOSession {
         let mut runtime_conf = RuntimeEnvBuilder::new();
         runtime_conf = runtime_conf.with_cache_manager(GLOBAL_META_CACHE.clone());
         if let Some(pool_size) = io_config.pool_size() {
-            // Bucket sorts run concurrently in the writer pool.  Lz4 keeps
-            // large external sorts from turning into uncompressed multi-GiB
-            // spill runs, and FairSpillPool lets every bucket make progress
-            // instead of one consumer taking the whole pool.
+            // for now all is default
             sess_conf.options_mut().execution.spill_compression =
-                SpillCompression::Lz4Frame;
+                SpillCompression::Uncompressed;
             let reserve_bytes = (pool_size / 50).min(byte_size!("10mb"));
             sess_conf
                 .options_mut()
@@ -351,7 +348,7 @@ impl LakeSoulIOSession {
 
             let mem_pool = external_memory_pool
                 .clone()
-                .unwrap_or_else(|| Arc::new(FairSpillPool::new(pool_size)));
+                .unwrap_or_else(|| Arc::new(GreedyMemoryPool::new(pool_size)));
 
             runtime_conf = runtime_conf.with_memory_pool(mem_pool);
 

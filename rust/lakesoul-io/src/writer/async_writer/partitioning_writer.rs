@@ -13,28 +13,41 @@
 //! one unbounded sort spill while still writing sorted bucket files for
 //! merge-on-read.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use arrow_schema::SortOptions;
-use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion_common::DataFusionError;
 use datafusion_execution::{
-    TaskContext, memory_pool::FairSpillPool, runtime_env::RuntimeEnvBuilder,
+    SendableRecordBatchStream, TaskContext, memory_pool::MemoryLimit,
 };
-use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
+use datafusion_physical_expr::{
+    EquivalenceProperties, LexOrdering, PhysicalSortExpr, expressions::Column,
+};
 use datafusion_physical_plan::{
-    ExecutionPlan,
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties,
+    execution_plan::{Boundedness, EmissionType},
     metrics::{Metric, MetricsSet},
     sorts::sort::SortExec,
+    stream::RecordBatchStreamAdapter,
 };
 use datafusion_session::Session;
 use futures::StreamExt;
 use rootcause::{Report, bail, report};
 use tokio::{
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Semaphore,
+        mpsc::{Receiver, Sender, channel},
+    },
     task::JoinHandle,
 };
 
@@ -51,9 +64,49 @@ use crate::{
     writer::{SendableWriter, create_leaf_writer},
 };
 
-use super::{AsyncBatchWriter, FlushOutput};
+use super::{AsyncBatchWriter, FlushOutput, rolling_settings};
 
 const INCREMENTAL_INDEX_COLUMN: &str = "__self_incremental_index__";
+/// Minimum memory budget we ask the shared sort pool for per concurrent
+/// bucket sort.  Small pools therefore run fewer bucket flushes at once
+/// instead of slicing the pool into slices too small for a spilling merge.
+const MIN_SORT_CONCURRENCY_BYTES: usize = 32 * 1024 * 1024;
+
+/// A spawned task that aborts when dropped, like `SpawnedTask`, with an
+/// explicit abort-and-join path for the worker error cleanup.
+struct AbortOnDrop<T> {
+    handle: Option<JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> AbortOnDrop<T> {
+    fn spawn<F>(future: F) -> Self
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+    {
+        Self {
+            handle: Some(tokio::spawn(future)),
+        }
+    }
+
+    fn abort(&self) {
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
+    }
+
+    async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
+        let handle = self.handle.take().expect("task already joined");
+        handle.await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// The schema and sort/write settings shared by every bucket task.
 struct BucketWriterParams {
@@ -76,14 +129,15 @@ struct BucketWriterParams {
     bucket_count: usize,
     bucket_columns: Vec<String>,
     stable_sort: bool,
+    /// Limits concurrent bucket sorts and writes so small shared memory pools
+    /// can still hold one spilling sort's merge workspace.
+    sort_gate: Arc<Semaphore>,
+    /// Set when the writer is dropped without an explicit flush, so closing
+    /// the input channel is treated as cancellation instead of end-of-input.
+    cancelled: Arc<AtomicBool>,
 }
 
-struct BucketOutcome {
-    outputs: Vec<FlushOutput>,
-    metrics: Vec<Arc<Metric>>,
-}
-
-struct WorkerOutcome {
+struct WriterOutcome {
     outputs: Vec<FlushOutput>,
     metrics: Vec<Arc<Metric>>,
 }
@@ -98,22 +152,28 @@ struct WorkerOutcome {
 pub struct PartitioningAsyncWriter {
     schema: SchemaRef,
     sender: Option<Sender<std::result::Result<RecordBatch, DataFusionError>>>,
-    task: Option<JoinHandle<Result<WorkerOutcome>>>,
+    task: Option<AbortOnDrop<Result<WriterOutcome>>>,
     err: Option<Report>,
     buffered_size: u64,
     io_session: Arc<LakeSoulIOSession>,
     metrics: MetricsSet,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl PartitioningAsyncWriter {
     pub fn try_new(io_session: Arc<LakeSoulIOSession>) -> Result<Self> {
         let io_config = io_session.io_config().clone();
         let schema = io_config.target_schema.0.clone();
-        let params = Arc::new(build_params(io_config.clone(), &io_session)?);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let params = Arc::new(build_params(
+            io_config.clone(),
+            &io_session,
+            Arc::clone(&cancelled),
+        )?);
         let capacity = io_config.receiver_capacity.max(1);
         let (sender, receiver) =
             channel::<std::result::Result<RecordBatch, DataFusionError>>(capacity);
-        let task = tokio::spawn(run_worker(receiver, params, io_session.clone()));
+        let task = AbortOnDrop::spawn(run_worker(receiver, params, io_session.clone()));
         Ok(Self {
             schema,
             sender: Some(sender),
@@ -122,13 +182,36 @@ impl PartitioningAsyncWriter {
             buffered_size: 0,
             io_session,
             metrics: MetricsSet::new(),
+            cancelled,
         })
+    }
+}
+
+fn sort_concurrency(io_session: &LakeSoulIOSession, bucket_count: usize) -> usize {
+    let bucket_count = bucket_count.max(1);
+    let limit = match io_session
+        .task_ctx()
+        .runtime_env()
+        .memory_pool
+        .memory_limit()
+    {
+        MemoryLimit::Finite(bytes) => Some(bytes),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => {
+            io_session.io_config().pool_size()
+        }
+    };
+    match limit {
+        Some(bytes) if bytes > 0 => (bytes / MIN_SORT_CONCURRENCY_BYTES)
+            .max(1)
+            .min(bucket_count),
+        _ => bucket_count,
     }
 }
 
 fn build_params(
     io_config: LakeSoulIOConfig,
-    _io_session: &Arc<LakeSoulIOSession>,
+    io_session: &LakeSoulIOSession,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<BucketWriterParams> {
     let target_schema = io_config.target_schema.0.clone();
     let stable_sort = io_config.stable_sort();
@@ -211,8 +294,8 @@ fn build_params(
     let mut writer_io_config = io_config.clone();
     writer_io_config.target_schema = IOSchema(uniform_schema(writer_schema.clone()));
     let io_config_builder = LakeSoulIOConfigBuilder::from(writer_io_config.clone());
-    let rolling_rows = io_config.file_rolling_rows();
-    let rolling_bytes = io_config.file_rolling_bytes();
+    let (rolling_rows, rolling_bytes) = rolling_settings(&io_config);
+    let sort_gate = Arc::new(Semaphore::new(sort_concurrency(io_session, bucket_count)));
     Ok(BucketWriterParams {
         sort_schema,
         writer_schema,
@@ -228,64 +311,40 @@ fn build_params(
         bucket_count,
         bucket_columns,
         stable_sort,
+        sort_gate,
+        cancelled,
     })
 }
 
-/// Give each bucket task its own slice of the writer memory pool.
-///
-/// A shared `FairSpillPool` lets spillable sort consumers fill the whole
-/// pool; a later `SortExec` then cannot reserve its unspillable 10 MB merge
-/// workspace and fails.  Isolating each bucket keeps the total budget
-/// (`pool_size / bucket_count` each) while ensuring every concurrent sort
-/// can reserve merge memory and spill independently.
-fn bucket_task_context(
-    io_session: &LakeSoulIOSession,
-    bucket_count: usize,
-) -> Result<Arc<TaskContext>> {
-    let base = io_session.task_ctx();
-    let Some(pool_size) = io_session.io_config().pool_size() else {
-        return Ok(base);
-    };
-    let slice = (pool_size / bucket_count.max(1)).max(1);
-    // SortExec reserves `sort_spill_reservation_bytes` up front for its merge
-    // workspace; the session's value is sized for the whole writer pool.  A
-    // high bucket count slices the pool far below that value (for example
-    // 500 MB across 64 buckets), so scale the reservation with the slice or
-    // every bucket sort fails before reading its first row.
-    let mut session_config = base.session_config().clone();
-    let base_reserve = session_config
-        .options()
-        .execution
-        .sort_spill_reservation_bytes;
-    let reserve = (slice / 50).min(base_reserve).max(1);
-    session_config
-        .options_mut()
-        .execution
-        .sort_spill_reservation_bytes = reserve;
-    let runtime_env = RuntimeEnvBuilder::from_runtime_env(base.runtime_env().as_ref())
-        .with_memory_pool(Arc::new(FairSpillPool::new(slice)))
-        .build_arc()
-        .map_err(|error| report!("create per-bucket writer runtime: {error}"))?;
-    Ok(Arc::new(TaskContext::new(
-        base.task_id(),
-        base.session_id(),
-        session_config,
-        base.scalar_functions().clone(),
-        base.higher_order_functions().clone(),
-        base.aggregate_functions().clone(),
-        base.window_functions().clone(),
-        runtime_env,
-    )))
+enum RouteError {
+    Other(Report),
+    Bucket { bucket: usize, error: Report },
+}
+
+impl From<Report> for RouteError {
+    fn from(error: Report) -> Self {
+        Self::Other(error)
+    }
+}
+
+async fn abort_bucket_tasks(handles: &mut [Option<AbortOnDrop<Result<WriterOutcome>>>]) {
+    for slot in handles.iter_mut() {
+        if let Some(task) = slot.take() {
+            task.abort();
+            let _ = task.join().await;
+        }
+    }
 }
 
 async fn run_worker(
     mut input: Receiver<std::result::Result<RecordBatch, DataFusionError>>,
     params: Arc<BucketWriterParams>,
     io_session: Arc<LakeSoulIOSession>,
-) -> Result<WorkerOutcome> {
+) -> Result<WriterOutcome> {
     let capacity = 2;
     let mut senders = Vec::with_capacity(params.bucket_count.max(1));
-    let mut handles = Vec::with_capacity(params.bucket_count.max(1));
+    let mut handles: Vec<Option<AbortOnDrop<Result<WriterOutcome>>>> =
+        Vec::with_capacity(params.bucket_count.max(1));
     let task_count = params.bucket_count.max(1);
     for bucket in 0..task_count {
         let (tx, rx) =
@@ -293,9 +352,9 @@ async fn run_worker(
         senders.push(tx);
         let params = Arc::clone(&params);
         let io_session = Arc::clone(&io_session);
-        handles.push(tokio::spawn(async move {
+        handles.push(Some(AbortOnDrop::spawn(async move {
             bucket_worker(bucket, rx, params, io_session).await
-        }));
+        })));
     }
 
     let mut index = 0u64;
@@ -326,34 +385,47 @@ async fn run_worker(
             index += rows as u64;
             let mut columns = batch.columns().to_vec();
             columns.push(index_array);
-            RecordBatch::try_new(params.sort_schema.clone(), columns)
-                .map_err(|error| report!("append stable sort index: {error}"))?
+            match RecordBatch::try_new(params.sort_schema.clone(), columns) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    failure = Some(report!("append stable sort index: {error}"));
+                    break;
+                }
+            }
         } else {
             batch
         };
         if let Err(error) = route_batch(&batch, &params, &senders).await {
-            failure = Some(error);
+            failure = Some(match error {
+                RouteError::Bucket { bucket, error } => {
+                    let bucket_failure = match handles[bucket].take() {
+                        Some(task) => match task.join().await {
+                            Ok(Err(error)) => Some(error),
+                            Ok(Ok(_)) => None,
+                            Err(error) => Some(report!(
+                                "bucket {bucket} writer task failed: {error}"
+                            )),
+                        },
+                        None => None,
+                    };
+                    abort_bucket_tasks(&mut handles).await;
+                    bucket_failure.unwrap_or(error)
+                }
+                RouteError::Other(error) => {
+                    abort_bucket_tasks(&mut handles).await;
+                    error
+                }
+            });
             break;
         }
     }
 
-    if failure.is_some() || external_abort {
-        for sender in &senders {
-            let _ = sender
-                .send(Err(DataFusionError::Internal("external abort".to_string())))
-                .await;
-        }
+    let cancelled = params.cancelled.load(Ordering::SeqCst);
+    if failure.is_some() || external_abort || cancelled {
+        abort_bucket_tasks(&mut handles).await;
         drop(senders);
-        for handle in &handles {
-            handle.abort();
-        }
-        // Reap aborted tasks so their file writers are dropped before the
-        // caller observes the abort.
-        for handle in handles {
-            let _ = handle.await;
-        }
-        if external_abort {
-            return Ok(WorkerOutcome {
+        if external_abort || cancelled {
+            return Ok(WriterOutcome {
                 outputs: Vec::new(),
                 metrics: Vec::new(),
             });
@@ -363,21 +435,21 @@ async fn run_worker(
 
     drop(senders);
     let mut outcomes = Vec::with_capacity(handles.len());
-    for handle in handles {
-        match handle.await {
+    for index in 0..handles.len() {
+        let Some(task) = handles[index].take() else {
+            continue;
+        };
+        match task.join().await {
             Ok(Ok(outcome)) => outcomes.push(outcome),
             Ok(Err(error)) => {
-                failure = Some(error);
-                break;
+                abort_bucket_tasks(&mut handles).await;
+                return Err(error);
             }
             Err(error) => {
-                failure = Some(report!("bucket writer task failed: {error}"));
-                break;
+                abort_bucket_tasks(&mut handles).await;
+                return Err(report!("bucket writer task failed: {error}"));
             }
         }
-    }
-    if let Some(error) = failure {
-        return Err(error);
     }
     let mut outputs = Vec::new();
     let mut metrics = Vec::new();
@@ -385,20 +457,23 @@ async fn run_worker(
         outputs.extend(outcome.outputs);
         metrics.extend(outcome.metrics);
     }
-    Ok(WorkerOutcome { outputs, metrics })
+    Ok(WriterOutcome { outputs, metrics })
 }
 
 async fn route_batch(
     batch: &RecordBatch,
     params: &BucketWriterParams,
     senders: &[Sender<std::result::Result<RecordBatch, DataFusionError>>],
-) -> Result<()> {
+) -> std::result::Result<(), RouteError> {
     if params.bucket_count <= 1 || params.bucket_columns.is_empty() || senders.len() <= 1
     {
         senders[0]
             .send(Ok(batch.clone()))
             .await
-            .map_err(|error| report!("send bucket batch: {error}"))?;
+            .map_err(|error| RouteError::Bucket {
+                bucket: 0,
+                error: report!("send bucket batch: {error}"),
+            })?;
         return Ok(());
     }
     let arrays = params
@@ -406,10 +481,12 @@ async fn route_batch(
         .iter()
         .map(|column| {
             batch.column_by_name(column).cloned().ok_or_else(|| {
-                report!("bucket column {column:?} missing from writer batch")
+                RouteError::Other(report!(
+                    "bucket column {column:?} missing from writer batch"
+                ))
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut hashes = vec![0u32; batch.num_rows()];
     create_hashes(&arrays, &mut hashes)?;
     let bucket_count = params.bucket_count as u32;
@@ -430,13 +507,16 @@ async fn route_batch(
                 arrow::compute::take(column.as_ref(), &indices, None)
                     .map_err(|error| report!("split batch into bucket {bucket}: {error}"))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<std::result::Result<Vec<_>, Report>>()?;
         let split = RecordBatch::try_new(batch.schema(), columns)
             .map_err(|error| report!("build bucket {bucket} batch: {error}"))?;
         senders[bucket]
             .send(Ok(split))
             .await
-            .map_err(|error| report!("send bucket {bucket} batch: {error}"))?;
+            .map_err(|error| RouteError::Bucket {
+                bucket,
+                error: report!("send bucket {bucket} batch: {error}"),
+            })?;
     }
     Ok(())
 }
@@ -446,7 +526,7 @@ async fn bucket_worker(
     mut input: Receiver<std::result::Result<RecordBatch, DataFusionError>>,
     params: Arc<BucketWriterParams>,
     io_session: Arc<LakeSoulIOSession>,
-) -> Result<BucketOutcome> {
+) -> Result<WriterOutcome> {
     let mut pending = Vec::new();
     let mut pending_rows = 0usize;
     let mut pending_bytes = 0u64;
@@ -456,8 +536,6 @@ async fn bucket_worker(
         &params.writer_schema,
         params.range_partitions.as_slice(),
     )?;
-    let sort_ctx = bucket_task_context(&io_session, params.bucket_count)?;
-
     while let Some(item) = input.recv().await {
         let batch = match item {
             Ok(batch) => batch,
@@ -465,7 +543,7 @@ async fn bucket_worker(
                 if let DataFusionError::Internal(ref msg) = error
                     && msg == "external abort"
                 {
-                    return Ok(BucketOutcome {
+                    return Ok(WriterOutcome {
                         outputs: Vec::new(),
                         metrics: Vec::new(),
                     });
@@ -491,7 +569,6 @@ async fn bucket_worker(
                     std::mem::take(&mut pending),
                     &params,
                     &io_session,
-                    &sort_ctx,
                     &mut range_splitter,
                 )
                 .await?;
@@ -509,7 +586,6 @@ async fn bucket_worker(
                     std::mem::take(&mut pending),
                     &params,
                     &io_session,
-                    &sort_ctx,
                     &mut range_splitter,
                 )
                 .await?;
@@ -532,7 +608,6 @@ async fn bucket_worker(
                     std::mem::take(&mut pending),
                     &params,
                     &io_session,
-                    &sort_ctx,
                     &mut range_splitter,
                 )
                 .await?;
@@ -551,7 +626,6 @@ async fn bucket_worker(
                     std::mem::take(&mut pending),
                     &params,
                     &io_session,
-                    &sort_ctx,
                     &mut range_splitter,
                 )
                 .await?;
@@ -564,19 +638,13 @@ async fn bucket_worker(
     }
 
     if !pending.is_empty() {
-        let (window_outputs, window_metrics) = flush_window(
-            bucket,
-            pending,
-            &params,
-            &io_session,
-            &sort_ctx,
-            &mut range_splitter,
-        )
-        .await?;
+        let (window_outputs, window_metrics) =
+            flush_window(bucket, pending, &params, &io_session, &mut range_splitter)
+                .await?;
         outputs.extend(window_outputs);
         metrics.extend(window_metrics);
     }
-    Ok(BucketOutcome { outputs, metrics })
+    Ok(WriterOutcome { outputs, metrics })
 }
 
 fn window_full(
@@ -677,12 +745,16 @@ async fn flush_window(
     batches: Vec<RecordBatch>,
     params: &BucketWriterParams,
     io_session: &Arc<LakeSoulIOSession>,
-    sort_ctx: &Arc<TaskContext>,
     range_splitter: &mut RangeSplitter,
 ) -> Result<(Vec<FlushOutput>, Vec<Arc<Metric>>)> {
     if batches.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
+    let _sort_slot = params
+        .sort_gate
+        .acquire()
+        .await
+        .map_err(|error| report!("acquire bucket sort slot: {error}"))?;
     let mut writers: HashMap<String, SendableWriter> = HashMap::new();
     let mut metrics = Vec::new();
     let result: Result<()> = async {
@@ -704,7 +776,8 @@ async fn flush_window(
             }
             return Ok(());
         }
-        let (sort_exec, mut stream) = execute_sort(params, batches, sort_ctx)?;
+        let sort_ctx = io_session.task_ctx();
+        let (sort_exec, mut stream) = execute_sort(params, batches, &sort_ctx)?;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(|error| report!("bucket sort stream: {error}"))?;
             if batch.num_rows() == 0 {
@@ -752,6 +825,124 @@ async fn flush_window(
     Ok((outputs, metrics))
 }
 
+/// Streams a bucket window into `SortExec` one batch at a time.
+///
+/// Using a streaming source instead of `MemorySourceConfig` lets the sorter's
+/// memory reservation copy and spill batches as they are consumed, and frees
+/// the window's input buffers while the merge stream runs.
+#[derive(Debug)]
+struct BucketBatchesExec {
+    schema: SchemaRef,
+    batches: Mutex<Vec<RecordBatch>>,
+    properties: Arc<PlanProperties>,
+}
+
+impl BucketBatchesExec {
+    fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
+        Self {
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema.clone()),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+            schema,
+            batches: Mutex::new(batches),
+        }
+    }
+}
+
+impl DisplayAs for BucketBatchesExec {
+    fn fmt_as(
+        &self,
+        _t: DisplayFormatType,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(f, "BucketBatchesExec")
+    }
+}
+
+impl ExecutionPlanProperties for BucketBatchesExec {
+    fn output_partitioning(&self) -> &Partitioning {
+        &self.properties.partitioning
+    }
+
+    fn output_ordering(&self) -> Option<&LexOrdering> {
+        None
+    }
+
+    fn boundedness(&self) -> Boundedness {
+        Boundedness::Bounded
+    }
+
+    fn pipeline_behavior(&self) -> EmissionType {
+        EmissionType::Incremental
+    }
+
+    fn equivalence_properties(&self) -> &EquivalenceProperties {
+        &self.properties.eq_properties
+    }
+}
+
+impl ExecutionPlan for BucketBatchesExec {
+    fn name(&self) -> &str {
+        "BucketBatchesExec"
+    }
+
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        Vec::new()
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+        ) -> std::result::Result<
+            datafusion_common::tree_node::TreeNodeRecursion,
+            DataFusionError,
+        >,
+    ) -> std::result::Result<
+        datafusion_common::tree_node::TreeNodeRecursion,
+        DataFusionError,
+    > {
+        Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> std::result::Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        Ok(self)
+    }
+
+    fn execute(
+        &self,
+        _partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> std::result::Result<SendableRecordBatchStream, DataFusionError> {
+        let batches = std::mem::take(
+            &mut *self
+                .batches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let stream =
+            futures::stream::iter(batches.into_iter().map(Ok::<_, DataFusionError>));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            stream,
+        )))
+    }
+}
+
 fn execute_sort(
     params: &BucketWriterParams,
     batches: Vec<RecordBatch>,
@@ -774,11 +965,7 @@ fn execute_sort(
         .collect::<Result<Vec<_>>>()?;
     let ordering = LexOrdering::new(sort_exprs)
         .ok_or_else(|| report!("partitioning writer has empty sort expressions"))?;
-    let input = {
-        let partitions = [batches];
-        MemorySourceConfig::try_new_exec(&partitions, params.sort_schema.clone(), None)
-            .map_err(|error| report!("write window memory input: {error}"))?
-    };
+    let input = Arc::new(BucketBatchesExec::new(params.sort_schema.clone(), batches));
     let sort_exec = Arc::new(SortExec::new(ordering, input));
     let stream = sort_exec
         .execute(0, Arc::clone(task_ctx))
@@ -851,6 +1038,15 @@ async fn write_routed_batch(
     Ok(())
 }
 
+impl Drop for PartitioningAsyncWriter {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(task) = self.task.as_ref() {
+            task.abort();
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl AsyncBatchWriter for PartitioningAsyncWriter {
     async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<()> {
@@ -864,7 +1060,7 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
             .ok_or_else(|| report!("partitioning writer sender is closed"))?;
         if let Err(send_err) = sender.send(Ok(batch)).await {
             if let Some(task) = self.task.take() {
-                match task.await {
+                match task.join().await {
                     Ok(Err(error)) => self.err = Some(error),
                     Ok(Ok(_)) => {
                         self.err = Some(report!("partitioning writer exited early"))
@@ -896,7 +1092,7 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         self.sender.take();
         let span = tracing::info_span!("partitioning writer flush");
         let _guard = span.enter();
-        match task.await {
+        match task.join().await {
             Ok(Ok(outcome)) => {
                 self.metrics = MetricsSet::new();
                 for metric in outcome.metrics {
@@ -919,14 +1115,13 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
                 .send(Err(DataFusionError::Internal("external abort".to_string())))
                 .await;
         }
-        match task.await {
+        match task.join().await {
             Ok(Ok(_)) | Ok(Err(_)) => Ok(()),
             Err(error) => Err(report!("partitioning writer task failed: {error}")),
         }
     }
 
-    async fn close(mut self: Box<Self>) -> Result<()> {
-        let _ = &mut self;
+    async fn close(self: Box<Self>) -> Result<()> {
         Ok(())
     }
 
