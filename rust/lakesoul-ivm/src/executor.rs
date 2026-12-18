@@ -2304,6 +2304,7 @@ impl IvmSqlExecutor {
                 && (existing.bucket_columns.is_empty()
                     || existing.bucket_columns == bucket_columns)
                 && existing.file_format == internal_file_format()
+                && existing.hash_bucket_num == target.hash_bucket_num
             {
                 return Ok(existing);
             }
@@ -3371,6 +3372,7 @@ impl IvmSqlExecutor {
                 && existing.primary_keys == keys
                 && existing.range_partition_columns == range_partitions
                 && existing.bucket_columns == group_keys
+                && existing.hash_bucket_num == state.hash_bucket_num
             {
                 self.runtime
                     .metadata()
@@ -3500,6 +3502,7 @@ impl IvmSqlExecutor {
                 let table = self.runtime.open_table_by_id(&existing.table_id).await?;
                 if schema_matches(&table.schema, &schema)
                     && table.primary_keys == primary_keys
+                    && table.hash_bucket_num == mv.hash_bucket_num
                 {
                     if let Some(plan) = &partial_plan {
                         self.ensure_multi_agg_partial_state(
@@ -3610,7 +3613,9 @@ impl IvmSqlExecutor {
                 .await?
             {
                 let table = self.runtime.open_table_by_id(&existing.table_id).await?;
-                if schema_matches(&table.schema, &schema) {
+                if schema_matches(&table.schema, &schema)
+                    && table.hash_bucket_num == mv.hash_bucket_num
+                {
                     return Ok(Some(table.table_id));
                 }
                 self.runtime
@@ -3695,7 +3700,9 @@ impl IvmSqlExecutor {
             .await?
         {
             let table = self.runtime.open_table_by_id(&existing.table_id).await?;
-            if schema_matches(&table.schema, &schema) {
+            if schema_matches(&table.schema, &schema)
+                && table.hash_bucket_num == mv.hash_bucket_num
+            {
                 return Ok(Some(table.table_id));
             }
             self.runtime
@@ -3727,6 +3734,7 @@ impl IvmSqlExecutor {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
+        options.hash_bucket_num = mv.hash_bucket_num.clone();
         let table = create_ivm_table(self.runtime.client(), options).await?;
         Ok(Some(table.table_id))
     }

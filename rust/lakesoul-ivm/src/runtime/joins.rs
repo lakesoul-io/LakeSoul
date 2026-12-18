@@ -4541,6 +4541,7 @@ impl IvmRuntime {
         left_columns: &[String],
         right_columns: &[String],
         force: bool,
+        target: &IvmTable,
     ) -> Result<Vec<String>> {
         let left = left.projected_state_source(left_columns)?;
         let right = right.projected_state_source(right_columns)?;
@@ -4551,11 +4552,18 @@ impl IvmRuntime {
                 &left,
                 join_keys,
                 StateRole::JoinLeft,
+                target,
             )
             .await?
         } else {
-            self.ensure_join_side_state(view_id, &left, join_keys, StateRole::JoinLeft)
-                .await?
+            self.ensure_join_side_state(
+                view_id,
+                &left,
+                join_keys,
+                StateRole::JoinLeft,
+                target,
+            )
+            .await?
         };
         if let Some(state) = left_state {
             commit_ids.extend(
@@ -4569,11 +4577,18 @@ impl IvmRuntime {
                 &right,
                 right_keys,
                 StateRole::JoinRight,
+                target,
             )
             .await?
         } else {
-            self.ensure_join_side_state(view_id, &right, right_keys, StateRole::JoinRight)
-                .await?
+            self.ensure_join_side_state(
+                view_id,
+                &right,
+                right_keys,
+                StateRole::JoinRight,
+                target,
+            )
+            .await?
         };
         if let Some(state) = right_state {
             commit_ids.extend(
@@ -5563,7 +5578,10 @@ impl IvmRuntime {
             .await?
         {
             let table = self.open_table_by_id(&existing.table_id).await?;
-            if table.schema == schema && table.primary_keys == primary_keys {
+            if table.schema == schema
+                && table.primary_keys == primary_keys
+                && table.hash_bucket_num == output.hash_bucket_num
+            {
                 let output_files = output.current_files(&self.client).await?;
                 let index_files = table.current_files(&self.client).await?;
                 let mut stale = index_files.is_empty() && !output_files.is_empty();
@@ -5763,6 +5781,7 @@ impl IvmRuntime {
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.output,
             )
             .await?
         } else {
@@ -5774,6 +5793,7 @@ impl IvmRuntime {
                 &right_state_source,
                 right_join_keys,
                 StateRole::JoinRight,
+                &view.output,
             )
             .await?
         } else {
@@ -6368,6 +6388,7 @@ impl IvmRuntime {
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.output,
             )
             .await?
         } else if left_natural {
@@ -6377,6 +6398,7 @@ impl IvmRuntime {
                 &view.join_keys,
                 StateRole::JoinLeft,
                 false,
+                &view.output,
             )
             .await?
         } else {
@@ -6385,6 +6407,7 @@ impl IvmRuntime {
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.output,
             )
             .await?
         };
@@ -6976,6 +6999,7 @@ impl IvmRuntime {
                 &view.join_keys,
                 StateRole::JoinLeft,
                 false,
+                &view.mv,
             )
             .await?
         } else {
@@ -6984,6 +7008,7 @@ impl IvmRuntime {
                 &state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.mv,
             )
             .await?
         };
@@ -7319,6 +7344,7 @@ impl IvmRuntime {
                 &view.join_keys,
                 StateRole::JoinLeft,
                 false,
+                &view.mv,
             )
             .await?
         } else {
@@ -7327,6 +7353,7 @@ impl IvmRuntime {
                 &state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.mv,
             )
             .await?
         };
@@ -7448,6 +7475,7 @@ impl IvmRuntime {
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.output,
             )
             .await?
         } else if left_natural {
@@ -7457,6 +7485,7 @@ impl IvmRuntime {
                 &view.join_keys,
                 StateRole::JoinLeft,
                 false,
+                &view.output,
             )
             .await?
         } else {
@@ -7465,6 +7494,7 @@ impl IvmRuntime {
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.output,
             )
             .await?
         };
@@ -7626,6 +7656,7 @@ impl IvmRuntime {
                 StateRole::JoinLeft,
                 view.null_safe,
                 false,
+                &view.output,
             )
             .await?
         } else {
@@ -7639,6 +7670,7 @@ impl IvmRuntime {
                 StateRole::JoinRight,
                 view.null_safe,
                 false,
+                &view.output,
             )
             .await?
         } else {
@@ -8062,6 +8094,7 @@ impl IvmRuntime {
                     view.right_filter.as_deref(),
                 )?,
                 view.null_safe,
+                &view.output,
             )
             .await?,
         );
@@ -8214,6 +8247,7 @@ impl IvmRuntime {
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                &view.output,
             )
             .await?
         } else {
@@ -8227,6 +8261,7 @@ impl IvmRuntime {
                 StateRole::JoinRight,
                 view.null_safe,
                 false,
+                &view.output,
             )
             .await?
         } else {
@@ -9063,6 +9098,7 @@ impl IvmRuntime {
                     view.right_filter.as_deref(),
                 )?,
                 view.null_safe,
+                &view.output,
             )
             .await?,
         );
@@ -9591,6 +9627,7 @@ impl IvmRuntime {
                     StateRole::JoinLeft,
                     view.null_safe,
                     false,
+                    &view.output,
                 )
                 .await?;
             if let Some(state) = left_state {
@@ -9617,6 +9654,7 @@ impl IvmRuntime {
                     StateRole::JoinRight,
                     view.null_safe,
                     false,
+                    &view.output,
                 )
                 .await?;
             if let Some(state) = right_state {
