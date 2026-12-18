@@ -24,8 +24,8 @@ use datafusion_postgres::pgwire::error::PgWireResult;
 use datafusion_postgres::pgwire::messages::data::DataRow;
 use futures::StreamExt;
 
-const FLT_DIG: i32 = 6;
-const DBL_DIG: i32 = 15;
+const FLT_DIG: i32 = f32::DIGITS as i32;
+const DBL_DIG: i32 = f64::DIGITS as i32;
 
 #[derive(Debug, Clone, Copy)]
 enum FloatKind {
@@ -55,17 +55,13 @@ pub(crate) fn format_pg_f32(value: f32, extra_float_digits: i8) -> String {
     if extra >= 1 {
         let mut buffer = ryu::Buffer::new();
         let text = buffer.format_finite(value);
-        let (negative, digits, point) = normalize_decimal(text);
-        return format_decimal(negative, &digits, point, FLT_DIG);
+        let (is_negative, digits, point) = normalize_decimal(text);
+        return format_decimal(is_negative, &digits, point, FLT_DIG);
     }
-    let sig_digits = FLT_DIG + i32::from(extra);
-    let text = if sig_digits <= 0 {
-        format!("{:.0}", value.round())
-    } else {
-        format!("{:.*e}", (sig_digits - 1) as usize, value)
-    };
-    let (negative, digits, point) = normalize_decimal(&text);
-    format_decimal(negative, &digits, point, FLT_DIG)
+    let sig_digits = (FLT_DIG + i32::from(extra)).max(1);
+    let text = format!("{:.*e}", (sig_digits - 1) as usize, value);
+    let (is_negative, digits, point) = normalize_decimal(&text);
+    format_decimal(is_negative, &digits, point, sig_digits)
 }
 
 /// Formats an `f64` the way PostgreSQL's `float8out` does.
@@ -84,24 +80,20 @@ pub(crate) fn format_pg_f64(value: f64, extra_float_digits: i8) -> String {
     if extra >= 1 {
         let mut buffer = ryu::Buffer::new();
         let text = buffer.format_finite(value);
-        let (negative, digits, point) = normalize_decimal(text);
-        return format_decimal(negative, &digits, point, DBL_DIG);
+        let (is_negative, digits, point) = normalize_decimal(text);
+        return format_decimal(is_negative, &digits, point, DBL_DIG);
     }
-    let sig_digits = DBL_DIG + i32::from(extra);
-    let text = if sig_digits <= 0 {
-        format!("{:.0}", value.round())
-    } else {
-        format!("{:.*e}", (sig_digits - 1) as usize, value)
-    };
-    let (negative, digits, point) = normalize_decimal(&text);
-    format_decimal(negative, &digits, point, DBL_DIG)
+    let sig_digits = (DBL_DIG + i32::from(extra)).max(1);
+    let text = format!("{:.*e}", (sig_digits - 1) as usize, value);
+    let (is_negative, digits, point) = normalize_decimal(&text);
+    format_decimal(is_negative, &digits, point, sig_digits)
 }
 
 /// Splits a decimal or scientific text into `(negative, digits, point)`, where
 /// `digits` has no leading or trailing zeros and `point` is the number of
 /// digits left of the decimal point (so `10^(point-1) <= value < 10^point`).
 fn normalize_decimal(text: &str) -> (bool, String, i32) {
-    let (negative, text) = match text.strip_prefix('-') {
+    let (is_negative, text) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
     };
@@ -127,7 +119,7 @@ fn normalize_decimal(text: &str) -> (bool, String, i32) {
         .position(|byte| *byte != b'0')
         .unwrap_or(digits.len());
     if leading == digits.len() {
-        return (negative, "0".to_string(), 1);
+        return (is_negative, "0".to_string(), 1);
     }
     digits.drain(..leading);
     point -= leading as i32;
@@ -135,20 +127,20 @@ fn normalize_decimal(text: &str) -> (bool, String, i32) {
         digits.pop();
     }
     (
-        negative,
+        is_negative,
         String::from_utf8(digits).unwrap_or_default(),
         point,
     )
 }
 
 /// Formats normalized digits in PostgreSQL's fixed/scientific notation.
-fn format_decimal(negative: bool, digits: &str, point: i32, dig_limit: i32) -> String {
-    let fixed = point > -4 && point <= dig_limit;
+fn format_decimal(is_negative: bool, digits: &str, point: i32, dig_limit: i32) -> String {
+    let is_fixed = point > -4 && point <= dig_limit;
     let mut out = String::new();
-    if negative {
+    if is_negative {
         out.push('-');
     }
-    if fixed {
+    if is_fixed {
         if point <= 0 {
             out.push_str("0.");
             for _ in 0..-point {
@@ -241,8 +233,12 @@ fn rewrite_row(
     let mut out = bytes::BytesMut::with_capacity(row.data.len());
     let mut offset = 0usize;
     for column in columns {
-        let header = row.data.get(offset..offset + 4).ok_or_else(malformed_row)?;
-        let length = i32::from_be_bytes(header.try_into().expect("four bytes"));
+        let header = row
+            .data
+            .get(offset..offset + 4)
+            .ok_or_else(malformed_row_err)?;
+        let length =
+            i32::from_be_bytes(header.try_into().map_err(|_| malformed_row_err())?);
         offset += 4;
         if length < 0 {
             out.put_i32(-1);
@@ -252,12 +248,12 @@ fn rewrite_row(
         let cell = row
             .data
             .get(offset..offset + length)
-            .ok_or_else(malformed_row)?;
+            .ok_or_else(malformed_row_err)?;
         offset += length;
         let replacement = column.and_then(|column| rewrite_cell(cell, column));
         match replacement {
             Some(bytes) => {
-                out.put_i32(i32::try_from(bytes.len()).map_err(|_| malformed_row())?);
+                out.put_i32(i32::try_from(bytes.len()).map_err(|_| malformed_row_err())?);
                 out.put_slice(&bytes);
             }
             None => {
@@ -267,7 +263,7 @@ fn rewrite_row(
         }
     }
     if offset != row.data.len() {
-        return Err(malformed_row());
+        return Err(malformed_row_err());
     }
     row.data = out;
     Ok(row)
@@ -286,7 +282,7 @@ fn rewrite_cell(cell: &[u8], column: FloatColumn) -> Option<Vec<u8>> {
     Some(formatted.into_bytes())
 }
 
-fn malformed_row() -> datafusion_postgres::pgwire::error::PgWireError {
+fn malformed_row_err() -> datafusion_postgres::pgwire::error::PgWireError {
     datafusion_postgres::pgwire::error::PgWireError::ApiError(Box::new(
         std::io::Error::other("malformed DataRow while rewriting FLOAT text"),
     ))
@@ -358,5 +354,19 @@ mod tests {
         assert_eq!(format_pg_f32(123456.7, 0), "123457");
         assert_eq!(format_pg_f32(3.1415927, 0), "3.14159");
         assert_eq!(format_pg_f32(1.0e6, 0), "1e+06");
+    }
+
+    #[test]
+    fn negative_extra_float_digits_uses_precision_exponent_window() {
+        assert_eq!(format_pg_f64(1.0e13, -3), "1e+13");
+        assert_eq!(format_pg_f32(123456.0, -1), "1.2346e+05");
+        assert_eq!(format_pg_f32(12345.0, -2), "1.234e+04");
+    }
+
+    #[test]
+    fn precision_clamps_to_one_digit() {
+        assert_eq!(format_pg_f64(0.3, -15), "0.3");
+        assert_eq!(format_pg_f64(123.0, -15), "1e+02");
+        assert_eq!(format_pg_f32(0.3, -10), "0.3");
     }
 }
