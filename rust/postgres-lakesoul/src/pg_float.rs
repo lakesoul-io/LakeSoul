@@ -181,9 +181,9 @@ fn format_decimal(is_negative: bool, digits: &str, point: i32, dig_limit: i32) -
 
 /// Rewrites text-encoded FLOAT4 / FLOAT8 cells of a query response so they
 /// match PostgreSQL's `float4out` / `float8out` text.
-pub(crate) fn rewrite_float_text(response: Response) -> PgWireResult<Response> {
+pub(crate) fn rewrite_float_text(response: Response) -> Response {
     let Response::Query(query) = response else {
-        return Ok(response);
+        return response;
     };
     let columns: Vec<Option<FloatColumn>> = query
         .row_schema
@@ -204,7 +204,7 @@ pub(crate) fn rewrite_float_text(response: Response) -> PgWireResult<Response> {
         })
         .collect();
     if columns.iter().all(Option::is_none) {
-        return Ok(Response::Query(query));
+        return Response::Query(query);
     }
 
     let QueryResponse {
@@ -220,14 +220,14 @@ pub(crate) fn rewrite_float_text(response: Response) -> PgWireResult<Response> {
         ),
     );
     rewritten.command_tag = command_tag;
-    Ok(Response::Query(rewritten))
+    Response::Query(rewritten)
 }
 
 fn rewrite_row(
     mut row: DataRow,
     columns: &[Option<FloatColumn>],
 ) -> PgWireResult<DataRow> {
-    if columns.iter().all(Option::is_none) || row.field_count as usize != columns.len() {
+    if row.field_count as usize != columns.len() {
         return Ok(row);
     }
     let mut out = bytes::BytesMut::with_capacity(row.data.len());

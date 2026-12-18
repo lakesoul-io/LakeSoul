@@ -587,14 +587,7 @@ impl LakeSoulQueryRouter {
                 // sent cannot write the stale pre-hook one back.
                 transaction_status = client.transaction_status();
                 for response in responses {
-                    let response = match crate::pg_float::rewrite_float_text(response) {
-                        Ok(response) => response,
-                        Err(error) => {
-                            execution.end_after_send(StatementOutcome::Failed);
-                            state.cancellation.finish_execution(&execution);
-                            return Err(error);
-                        }
-                    };
+                    let response = crate::pg_float::rewrite_float_text(response);
                     let response = match crate::pg_numeric::rewrite_numeric_text(response)
                     {
                         Ok(response) => response,
@@ -1737,7 +1730,7 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
         responses
             .into_iter()
             .map(|response| {
-                let response = crate::pg_float::rewrite_float_text(response)?;
+                let response = crate::pg_float::rewrite_float_text(response);
                 let response = crate::pg_numeric::rewrite_numeric_text(response)?;
                 Ok(guard_response(response, &execution))
             })
@@ -2172,13 +2165,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             }
             None => response,
         };
-        let response = match crate::pg_float::rewrite_float_text(response) {
-            Ok(response) => response,
-            Err(error) => {
-                execution.end(StatementOutcome::Failed);
-                return Err(error);
-            }
-        };
+        let response = crate::pg_float::rewrite_float_text(response);
         let response = match crate::pg_numeric::rewrite_numeric_text(response) {
             Ok(response) => response,
             Err(error) => {
