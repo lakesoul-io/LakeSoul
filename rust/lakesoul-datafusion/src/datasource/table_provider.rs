@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::env;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder, SchemaRef};
 use arrow::error::ArrowError;
@@ -227,6 +227,20 @@ pub enum TableReadSnapshot {
     AsOfMs(i64),
 }
 
+/// Lifetime of the process-local table size hint cache.  The value is only an
+/// optimizer estimate; a short TTL avoids re-reading metadata for every new
+/// session's provider build while bounding staleness after writes.
+const TABLE_SIZE_HINT_TTL: Duration = Duration::from_secs(30);
+
+struct TableSizeHintEntry {
+    at: Instant,
+    bytes: Option<usize>,
+}
+
+static TABLE_SIZE_HINTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, TableSizeHintEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 /// Approximate total compressed size of a table's active files.
 ///
 /// Used only for optimizer cardinality estimates (join ordering); unknown or
@@ -238,28 +252,39 @@ pub(crate) async fn load_table_size_hint(
     if table_id.is_empty() {
         return None;
     }
-    let partitions = client.get_all_partition_info(table_id).await.ok()?;
-    let mut total: u64 = 0;
-    let mut known = false;
-    let mut stream = futures::stream::iter(partitions.into_iter().map(|partition| {
-        let client = client.clone();
-        async move {
-            client
-                .get_data_file_infos_of_single_partition(&partition)
-                .await
-        }
-    }))
-    .buffer_unordered(8);
-    while let Some(result) = stream.next().await {
-        let files = result.ok()?;
-        for file in files {
-            if file.file_op == "add" && file.size > 0 {
-                total = total.saturating_add(file.size as u64);
-                known = true;
-            }
+    {
+        let cache = TABLE_SIZE_HINTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.get(table_id)
+            && entry.at.elapsed() < TABLE_SIZE_HINT_TTL
+        {
+            return entry.bytes;
         }
     }
-    known.then(|| usize::try_from(total).ok()).flatten()
+    let bytes = client
+        .active_file_size_hint(table_id)
+        .await
+        .ok()
+        .and_then(|total| (total > 0).then(|| usize::try_from(total).ok()).flatten());
+    // Do not cache an empty/unknown hint: writes often happen right after a
+    // table is created, and the next planning pass should observe the files.
+    if let Some(bytes) = bytes {
+        let mut cache = TABLE_SIZE_HINTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() > 4096 {
+            cache.retain(|_, entry| entry.at.elapsed() < TABLE_SIZE_HINT_TTL);
+        }
+        cache.insert(
+            table_id.to_string(),
+            TableSizeHintEntry {
+                at: Instant::now(),
+                bytes: Some(bytes),
+            },
+        );
+    }
+    bytes
 }
 
 #[derive(Debug)]
@@ -911,6 +936,7 @@ impl LakeSoulTableProvider {
             client,
             lakesoul_io_config,
             table_info,
+            true,
         )
         .await
     }
@@ -933,8 +959,14 @@ impl LakeSoulTableProvider {
                 provider_options.object_store_options.clone(),
             )?
             .build();
-        Self::try_new_inner(provider_options, self.client.clone(), io_config, table_info)
-            .await
+        Self::try_new_inner(
+            provider_options,
+            self.client.clone(),
+            io_config,
+            table_info,
+            true,
+        )
+        .await
     }
 
     /// Rebuild this provider from a pending `ALTER TABLE` definition.
@@ -975,8 +1007,32 @@ impl LakeSoulTableProvider {
         lakesoul_io_config: LakeSoulIOConfig,
         table_info: Arc<TableInfo>,
     ) -> Result<Self> {
-        Self::try_new_inner(provider_options, client, lakesoul_io_config, table_info)
-            .await
+        Self::try_new_inner(
+            provider_options,
+            client,
+            lakesoul_io_config,
+            table_info,
+            true,
+        )
+        .await
+    }
+
+    /// Build a provider for an internal key scan that does not feed the join
+    /// optimizer; skip the table size hint metadata query.
+    pub(crate) async fn try_new_without_session_without_size_hint(
+        provider_options: LakeSoulProviderOptions,
+        client: MetaDataClientRef,
+        lakesoul_io_config: LakeSoulIOConfig,
+        table_info: Arc<TableInfo>,
+    ) -> Result<Self> {
+        Self::try_new_inner(
+            provider_options,
+            client,
+            lakesoul_io_config,
+            table_info,
+            false,
+        )
+        .await
     }
 
     #[instrument(
@@ -994,6 +1050,7 @@ impl LakeSoulTableProvider {
         client: MetaDataClientRef,
         lakesoul_io_config: LakeSoulIOConfig,
         table_info: Arc<TableInfo>,
+        load_size_hint: bool,
     ) -> Result<Self> {
         let logical_schema = Arc::new(schema_from_table_info_metadata(
             &table_info.table_schema,
@@ -1067,7 +1124,11 @@ impl LakeSoulTableProvider {
                 &table_info.properties,
             )
             .unwrap_or_default();
-        let estimated_bytes = load_table_size_hint(&client, &table_info.table_id).await;
+        let estimated_bytes = if load_size_hint {
+            load_table_size_hint(&client, &table_info.table_id).await
+        } else {
+            None
+        };
         Ok(Self {
             listing_options,
             listing_table_paths,

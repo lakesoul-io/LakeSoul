@@ -17,9 +17,10 @@ use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     CteAsMaterialized, DataType as SqlDataType, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, LimitClause,
-    ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableAliasColumnDef,
-    TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
+    LimitClause, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement,
+    TableAliasColumnDef, TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
@@ -292,7 +293,7 @@ fn invalid_bytea_literal(text: &str) -> PgWireError {
 /// is not implemented here, so the query never reaches the catalog scan.
 /// LakeSoul's catalog keeps the primary-key columns in the table provider, so
 /// the hook answers pgjdbc's outer six-column projection directly from those
-
+///
 /// Whether a statement is a catalog-projection query needing rewrite.
 pub fn is_catalog_projection_query(statement: &Statement) -> bool {
     is_catalog_projection_query_impl(statement)
@@ -502,7 +503,11 @@ pub fn rewrite_multi_use_ctes(sql: &str) -> Option<String> {
     let candidates: HashSet<String> = with
         .cte_tables
         .iter()
-        .filter(|cte| cte.materialized.is_none() && cte.alias.name.quote_style.is_none())
+        .filter(|cte| {
+            cte.materialized.is_none()
+                && cte.alias.name.quote_style.is_none()
+                && cte_body_is_expensive(&cte.query)
+        })
         .map(|cte| cte.alias.name.value.to_ascii_lowercase())
         .collect();
     if candidates.is_empty() {
@@ -556,6 +561,106 @@ impl Visitor for CteReferenceCounter<'_> {
             if self.candidates.contains(&name) {
                 *self.counts.entry(name).or_default() += 1;
             }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether a CTE body is more expensive than a single base-table scan.
+///
+/// Plain scans are left inline so each reference can still prune partitions
+/// and apply its own filters; marking them `MATERIALIZED` disables both.
+fn cte_body_is_expensive(query: &Query) -> bool {
+    let mut visitor = CteCostVisitor::default();
+    let _ = Visit::visit(query, &mut visitor);
+    visitor.expensive
+}
+
+#[derive(Default)]
+struct CteCostVisitor {
+    expensive: bool,
+    relations: usize,
+}
+
+impl Visitor for CteCostVisitor {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if query.with.is_some()
+            || query.order_by.is_some()
+            || query.limit_clause.is_some()
+            || query.fetch.is_some()
+            || !query.locks.is_empty()
+            || query.for_clause.is_some()
+            || query.settings.is_some()
+            || query.format_clause.is_some()
+            || !query.pipe_operators.is_empty()
+        {
+            self.expensive = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        let grouped = match &select.group_by {
+            GroupByExpr::All(_) => true,
+            GroupByExpr::Expressions(exprs, _) => !exprs.is_empty(),
+        };
+        if select.distinct.is_some()
+            || grouped
+            || select.having.is_some()
+            || select.prewhere.is_some()
+            || select.top.is_some()
+            || select.into.is_some()
+            || select.qualify.is_some()
+            || !select.named_window.is_empty()
+            || !select.lateral_views.is_empty()
+            || !select.connect_by.is_empty()
+            || !select.cluster_by.is_empty()
+            || !select.distribute_by.is_empty()
+            || !select.sort_by.is_empty()
+            || select.from.len() > 1
+            || select.from.iter().any(|table| !table.joins.is_empty())
+        {
+            self.expensive = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(
+        &mut self,
+        table_factor: &TableFactor,
+    ) -> ControlFlow<Self::Break> {
+        match table_factor {
+            TableFactor::Table { args: None, .. } => ControlFlow::Continue(()),
+            _ => {
+                self.expensive = true;
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    fn pre_visit_relation(&mut self, _relation: &ObjectName) -> ControlFlow<Self::Break> {
+        self.relations += 1;
+        if self.relations > 1 {
+            self.expensive = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if matches!(
+            expr,
+            Expr::Function(_)
+                | Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+        ) {
+            self.expensive = true;
+            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     }
@@ -615,6 +720,14 @@ mod tests {
             1,
             "{rewritten}"
         );
+    }
+
+    #[test]
+    fn plain_scan_multi_use_cte_is_left_inline() {
+        let sql = "WITH t AS (SELECT part, b FROM tbl) \
+                   SELECT part, b FROM t WHERE part = 0 \
+                   UNION ALL SELECT part, b FROM t WHERE part = 1";
+        assert_eq!(rewrite_multi_use_ctes(sql), None);
     }
 
     #[test]

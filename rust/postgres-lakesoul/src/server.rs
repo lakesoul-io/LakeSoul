@@ -183,7 +183,11 @@ where
 }
 
 /// Rewrite DDL sqlparser cannot parse to the sentinel SELECT its hook claims.
-fn rewrite_special_statements(sql: &str, ivm_enabled: bool) -> PgWireResult<String> {
+fn rewrite_special_statements(
+    sql: &str,
+    ivm_enabled: bool,
+    distributed: bool,
+) -> PgWireResult<String> {
     // `ALTER TABLE ... RESET (...)` is not in sqlparser either; it becomes the
     // `SET (k = NULL)` form `DdlStatementHook` reads as a reset.
     let sql = crate::alter::rewrite_reset_options(sql).unwrap_or_else(|| sql.to_string());
@@ -207,7 +211,9 @@ fn rewrite_special_statements(sql: &str, ivm_enabled: bool) -> PgWireResult<Stri
     // PostgreSQL materializes a multi-referenced CTE; DataFusion inlines it
     // unless asked, which would evaluate the body once per reference. IVM
     // analyzes the original statement shape, so its INSERTs stay untouched.
-    let sql = if ivm_enabled {
+    // Distributed sessions inline deterministic materialized CTEs before
+    // planning stages, so there is no reason to add MATERIALIZED here.
+    let sql = if ivm_enabled || distributed {
         sql
     } else {
         postgres_pgcompat_visitors::rewrite_multi_use_ctes(&sql).unwrap_or(sql)
@@ -495,6 +501,7 @@ impl LakeSoulQueryRouter {
             let query_text = rewrite_special_statements(
                 &query_text,
                 crate::ivm::ivm_enabled(&state.session.context),
+                state.session.distributed(),
             )?;
             // COPY takes over the connection until `CopyDone`; the rest of a
             // batch would never run. The check runs on the text because the
@@ -1717,6 +1724,7 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
         let query = rewrite_special_statements(
             query,
             crate::ivm::ivm_enabled(&state.session.context),
+            state.session.distributed(),
         )?;
         let query = query.as_str();
         // The whole text in one call: `on_query` hands a statement of a batch
@@ -1843,6 +1851,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             message.query = rewrite_special_statements(
                 &message.query,
                 crate::ivm::ivm_enabled(&state.session.context),
+                state.session.distributed(),
             )?;
             reject_prepared_batch(&message.query)?;
             let original_sql = message.query.clone();

@@ -208,6 +208,7 @@ fn rewrite_outer_aggregate(
     let Some(new_left) = inject_carried_sum(
         &top_join.left,
         left_key,
+        right_key,
         quantity_column,
         outer_fact_scan,
         outer_result_type,
@@ -277,6 +278,7 @@ fn schema_matches(left: &DFSchema, right: &DFSchema) -> bool {
 fn inject_carried_sum(
     plan: &LogicalPlan,
     outer_key: &Column,
+    fact_key: &Column,
     quantity_column: &Column,
     outer_fact_scan: &TableScan,
     result_type: &datafusion::arrow::datatypes::DataType,
@@ -286,6 +288,7 @@ fn inject_carried_sum(
             let Some(new_input) = inject_carried_sum(
                 &projection.input,
                 outer_key,
+                fact_key,
                 quantity_column,
                 outer_fact_scan,
                 result_type,
@@ -317,6 +320,7 @@ fn inject_carried_sum(
             let Some(new_input) = inject_carried_sum(
                 &filter.input,
                 outer_key,
+                fact_key,
                 quantity_column,
                 outer_fact_scan,
                 result_type,
@@ -333,9 +337,12 @@ fn inject_carried_sum(
         }
         LogicalPlan::Join(join) => {
             if join.join_type == JoinType::LeftSemi {
+                // `outer_key` is the preserved key; the fact-side key is
+                // supplied by the caller as `fact_key`.
                 return build_reused_semi(
                     join,
                     outer_key,
+                    fact_key,
                     quantity_column,
                     outer_fact_scan,
                     result_type,
@@ -350,6 +357,7 @@ fn inject_carried_sum(
             if let Some(new_left) = inject_carried_sum(
                 &join.left,
                 outer_key,
+                fact_key,
                 quantity_column,
                 outer_fact_scan,
                 result_type,
@@ -371,6 +379,7 @@ fn inject_carried_sum(
             if let Some(new_right) = inject_carried_sum(
                 &join.right,
                 outer_key,
+                fact_key,
                 quantity_column,
                 outer_fact_scan,
                 result_type,
@@ -398,6 +407,7 @@ fn inject_carried_sum(
 fn build_reused_semi(
     semi: &Join,
     outer_key: &Column,
+    fact_key: &Column,
     quantity_column: &Column,
     outer_fact_scan: &TableScan,
     result_type: &datafusion::arrow::datatypes::DataType,
@@ -469,15 +479,38 @@ fn build_reused_semi(
     let LogicalPlan::TableScan(inner_fact_scan) = aggregate.input.as_ref() else {
         return Ok(None);
     };
-    if inner_fact_scan.table_name != outer_fact_scan.table_name
+    if !same_scan_table(outer_fact_scan, inner_fact_scan)
         || !inner_fact_scan.filters.is_empty()
         || inner_fact_scan.fetch.is_some()
         || inner_fact_scan.skip.is_some()
     {
         return Ok(None);
     }
-    if resolve_column(&inner_fact_scan.projected_schema, group_column).is_none()
-        || resolve_column(&inner_fact_scan.projected_schema, inner_sum_column).is_none()
+    let Some(inner_group_key) =
+        resolve_column(&inner_fact_scan.projected_schema, group_column)
+    else {
+        return Ok(None);
+    };
+    let Some(inner_sum_key) =
+        resolve_column(&inner_fact_scan.projected_schema, inner_sum_column)
+    else {
+        return Ok(None);
+    };
+    // The outer join's fact-side key must be the same fact column as the
+    // existence subquery's group key; otherwise the outer join matches a
+    // different set of fact rows than the carried sum.
+    let Some(outer_fact_key) =
+        resolve_column(&outer_fact_scan.projected_schema, fact_key)
+    else {
+        return Ok(None);
+    };
+    let Some(outer_quantity) =
+        resolve_column(&outer_fact_scan.projected_schema, quantity_column)
+    else {
+        return Ok(None);
+    };
+    if outer_fact_key.name != inner_group_key.name
+        || outer_quantity.name != inner_sum_key.name
     {
         return Ok(None);
     }
@@ -519,6 +552,40 @@ fn build_reused_semi(
         return Ok(None);
     };
     Ok(Some(LogicalPlan::Projection(projection)))
+}
+
+/// Whether two scans read the same LakeSoul table (and table instance).
+fn same_scan_table(left: &TableScan, right: &TableScan) -> bool {
+    if left.table_name != right.table_name {
+        return false;
+    }
+    let (Ok(left_provider), Ok(right_provider)) = (
+        source_as_provider(&left.source),
+        source_as_provider(&right.source),
+    ) else {
+        return false;
+    };
+    match (
+        left_provider.downcast_ref::<LakeSoulTableProvider>(),
+        right_provider.downcast_ref::<LakeSoulTableProvider>(),
+    ) {
+        (Some(left), Some(right)) => {
+            left.table_info.table_id == right.table_info.table_id
+        }
+        _ => false,
+    }
+}
+
+/// Whether a single-column primary key is globally unique.  LakeSoul primary
+/// keys are unique only within a range partition, so the key must also cover
+/// every range-partition column.
+fn single_key_is_globally_unique(provider: &LakeSoulTableProvider, column: &str) -> bool {
+    provider.primary_keys.len() == 1
+        && provider.primary_keys[0] == column
+        && provider
+            .range_partitions
+            .iter()
+            .all(|partition| partition == column)
 }
 
 fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
@@ -580,7 +647,7 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             let key_in_right = resolve_column(join.right.schema(), key);
             match (key_in_left, key_in_right) {
                 (Some(left_key), None) => {
-                    let Some(on_left) = resolve_column(join.left.schema(), on_left)
+                    let Some(_on_left) = resolve_column(join.left.schema(), on_left)
                     else {
                         return false;
                     };
@@ -590,20 +657,18 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
                     };
                     plan_unique_on(&join.left, &left_key)
                         && plan_unique_on(&join.right, &on_right)
-                        && (on_left.name.is_empty() || true)
                 }
                 (None, Some(right_key)) => {
                     let Some(on_left) = resolve_column(join.left.schema(), on_left)
                     else {
                         return false;
                     };
-                    let Some(on_right) = resolve_column(join.right.schema(), on_right)
+                    let Some(_on_right) = resolve_column(join.right.schema(), on_right)
                     else {
                         return false;
                     };
                     plan_unique_on(&join.right, &right_key)
                         && plan_unique_on(&join.left, &on_left)
-                        && (on_right.name.is_empty() || true)
                 }
                 _ => false,
             }
@@ -618,7 +683,7 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             let Some(provider) = provider.downcast_ref::<LakeSoulTableProvider>() else {
                 return false;
             };
-            provider.primary_keys.len() == 1 && provider.primary_keys[0] == column.name
+            single_key_is_globally_unique(provider, &column.name)
         }
         _ => false,
     }

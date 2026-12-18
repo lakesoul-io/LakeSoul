@@ -34,6 +34,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 
 use crate::physical_plan::lakesoul_scan::LakeSoulScanExec;
 
@@ -70,7 +71,9 @@ impl PhysicalOptimizerRule for LakeSoulAggregateStageRule {
             {
                 return Ok(Transformed::no(node));
             }
-            if !input_is_scattered_composite_prefix(partial) {
+            if !input_is_scattered_composite_prefix(partial)
+                || !prefix_is_known_high_cardinality(partial)
+            {
                 return Ok(Transformed::no(node));
             }
             let group_exprs = partial.group_expr().input_exprs();
@@ -105,6 +108,46 @@ impl PhysicalOptimizerRule for LakeSoulAggregateStageRule {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Whether the group-key prefix is known to be high-cardinality.
+///
+/// Replacing the partial/final pair with a single shuffled aggregate only pays
+/// off when the partial stage barely reduces rows.  Without column NDV
+/// statistics (or when the prefix has few groups), keep DataFusion's default
+/// partial/final plan so a low-cardinality prefix still collapses before the
+/// shuffle.
+fn prefix_is_known_high_cardinality(partial: &AggregateExec) -> bool {
+    let Ok(statistics) =
+        StatisticsContext::new().compute_arc(partial.input(), &StatisticsArgs::new())
+    else {
+        return false;
+    };
+    let Some(rows) = statistics
+        .num_rows
+        .get_value()
+        .copied()
+        .filter(|rows| *rows > 0)
+    else {
+        return false;
+    };
+    let Some(max_distinct) =
+        partial
+            .group_expr()
+            .input_exprs()
+            .iter()
+            .try_fold(0usize, |max, expr| {
+                let column = expr.downcast_ref::<Column>()?;
+                let column_stats = statistics.column_statistics.get(column.index())?;
+                let distinct = column_stats.distinct_count.get_value().copied()?;
+                Some(max.max(distinct))
+            })
+    else {
+        return false;
+    };
+    // The combined group count is at least the largest single-column NDV;
+    // require the prefix to retain at least a quarter of the input rows.
+    max_distinct.saturating_mul(4) >= rows
 }
 
 /// Whether the partial aggregate's input is a LakeSoul scan bucketed on a

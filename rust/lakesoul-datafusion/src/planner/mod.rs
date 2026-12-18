@@ -7,7 +7,9 @@
 pub mod aggregate_join_reuse;
 pub mod checked_arithmetic;
 pub mod delete;
+pub(crate) mod determinism;
 pub mod fold_vector_literals;
+pub mod inline_materialized_cte;
 pub mod join_reorder;
 mod physical_planner;
 pub mod query_planner;

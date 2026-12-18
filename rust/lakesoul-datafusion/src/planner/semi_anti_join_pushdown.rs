@@ -28,6 +28,8 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
+use crate::planner::determinism::plan_is_repeatable;
+
 #[derive(Debug, Default)]
 pub struct SemiAntiJoinPushdownRule;
 
@@ -238,6 +240,16 @@ fn push_into_aggregate(join: &Join) -> DFResult<Option<LogicalPlan>> {
             _ => return Ok(None),
         }
     };
+    if aggregate
+        .group_expr
+        .iter()
+        .any(|expr| matches!(expr, Expr::GroupingSet(_)))
+    {
+        return Ok(None);
+    }
+    let Expr::Column(_) = group_expr else {
+        return Ok(None);
+    };
     if matches!(
         aggregate.input.as_ref(),
         LogicalPlan::Join(existing)
@@ -301,6 +313,12 @@ fn push_into_aggregate(join: &Join) -> DFResult<Option<LogicalPlan>> {
         (false, true) => Arc::clone(&inner.right),
         _ => return Ok(None),
     };
+    // The dimension subtree is copied below the aggregate while the original
+    // copy remains under the inner join.  Volatile expressions would produce
+    // two different row sets for the two copies.
+    if !plan_is_repeatable(&dimension) {
+        return Ok(None);
+    }
     let dimension_key = Expr::Column(left_column.clone());
     let filtered_input = Join::try_new(
         Arc::clone(&aggregate.input),
