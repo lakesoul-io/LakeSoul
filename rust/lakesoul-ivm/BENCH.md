@@ -425,15 +425,15 @@ Incremental refresh per round (median of the printed rounds):
 
 ### View layout and cache (1M rows, 2026-12)
 
-The discovery view tables used the default 4 hash buckets.  A keyed probe
-without the persistent pk locator reads the whole bucket slice, so each
-refresh touches roughly a quarter of its MV even when the delta is one
-commit.  The coordinator now creates the discovery views with 64 buckets
-(existing tables keep their layout until recreated), the `compaction_ops`
-projection view is folded away (`is_del` is derived from `file_op` in the
-`del_max` filter and the `active` filter), and the disk cache bounds the
-remaining probes.  The 1M-row chain (P=10000, H=20, K=5, delta = 1 appended
-commit) measures:
+The discovery view tables default to 4 hash buckets.  A keyed probe without
+the persistent pk locator reads the whole bucket slice, so each refresh
+touches roughly a quarter of its MV even when the delta is one commit.
+Raising the view bucket count (`--discovery-view-buckets`, or
+`BENCH_BUCKETS=64` in the benchmark; existing tables keep their layout until
+recreated) and folding the `compaction_ops` projection view away (`is_del`
+is derived from `file_op` in the `del_max` filter and the `active` filter)
+changes the 1M-row chain (P=10000, H=20, K=5, delta = 1 appended commit) as
+follows; the disk cache then bounds the remaining probes:
 
 | configuration | chain refresh | active-view scan | full SQL replay |
 |---|---|---|---|

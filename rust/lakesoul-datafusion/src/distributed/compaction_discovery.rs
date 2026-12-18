@@ -26,6 +26,8 @@ use super::compaction::CompactionFile;
 use super::compaction_coordinator::{CompactionCoordinator, LoadedSnapshot};
 
 pub const DEFAULT_MIRROR_NAMESPACE: &str = "lakesoul_meta";
+/// Default hash bucket count for newly created IVM discovery view tables.
+pub const DEFAULT_IVM_VIEW_BUCKETS: u32 = 4;
 
 pub struct DiscoveryConfig {
     /// Namespace (PostgreSQL database in the destination endpoint) holding the
@@ -43,6 +45,9 @@ pub struct DiscoveryConfig {
     /// failure falls back to the plain-SQL scan, then to per-partition
     /// discovery.
     pub ivm_enabled: bool,
+    /// Hash bucket count for discovery view tables created by
+    /// `ensure_ivm_views`. Existing tables keep their recorded layout.
+    pub ivm_view_buckets: u32,
 }
 
 impl Default for DiscoveryConfig {
@@ -53,6 +58,7 @@ impl Default for DiscoveryConfig {
             excluded_tables: BTreeSet::new(),
             include_mirror_namespace: false,
             ivm_enabled: false,
+            ivm_view_buckets: DEFAULT_IVM_VIEW_BUCKETS,
         }
     }
 }
@@ -881,6 +887,9 @@ impl CompactionCoordinator {
             IvmRuntime, IvmRuntimeConfig, IvmTable, IvmTableOptions,
             fanout_mv_schema_for,
         };
+        if self.config.ivm_view_buckets == 0 {
+            return Err(invalid("discovery view bucket count must be positive"));
+        }
         let ns_name = self.mirror_namespace()?.to_owned();
         let ns = format!("\"{ns_name}\"");
         // The executor plans against this plain session: the LakeSoul
@@ -1348,10 +1357,10 @@ impl CompactionCoordinator {
             .with_primary_keys(primary_keys.clone())
             .with_bucket_columns(bucket_columns.clone())
             .with_cdc_column(IVM_ROW_KINDS_COLUMN);
-            // A keyed probe reads a whole bucket slice; 64 buckets bound
-            // that slice on large mirrors.  Existing tables keep their
-            // layout until recreated.
-            options.hash_bucket_num = "64".to_string();
+            // Discovery views span all target tables, so their layout is a
+            // coordinator setting rather than one target table's bucket count.
+            // Existing tables keep their layout until recreated.
+            options.hash_bucket_num = self.config.ivm_view_buckets.to_string();
             runtime
                 .create_table(options)
                 .await
@@ -1688,6 +1697,13 @@ mod tests {
         let error = coordinator.scan_candidates().await.unwrap_err().to_string();
         assert!(error.contains("NULL mirror JSON array"), "{error}");
         Ok(())
+    }
+
+    #[test]
+    fn discovery_config_defaults_to_four_view_buckets() {
+        let config = DiscoveryConfig::default();
+        assert_eq!(config.ivm_view_buckets, DEFAULT_IVM_VIEW_BUCKETS);
+        assert_eq!(config.ivm_view_buckets, 4);
     }
 
     #[test]

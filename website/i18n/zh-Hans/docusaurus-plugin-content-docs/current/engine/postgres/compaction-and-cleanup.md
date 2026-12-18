@@ -142,7 +142,7 @@ execute 模式必须带对象存储参数。没有 `--warehouse-prefix` 和对�
 | 磁盘缓存关 | ~3.4 s | ~1.1 s |
 | 磁盘缓存开（`LAKESOUL_CACHE`，Helm 默认） | ~1.9 s | ~1.1 s |
 
-发现视图现以 64 个 hash bucket 创建，且链路已去掉原 `compaction_ops` 投影视图（`is_del` 改为在下游从 `file_op` 推导）；已有视图表需要重建才能采用新布局。用 4 个 bucket 与未融合的旧链测量时，同一刷新 cache 关约 6.0 s、cache 开约 3.5 s。
+链路已去掉原 `compaction_ops` 投影视图（`is_del` 改为在下游从 `file_op` 推导）；已有视图表需要重建才能采用新的链路。发现视图默认使用 4 个 hash bucket，可通过 `--discovery-view-buckets` 配置；上表数字使用 64 个 bucket 与融合后的链路测量。用 4 个 bucket 与未融合的旧链测量时，同一刷新 cache 关约 6.0 s、cache 开约 3.5 s。
 
 清理发现（镜像 `partition_info` 行数；增量为单个分区新增 1 个版本）：
 
