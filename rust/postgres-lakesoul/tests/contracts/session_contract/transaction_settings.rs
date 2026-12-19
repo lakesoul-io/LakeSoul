@@ -495,13 +495,14 @@ async fn set_local_in_an_implicit_block_is_refused(h: &Harness) -> Result<()> {
     Ok(())
 }
 
-const SETTING_FIELDS: [&str; 6] = [
+const SETTING_FIELDS: [&str; 7] = [
     "search_path",
     "application_name",
     "DateStyle",
     "IntervalStyle",
     "bytea_output",
     "extra_float_digits",
+    "default_transaction_read_only",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -676,6 +677,34 @@ fn setting_scenarios(protocol: Protocol) -> Vec<(&'static str, Vec<SettingStep>)
                 RunSetting("COMMIT"),
                 Check("search_path", Want::Baseline),
                 Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            // Both spellings store `default_transaction_read_only`; neither
+            // changes the open block's own access mode.
+            "default-read-only-follows-blocks",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET default_transaction_read_only = on"),
+                Check("default_transaction_read_only", Want::Value("on")),
+                RunSetting("ROLLBACK"),
+                Check("default_transaction_read_only", Want::Baseline),
+                RunSetting("BEGIN"),
+                RunSetting("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"),
+                Check("default_transaction_read_only", Want::Value("on")),
+                RunSetting("ROLLBACK"),
+                Check("default_transaction_read_only", Want::Baseline),
+                RunSetting("BEGIN"),
+                RunSetting("SET LOCAL default_transaction_read_only = on"),
+                Check("default_transaction_read_only", Want::Value("on")),
+                RunSetting("COMMIT"),
+                Check("default_transaction_read_only", Want::Baseline),
+                RunSetting("BEGIN"),
+                RunSetting("SET default_transaction_read_only = on"),
+                RunSetting("COMMIT"),
+                Check("default_transaction_read_only", Want::Value("on")),
+                RunSetting("SET default_transaction_read_only = off"),
+                Check("default_transaction_read_only", Want::Baseline),
             ],
         ),
         (

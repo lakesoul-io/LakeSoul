@@ -224,10 +224,21 @@ async fn session_characteristics_set_the_default_access_mode_case(
         .await
         .context("the current block stays read-write")?;
     lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+    // Like any setting, ROLLBACK undoes it, as in PostgreSQL.
+    let shown = first_value(&lake, "SHOW default_transaction_read_only").await?;
+    ensure!(
+        shown.as_deref() == Some("off"),
+        "SHOW default_transaction_read_only after ROLLBACK, got {shown:?}"
+    );
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.simple_query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        .await
+        .context("SET SESSION CHARACTERISTICS inside a block")?;
+    lake.batch_execute("COMMIT").await.context("COMMIT")?;
     let shown = first_value(&lake, "SHOW default_transaction_read_only").await?;
     ensure!(
         shown.as_deref() == Some("on"),
-        "SHOW default_transaction_read_only, got {shown:?}"
+        "SHOW default_transaction_read_only after COMMIT, got {shown:?}"
     );
 
     lake.batch_execute("BEGIN")

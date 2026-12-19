@@ -128,6 +128,7 @@ pub(crate) const TRACKED_METADATA: &[&str] = &[
     "bytea_output",
     "extra_float_digits",
     "application_name",
+    DEFAULT_READ_ONLY_PARAMETER,
 ];
 
 /// Counts the session-setting changes of one connection and remembers the
@@ -515,7 +516,7 @@ impl SessionSettingsHook {
             } if normalized_parameter(variable)
                 .eq_ignore_ascii_case(DEFAULT_READ_ONLY_PARAMETER) =>
             {
-                Some(assign_default_read_only(scope, values, client))
+                Some(assign_default_read_only(scope, values, client).await)
             }
             Set::SetTimeZone { local, value } => {
                 if *local {
@@ -1675,8 +1676,9 @@ const DEFAULT_READ_ONLY_PARAMETER: &str = "default_transaction_read_only";
 /// Stored in the connection metadata, where `SET SESSION CHARACTERISTICS AS
 /// TRANSACTION READ ONLY` also stores it and `RESET` clears it; the next
 /// `BEGIN` without an access mode reads it from there. `DEFAULT` clears it
-/// too, so blocks are read-write again.
-fn assign_default_read_only(
+/// too, so blocks are read-write again. Like other settings it follows the
+/// block: `ROLLBACK` undoes it and `SET LOCAL` lasts until the block ends.
+async fn assign_default_read_only(
     scope: &Option<ContextModifier>,
     values: &[Expr],
     client: &mut dyn HookClient,
@@ -1703,10 +1705,8 @@ fn assign_default_read_only(
                 .join(", "),
         ),
     };
-    match raw {
-        None => {
-            client.metadata_mut().remove(DEFAULT_READ_ONLY_PARAMETER);
-        }
+    let value = match raw {
+        None => None,
         Some(raw) => {
             let read_only = crate::transaction::parse_bool_setting(&raw).ok_or_else(|| {
                 PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -1717,12 +1717,20 @@ fn assign_default_read_only(
                     ),
                 )))
             })?;
-            client.metadata_mut().insert(
-                DEFAULT_READ_ONLY_PARAMETER.to_string(),
-                if read_only { "on" } else { "off" }.to_string(),
-            );
+            Some(if read_only { "on" } else { "off" })
         }
+    };
+    let key = SettingKey::Metadata(DEFAULT_READ_ONLY_PARAMETER.to_string());
+    match scope {
+        Some(ContextModifier::Local) => {
+            if !note_local_assignment(client, key) {
+                warn_set_local_outside_block(client).await?;
+                return Ok(Response::Execution(Tag::new("SET")));
+            }
+        }
+        _ => note_session_assignment(client, key),
     }
+    restore_metadata_key(client.metadata_mut(), DEFAULT_READ_ONLY_PARAMETER, value);
     Ok(Response::Execution(Tag::new("SET")))
 }
 
