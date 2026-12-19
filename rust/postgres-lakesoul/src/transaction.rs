@@ -401,7 +401,10 @@ pub(crate) fn begin_implicit_block(
         &session.session,
         client.metadata(),
     ));
-    let state = TransactionState::new(LakeSoulTransactionHook::ISOLATION, settings);
+    let mut state = TransactionState::new(LakeSoulTransactionHook::ISOLATION, settings);
+    // Like a `BEGIN` without an access mode, the implicit block starts with
+    // the connection's `default_transaction_read_only`.
+    state.read_only = default_transaction_read_only(session, &*client);
     *session.transaction.lock() = Some(state);
     install_sink(session);
     client.set_transaction_status(TransactionStatus::Transaction);
