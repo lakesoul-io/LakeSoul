@@ -19,4 +19,11 @@ pre-push:
   parallel: false
   jobs:
     - name: Rust Clippy
-      run: cargo clippy --no-deps --all-features --all-targets --workspace -- -D warnings
+      # Same selection as the rust-ci clippy_check job, minus lakesoul-python:
+      # its build script needs Python, which the Nix dev shell does not ship.
+      # Run `git push` inside `nix develop` so cargo finds the native toolchain.
+      run: >-
+        cargo clippy --profile test-fast --no-deps --all-features
+        -p lakesoul-io-c -p lakesoul-metadata-c
+        -p lakesoul-io -p lakesoul-ivm -p lakesoul-datafusion
+        -- -D warnings
