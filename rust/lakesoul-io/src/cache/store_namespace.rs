@@ -70,6 +70,112 @@ impl StoreCacheNamespace {
     }
 }
 
+/// Persistent cache identity by a reliable backend identity.
+///
+/// A session builds a fresh `RuntimeEnv` (and therefore new `ObjectStore`
+/// allocations) for every query, so an allocation-based namespace makes every
+/// persistent entry invisible to the next session.  A registered URL alone is
+/// not a backend identity (the S3 endpoint is configured separately and local
+/// stores can have different roots under `file://`), so stores are explicitly
+/// tagged with their resolved backend identity at registration.  Opaque stores
+/// without a reliable identity fall back to allocation identity.
+static IDENTITIES: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct StoreIdentityEntry {
+    store: Weak<dyn ObjectStore>,
+    identity: String,
+}
+
+/// Store allocation -> explicitly registered backend identity.
+static STORE_IDENTITIES: LazyLock<Mutex<HashMap<usize, StoreIdentityEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Attach a reliable backend identity to one object store allocation.
+///
+/// Callers must only pass identities derived from the effective backend
+/// configuration (resolved endpoint, bucket, root/prefix) and must not include
+/// credentials.  The registry holds the store weakly, so registering a store
+/// never pins it.
+pub fn register_store_identity(
+    store: &Arc<dyn ObjectStore>,
+    identity: impl Into<String>,
+) {
+    let address = Arc::as_ptr(store) as *const () as usize;
+    let mut identities = STORE_IDENTITIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    identities.retain(|_, entry| entry.store.strong_count() > 0);
+    identities.insert(
+        address,
+        StoreIdentityEntry {
+            store: Arc::downgrade(store),
+            identity: identity.into(),
+        },
+    );
+}
+
+/// Extract a known backend identity from a store Display string.
+///
+/// `LakeSoulS3Store` displays its resolved backend identity, and
+/// `LocalFileSystem` displays its canonical root URL; LakeSoul's wrappers
+/// forward their inner store's Display.  Stores with other wrappers that hide
+/// the backend are opaque and keep allocation identity.
+fn backend_identity_from_display(display: &str) -> Option<String> {
+    if let Some(start) = display.find("LakeSoulS3Store<<") {
+        let start = start + "LakeSoulS3Store<<".len();
+        let rest = &display[start..];
+        if let Some(end) = rest.find(">>") {
+            return Some(rest[..end].to_string());
+        }
+    }
+    let start = display.find("LocalFileSystem(")? + "LocalFileSystem(".len();
+    let rest = &display[start..];
+    let end = rest.find(')')?;
+    let root = &rest[..end];
+    root.starts_with("file://")
+        .then(|| format!("local|root={root}"))
+}
+
+fn store_backend_identity(store: &Arc<dyn ObjectStore>) -> Option<String> {
+    let address = Arc::as_ptr(store) as *const () as usize;
+    let mut identities = STORE_IDENTITIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = identities.get(&address) {
+        if let Some(live) = entry.store.upgrade()
+            && Arc::ptr_eq(&live, store)
+        {
+            return Some(entry.identity.clone());
+        }
+        identities.remove(&address);
+    }
+    backend_identity_from_display(&store.to_string())
+}
+
+/// A namespace with a stable identity when one is known, falling back to the
+/// store allocation.
+pub(crate) fn store_cache_namespace_identified(
+    store: &Arc<dyn ObjectStore>,
+) -> Arc<StoreCacheNamespace> {
+    let Some(identity) = store_backend_identity(store) else {
+        return store_cache_namespace(store);
+    };
+    let store_id = {
+        let mut identities = IDENTITIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *identities
+            .entry(identity)
+            .or_insert_with(|| NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed))
+    };
+    Arc::new(StoreCacheNamespace {
+        store_id,
+        process_nonce: *PROCESS_NONCE,
+        _store: Arc::clone(store),
+    })
+}
+
 pub(crate) fn store_cache_namespace(
     store: &Arc<dyn ObjectStore>,
 ) -> Arc<StoreCacheNamespace> {
@@ -100,4 +206,60 @@ pub(crate) fn store_cache_namespace(
         process_nonce: *PROCESS_NONCE,
         _store: Arc::clone(store),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::local::LocalFileSystem;
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn a_registered_backend_identity_keeps_the_namespace_across_store_instances() {
+        let first: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let second: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        register_store_identity(&first, "s3|endpoint=http://a|bucket=b");
+        register_store_identity(&second, "s3|endpoint=http://a|bucket=b");
+        let one = store_cache_namespace_identified(&first);
+        let two = store_cache_namespace_identified(&second);
+        assert_eq!(one.token(), two.token());
+        assert_ne!(
+            one.token(),
+            store_cache_namespace(&first).token(),
+            "an identity-less store keeps its allocation namespace"
+        );
+
+        let third: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        register_store_identity(&third, "s3|endpoint=http://b|bucket=b");
+        let other = store_cache_namespace_identified(&third);
+        assert_ne!(one.token(), other.token());
+    }
+
+    #[test]
+    fn unregistered_memory_stores_keep_allocation_namespaces() {
+        let first: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let second: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let one = store_cache_namespace_identified(&first);
+        let two = store_cache_namespace_identified(&second);
+        assert_ne!(one.token(), two.token());
+        assert_eq!(one.token(), store_cache_namespace(&first).token());
+        assert_eq!(two.token(), store_cache_namespace(&second).token());
+    }
+
+    #[test]
+    fn local_stores_are_identified_by_their_canonical_root() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let a1: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(root_a.path()).unwrap());
+        let a2: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(root_a.path()).unwrap());
+        let b: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(root_b.path()).unwrap());
+        let one = store_cache_namespace_identified(&a1);
+        let two = store_cache_namespace_identified(&a2);
+        let other = store_cache_namespace_identified(&b);
+        assert_eq!(one.token(), two.token());
+        assert_ne!(one.token(), other.token());
+    }
 }

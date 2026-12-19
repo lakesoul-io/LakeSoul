@@ -17,6 +17,7 @@
 //! anywhere in the crate.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use datafusion::execution::SessionStateBuilder;
@@ -272,6 +273,10 @@ impl Default for IvmRuntimeConfig {
 /// a second runtime replaces the template for subsequent refreshes.
 static CONFIG: OnceLock<RwLock<IvmRuntimeConfig>> = OnceLock::new();
 
+/// Bumped on every configuration install so caches keyed to the effective
+/// session/object-store configuration invalidate old entries.
+static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 fn config() -> &'static RwLock<IvmRuntimeConfig> {
     CONFIG.get_or_init(|| RwLock::new(IvmRuntimeConfig::default()))
 }
@@ -292,6 +297,12 @@ pub fn install(value: IvmRuntimeConfig) {
     *config()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    CONFIG_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Monotonic generation of the installed configuration.
+pub(crate) fn generation() -> u64 {
+    CONFIG_GENERATION.load(Ordering::SeqCst)
 }
 
 /// The installed config, the template of every factory-less refresh session.
