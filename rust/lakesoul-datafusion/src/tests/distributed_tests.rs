@@ -2293,11 +2293,6 @@ fn assert_merge_lane_layout(
             for unit in work_units {
                 assert_eq!(unit.input_range.start, input_end, "{sql}:\n{explain}");
                 assert!(!unit.input_range.is_empty(), "{sql}:\n{explain}");
-                assert_eq!(
-                    unit.files.len(),
-                    unit.input_range.len(),
-                    "{sql}: work-unit files must stay aligned with inputs:\n{explain}"
-                );
                 assert!(
                     unit.lane < partitions,
                     "{sql}: work-unit lane out of bounds:\n{explain}"

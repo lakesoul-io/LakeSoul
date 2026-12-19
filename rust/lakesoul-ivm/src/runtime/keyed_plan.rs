@@ -64,7 +64,7 @@ use datafusion::prelude::{DataFrame, SessionContext, col};
 use futures::StreamExt;
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
 use lakesoul_io::helpers::transform::make_default_array;
-use lakesoul_io::physical_plan::merge::MergeParquetExec;
+use lakesoul_io::physical_plan::merge::{MergeInput, MergeParquetExec, MergeSource};
 use lakesoul_io::pk_locator::LookupSource;
 use lakesoul_vector::IndexKey;
 use rootcause::compat::boxed_error::IntoBoxedError;
@@ -1604,13 +1604,23 @@ fn build_persistent_join(
     // that keeps equal keys from different groups instead of deduplicating
     // them.
     for group in &sources {
-        let mut group_inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        let mut group_inputs = Vec::new();
         let group_files = group.merge_config.files_slice().to_vec();
-        for _ in 0..group.source.file_count() {
+        for i in 0..group.source.file_count() {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             file_txs.push(tx);
-            group_inputs.push(Arc::new(ChannelInputExec::new(state_schema.clone(), rx))
-                as Arc<dyn ExecutionPlan>);
+            let source = match group_files.get(i) {
+                Some(path) => MergeSource::from_file_path(
+                    i,
+                    path,
+                    group.merge_config.is_compacted(),
+                ),
+                None => MergeSource::from_file_path(i, "", false),
+            };
+            group_inputs.push(MergeInput {
+                plan: Arc::new(ChannelInputExec::new(state_schema.clone(), rx)),
+                source,
+            });
         }
         if group_inputs.is_empty() {
             continue;

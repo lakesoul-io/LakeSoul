@@ -64,7 +64,7 @@ use crate::file_format::{
 use crate::helpers::get_file_object_meta;
 use crate::helpers::transform::uniform_schema;
 use crate::physical_plan::empty_schema::EmptyScanCountExec;
-use crate::physical_plan::merge::MergeParquetExec;
+use crate::physical_plan::merge::{MergeParquetExec, MergeScanInput, MergeSource};
 use crate::pk_locator;
 use crate::utils::random_str;
 
@@ -244,15 +244,22 @@ pub struct LakeSoulIOSession {
 }
 
 struct ListingMetas {
-    pub object_metas: Vec<ObjectMeta>,
-    pub table_paths: Vec<ListingTableUrl>,
+    entries: Vec<(ListingTableUrl, ObjectMeta, MergeSource)>,
 }
 
 struct FormatScanGroup {
     object_store_url: ObjectStoreUrl,
     physical_format: PhysicalFormat,
-    object_metas: Vec<ObjectMeta>,
-    partition_files: Vec<PartitionedFile>,
+    entries: Vec<(ObjectMeta, MergeSource)>,
+}
+
+impl FormatScanGroup {
+    fn partition_files(&self) -> Vec<PartitionedFile> {
+        self.entries
+            .iter()
+            .map(|(meta, _)| meta.clone().into())
+            .collect()
+    }
 }
 
 /// Immutable session resources. Consumer registries are borrowed through the
@@ -499,11 +506,17 @@ impl LakeSoulIOSession {
                     .map(ListingTableUrl::parse)
                     .collect::<Result<Vec<_>>>()?;
                 let object_metas = get_file_object_meta(self, &table_paths).await?;
-                let (p, o) = zip(table_paths, object_metas).unzip();
-                Ok::<ListingMetas, Report>(ListingMetas {
-                    object_metas: o,
-                    table_paths: p,
-                })
+                let config = self.io_config();
+                let bypass = config.is_compacted();
+                let entries = zip(table_paths, object_metas)
+                    .zip(&config.files)
+                    .enumerate()
+                    .map(|(i, ((path, meta), file))| {
+                        let source = MergeSource::from_file_path(i, file, bypass);
+                        (path, meta, source)
+                    })
+                    .collect();
+                Ok::<ListingMetas, Report>(ListingMetas { entries })
             })
             .await
     }
@@ -527,10 +540,8 @@ impl LakeSoulIOSession {
     /// Split the listed files into runs of one object store and physical
     /// format, in listing order.
     ///
-    /// Only consecutive files share a group: the merge resolves equal keys
-    /// by input position, so the flattened inputs must keep the commit order
-    /// of `io_config.files`. Joining an earlier group would move a newer file
-    /// ahead of an older one of another format.
+    /// Adjacent runs preserve listing order for callers of `scan_configs`.
+    /// Merge plans also retain the original precedence on each input.
     fn format_scan_groups(
         &self,
         listing_metas: &ListingMetas,
@@ -538,11 +549,7 @@ impl LakeSoulIOSession {
     ) -> Result<Vec<FormatScanGroup>, Report> {
         let mut groups: Vec<FormatScanGroup> = vec![];
 
-        for (table_path, object_meta) in listing_metas
-            .table_paths
-            .iter()
-            .zip(listing_metas.object_metas.iter())
-        {
+        for (table_path, object_meta, source) in &listing_metas.entries {
             let object_store_url = table_path.object_store();
             let physical_format =
                 registry.physical_format_for_path(object_meta.location.as_ref())?;
@@ -551,16 +558,12 @@ impl LakeSoulIOSession {
                 group.object_store_url == object_store_url
                     && group.physical_format == physical_format
             }) {
-                group.object_metas.push(object_meta.clone());
-                group
-                    .partition_files
-                    .push(PartitionedFile::from(object_meta.clone()));
+                group.entries.push((object_meta.clone(), *source));
             } else {
                 groups.push(FormatScanGroup {
                     object_store_url,
                     physical_format,
-                    object_metas: vec![object_meta.clone()],
-                    partition_files: vec![PartitionedFile::from(object_meta.clone())],
+                    entries: vec![(object_meta.clone(), *source)],
                 });
             }
         }
@@ -593,7 +596,7 @@ impl LakeSoulIOSession {
         target_schema: SchemaRef,
     ) -> crate::Result<Vec<FileScanConfig>> {
         let listing_metas = self.io_listing_metas().await?;
-        if listing_metas.table_paths.is_empty() {
+        if listing_metas.entries.is_empty() {
             return Ok(Vec::new());
         }
         let table_schema = self.io_table_schema().await?;
@@ -606,10 +609,10 @@ impl LakeSoulIOSession {
         for group in format_groups {
             let file_format = registry.file_format(group.physical_format);
             let source = file_format.file_source(table_schema.as_ref().clone());
+            let files = group.partition_files();
             let scan_config = FileScanConfigBuilder::new(group.object_store_url, source)
                 .with_file_groups(vec![
-                    FileGroup::new(group.partition_files)
-                        .with_statistics(Arc::new(statistics.clone())),
+                    FileGroup::new(files).with_statistics(Arc::new(statistics.clone())),
                 ])
                 .with_file_compression_type(
                     registry.file_compression_type(group.physical_format),
@@ -636,7 +639,7 @@ impl LakeSoulIOSession {
             .file_schema
             .get_or_try_init(|| async {
                 let listing_metas = self.io_listing_metas().await?;
-                if listing_metas.table_paths.is_empty() {
+                if listing_metas.entries.is_empty() {
                     return Ok::<Arc<Schema>, Report>(Arc::new(Schema::empty()));
                 }
 
@@ -646,9 +649,11 @@ impl LakeSoulIOSession {
                     let store = self
                         .runtime_env()
                         .object_store(group.object_store_url.clone())?;
+                    let metas: Vec<_> =
+                        group.entries.into_iter().map(|(meta, _)| meta).collect();
                     let schema = registry
                         .file_format(group.physical_format)
-                        .infer_schema(self, &store, &group.object_metas)
+                        .infer_schema(self, &store, &metas)
                         .await?;
                     schemas.push(schema);
                 }
@@ -736,7 +741,7 @@ impl LakeSoulIOSession {
     /// origin logic
     pub async fn get_table_schema(&self) -> Result<TableSchema, Report> {
         let listing_metas = self.io_listing_metas().await?;
-        if listing_metas.table_paths.is_empty() {
+        if listing_metas.entries.is_empty() {
             warn!("No valid files found");
             return Ok(TableSchema::from_file_schema(Arc::new(Schema::empty())));
         }
@@ -946,7 +951,7 @@ impl LakeSoulIOSession {
         let listing_metas = self.io_listing_metas().await?;
         let listing_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
 
-        if listing_metas.table_paths.is_empty() {
+        if listing_metas.entries.is_empty() {
             debug!("empty exec");
             return Ok(Arc::new(EmptyExec::new(Arc::new(Schema::empty()))));
         }
@@ -1097,10 +1102,11 @@ impl LakeSoulIOSession {
         for group in format_groups {
             let file_format = format_registry.file_format(group.physical_format);
             let source = file_format.file_source(table_schema.as_ref().clone());
+            let files = group.partition_files();
             let mut scan_config =
                 FileScanConfigBuilder::new(group.object_store_url, source)
                     .with_file_groups(vec![
-                        FileGroup::new(group.partition_files)
+                        FileGroup::new(files)
                             .with_statistics(Arc::new(statistics.clone())),
                     ])
                     .with_file_compression_type(
@@ -1140,14 +1146,22 @@ impl LakeSoulIOSession {
                 scan_schema.clone(),
             )
             .await?;
-            flatten_configs.extend(group_flatten_configs);
+            // Flattening restores the original file order after concurrent reads.
+            if group_flatten_configs.len() != group.entries.len() {
+                return Err(report!("unexpected file count after scan flattening"));
+            }
+            for (config, (meta, source)) in zip(group_flatten_configs, group.entries) {
+                if config.file_groups[0].files()[0].path() != &meta.location {
+                    return Err(report!("unexpected file order after scan flattening"));
+                }
+                flatten_configs.push(MergeScanInput { config, source });
+            }
         }
 
         // 6. Merge all format-specific scan inputs with one LakeSoul merge path.
         // Index search candidates (encoded keys) and finite key constraints
         // from `pk = v` / `pk IN (...)` predicates replace the per-file scans
-        // with row-level candidate inputs (vortex only; otherwise the regular
-        // scan path is kept).
+        // with row-level candidate inputs when the locator applies.
         let flatten_ms = t_flatten.elapsed().as_secs_f64() * 1000.0;
         let t_keys = std::time::Instant::now();
         let encoded_inputs = match key_candidates {
@@ -1182,19 +1196,18 @@ impl LakeSoulIOSession {
         };
         let keys_ms = t_keys.elapsed().as_secs_f64() * 1000.0;
         let t_merge = std::time::Instant::now();
-        let merge_exec = Arc::new(match candidate_inputs {
-            Some(inputs) => MergeParquetExec::new_with_inputs(
-                merged_schema.clone(),
-                inputs,
-                self.io_config.clone(),
-                Arc::new(self.io_config.default_column_value.clone()),
-            )?,
-            None => MergeParquetExec::new(
-                merged_schema.clone(),
-                flatten_configs,
-                self.io_config.clone(),
-            )?,
+        let inputs = candidate_inputs.unwrap_or_else(|| {
+            flatten_configs
+                .into_iter()
+                .map(|scan| scan.into_input(self.io_config.primary_keys_slice()))
+                .collect()
         });
+        let merge_exec = Arc::new(MergeParquetExec::new_with_inputs(
+            merged_schema.clone(),
+            inputs,
+            self.io_config.clone(),
+            Arc::new(self.io_config.default_column_value.clone()),
+        )?);
         let merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
         if profile {
             tracing::debug!(

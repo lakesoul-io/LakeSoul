@@ -226,6 +226,7 @@ async fn a_udf_predicate_resolved_from_the_session_filters_rows() {
     )]);
     let unit = ScanWorkUnit {
         files: vec![ScanFile {
+            source: lakesoul_io::physical_plan::MergeSource::from_file_path(0, "", false),
             path: url,
             physical_format: PhysicalFormat::Parquet,
             size: Some(size),

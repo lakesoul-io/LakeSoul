@@ -28,7 +28,7 @@ use futures::stream::BoxStream;
 use lakesoul_io::config::LakeSoulIOConfig;
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::physical_plan::{
-    LakeSoulScanConfig, LakeSoulScanExec, MIN_PARQUET_RANGE_BYTES,
+    LakeSoulScanConfig, LakeSoulScanExec, MIN_PARQUET_RANGE_BYTES, MergeSource,
     PARQUET_READ_OPTION_PREFIX, ScanFile, ScanWorkUnit, capture_read_options,
     restore_read_options,
 };
@@ -243,6 +243,7 @@ fn store_path(url: &str) -> String {
 
 fn scan_file(url: &str, size: Option<u64>, range: Option<Range<i64>>) -> ScanFile {
     ScanFile {
+        source: MergeSource::from_file_path(0, url, false),
         path: url.to_string(),
         physical_format: PhysicalFormat::Parquet,
         size,
@@ -252,6 +253,7 @@ fn scan_file(url: &str, size: Option<u64>, range: Option<Range<i64>>) -> ScanFil
 
 fn fake_parquet(dir: &str, name: &str, size: u64) -> ScanFile {
     ScanFile {
+        source: MergeSource::from_file_path(0, "", false),
         path: format!("file:///lakesoul-split-tests/{dir}/{name}"),
         physical_format: PhysicalFormat::Parquet,
         size: Some(size),
@@ -259,7 +261,10 @@ fn fake_parquet(dir: &str, name: &str, size: u64) -> ScanFile {
     }
 }
 
-fn unit(files: Vec<ScanFile>, lane: usize) -> ScanWorkUnit {
+fn unit(mut files: Vec<ScanFile>, lane: usize) -> ScanWorkUnit {
+    for (i, file) in files.iter_mut().enumerate() {
+        file.source.precedence = i;
+    }
     ScanWorkUnit {
         files,
         default_column_value: HashMap::new(),
@@ -876,6 +881,7 @@ async fn vortex_key_candidates_also_stream_after_the_first_poll() {
         config,
         vec![unit(
             vec![ScanFile {
+                source: MergeSource::from_file_path(0, "", false),
                 path: url,
                 physical_format: PhysicalFormat::Vortex,
                 size: Some(size),
@@ -1425,6 +1431,7 @@ async fn only_parquet_files_are_cut_into_ranges() {
     let schema = id_schema();
     let parquet = fake_parquet("table", "big.parquet", 12 * MIN_PARQUET_RANGE_BYTES);
     let vortex = ScanFile {
+        source: MergeSource::from_file_path(0, "", false),
         path: "file:///lakesoul-split-tests/table/big.vortex".to_string(),
         physical_format: PhysicalFormat::Vortex,
         size: Some(1000 * MIN_PARQUET_RANGE_BYTES),
@@ -1580,6 +1587,18 @@ async fn overlapping_or_repeated_pieces_are_rejected() {
         ),
         "read twice"
     );
+    let mut duplicate = unit(
+        vec![
+            scan_file(url, Some(1000), None),
+            fake_parquet("table", "another.parquet", 1000),
+        ],
+        0,
+    );
+    duplicate.files[1].source.precedence = 0;
+    assert_rejected!(
+        LakeSoulScanExec::try_new(merge_config(Arc::clone(&schema)), vec![duplicate], 1),
+        "duplicate merge precedence"
+    );
     // A merge reads whole version files; a piece of one version would merge
     // part of a key's history.
     assert_rejected!(
@@ -1614,6 +1633,7 @@ async fn descriptors_are_validated_without_io() {
             config.clone(),
             vec![unit(
                 vec![ScanFile {
+                    source: MergeSource::from_file_path(0, "", false),
                     path: "file:///lakesoul-split-tests/table/part-0.vortex".to_string(),
                     physical_format: PhysicalFormat::Vortex,
                     size: Some(10),

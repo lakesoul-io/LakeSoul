@@ -1032,6 +1032,7 @@ mod tests {
     #[test]
     fn piece_keys_follow_cache_pages() {
         let file = |range: Option<std::ops::Range<i64>>| ScanFile {
+            source: MergeSource::from_file_path(0, "", false),
             path: "s3://b/t/f.parquet".to_string(),
             physical_format: lakesoul_io::file_format::PhysicalFormat::Parquet,
             size: Some(64 << 20),
@@ -1063,7 +1064,7 @@ mod tests {
     use datafusion_distributed::{DistributedExt, WorkerResolver};
     use lakesoul_io::config::LakeSoulIOConfig;
     use lakesoul_io::file_format::PhysicalFormat;
-    use lakesoul_io::physical_plan::{LakeSoulScanConfig, ScanWorkUnit};
+    use lakesoul_io::physical_plan::{LakeSoulScanConfig, MergeSource, ScanWorkUnit};
 
     struct FixedWorkers(Vec<Url>);
 
@@ -1094,6 +1095,7 @@ mod tests {
         };
         let files = (0..files)
             .map(|i| ScanFile {
+                source: MergeSource::from_file_path(i, "", false),
                 path: format!("s3://bucket/table/part-{i:04}.parquet"),
                 physical_format: PhysicalFormat::Parquet,
                 size: Some(1 << 20),
@@ -1281,6 +1283,7 @@ mod tests {
         ScanWorkUnit {
             files: (0..versions)
                 .map(|v| ScanFile {
+                    source: MergeSource::from_file_path(v, "", false),
                     path: format!(
                         "s3://bucket/table/date={range}/part-v{v}xyz_{bucket:04}.parquet"
                     ),
@@ -1439,6 +1442,7 @@ mod tests {
     #[test]
     fn unknown_sizes_weigh_the_mean_of_known_ones() {
         let file = |name: &str, size: Option<u64>| ScanFile {
+            source: MergeSource::from_file_path(0, "", false),
             path: name.to_string(),
             physical_format: lakesoul_io::file_format::PhysicalFormat::Parquet,
             size,

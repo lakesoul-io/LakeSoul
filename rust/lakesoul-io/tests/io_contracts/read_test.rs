@@ -172,6 +172,15 @@ async fn test_read_mixed_parquet_and_vortex_with_primary_key_merge() {
 /// file must still override it when the formats interleave.
 #[test_log::test(tokio::test)]
 async fn test_read_interleaved_parquet_and_vortex_keeps_version_order() {
+    assert_interleaved_versions("parquet", "vortex").await;
+}
+
+#[test_log::test(tokio::test)]
+async fn test_read_interleaved_vortex_and_parquet_keeps_version_order() {
+    assert_interleaved_versions("vortex", "parquet").await;
+}
+
+async fn assert_interleaved_versions(outer: &str, middle: &str) {
     let dir = tempdir().unwrap();
     let path = |name: &str| {
         dir.path()
@@ -180,7 +189,9 @@ async fn test_read_interleaved_parquet_and_vortex_keeps_version_order() {
             .into_string()
             .unwrap()
     };
-    let (v0, v1, v2) = (path("v0.parquet"), path("v1.vortex"), path("v2.parquet"));
+    let v0 = path(&format!("v0.{outer}"));
+    let v1 = path(&format!("v1.{middle}"));
+    let v2 = path(&format!("v2.{outer}"));
     let primary_keys = vec!["id".to_string()];
 
     let base = two_int64_batch("id", [1, 2], "v", [0, 0]);
@@ -1467,5 +1478,89 @@ async fn test_mixed_filter_zero_results() {
     assert_eq!(total_rows, 0);
     for batch in &batches {
         assert_eq!(batch.schema().field(0).name(), "id");
+    }
+}
+
+#[tokio::test]
+async fn dropped_files_do_not_shift_cross_batch_dedup() {
+    use datafusion::datasource::file_format::parquet::ParquetFormat;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use lakesoul_io::file_format::LakeSoulParquetFormat;
+    use lakesoul_io::helpers::listing_source_table_from_lakesoul_io_config;
+
+    async fn listed(ctx: &SessionContext, io: LakeSoulIOConfig) -> Vec<RecordBatch> {
+        let format =
+            LakeSoulParquetFormat::new(Arc::new(ParquetFormat::default()), io.clone());
+        let (_, table) = listing_source_table_from_lakesoul_io_config(
+            &ctx.state(),
+            io,
+            Arc::new(format),
+        )
+        .await
+        .unwrap();
+        ctx.read_table(table).unwrap().collect().await.unwrap()
+    }
+
+    let dir = tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("compactdir")).unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let base = path("compactdir/c.parquet");
+    let delta = path("delta.parquet");
+    let junk = path("junk.parquet");
+    std::fs::write(&junk, b"junk").unwrap();
+    let batch = two_int64_batch("id", [1, 3], "v", [10, 30]);
+    write_batch(base.clone(), batch.clone()).await;
+    write_batch(
+        delta.clone(),
+        two_int64_batch("id", [1, 2, 2], "v", [11, 20, 21]),
+    )
+    .await;
+    let config = |files: Vec<String>| {
+        LakeSoulIOConfig::builder()
+            .with_files(files)
+            .with_schema(batch.schema())
+            .with_primary_key("id")
+            .with_batch_size(1)
+    };
+    let check = |batches: &[RecordBatch]| {
+        assert_eq!(int64_values(batches, "id"), [1, 2, 3]);
+        assert_eq!(int64_values(batches, "v"), [11, 21, 30]);
+    };
+    let valid = vec![base, delta];
+    let mut reader = LakeSoulReader::new(config(valid.clone()).build()).unwrap();
+    reader.start().await.unwrap();
+    let mut batches = Vec::new();
+    while let Some(batch) = reader.next_rb().await {
+        batches.push(batch.unwrap());
+    }
+    check(&batches);
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1),
+    );
+    // Filtering leaves one input. Only the explicit bypass flag preserves duplicates.
+    let single = config(vec![junk.clone(), valid[1].clone()])
+        .with_option(OPTION_KEY_IS_COMPACTED, "true")
+        .build();
+    assert_eq!(int64_values(&listed(&ctx, single).await, "id"), [1, 2, 2]);
+    for position in [0, 1] {
+        let mut files = valid.clone();
+        files.insert(position, junk.clone());
+        let io = config(files).build();
+        check(&listed(&ctx, io.clone()).await);
+
+        // Direct reads must still report the invalid file.
+        let mut reader = LakeSoulReader::new(io).unwrap();
+        if reader.start().await.is_ok() {
+            loop {
+                match reader.next_rb().await {
+                    Some(Err(_)) => break,
+                    Some(Ok(_)) => continue,
+                    None => panic!("reader silently dropped junk.parquet"),
+                }
+            }
+        }
     }
 }

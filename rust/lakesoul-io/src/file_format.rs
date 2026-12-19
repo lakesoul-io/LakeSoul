@@ -52,7 +52,9 @@ use crate::Result;
 use crate::cache::stats::SchemaInferenceTiming;
 use crate::config::LakeSoulIOConfig;
 use crate::object_store_metrics::SchemaInferenceStore;
-use crate::physical_plan::merge::MergeParquetExec;
+use crate::physical_plan::merge::{
+    MergeInput, MergeParquetExec, MergeSource, merge_input_scan,
+};
 
 pub(crate) mod vortex;
 
@@ -384,10 +386,11 @@ impl FileFormat for LakeSoulParquetFormat {
 
         // merge on read files
         let merge_exec = Arc::new(
-            MergeParquetExec::new(
+            MergeParquetExec::new_with_inputs(
                 merged_schema.clone(),
-                flatten_conf,
+                merge_inputs(flatten_conf, &self.io_config),
                 self.io_config.clone(),
+                Arc::new(self.io_config.default_column_value.clone()),
             )
             .map_err(|e| {
                 error!("{e}");
@@ -546,10 +549,11 @@ impl FileFormat for LakeSoulVortexFormat {
         .map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
 
         let merge_exec = Arc::new(
-            MergeParquetExec::new(
+            MergeParquetExec::new_with_inputs(
                 merged_schema.clone(),
-                flatten_conf,
+                merge_inputs(flatten_conf, &self.io_config),
                 self.io_config.clone(),
+                Arc::new(self.io_config.default_column_value.clone()),
             )
             .map_err(|e| {
                 error!("{e}");
@@ -1400,6 +1404,22 @@ pub fn append_only_scan_exec(
     let leaf: Arc<dyn ExecutionPlan> =
         Arc::new(ProjectionExec::try_new(exprs, leaf).map_err(|e| report!(e))?);
     Ok((leaf.schema() == *merged_schema).then_some(leaf))
+}
+
+fn merge_inputs(configs: Vec<FileScanConfig>, io: &LakeSoulIOConfig) -> Vec<MergeInput> {
+    configs
+        .into_iter()
+        .enumerate()
+        .map(|(i, config)| {
+            // Each flattened scan describes exactly one surviving file.
+            let path = config.file_groups[0].files()[0].path();
+            let source = MergeSource::from_file_path(i, path.as_ref(), io.is_compacted());
+            MergeInput {
+                plan: merge_input_scan(config, io.primary_keys_slice()),
+                source,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
