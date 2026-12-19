@@ -1588,6 +1588,13 @@ impl LakeSoulTransactionHook {
                 } else {
                     "off"
                 };
+                // An ordinary session assignment: `ROLLBACK` undoes it.
+                crate::transaction_settings::note_session_assignment(
+                    &*client,
+                    crate::transaction_settings::SettingKey::Metadata(
+                        DEFAULT_READ_ONLY_PARAMETER.to_string(),
+                    ),
+                );
                 client
                     .metadata_mut()
                     .insert(DEFAULT_READ_ONLY_PARAMETER.to_string(), value.to_string());

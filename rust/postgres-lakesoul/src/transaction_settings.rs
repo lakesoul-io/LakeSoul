@@ -21,7 +21,7 @@
 //! * [`crate::session::SessionSettings`] (`search_path`, `statement_timeout`);
 //! * the tracked client metadata (`TimeZone`, `statement_timeout_ms`,
 //!   `search_path`, date/interval/bytea styles, `extra_float_digits`,
-//!   `application_name`);
+//!   `application_name`, `default_transaction_read_only`);
 //! * [`crate::pg_settings::PgParameters`] overrides (`set_config`,
 //!   `lakesoul.read.time_travel`, `idle_in_transaction_session_timeout`,
 //!   `row_security`, ...);
@@ -268,8 +268,12 @@ pub(crate) fn setting_key_for_name(name: &str) -> Option<SettingKey> {
         "search_path" | "schema" => Some(SettingKey::SearchPath),
         "statement_timeout" => Some(SettingKey::StatementTimeout),
         "row_security" => Some(SettingKey::RowSecurity),
-        "datestyle" | "intervalstyle" | "bytea_output" | "extra_float_digits"
-        | "application_name" => Some(SettingKey::Metadata(lower)),
+        "datestyle"
+        | "intervalstyle"
+        | "bytea_output"
+        | "extra_float_digits"
+        | "application_name"
+        | "default_transaction_read_only" => Some(SettingKey::Metadata(lower)),
         "ivfflat.probes" => Some(SettingKey::Config(PROBES_CONFIG_KEY.to_string())),
         "lakesoul.ivm.enabled" => {
             Some(SettingKey::Config(IVM_ENABLED_CONFIG_KEY.to_string()))
