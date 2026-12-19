@@ -182,19 +182,15 @@ async fn window_fixture(
         .await
         .unwrap();
     let partitions = vec!["p".to_string()];
-    let mv = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_states_win_mv_{suffix}"),
-                table_path(dir, "win_mv"),
-                window_mv_schema_for(&source.schema, &partitions, &["id".to_string()])
-                    .unwrap(),
-            )
-            .with_primary_keys(vec!["p".to_string(), "id".to_string()])
-            .with_bucket_columns(partitions.clone()),
-        )
-        .await
-        .unwrap();
+    let mut mv_options = IvmTableOptions::new(
+        format!("ivm_states_win_mv_{suffix}"),
+        table_path(dir, "win_mv"),
+        window_mv_schema_for(&source.schema, &partitions, &["id".to_string()]).unwrap(),
+    )
+    .with_primary_keys(vec!["p".to_string(), "id".to_string()])
+    .with_bucket_columns(partitions.clone());
+    mv_options.hash_bucket_num = "8".to_string();
+    let mv = runtime.create_table(mv_options).await.unwrap();
     let view = WindowView::new(
         format!("states_win_{suffix}"),
         source.clone(),
@@ -261,29 +257,26 @@ async fn keyed_join_fixture(
         .await
         .unwrap();
     let join_keys = vec!["jk".to_string()];
-    let output = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_states_join_out_{suffix}"),
-                table_path(dir, "join_out"),
-                keyed_join_view_schema_for(
-                    &left.schema,
-                    &right.schema,
-                    &["id".to_string()],
-                    &["rid".to_string()],
-                    &join_keys,
-                    "lv",
-                    "rv",
-                )
-                .unwrap(),
-            )
-            .with_primary_keys(keyed_join_output_primary_keys(
-                &["id".to_string()],
-                &["rid".to_string()],
-            )),
+    let mut output_options = IvmTableOptions::new(
+        format!("ivm_states_join_out_{suffix}"),
+        table_path(dir, "join_out"),
+        keyed_join_view_schema_for(
+            &left.schema,
+            &right.schema,
+            &["id".to_string()],
+            &["rid".to_string()],
+            &join_keys,
+            "lv",
+            "rv",
         )
-        .await
-        .unwrap();
+        .unwrap(),
+    )
+    .with_primary_keys(keyed_join_output_primary_keys(
+        &["id".to_string()],
+        &["rid".to_string()],
+    ));
+    output_options.hash_bucket_num = "8".to_string();
+    let output = runtime.create_table(output_options).await.unwrap();
     let mut state_options = IvmTableOptions::new(
         format!("ivm_states_join_state_{suffix}"),
         table_path(dir, "join_state"),
@@ -392,6 +385,13 @@ async fn states_are_registered_for_each_view_kind() {
         vec!["mv", "rank_state"]
     );
     assert!(window_states.contains(&("mv", window_mv.table_id.clone())));
+    for (role, table_id) in &window_states {
+        let table = runtime.open_table_by_id(table_id).await.unwrap();
+        assert_eq!(
+            table.hash_bucket_num, "8",
+            "window state {role} must inherit the target bucket count"
+        );
+    }
     let join_states = pair_list(&runtime, &join_view.view_id).await;
     let mut roles = join_states
         .iter()
@@ -404,6 +404,21 @@ async fn states_are_registered_for_each_view_kind() {
     );
     assert!(join_states.contains(&("mv", join_mv.table_id.clone())));
     assert!(join_states.contains(&("state", join_state.table_id.clone())));
+    for (role, table_id) in &join_states {
+        let table = runtime.open_table_by_id(table_id).await.unwrap();
+        // Join side states are bucketed by the join key and sized by their
+        // own source, so they keep the source layout; the pair index mirrors
+        // the output rows, and the output MV keeps the target layout.
+        let expected = match *role {
+            "join_left" | "join_right" => "4",
+            "mv" | "state" | "join_pair_index" => "8",
+            other => panic!("unexpected join state role {other}"),
+        };
+        assert_eq!(
+            table.hash_bucket_num, expected,
+            "join state {role} bucket layout"
+        );
+    }
     let pair_index = join_states
         .iter()
         .find(|(role, _)| *role == "join_pair_index")

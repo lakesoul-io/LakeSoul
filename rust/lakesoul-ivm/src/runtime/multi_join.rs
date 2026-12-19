@@ -1139,7 +1139,8 @@ impl IvmRuntime {
         let primary_keys = multi_join_key_index_primary_keys(source);
         if let Some(existing) = self.metadata().get_state(view_id, role).await? {
             let table = self.open_table_by_id(&existing.table_id).await?;
-            if table.schema == schema && table.primary_keys == primary_keys {
+            if table.matches_state_layout(&schema, &primary_keys, &source.hash_bucket_num)
+            {
                 return Ok(table);
             }
             self.metadata().unregister_state(view_id, role).await?;
@@ -1166,6 +1167,8 @@ impl IvmRuntime {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
+        // Key indexes are bucketed by the encoded join key and sized by their
+        // source rows, so keep the source bucket layout.
         options.hash_bucket_num = source.hash_bucket_num.clone();
         let table = create_ivm_table(self.client(), options).await?;
         self.metadata()

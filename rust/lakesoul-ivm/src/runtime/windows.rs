@@ -2355,6 +2355,7 @@ impl IvmRuntime {
                 &view.partition_keys,
                 &view.partition_keys,
                 &rank_columns,
+                &view.mv,
             )
             .await?
         };
@@ -2690,7 +2691,7 @@ impl IvmRuntime {
         let keys = multi_window_index_primary_keys(&view.source);
         if let Some(existing) = self.metadata().get_state(&view.view_id, role).await? {
             let state = self.open_table_by_id(&existing.table_id).await?;
-            if state.schema == schema && state.primary_keys == keys {
+            if state.matches_state_layout(&schema, &keys, &view.source.hash_bucket_num) {
                 let empty = state.current_files(&self.client).await?.is_empty();
                 if empty && !view.source.current_files(&self.client).await?.is_empty() {
                     let ids = self.sync_multi_window_index(view, &state, spec).await?;
@@ -2716,6 +2717,8 @@ impl IvmRuntime {
         .with_bucket_columns(vec![IVM_MW_PARTITION.to_string()])
         .with_file_format(crate::table::internal_file_format())
         .with_cdc_column(IVM_ROW_KINDS_COLUMN);
+        // Multi-window indexes mirror the source rows bucketed by the window
+        // partition key, so their layout follows the source.
         options.hash_bucket_num = view.source.hash_bucket_num.clone();
         let state = self.create_table(options).await?;
         self.metadata()
@@ -3218,6 +3221,7 @@ impl IvmRuntime {
                 &view.partition_keys,
                 &view.partition_keys,
                 &rank_columns,
+                &view.mv,
             )
             .await?
         };
@@ -3407,6 +3411,7 @@ impl IvmRuntime {
         key_columns: &[String],
         bucket_columns: &[String],
         columns: &[String],
+        target: &IvmTable,
     ) -> Result<Option<IvmTable>> {
         let change = change_column(source).map(str::to_string).or_else(|| {
             source
@@ -3425,7 +3430,9 @@ impl IvmRuntime {
             .find(|state| state.role == StateRole::RankState)
         {
             let state = self.open_table_by_id(&existing.table_id).await?;
-            if state.schema.as_ref() == expected_schema.as_ref() {
+            if state.schema.as_ref() == expected_schema.as_ref()
+                && state.hash_bucket_num == target.hash_bucket_num
+            {
                 if state.current_files(&self.client).await?.is_empty() {
                     tracing::debug!(
                         table = %state.table_name,
@@ -3527,7 +3534,7 @@ impl IvmRuntime {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
-        options.hash_bucket_num = source.hash_bucket_num.clone();
+        options.hash_bucket_num = target.hash_bucket_num.clone();
         let state = self.create_table(options).await?;
         self.register_state_tables(view_id, &[(StateRole::RankState, &state)])
             .await?;
@@ -3662,6 +3669,7 @@ impl IvmRuntime {
                 &view.group_keys,
                 &view.group_keys,
                 &rank_columns,
+                &view.mv,
             )
             .await?;
         let record = match self
@@ -3980,6 +3988,7 @@ impl IvmRuntime {
                 &view.group_keys,
                 &view.group_keys,
                 &rank_columns,
+                &view.mv,
             )
             .await?;
         let shared_state = state.table_id == view.mv.table_id;

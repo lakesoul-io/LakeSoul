@@ -3290,23 +3290,20 @@ async fn a_min_max_step_makes_min_over_min_maintainable() {
         lakesoul_ivm::MinMaxKind::Min,
     )
     .unwrap();
-    let mv = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_der6_mv_{suffix}"),
-                table_path(&dir, "mv"),
-                lakesoul_ivm::min_max_mv_schema_for(
-                    &step_schema,
-                    &["g".to_string()],
-                    "value",
-                    lakesoul_ivm::MinMaxKind::Min,
-                )
-                .unwrap(),
-            )
-            .with_primary_keys(vec!["g".to_string()]),
+    let mut mv_options = IvmTableOptions::new(
+        format!("ivm_der6_mv_{suffix}"),
+        table_path(&dir, "mv"),
+        lakesoul_ivm::min_max_mv_schema_for(
+            &step_schema,
+            &["g".to_string()],
+            "value",
+            lakesoul_ivm::MinMaxKind::Min,
         )
-        .await
-        .unwrap();
+        .unwrap(),
+    )
+    .with_primary_keys(vec!["g".to_string()]);
+    mv_options.hash_bucket_num = "8".to_string();
+    let mv = runtime.create_table(mv_options).await.unwrap();
     let executor = IvmSqlExecutor::new(runtime);
     let runtime = executor.runtime();
     // The step is a MIN aggregate with its own value-count state table.
@@ -3332,6 +3329,22 @@ async fn a_min_max_step_makes_min_over_min_maintainable() {
     let step = derived_step_view(runtime, &mv)
         .await
         .expect("the inner MIN is a derived step");
+    let step_states = runtime.list_states(&step).await.unwrap();
+    assert!(
+        step_states
+            .iter()
+            .any(|state| state.role.role_name() == "state"),
+        "the MIN step keeps a value-count state: {step_states:?}"
+    );
+    for state in step_states {
+        let table = runtime.open_table_by_id(&state.table_id).await.unwrap();
+        assert_eq!(
+            table.hash_bucket_num,
+            "8",
+            "MIN step state {} must inherit the target bucket count",
+            state.role.role_name()
+        );
+    }
     assert_eq!(
         read_value_mv(runtime, &mv).await,
         full_min(runtime, &fact).await
