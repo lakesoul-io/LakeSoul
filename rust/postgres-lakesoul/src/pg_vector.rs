@@ -39,7 +39,9 @@ use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast::{BinaryOperator, Ident, Set, Statement};
+use datafusion::sql::sqlparser::ast::{
+    BinaryOperator, ContextModifier, Ident, Set, Statement,
+};
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::arrow_pg::datatypes::df::parse_vector_text;
 use datafusion_postgres::arrow_pg::datatypes::{PG_VECTOR_KEY, is_pg_vector_field};
@@ -51,6 +53,10 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 use crate::session_settings::{show_response, text_column_plan};
+use crate::transaction_settings::{
+    SettingKey, note_local_assignment, note_session_assignment, setting_key_for_name,
+    warn_set_local_outside_block,
+};
 
 /// Install the operand-normalizing planner.
 ///
@@ -294,12 +300,13 @@ pub(crate) fn statement_hooks() -> Vec<Arc<dyn QueryHook>> {
 
 impl VectorProbesHook {
     /// `SET ivfflat.probes = <value>`.
-    fn handle_set(
+    async fn handle_set(
         set: &Set,
         session_context: &SessionContext,
+        client: &mut dyn HookClient,
     ) -> Option<PgWireResult<Response>> {
         let Set::SingleAssignment {
-            scope: None,
+            scope,
             hivevar: false,
             variable,
             values,
@@ -309,6 +316,16 @@ impl VectorProbesHook {
         };
         if variable.to_string().to_lowercase() != PROBES_VARIABLE {
             return None;
+        }
+        match scope {
+            None | Some(ContextModifier::Session) | Some(ContextModifier::Local) => {}
+            Some(ContextModifier::Global) => {
+                return Some(Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    "ERROR".to_string(),
+                    "0A000".to_string(),
+                    "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
+                )))));
+            }
         }
         // Render the assigned expression: an integer literal comes out as
         // `7`, a quoted one as `'7'` (the quotes are trimmed below).
@@ -325,6 +342,19 @@ impl VectorProbesHook {
             Ok(probes) if (PROBES_MIN..=PROBES_MAX).contains(&probes) => probes,
             _ => return Some(Err(invalid_probes(&raw))),
         };
+        let key = setting_key_for_name(PROBES_VARIABLE)
+            .unwrap_or_else(|| SettingKey::Config(PROBES_VARIABLE.to_string()));
+        if matches!(scope, Some(ContextModifier::Local)) {
+            if !note_local_assignment(client, key) {
+                return Some(
+                    warn_set_local_outside_block(client)
+                        .await
+                        .map(|()| Response::Execution(Tag::new("SET"))),
+                );
+            }
+        } else {
+            note_session_assignment(client, key);
+        }
         session_context
             .state_ref()
             .write()
@@ -372,11 +402,13 @@ impl QueryHook for VectorProbesHook {
         &'a self,
         statement: &'a Statement,
         session_context: &'a SessionContext,
-        _client: &'a mut dyn HookClient,
+        client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move {
             match statement {
-                Statement::Set(set) => Self::handle_set(set, session_context),
+                Statement::Set(set) => {
+                    Self::handle_set(set, session_context, client).await
+                }
                 Statement::ShowVariable { variable } => {
                     Self::handle_show(variable, session_context)
                 }
@@ -413,11 +445,13 @@ impl QueryHook for VectorProbesHook {
         _logical_plan: &'a LogicalPlan,
         _params: &'a ParamValues,
         session_context: &'a SessionContext,
-        _client: &'a mut dyn HookClient,
+        client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move {
             match statement {
-                Statement::Set(set) => Self::handle_set(set, session_context),
+                Statement::Set(set) => {
+                    Self::handle_set(set, session_context, client).await
+                }
                 Statement::ShowVariable { variable } => {
                     Self::handle_show(variable, session_context)
                 }

@@ -68,7 +68,7 @@ use crate::ddl_transaction::{DdlChanges, PendingAcl, PendingCatalog};
 use crate::pg_error::{metadata_sqlstate, sqlstate_error, user_error};
 use crate::server::ConnectionSession;
 use crate::session::PgSession;
-use crate::transaction_settings::{BlockSettings, SettingsMark, TimeZoneState};
+use crate::transaction_settings::{BlockSettings, ConnectionSettingsState, SettingsMark};
 
 /// How long a `COMMIT` with an unknown outcome waits for the catalog reload of
 /// its DDL before answering (see `reload_after_unknown_ddl`).
@@ -344,7 +344,7 @@ impl TransactionState {
 
     /// The marker for a savepoint taken while the connection's settings are
     /// `settings`.
-    fn savepoint(&self, name: String, settings: TimeZoneState) -> Savepoint {
+    fn savepoint(&self, name: String, settings: ConnectionSettingsState) -> Savepoint {
         Savepoint {
             name,
             pending_len: self.pending.len(),
@@ -360,7 +360,10 @@ impl TransactionState {
 
     /// Restore the state captured by `savepoint`; returns the writes that were
     /// staged after it and must be deleted, and the settings to restore.
-    fn rollback_to(&mut self, index: usize) -> (Vec<StagedWrite>, TimeZoneState) {
+    fn rollback_to(
+        &mut self,
+        index: usize,
+    ) -> (Vec<StagedWrite>, ConnectionSettingsState) {
         let savepoint = self.savepoints[index].clone();
         let discarded = self.pending.split_off(savepoint.pending_len);
         self.ddl = savepoint.ddl;
@@ -384,6 +387,55 @@ pub(crate) type SharedTransaction = Arc<parking_lot::Mutex<Option<TransactionSta
 
 pub(crate) fn shared() -> SharedTransaction {
     Arc::new(parking_lot::Mutex::new(None))
+}
+
+/// Opens the implicit transaction block of one multi-statement simple-query
+/// message. The block is real (staged writes, settings snapshot, sink) while
+/// the client sees an ordinary simple-query execution; the caller commits or
+/// rolls it back before `ReadyForQuery`.
+pub(crate) fn begin_implicit_block(
+    session: &ConnectionSession,
+    client: &mut dyn HookClient,
+) -> PgWireResult<()> {
+    let settings = BlockSettings::begin(ConnectionSettingsState::capture(
+        &session.session,
+        client.metadata(),
+    ));
+    let mut state = TransactionState::new(LakeSoulTransactionHook::ISOLATION, settings);
+    // Like a `BEGIN` without an access mode, the implicit block starts with
+    // the connection's `default_transaction_read_only`.
+    state.read_only = default_transaction_read_only(session, &*client);
+    *session.transaction.lock() = Some(state);
+    install_sink(session);
+    client.set_transaction_status(TransactionStatus::Transaction);
+    Ok(())
+}
+
+/// Publishes an implicit batch transaction without sending a COMMIT tag.
+pub(crate) async fn commit_implicit_block(
+    client: &mut dyn HookClient,
+) -> PgWireResult<()> {
+    let commit = Statement::Commit {
+        chain: false,
+        end: false,
+        modifier: None,
+    };
+    let result = LakeSoulTransactionHook::respond(&commit, client).await;
+    client.set_transaction_status(TransactionStatus::Idle);
+    result.map(|_| ())
+}
+
+/// Rolls back an implicit batch transaction without sending a ROLLBACK tag.
+pub(crate) async fn rollback_implicit_block(
+    client: &mut dyn HookClient,
+) -> PgWireResult<()> {
+    let rollback = Statement::Rollback {
+        chain: false,
+        savepoint: None,
+    };
+    let result = LakeSoulTransactionHook::respond(&rollback, client).await;
+    client.set_transaction_status(TransactionStatus::Idle);
+    result.map(|_| ())
 }
 
 /// Whether the connection is really inside a block.
@@ -1185,7 +1237,7 @@ impl LakeSoulTransactionHook {
 
     /// The response for a transaction-family statement, `None` for anything
     /// this hook does not answer.
-    async fn respond(
+    pub(crate) async fn respond(
         statement: &Statement,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Option<Response>> {
@@ -1232,7 +1284,7 @@ impl LakeSoulTransactionHook {
                         .discard()
                         .await;
                 }
-                let settings = BlockSettings::begin(TimeZoneState::capture(
+                let settings = BlockSettings::begin(ConnectionSettingsState::capture(
                     &session.session,
                     client.metadata(),
                 ));
@@ -1259,7 +1311,7 @@ impl LakeSoulTransactionHook {
                     transaction.savepoint(index).await.map_err(commit_error)?;
                 }
                 let settings =
-                    TimeZoneState::capture(&session.session, client.metadata());
+                    ConnectionSettingsState::capture(&session.session, client.metadata());
                 let mut block = session.transaction.lock();
                 if let Some(state) = block.as_mut() {
                     let savepoint = state.savepoint(savepoint_name(name), settings);
@@ -1410,14 +1462,11 @@ impl LakeSoulTransactionHook {
                 // `SET LOCAL` overrides end with the block. They are dropped
                 // before the publication is awaited: a cancel while it runs
                 // must not leave a block-scoped value in the session.
-                let mut changed = match settings.at_commit() {
-                    Some(session_values) => crate::transaction_settings::restore(
-                        &session,
-                        client.metadata_mut(),
-                        session_values,
-                    )?,
-                    None => None,
-                };
+                let mut changed = crate::transaction_settings::restore_local(
+                    &session,
+                    client.metadata_mut(),
+                    &settings,
+                )?;
                 // A failed publication aborts the transaction, so its
                 // settings go back to their values at `BEGIN`.
                 let mut abort_settings = |client: &mut dyn HookClient| {
@@ -1588,6 +1637,13 @@ impl LakeSoulTransactionHook {
                 } else {
                     "off"
                 };
+                // An ordinary session assignment: `ROLLBACK` undoes it.
+                crate::transaction_settings::note_session_assignment(
+                    &*client,
+                    crate::transaction_settings::SettingKey::Metadata(
+                        DEFAULT_READ_ONLY_PARAMETER.to_string(),
+                    ),
+                );
                 client
                     .metadata_mut()
                     .insert(DEFAULT_READ_ONLY_PARAMETER.to_string(), value.to_string());

@@ -2223,13 +2223,6 @@ async fn refusal_matrix_changes_nothing(h: &Harness) -> Result<()> {
     assert_eq!(visible, 0, "a peer does not see the staged row");
     h.lake.batch_execute("ROLLBACK").await?;
 
-    let error = h
-        .lake
-        .simple_query("INSERT INTO items (id, val, label) VALUES (9, 9, 'x'); SELECT 1")
-        .await
-        .expect_err("INSERT in a simple-query batch must be refused");
-    ensure_sqlstate(&error, "0A000", "simple-query batch")?;
-
     let after = h.authoritative_snapshot().await?;
     ensure_snapshot_unchanged(&before, &after, "refusal matrix")?;
     Ok(())

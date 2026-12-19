@@ -4921,8 +4921,8 @@ pub(crate) fn refuse_ddl_in_batch(statements: &[String]) -> PgWireResult<()> {
     }
     Err(feature_not_supported(
         "LakeSoul DDL cannot be combined with other statements in one \
-         simple-query message: implicit transaction support for multi-statement \
-         batches is not available yet; send the statements separately"
+         simple-query message: implicit transaction blocks do not support DDL; \
+         send the statements separately"
             .to_string(),
     ))
 }
