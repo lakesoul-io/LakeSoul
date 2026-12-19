@@ -8,7 +8,8 @@
 use std::sync::Arc;
 
 use lakesoul_text::{
-    SplitCache, TextIndexConfig, search_index, search_splits, write_split,
+    PreparedTextIndex, SplitCache, TextError, TextIndexConfig, TextSplitMode,
+    TextSplitWriter, search_index, search_splits, write_split,
 };
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
@@ -183,6 +184,73 @@ async fn duplicate_primary_keys_keep_the_last_document() {
     assert!(search_index(&index, "cherry", 10).unwrap().is_empty());
     assert_eq!(search_index(&index, "date", 10).unwrap()[0].id, 1);
     assert_eq!(search_index(&index, "banana", 10).unwrap()[0].id, 2);
+}
+
+#[tokio::test]
+async fn prepared_index_matches_compatibility_search() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let prefix = "table/_text_index/body/-5/0";
+    let entry = write_split(&store, prefix, &config(), &english_docs(), BUDGET)
+        .await
+        .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = SplitCache::new(cache_dir.path());
+    let index = cache.open(&store, prefix, &entry).await.unwrap();
+
+    let prepared = PreparedTextIndex::open(&index).unwrap();
+    assert_eq!(prepared.num_segments(), 1);
+    for query in ["old man sea", "systems programming", "fruit"] {
+        assert_eq!(
+            prepared.search(query, 3).unwrap(),
+            search_index(&index, query, 3).unwrap(),
+            "query {query:?}"
+        );
+    }
+    assert!(prepared.search("old man", 0).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn strictly_increasing_writer_rejects_repeated_or_reversed_keys() {
+    let mut writer =
+        TextSplitWriter::new(&config(), BUDGET, TextSplitMode::StrictlyIncreasing)
+            .unwrap();
+    writer.add_document(2, "first").unwrap();
+    assert!(matches!(
+        writer.add_document(2, "same key").unwrap_err(),
+        TextError::NonIncreasingKey {
+            current: 2,
+            previous: 2
+        }
+    ));
+    assert!(matches!(
+        writer.add_document(1, "reverse").unwrap_err(),
+        TextError::NonIncreasingKey {
+            current: 1,
+            previous: 2
+        }
+    ));
+    // Dropping an unfinished writer discards the staging index and publishes
+    // nothing.
+    drop(writer);
+}
+
+#[tokio::test]
+async fn sorted_unique_input_does_not_emit_delete_tombstones() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let prefix = "table/_text_index/body/-5/0";
+    let entry = write_split(&store, prefix, &config(), &english_docs(), BUDGET)
+        .await
+        .unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = SplitCache::new(cache_dir.path());
+    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let segments = index.searchable_segment_metas().unwrap();
+    assert_eq!(segments.len(), 1);
+    assert!(
+        !segments[0].has_deletes(),
+        "sorted unique input must not need per-document deletes"
+    );
+    assert_eq!(segments[0].num_docs(), 3);
 }
 
 #[tokio::test]

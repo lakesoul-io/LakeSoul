@@ -87,6 +87,21 @@ search_splits(indexes, query, ...)   → per-split top-k → merge_hits
 merge_hits(hits, k)                  → best score per primary key, score desc
 ```
 
+`search_index` is the convenience entry point for a one-off query. When one
+immutable split serves many queries, open it once as a `PreparedTextIndex`:
+
+```text
+PreparedTextIndex::open(&index)      → reusable searcher snapshot + PK columns
+prepared.search_with(query, k, ..)   → top-k TextHit { id, score }
+```
+
+Opening a Tantivy fast-field column is much more expensive than reading a key
+from it. The prepared form resolves the primary-key `Column<u64>` once per
+segment and reuses the reader snapshot, so a query never reopens a column per
+hit. `lakesoul-io` keeps prepared splits in its shard cache; callers that use
+`search_index` in a tight loop still get one column open per query instead of
+one per returned hit.
+
 Scoring is Tantivy's BM25 over the split's own statistics; scores of different
 splits are therefore not strictly comparable, which is why the reader treats
 the result as a candidate set (see below).
@@ -129,12 +144,43 @@ The management knobs (`rebuild_mode`, `max_delta_ratio`, `gc_enabled`,
 `gc_grace_seconds`, `gc_keep_generations`) are shared with the other index
 kinds and live in `lakesoul-datafusion`'s generic index configuration.
 
+## Streaming Builds
+
+`write_split` accepts a complete slice for compatibility. For shard-sized
+inputs use `TextSplitWriter`, which never holds the whole input in memory:
+
+```text
+TextSplitWriter::new(config, budget, TextSplitMode::Upsert | StrictlyIncreasing)
+    .add_document(pk, text) ...        # one row at a time
+    .finish(&store, prefix).await      # commit, merge, stream bundle to store
+```
+
+- **Upsert mode** keeps delete-before-add semantics, so the last occurrence of
+  a key wins.
+- **StrictlyIncreasing mode** requires keys to be strictly increasing. Because
+  such a fresh split cannot contain a superseded key, it skips per-document
+  delete operations. The check is about the actual row stream, not its
+  storage format. `TextShardIndexBuilder` tries it for a shard's ordered
+  merge-on-read stream and falls back to the general `write_split` path if a
+  key is out of order or repeated.
+- The staged Tantivy index is completed and (by default) merged to one segment
+  before upload. `with_force_single_segment(false)` leaves Tantivy's normal
+  merge policy in place; query and build overhead should be measured before
+  choosing multi-segment splits.
+- The bundle keeps the same `LSTX` v1 layout and CRC footer. Files are read
+  sequentially and uploaded through the generic `object_store` multipart API
+  in bounded chunks, so the whole index never needs to be one in-memory
+  buffer. Multipart requests are serialized, which is safe for sequential
+  backends as well as S3-compatible stores.
+
 ## Compaction
 
-Splits are written with Tantivy `delete_term`: every document is preceded by a
-delete of its primary key, so the last occurrence wins. A rebuild therefore
-keeps only the newest version of each row even when it reads several overlapping
-data files.
+For upsert semantics, splits use Tantivy `delete_term`: every document is
+preceded by a delete of its primary key, so the last occurrence wins. A rebuild
+therefore keeps only the newest version of each row even when it reads several
+overlapping data files. The strictly-increasing fast path is only valid when
+the caller can prove the current row stream has unique, ordered keys; otherwise
+the general upsert path (including a fallback from the IO builder) is used.
 
 Delta builds append one split per shard. `drift_exceeds_threshold(splits,
 max_delta_ratio)` compares the accumulated delta documents against the base

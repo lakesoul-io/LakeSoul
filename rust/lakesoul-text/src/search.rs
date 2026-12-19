@@ -7,12 +7,12 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use tantivy::Index;
-use tantivy::Term;
 use tantivy::collector::TopDocs;
+use tantivy::fastfield::Column;
 use tantivy::query::{BooleanQuery, EmptyQuery, Occur, Query, QueryParser, TermQuery};
 use tantivy::schema::{Field, FieldType, IndexRecordOption};
 use tantivy::tokenizer::TokenStream;
+use tantivy::{DocAddress, Index, IndexReader, ReloadPolicy, Searcher, Term};
 use tracing::debug;
 
 use crate::TextError;
@@ -121,7 +121,116 @@ pub(crate) fn parse_user_query_with(
     parsed
 }
 
+/// A split opened once for repeated queries.
+///
+/// Splits are immutable, so the reader snapshot, resolved schema and primary
+/// key fast-field columns can be reused across queries. Opening a column is
+/// much more expensive than reading one value from it, and opening it per
+/// returned hit used to dominate large-index query latency.
+pub struct PreparedTextIndex {
+    index: Index,
+    _reader: IndexReader,
+    searcher: Searcher,
+    text_schema: TextSchema,
+    pk_columns: Vec<Column<u64>>,
+}
+
+impl PreparedTextIndex {
+    /// Open a split and resolve the persistent resources once.
+    ///
+    /// The returned value holds a searcher snapshot, so later commits through
+    /// the same `Index` handle (if any) cannot change the snapshot used by
+    /// this value.
+    pub fn open(index: &Index) -> Result<Self> {
+        let text_schema = TextSchema::resolve(&index.schema())?;
+        // Splits are immutable: a manual reader avoids a watcher and makes
+        // the fixed snapshot explicit. `_reader` keeps the snapshot alive.
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+        let searcher = reader.searcher();
+        let mut pk_columns = Vec::with_capacity(searcher.segment_readers().len());
+        for segment in searcher.segment_readers() {
+            pk_columns.push(segment.fast_fields().u64(PK_FIELD)?);
+        }
+        Ok(Self {
+            index: index.clone(),
+            _reader: reader,
+            searcher,
+            text_schema,
+            pk_columns,
+        })
+    }
+
+    /// The opened index.
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// Number of immutable segments in the snapshot.
+    pub fn num_segments(&self) -> usize {
+        self.searcher.segment_readers().len()
+    }
+
+    /// Search the prepared snapshot and return its top `top_k` hits.
+    pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<TextHit>> {
+        self.search_with(query, top_k, None)
+    }
+
+    /// Like [`PreparedTextIndex::search`], with an optional query-time
+    /// analyzer override for plain query text.
+    pub fn search_with(
+        &self,
+        query: &str,
+        top_k: usize,
+        analyzer: Option<&str>,
+    ) -> Result<Vec<TextHit>> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let parsed = parse_user_query_with(
+            &self.index,
+            self.text_schema.text_field,
+            query,
+            analyzer,
+        );
+        let top_docs = self
+            .searcher
+            .search(&parsed, &TopDocs::with_limit(top_k).order_by_score())?;
+        hits_from_top_docs(top_docs, &self.pk_columns)
+    }
+}
+
+fn hits_from_top_docs(
+    top_docs: Vec<(f32, DocAddress)>,
+    pk_columns: &[Column<u64>],
+) -> Result<Vec<TextHit>> {
+    let mut hits = Vec::with_capacity(top_docs.len());
+    for (score, address) in top_docs {
+        let column = pk_columns
+            .get(address.segment_ord as usize)
+            .ok_or_else(|| {
+                TextError::Invalid(format!(
+                    "text index hit references missing segment {}",
+                    address.segment_ord
+                ))
+            })?;
+        let id = column.first(address.doc_id).ok_or_else(|| {
+            TextError::Invalid(format!(
+                "text index hit at doc {} has no primary key",
+                address.doc_id
+            ))
+        })?;
+        hits.push(TextHit { id, score });
+    }
+    Ok(hits)
+}
+
 /// Search one split and return its top `top_k` hits by BM25 score.
+///
+/// For repeated queries on the same split, open a [`PreparedTextIndex`]
+/// instead so the primary key columns are resolved only once.
 pub fn search_index(index: &Index, query: &str, top_k: usize) -> Result<Vec<TextHit>> {
     search_index_with(index, query, top_k, None)
 }
@@ -136,25 +245,7 @@ pub fn search_index_with(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let text_schema = TextSchema::resolve(&index.schema())?;
-    let reader = index.reader()?.searcher();
-    let parsed = parse_user_query_with(index, text_schema.text_field, query, analyzer);
-    let top_docs =
-        reader.search(&parsed, &TopDocs::with_limit(top_k).order_by_score())?;
-
-    let mut hits = Vec::with_capacity(top_docs.len());
-    for (score, address) in top_docs {
-        let segment = reader.segment_reader(address.segment_ord);
-        let column = segment.fast_fields().u64(PK_FIELD)?;
-        let id = column.first(address.doc_id).ok_or_else(|| {
-            TextError::Invalid(format!(
-                "text index hit at doc {} has no primary key",
-                address.doc_id
-            ))
-        })?;
-        hits.push(TextHit { id, score });
-    }
-    Ok(hits)
+    PreparedTextIndex::open(index)?.search_with(query, top_k, analyzer)
 }
 
 /// Merge per-split hits into a global top-k.

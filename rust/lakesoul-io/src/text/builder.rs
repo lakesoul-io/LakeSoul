@@ -10,22 +10,24 @@
 //! generation, an incremental build appends a split for the newly written
 //! files.
 
+use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
 use std::sync::Arc;
 
 use lakesoul_common::IndexKind;
 use lakesoul_text::{
-    DEFAULT_WRITER_MEMORY_BUDGET, TextIndexConfig, TextSplitEntry, write_split,
+    DEFAULT_WRITER_MEMORY_BUDGET, TextError, TextIndexConfig, TextSplitEntry,
+    TextSplitMode, TextSplitWriter, write_split,
 };
 use object_store::ObjectStore;
 use rootcause::report;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::Result;
 use crate::index::commit::ResolvedIndex;
 use crate::index::prefix::shard_index_prefix;
-use crate::index::reader::read_shard_batches;
+use crate::index::reader::{read_shard_batches, stream_shard_batches};
 use crate::text::reader::collect_text_documents;
 
 /// Splits produced by a build, for the caller to commit.
@@ -45,6 +47,17 @@ impl TextBuildOutcome {
         serde_json::to_value(&self.new_splits)
             .map_err(|error| report!("failed to serialize text index splits: {}", error))
     }
+}
+
+/// Result of one attempt at the streaming, ordered build path.
+enum StreamingAttempt {
+    /// A split was built and uploaded.
+    Built(TextSplitEntry),
+    /// The input contained no indexable document.
+    Empty,
+    /// A primary key was not strictly greater than the previous one; the
+    /// caller must rebuild through the general upsert path.
+    NotSorted,
 }
 
 /// Builds text index splits from a shard's data files.
@@ -120,26 +133,44 @@ impl TextShardIndexBuilder {
             files = self.file_paths.len(),
             "building text index split"
         );
-        let documents = self.read_documents().await?;
-        if documents.is_empty() {
-            return Ok(TextBuildOutcome {
-                index_prefix,
-                header,
-                new_splits: Vec::new(),
-            });
-        }
-
-        let mut split = write_split(
-            &self.store,
-            &index_prefix,
-            &self.config,
-            &documents,
-            DEFAULT_WRITER_MEMORY_BUDGET,
-        )
-        .await
-        .map_err(|error| {
-            report!("failed to write text index split at '{index_prefix}': {error}")
-        })?;
+        let mut split = match self.build_sorted_streaming(&index_prefix).await? {
+            StreamingAttempt::Built(split) => split,
+            StreamingAttempt::Empty => {
+                return Ok(TextBuildOutcome {
+                    index_prefix,
+                    header,
+                    new_splits: Vec::new(),
+                });
+            }
+            StreamingAttempt::NotSorted => {
+                warn!(
+                    index_prefix,
+                    "text index input is not strictly ordered by primary key; \
+                     falling back to the upsert build path"
+                );
+                let documents = self.read_documents().await?;
+                if documents.is_empty() {
+                    return Ok(TextBuildOutcome {
+                        index_prefix,
+                        header,
+                        new_splits: Vec::new(),
+                    });
+                }
+                write_split(
+                    &self.store,
+                    &index_prefix,
+                    &self.config,
+                    &documents,
+                    DEFAULT_WRITER_MEMORY_BUDGET,
+                )
+                .await
+                .map_err(|error| {
+                    report!(
+                        "failed to write text index split at '{index_prefix}': {error}"
+                    )
+                })?
+            }
+        };
         // Coverage bookkeeping: the split indexes exactly these data files.
         split.data_files = self.file_paths.clone();
         info!(
@@ -153,6 +184,65 @@ impl TextShardIndexBuilder {
             header,
             new_splits: vec![split],
         })
+    }
+
+    /// Stream the shard's merge-on-read output into a split.
+    ///
+    /// The common path for a shard is a primary-key-ordered merge, which lets
+    /// the writer skip per-document deletes and never materialise the whole
+    /// shard's strings. The first non-increasing key aborts this attempt and
+    /// asks the caller to use the general upsert path, so arbitrary row order
+    /// and duplicate keys keep their original semantics. The source is read
+    /// through LakeSoul's reader, not by depending on a storage format in the
+    /// text-index crate.
+    async fn build_sorted_streaming(
+        &self,
+        index_prefix: &str,
+    ) -> Result<StreamingAttempt> {
+        let mut writer = TextSplitWriter::new(
+            &self.config,
+            DEFAULT_WRITER_MEMORY_BUDGET,
+            TextSplitMode::StrictlyIncreasing,
+        )
+        .map_err(|error| report!("failed to create text split writer: {error}"))?;
+        let mut stream = Box::pin(stream_shard_batches(
+            self.file_paths.clone(),
+            vec![self.pk_column.clone()],
+            vec![self.config.column_name.clone()],
+            self.object_store_options.clone().into(),
+            self.default_fs.clone(),
+        ));
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let documents =
+                collect_text_documents(&batch, &self.pk_column, &self.config.column_name)
+                    .map_err(|error| {
+                        report!("failed to extract text documents: {error}")
+                    })?;
+            for (id, text) in documents {
+                match writer.add_document(id, &text) {
+                    Ok(()) => {}
+                    Err(TextError::NonIncreasingKey { .. }) => {
+                        return Ok(StreamingAttempt::NotSorted);
+                    }
+                    Err(error) => {
+                        return Err(report!(
+                            "failed to add document to text split at '{index_prefix}': {error}"
+                        ));
+                    }
+                }
+            }
+        }
+        if writer.num_documents() == 0 {
+            return Ok(StreamingAttempt::Empty);
+        }
+        let split = writer
+            .finish(&self.store, index_prefix)
+            .await
+            .map_err(|error| {
+                report!("failed to finish text index split at '{index_prefix}': {error}")
+            })?;
+        Ok(StreamingAttempt::Built(split))
     }
 
     fn read_documents<'a>(&'a self) -> LocalBoxFuture<'a, Result<Vec<(u64, String)>>> {

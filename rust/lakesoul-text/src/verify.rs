@@ -20,9 +20,11 @@
 use std::collections::{HashMap, HashSet};
 
 use tantivy::collector::TopDocs;
+use tantivy::fastfield::Column;
 use tantivy::schema::TantivyDocument;
 use tantivy::{Index, IndexWriter};
 
+use crate::TextError;
 use crate::config::TextIndexConfig;
 use crate::error::Result;
 use crate::schema::{PK_FIELD, TextSchema};
@@ -101,6 +103,11 @@ pub fn matching_scores_with(
     writer.commit()?;
 
     let searcher = index.reader()?.searcher();
+    let mut pk_columns: Vec<Column<u64>> =
+        Vec::with_capacity(searcher.segment_readers().len());
+    for segment in searcher.segment_readers() {
+        pk_columns.push(segment.fast_fields().u64(PK_FIELD)?);
+    }
     let parsed = crate::search::parse_user_query_with(
         &index,
         text_schema.text_field,
@@ -110,8 +117,14 @@ pub fn matching_scores_with(
     let top_docs =
         searcher.search(&parsed, &TopDocs::with_limit(rows.len()).order_by_score())?;
     for (score, address) in top_docs {
-        let segment = searcher.segment_reader(address.segment_ord);
-        let column = segment.fast_fields().u64(PK_FIELD)?;
+        let column = pk_columns
+            .get(address.segment_ord as usize)
+            .ok_or_else(|| {
+                TextError::Invalid(format!(
+                    "text index hit references missing segment {}",
+                    address.segment_ord
+                ))
+            })?;
         if let Some(id) = column.first(address.doc_id) {
             matched.insert(id, score);
         }
