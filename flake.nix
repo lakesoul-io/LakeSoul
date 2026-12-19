@@ -90,6 +90,11 @@
         lld
         llvmPackages.libclang
 
+        # `libz-ng-sys` (flate2 "zlib-ng", enabled by pingora-core for
+        # lakesoul-s3-proxy) builds zlib-ng with CMake. Needed whenever the
+        # whole workspace is built, e.g. the lefthook pre-push clippy.
+        cmake
+
         hadoop
 
         metals
