@@ -13,7 +13,7 @@ LakeSoul 同时包含 Rust、Java/Scala、Python、JNI 原生库、PostgreSQL �
 | 方式 | 提供的能力 | 适用场景 |
 |---|---|---|
 | Nix Flake | 固定版本的编译支持库、Java、Hadoop、PostgreSQL Client、语言服务器和全部仓库 Formatter | 在带有 Nix 的 x86_64 Linux 上开发；推荐用于可复现 Shell。 |
-| Devenv 服务 | 仓库配置的 PostgreSQL 14 和 RustFS 进程，以及持久化本地状态 | 测试需要元数据或 S3 兼容对象存储；可与 Nix Shell 或手工工具链一起使用。 |
+| Devenv 服务 | 仓库配置的 PostgreSQL 18 和 RustFS 进程，以及持久化本地状态 | 测试需要元数据或 S3 兼容对象存储；可与 Nix Shell 或手工工具链一起使用。 |
 | 手工工具链 | 通过操作系统或版本管理器安装工具 | 无法使用 Nix，或需要匹配特定部署环境。 |
 
 Flake Shell 和 Devenv 服务相互补充：`nix develop` 提供开发工具，`devenv up` 启动本地服务。
@@ -50,7 +50,7 @@ nix develop .#formatter --command treefmt --ci -- path/to/changed-file
 
 [`devenv.nix`](https://github.com/lakesoul-io/LakeSoul/blob/main/devenv.nix) 定义元数据及对象存储测试所需的本地服务：
 
-- PostgreSQL 14：`127.0.0.1:5432`；
+- PostgreSQL 18：`127.0.0.1:5432`；
 - 数据库、用户名和密码：`lakesoul_test`；
 - 使用 `script/meta_init.sql` 初始化 LakeSoul Schema；
 - RustFS API：`127.0.0.1:9000`，Console：`127.0.0.1:9001`；
@@ -101,12 +101,12 @@ Devenv 会启动存储服务，但应用测试可能仍需创建它所要求的 
 | 工具 | 基线或用途 |
 |---|---|
 | Linux x86_64 GNU | 官方原生构建平台 |
-| Rust stable | 由 `rust-toolchain.toml` 固定，包含 rustfmt、Clippy 和 rust-analyzer |
+| Rust stable | 由 `rust-toolchain.toml` 固定，包含 rustfmt、Clippy、rust-analyzer 和 rust-src |
 | `protoc` 23.x | Rust/Python Protobuf 生成，与 CI 一致 |
 | JDK 11 | Maven、Spark、Flink 构建基线 |
 | Maven | JVM 多模块构建 |
 | PostgreSQL 14+ 与 `psql` | 元数据服务和集成测试 |
-| Python 3.10+ | LakeSoul Python SDK |
+| Python 3.11+ | LakeSoul Python SDK |
 | `uv` 与 Maturin | Python 依赖管理和 PyO3 Extension 构建 |
 | Node.js 18+ 与 npm | Docusaurus 网站 |
 | Clang/LLVM 与 `pkg-config` | 原生编译和 Binding |

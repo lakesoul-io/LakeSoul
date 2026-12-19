@@ -181,6 +181,7 @@ fn format_decimal(is_negative: bool, digits: &str, point: i32, dig_limit: i32) -
 
 /// Rewrites text-encoded FLOAT4 / FLOAT8 cells of a query response so they
 /// match PostgreSQL's `float4out` / `float8out` text.
+// TODO: remove once sunng87/pgwire#512 is fixed and pgwire formats floats itself.
 pub(crate) fn rewrite_float_text(response: Response) -> Response {
     let Response::Query(query) = response else {
         return response;

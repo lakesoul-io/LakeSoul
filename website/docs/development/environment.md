@@ -13,7 +13,7 @@ LakeSoul combines Rust, Java/Scala, Python, native JNI libraries, PostgreSQL, an
 | Approach | Provides | Use it when |
 |---|---|---|
 | Nix Flake | Rust toolchain, pinned compiler support libraries, Java, Hadoop, PostgreSQL client, language servers, and all repository formatters | Developing on x86_64 Linux with Nix. This is the recommended reproducible shell. |
-| Devenv services | Repository-configured PostgreSQL 14 and RustFS processes with persistent local state | Tests need metadata or S3-compatible object storage. It can be used with either the Nix shell or a manually prepared toolchain. |
+| Devenv services | Repository-configured PostgreSQL 18 and RustFS processes with persistent local state | Tests need metadata or S3-compatible object storage. It can be used with either the Nix shell or a manually prepared toolchain. |
 | Manual toolchain | Tools installed by the operating system or a version manager | Nix is unavailable, or the developer needs an environment matching a specific deployment. |
 
 The Flake shell and Devenv services are complementary: `nix develop` provides development tools; `devenv up` runs local services.
@@ -38,7 +38,8 @@ The default and JDK 11 shells configure `JAVA_HOME`, `HADOOP_HOME`, `HADOOP_CONF
 
 Both shells provide Rust and Cargo through `rust-overlay`, using the channel,
 profile, and components in `rust-toolchain.toml` (currently stable with rustfmt,
-Clippy, and rust-analyzer). No separately installed Rust toolchain is required.
+Clippy, rust-analyzer, and rust-src so rust-analyzer can load the standard library).
+No separately installed Rust toolchain is required.
 The stable release is resolved from the `rust-overlay` revision pinned in
 `flake.lock`, rather than the host's rustup installation. The formatter-only shell
 continues to use nixpkgs' standalone rustfmt.
@@ -57,7 +58,7 @@ nix develop .#formatter --command treefmt --ci -- path/to/changed-file
 
 [`devenv.nix`](https://github.com/lakesoul-io/LakeSoul/blob/main/devenv.nix) defines the local services used by metadata and object-store tests:
 
-- PostgreSQL 14 on `127.0.0.1:5432`;
+- PostgreSQL 18 on `127.0.0.1:5432`;
 - database, user, and password: `lakesoul_test`;
 - LakeSoul schema initialized from `script/meta_init.sql`;
 - RustFS API on `127.0.0.1:9000` and console on `127.0.0.1:9001`;
@@ -108,12 +109,12 @@ For a non-Nix setup, install:
 | Tool | Required baseline or purpose |
 |---|---|
 | Linux x86_64 GNU | Official native build platform |
-| Rust stable | Pinned by `rust-toolchain.toml`; includes rustfmt, Clippy, and rust-analyzer |
+| Rust stable | Pinned by `rust-toolchain.toml`; includes rustfmt, Clippy, rust-analyzer, and rust-src |
 | `protoc` 23.x | Rust and Python protobuf generation; matches CI |
 | JDK 11 | Maven, Spark, and Flink build baseline |
 | Maven | JVM multi-module build |
 | PostgreSQL 14+ and `psql` | Metadata service and integration tests |
-| Python 3.10+ | LakeSoul Python SDK |
+| Python 3.11+ | LakeSoul Python SDK |
 | `uv` and Maturin | Python dependency management and PyO3 extension builds |
 | Node.js 18+ and npm | Docusaurus website |
 | Clang/LLVM and `pkg-config` | Native compilation and bindings |
