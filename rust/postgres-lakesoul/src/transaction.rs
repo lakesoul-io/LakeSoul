@@ -68,7 +68,7 @@ use crate::ddl_transaction::{DdlChanges, PendingAcl, PendingCatalog};
 use crate::pg_error::{metadata_sqlstate, sqlstate_error, user_error};
 use crate::server::ConnectionSession;
 use crate::session::PgSession;
-use crate::transaction_settings::{BlockSettings, SettingsMark, TimeZoneState};
+use crate::transaction_settings::{BlockSettings, ConnectionSettingsState, SettingsMark};
 
 /// How long a `COMMIT` with an unknown outcome waits for the catalog reload of
 /// its DDL before answering (see `reload_after_unknown_ddl`).
@@ -344,7 +344,7 @@ impl TransactionState {
 
     /// The marker for a savepoint taken while the connection's settings are
     /// `settings`.
-    fn savepoint(&self, name: String, settings: TimeZoneState) -> Savepoint {
+    fn savepoint(&self, name: String, settings: ConnectionSettingsState) -> Savepoint {
         Savepoint {
             name,
             pending_len: self.pending.len(),
@@ -360,7 +360,10 @@ impl TransactionState {
 
     /// Restore the state captured by `savepoint`; returns the writes that were
     /// staged after it and must be deleted, and the settings to restore.
-    fn rollback_to(&mut self, index: usize) -> (Vec<StagedWrite>, TimeZoneState) {
+    fn rollback_to(
+        &mut self,
+        index: usize,
+    ) -> (Vec<StagedWrite>, ConnectionSettingsState) {
         let savepoint = self.savepoints[index].clone();
         let discarded = self.pending.split_off(savepoint.pending_len);
         self.ddl = savepoint.ddl;
@@ -1232,7 +1235,7 @@ impl LakeSoulTransactionHook {
                         .discard()
                         .await;
                 }
-                let settings = BlockSettings::begin(TimeZoneState::capture(
+                let settings = BlockSettings::begin(ConnectionSettingsState::capture(
                     &session.session,
                     client.metadata(),
                 ));
@@ -1259,7 +1262,7 @@ impl LakeSoulTransactionHook {
                     transaction.savepoint(index).await.map_err(commit_error)?;
                 }
                 let settings =
-                    TimeZoneState::capture(&session.session, client.metadata());
+                    ConnectionSettingsState::capture(&session.session, client.metadata());
                 let mut block = session.transaction.lock();
                 if let Some(state) = block.as_mut() {
                     let savepoint = state.savepoint(savepoint_name(name), settings);
@@ -1410,14 +1413,11 @@ impl LakeSoulTransactionHook {
                 // `SET LOCAL` overrides end with the block. They are dropped
                 // before the publication is awaited: a cancel while it runs
                 // must not leave a block-scoped value in the session.
-                let mut changed = match settings.at_commit() {
-                    Some(session_values) => crate::transaction_settings::restore(
-                        &session,
-                        client.metadata_mut(),
-                        session_values,
-                    )?,
-                    None => None,
-                };
+                let mut changed = crate::transaction_settings::restore_local(
+                    &session,
+                    client.metadata_mut(),
+                    &settings,
+                )?;
                 // A failed publication aborts the transaction, so its
                 // settings go back to their values at `BEGIN`.
                 let mut abort_settings = |client: &mut dyn HookClient| {
@@ -1588,6 +1588,13 @@ impl LakeSoulTransactionHook {
                 } else {
                     "off"
                 };
+                // An ordinary session assignment: `ROLLBACK` undoes it.
+                crate::transaction_settings::note_session_assignment(
+                    &*client,
+                    crate::transaction_settings::SettingKey::Metadata(
+                        DEFAULT_READ_ONLY_PARAMETER.to_string(),
+                    ),
+                );
                 client
                     .metadata_mut()
                     .insert(DEFAULT_READ_ONLY_PARAMETER.to_string(), value.to_string());
