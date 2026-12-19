@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
 use crate::datasource::file_format::vector_search_exec::{
-    accumulate_exact_scores, row_dot, row_squared_distance, verified_source_proof_matches,
+    row_dot, row_squared_distance, verified_source_proof_matches,
 };
 use crate::datasource::table_provider::LakeSoulTableProvider;
 
@@ -49,6 +49,11 @@ pub const DEFAULT_WORK_MEMORY: usize = 128 * 1024 * 1024;
 pub const MAX_BATCH_QUERIES: usize = 65_536;
 pub const MAX_BATCH_INPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_QUERY_WINDOW: usize = 256;
+/// Largest local exact re-rank window.  Exact scoring touches almost the whole
+/// candidate column for wide datasets, so grouping more queries into one
+/// physical scan is the main throughput win; the actual window is still
+/// reduced until it fits `NativeBatchOptions::memory_bytes`.
+pub const MAX_EXACT_RERANK_QUERIES: usize = 1024;
 
 /// One candidate request: query index, candidate index, and row offset.
 type CandidateRequests = Vec<(usize, usize, u32)>;
@@ -1290,18 +1295,17 @@ impl NativeBatchSnapshot {
                             cancelled(&stop)?;
                             let rows: Vec<u32> =
                                 requests.iter().map(|(_, _, row)| *row).collect();
-                            let array = source.take_rows(&rows).ok_or_else(|| {
+                            // Single-query exact re-rank consumes scores
+                            // directly from one row-selection scan; it never
+                            // materialises an Arrow vector array or per-row
+                            // byte wrappers for the candidates.
+                            let scores = source
+                                .score_rows(&rows, &input[0], ascending)
+                                .ok_or_else(|| {
                                 DataFusionError::Execution(
                                     "exact batch candidate row read failed".into(),
                                 )
                             })?;
-                            let mut scores = vec![0.0f64; rows.len()];
-                            accumulate_exact_scores(
-                                &array,
-                                &input[0],
-                                ascending,
-                                &mut scores,
-                            )?;
                             Ok((requests, scores))
                         },
                     );
@@ -1309,11 +1313,12 @@ impl NativeBatchSnapshot {
                         let (requests, scores) = scored?;
                         blocks += requests.len() as u64;
                         for ((q, c, _), score) in requests.iter().zip(scores) {
-                            candidates[*q][*c].1.score = if ascending {
-                                score as f32
-                            } else {
-                                -score as f32
-                            };
+                            // `score_rows` returns a squared distance for L2
+                            // and the negated inner product otherwise; the
+                            // candidate score convention in this function is
+                            // "larger is better" for inner product.
+                            candidates[*q][*c].1.score =
+                                if ascending { score } else { -score };
                         }
                     }
                 }

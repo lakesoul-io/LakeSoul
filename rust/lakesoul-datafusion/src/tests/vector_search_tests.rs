@@ -3335,6 +3335,105 @@ fn make_cdc_vector_batch(ids: &[u64], vectors: &[Vec<f32>], ops: &[&str]) -> Rec
     .unwrap()
 }
 
+fn cdc_batch_vector_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                DIM as i32,
+            ),
+            false,
+        ),
+        Field::new("op", DataType::Utf8, true),
+    ]))
+}
+
+fn make_cdc_batch_vector(ids: &[i64], vectors: &[Vec<f32>], ops: &[&str]) -> RecordBatch {
+    let id_array = arrow::array::Int64Array::from(ids.to_vec());
+    let op_array = arrow::array::StringArray::from(
+        ops.iter().map(|op| Some(*op)).collect::<Vec<_>>(),
+    );
+    let mut builder = arrow::array::FixedSizeListBuilder::new(
+        arrow::array::Float32Builder::new(),
+        DIM as i32,
+    );
+    for vector in vectors {
+        for value in vector {
+            builder.values().append_value(*value);
+        }
+        builder.append(true);
+    }
+    RecordBatch::try_new(
+        cdc_batch_vector_schema(),
+        vec![
+            Arc::new(id_array),
+            Arc::new(builder.finish()),
+            Arc::new(op_array),
+        ],
+    )
+    .unwrap()
+}
+
+/// Run one real SQL batch query against a CDC table and collect `(id, distance)`
+/// per query in rank order.
+async fn run_cdc_batch_sql(
+    ctx: &datafusion::prelude::SessionContext,
+    table_name: &str,
+    queries: &[Vec<f32>],
+    rerank: &str,
+) -> Vec<Vec<(i64, f64)>> {
+    use arrow::array::{Float64Array, Int32Array, Int64Array};
+
+    let queries_json = serde_json::to_string(queries).unwrap();
+    let trailing = if rerank == "exact" {
+        "10, 16, 'L2', 'exact', 1"
+    } else {
+        "10, 16, 'L2', 'index'"
+    };
+    let sql = format!(
+        "select query_id, rank, id, distance from lakesoul_vector_search_batch(\
+         'lakesoul.default.{table_name}', 'vec', '{queries_json}', {trailing}) \
+         order by query_id, rank"
+    );
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    let mut out = vec![Vec::new(); queries.len()];
+    for batch in &batches {
+        let qids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("query_id column");
+        let ranks = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("rank column");
+        let ids = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column");
+        let distances = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("distance column");
+        for row in 0..batch.num_rows() {
+            let query_id = qids.value(row) as usize;
+            assert!(query_id < out.len(), "unexpected query id {query_id}");
+            assert_eq!(
+                ranks.value(row) as usize,
+                out[query_id].len() + 1,
+                "ranks for query {query_id} must be dense and ordered"
+            );
+            out[query_id].push((ids.value(row), distances.value(row)));
+        }
+    }
+    out
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_vector_search_cdc_drops_tombstones() {
     // A CDC table keeps delete tombstones in the data files (the change column
@@ -3394,7 +3493,8 @@ async fn sql_vector_search_cdc_drops_tombstones() {
     // tombstone vectors, and the candidate reader drops them.
     table.rebuild_vector_index().await.unwrap();
 
-    let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
     use_exact_rerank(&ctx).await;
     ctx.sql("SET lakesoul_vector_search.nprobe = 4")
         .await
@@ -3554,6 +3654,181 @@ async fn sql_vector_search_cdc_drops_tombstones() {
         index_hits >= 5,
         "index CDC recall {index_hits}/10, returned={index_ids:?}"
     );
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// End-to-end CDC admission for the SQL batch entry: insert rows, update a
+/// subset and delete another subset, rebuild the index, then query with both
+/// `exact` and `index` batch modes.  Deleted keys must never be returned, an
+/// updated key must be scored from its newest vector, and the old version must
+/// not win the query it used to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_vector_batch_cdc_applies_updates_and_tombstones() {
+    use crate::tests::create_cdc_vector_table;
+    use std::collections::HashSet;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "vec_search_batch_cdc";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+    create_cdc_vector_table(
+        client.clone(),
+        table_name,
+        cdc_batch_vector_schema(),
+        &vector_configs(),
+    )
+    .await
+    .unwrap();
+
+    // One-dimensional vectors keep exact top-1 unambiguous: row `id` starts at
+    // `[id, 0, ...]`, updated rows move by 0.4, and deleted rows keep their old
+    // vector as a CDC tombstone.  The shift stays inside the training range so
+    // the approximate candidates do not become an artificial outlier test.
+    let n = 200i64;
+    let old_vectors: Vec<Vec<f32>> = (0..n)
+        .map(|id| {
+            let mut vector = vec![0.0f32; DIM];
+            vector[0] = id as f32;
+            vector
+        })
+        .collect();
+    let ids: Vec<i64> = (0..n).collect();
+    let insert_ops = vec!["insert"; ids.len()];
+    let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap();
+    table
+        .execute_upsert(make_cdc_batch_vector(&ids, &old_vectors, &insert_ops))
+        .await
+        .unwrap();
+    table.rebuild_vector_index().await.unwrap();
+    assert_vector_index_built(table_name);
+
+    let updated_ids: Vec<i64> = ids.iter().copied().filter(|id| id % 10 == 1).collect();
+    let updated_vectors: Vec<Vec<f32>> = updated_ids
+        .iter()
+        .map(|id| {
+            let mut vector = vec![0.0f32; DIM];
+            vector[0] = *id as f32 + 0.4;
+            vector
+        })
+        .collect();
+    let update_ops = vec!["update"; updated_ids.len()];
+    table
+        .execute_upsert(make_cdc_batch_vector(
+            &updated_ids,
+            &updated_vectors,
+            &update_ops,
+        ))
+        .await
+        .unwrap();
+    let deleted_ids: Vec<i64> = ids.iter().copied().filter(|id| id % 10 == 0).collect();
+    let deleted_vectors: Vec<Vec<f32>> = deleted_ids
+        .iter()
+        .map(|id| old_vectors[*id as usize].clone())
+        .collect();
+    let delete_ops = vec!["delete"; deleted_ids.len()];
+    table
+        .execute_upsert(make_cdc_batch_vector(
+            &deleted_ids,
+            &deleted_vectors,
+            &delete_ops,
+        ))
+        .await
+        .unwrap();
+    table.rebuild_vector_index().await.unwrap();
+    assert_vector_index_built(table_name);
+
+    let old = |id: i64| {
+        let mut vector = vec![0.0f32; DIM];
+        vector[0] = id as f32;
+        vector
+    };
+    let new = |id: i64| {
+        let mut vector = vec![0.0f32; DIM];
+        vector[0] = id as f32 + 0.4;
+        vector
+    };
+    let queries = vec![
+        new(1),
+        old(1),
+        old(0),
+        old(10),
+        new(11),
+        new(21),
+        old(190),
+        new(181),
+    ];
+    // Exact top-1: updated vectors are exact zeros; old id 1 still resolves to
+    // id 1, but now with the updated vector (distance 0.4, not 0); old id 0 and
+    // old id 190 must not return their tombstoned rows; old id 10 yields id 9.
+    let expected_exact_top1 = [1i64, 1, 1, 9, 11, 21, 189, 181];
+    let deleted_set: HashSet<i64> = deleted_ids.iter().copied().collect();
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let exact = run_cdc_batch_sql(&ctx, table_name, &queries, "exact").await;
+    let index = run_cdc_batch_sql(&ctx, table_name, &queries, "index").await;
+
+    for (mode, rows) in [("exact", &exact), ("index", &index)] {
+        assert_eq!(
+            rows.len(),
+            queries.len(),
+            "{mode}: batch must return every query"
+        );
+        for (query, hits) in rows.iter().enumerate() {
+            assert_eq!(hits.len(), 10, "{mode} query {query}: expected 10 hits");
+            assert_eq!(
+                hits.iter().map(|(id, _)| *id).collect::<HashSet<_>>().len(),
+                10,
+                "{mode} query {query}: duplicate ids"
+            );
+            for (id, distance) in hits {
+                assert!(
+                    !deleted_set.contains(id),
+                    "{mode} query {query}: returned CDC tombstone {id}"
+                );
+                assert!(
+                    distance.is_finite(),
+                    "{mode} query {query}: non-finite distance"
+                );
+            }
+        }
+    }
+
+    for (query, expected) in expected_exact_top1.iter().enumerate() {
+        assert_eq!(
+            exact[query][0].0, *expected,
+            "exact query {query}: wrong top-1"
+        );
+    }
+    for query in [0usize, 4, 5, 7] {
+        assert!(
+            exact[query][0].1.abs() < 1e-5,
+            "exact query {query}: updated vector must score the new version at distance 0"
+        );
+    }
+    assert_eq!(
+        exact[1][0].0, 1,
+        "exact old-id1 query must resolve to the updated key"
+    );
+    assert!(
+        (exact[1][0].1 - 0.4).abs() < 1e-4,
+        "exact old-id1 query must score the updated vector, got {}",
+        exact[1][0].1
+    );
+    assert_eq!(
+        exact[2][0].0, 1,
+        "exact deleted-id0 query must not return tombstone 0"
+    );
+    assert_eq!(
+        exact[6][0].0, 189,
+        "exact deleted-id190 query must not return tombstone 190"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
 }
 
 fn partitioned_vector_schema() -> SchemaRef {

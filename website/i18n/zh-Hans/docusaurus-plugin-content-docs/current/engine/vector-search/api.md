@@ -320,7 +320,7 @@ batch.ids                     # 每个 query 一个主键列表
 batch.to_arrow()              # (query_id, rank, id[, distance])
 ```
 
-`search_batch` 优先走原生快照批量入口（整批 query 只解析一次 shard、只做一轮排序）；当表不满足原生入口条件（单 `Int64` 主键且列名 `id`；exact 模式还要求覆盖性证明、`LAKESOUL_CACHE` decoded-block 缓存和每个文件的 index rank）时，自动退回逐 query SQL，结果 id 一致但更慢。CDC 表满足“每个 shard 都有协议 3 的完整 source proof，且 `visibility_complete` 与 `cdc_visibility_complete` 均通过”时也可使用原生入口；exact 路径通过原生 merge-on-read reader 读取候选行，确保 CDC 删除墓碑被过滤。
+`search_batch` 优先走原生快照批量入口（整批 query 只解析一次 shard、只做一轮排序）；当表不满足原生入口条件（单 `Int64` 主键且列名 `id`；exact 模式还要求覆盖性证明、`LAKESOUL_CACHE` decoded-block 缓存和每个文件的 index rank）时，自动退回逐 query SQL，结果 id 一致但更慢。CDC 表满足“每个 shard 都有协议 3 的完整 source proof，且 `visibility_complete` 与 `cdc_visibility_complete` 均通过”时也可使用原生入口；exact 路径通过原生 merge-on-read reader 读取候选行，确保 CDC 删除墓碑被过滤。exact 精排在内存预算允许时会把最多 1024 个 query 合并到一次本地扫描（超过预算会自动缩小窗口）；`batch_size` 仍是上界，查询接口不变。
 
 直接使用原生入口（不静默回退，错误直接暴露）：
 
@@ -601,7 +601,7 @@ SELECT * FROM lakesoul_vector_search_batch(
 
 | Key | 默认 | 说明 |
 |---|---|---|
-| `lakesoul_vector_batch.query_window` | 256 | 每个原生窗口的 query 数（1–256） |
+| `lakesoul_vector_batch.query_window` | 1024 | 本地原生窗口的 query 数（1–1024）；exact 会按 `memory_bytes` 自动缩小，index-only 默认 256，分布式 worker 使用 256-query 线协议窗口 |
 | `lakesoul_vector_batch.parallelism` | 0 | 每个窗口的 CPU worker；0 = 进程 CPU 上限 |
 | `lakesoul_vector_batch.io_concurrency` | 8 | 并发 object/block 读（1–64） |
 | `lakesoul_vector_batch.memory_bytes` | 134217728 | 单次批量瞬时内存上限（1 B–128 MiB） |

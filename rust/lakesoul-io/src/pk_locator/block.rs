@@ -109,50 +109,6 @@ pub(crate) fn chunk_values(
     }
 }
 
-/// Squared L2 distance of two stored vectors, eight lanes at a time.
-pub(crate) fn squared_distance_f32(stored: &[f32], query: &[f32]) -> f32 {
-    if stored.len() != query.len() {
-        return f32::INFINITY;
-    }
-    let mut lanes = [0.0f32; 8];
-    let mut index = 0;
-    while index + 8 <= stored.len() {
-        for lane in 0..8 {
-            let delta = stored[index + lane] - query[index + lane];
-            lanes[lane] += delta * delta;
-        }
-        index += 8;
-    }
-    let mut sum: f32 = lanes.iter().sum();
-    while index < stored.len() {
-        let delta = stored[index] - query[index];
-        sum += delta * delta;
-        index += 1;
-    }
-    sum
-}
-
-/// Negated inner product, eight lanes at a time.
-pub(crate) fn negated_dot_f32(stored: &[f32], query: &[f32]) -> f32 {
-    if stored.len() != query.len() {
-        return f32::NEG_INFINITY;
-    }
-    let mut lanes = [0.0f32; 8];
-    let mut index = 0;
-    while index + 8 <= stored.len() {
-        for lane in 0..8 {
-            lanes[lane] += stored[index + lane] * query[index + lane];
-        }
-        index += 8;
-    }
-    let mut sum: f32 = lanes.iter().sum();
-    while index < stored.len() {
-        sum += stored[index] * query[index];
-        index += 1;
-    }
-    -sum
-}
-
 /// Build an Arrow vector-list array from already-decoded row bytes.
 pub(crate) fn take_rows_from_bytes(
     field: &FieldRef,
@@ -228,46 +184,46 @@ pub(crate) fn take_rows_from_bytes(
     }
 }
 
-/// Score already-decoded row bytes with the exact L2/IP formula.
-pub(crate) fn score_rows_from_bytes(
+/// Score one decoded row directly from its raw little-endian bytes.
+///
+/// This is the zero-materialisation path used by single-query exact re-ranking:
+/// no per-row `Vec<f32>`, `Arc<[u8]>` or Arrow array is built just to score one
+/// candidate.
+pub(crate) fn score_row_bytes(
     dim: usize,
     elem: VectorElem,
-    rows: &[Arc<[u8]>],
+    row: &[u8],
     query: &[f32],
     ascending: bool,
-) -> Option<Vec<f32>> {
-    if dim != query.len() {
+) -> Option<f32> {
+    if query.len() != dim || row.len() != dim.checked_mul(elem.size())? {
         return None;
     }
-    let mut scores = Vec::with_capacity(rows.len());
-    let mut stored: Vec<f32> = Vec::with_capacity(dim);
-    for row in rows {
-        stored.clear();
-        match elem {
-            VectorElem::F32 => {
-                for value in row.as_chunks::<4>().0.iter() {
-                    stored.push(f32::from_le_bytes([
-                        value[0], value[1], value[2], value[3],
-                    ]));
-                }
-            }
-            VectorElem::F64 => {
-                for value in row.as_chunks::<8>().0.iter() {
-                    stored.push(f64::from_le_bytes([
-                        value[0], value[1], value[2], value[3], value[4], value[5],
-                        value[6], value[7],
-                    ]) as f32);
-                }
-            }
-        }
-        if stored.len() != dim {
-            return None;
-        }
-        scores.push(if ascending {
-            squared_distance_f32(&stored, query)
+    let mut lanes = [0.0f32; 8];
+    let mut accumulate = |lane: usize, stored: f32, query_value: f32| {
+        if ascending {
+            let delta = stored - query_value;
+            lanes[lane & 7] += delta * delta;
         } else {
-            negated_dot_f32(&stored, query)
-        });
+            lanes[lane & 7] += stored * query_value;
+        }
+    };
+    match elem {
+        VectorElem::F32 => {
+            for (lane, (value, &query_value)) in
+                row.as_chunks::<4>().0.iter().zip(query).enumerate()
+            {
+                accumulate(lane, f32::from_le_bytes(*value), query_value);
+            }
+        }
+        VectorElem::F64 => {
+            for (lane, (value, &query_value)) in
+                row.as_chunks::<8>().0.iter().zip(query).enumerate()
+            {
+                accumulate(lane, f64::from_le_bytes(*value) as f32, query_value);
+            }
+        }
     }
-    Some(scores)
+    let sum = lanes.iter().sum::<f32>();
+    Some(if ascending { sum } else { -sum })
 }

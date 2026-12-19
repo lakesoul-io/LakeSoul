@@ -324,7 +324,7 @@ batch.ids                     # one primary-key list per query
 batch.to_arrow()              # (query_id, rank, id[, distance])
 ```
 
-`search_batch` prefers the native snapshot batch entry point (the whole batch of queries resolves the shard once and does a single round of sorting); when the table does not satisfy the native entry point requirements (a single `Int64` primary key named `id`; exact mode additionally requires coverage proof, the `LAKESOUL_CACHE` decoded-block cache and a per-file index rank), it automatically falls back to per-query SQL: same ids, but slower. A CDC table is eligible for the native entry when every shard carries a verified protocol-3 source proof with `visibility_complete` and `cdc_visibility_complete`; the exact path reads candidate rows through the native merge-on-read reader so CDC tombstones are applied.
+`search_batch` prefers the native snapshot batch entry point (the whole batch of queries resolves the shard once and does a single round of sorting); when the table does not satisfy the native entry point requirements (a single `Int64` primary key named `id`; exact mode additionally requires coverage proof, the `LAKESOUL_CACHE` decoded-block cache and a per-file index rank), it automatically falls back to per-query SQL: same ids, but slower. A CDC table is eligible for the native entry when every shard carries a verified protocol-3 source proof with `visibility_complete` and `cdc_visibility_complete`; the exact path reads candidate rows through the native merge-on-read reader so CDC tombstones are applied. For exact re-ranking, the native entry groups up to 1024 queries per local scan when the memory budget allows it (reduced automatically to fit `memory_bytes`); `batch_size` remains an upper bound and the query API is unchanged.
 
 Use the native entry point directly (no silent fallback; errors surface as-is):
 
@@ -605,7 +605,7 @@ Output columns: `query_id`, `rank`, `id`, `distance`. Limits:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `lakesoul_vector_batch.query_window` | 256 | Number of queries per native window (1–256) |
+| `lakesoul_vector_batch.query_window` | 1024 | Number of queries per local native window (1–1024); exact windows are reduced to fit `memory_bytes`, index-only defaults to 256, and distributed workers use a 256-query wire window |
 | `lakesoul_vector_batch.parallelism` | 0 | CPU workers per window; 0 = process CPU limit |
 | `lakesoul_vector_batch.io_concurrency` | 8 | Concurrent object/block reads (1–64) |
 | `lakesoul_vector_batch.memory_bytes` | 134217728 | Instantaneous memory limit for one batch (1 B–128 MiB) |

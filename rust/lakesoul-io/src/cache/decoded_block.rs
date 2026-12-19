@@ -18,6 +18,7 @@
 //! share; other callers can create their own cache/root).  Disabled caches
 //! (capacity 0) simply decode and return owned bytes without touching disk.
 
+use std::io::Write;
 use std::ops::Deref;
 use std::path::PathBuf;
 
@@ -89,12 +90,11 @@ impl std::fmt::Debug for DecodedBlock {
     }
 }
 
-fn encode_block(key: &str, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + 4 + key.len() + payload.len());
+fn encode_header(key: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + 4 + key.len());
     out.extend_from_slice(BLOCK_MAGIC);
     out.extend_from_slice(&(key.len() as u32).to_le_bytes());
     out.extend_from_slice(key.as_bytes());
-    out.extend_from_slice(payload);
     out
 }
 
@@ -143,6 +143,20 @@ impl DecodedBlockCache {
         self.store.enabled()
     }
 
+    /// Whether an entry for this key exists on disk.
+    ///
+    /// The check is a cheap metadata lookup used to group cache misses before
+    /// decoding; `get` still validates the header and adopts the entry.
+    pub fn contains(&self, namespace: &str, key: &str) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let Some(path) = self.store.path_for(namespace, key, "blk") else {
+            return false;
+        };
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    }
+
     /// Look up one decoded block.  Invalid or corrupt files are unlinked so
     /// the caller can decode and replace them.
     pub fn get(&self, namespace: &str, key: &str) -> Option<DecodedBlock> {
@@ -161,32 +175,46 @@ impl DecodedBlockCache {
         Some(block)
     }
 
-    /// Store an already decoded block.  Returns an owned handle for the
-    /// current call; the next lookup mmaps the file through the page cache.
-    pub fn put(&self, namespace: &str, key: &str, payload: Vec<u8>) -> DecodedBlock {
+    /// Store one already-decoded block from a borrowed slice.
+    ///
+    /// This avoids copying a whole `Vec` into an encoded staging buffer when
+    /// a coalesced scan fills several blocks: the header and payload are
+    /// written directly to the temporary file and renamed atomically.
+    pub fn put_slice(&self, namespace: &str, key: &str, payload: &[u8]) -> bool {
         if !self.enabled() || payload.is_empty() {
-            return DecodedBlock::from_vec(payload);
+            return false;
         }
         let capacity = self.store.capacity();
         if payload.len() as u64 > capacity / 4 {
-            return DecodedBlock::from_vec(payload);
+            return false;
         }
         let Some(path) = self.store.path_for(namespace, key, "blk") else {
-            return DecodedBlock::from_vec(payload);
+            return false;
         };
         let Some(temp) = self.store.temporary_path(namespace) else {
-            return DecodedBlock::from_vec(payload);
+            return false;
         };
-        let encoded = encode_block(key, &payload);
-        let written =
-            std::fs::write(&temp, &encoded).and_then(|_| std::fs::rename(&temp, &path));
+        let header = encode_header(key);
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&temp)?;
+            file.write_all(&header)?;
+            file.write_all(payload)?;
+            file.flush()?;
+            drop(file);
+            std::fs::rename(&temp, &path)
+        })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
-            return DecodedBlock::from_vec(payload);
+            return false;
         }
-        if !self.store.insert(path, encoded.len() as u64) {
-            return DecodedBlock::from_vec(payload);
-        }
+        self.store
+            .insert(path, (header.len() + payload.len()) as u64)
+    }
+
+    /// Store an already decoded block.  Returns an owned handle for the
+    /// current call; the next lookup mmaps the file through the page cache.
+    pub fn put(&self, namespace: &str, key: &str, payload: Vec<u8>) -> DecodedBlock {
+        let _ = self.put_slice(namespace, key, &payload);
         DecodedBlock::from_vec(payload)
     }
 

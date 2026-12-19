@@ -48,8 +48,11 @@ pub trait VectorBatchGuard: std::fmt::Debug + Send + Sync {
 datafusion::common::extensions_options! {
     /// Bounded execution controls for native vector batch SQL functions.
     pub struct VectorBatchConfig {
-        /// Maximum query vectors per native window, from 1 to 256.
-        pub query_window: usize, default = 256
+        /// Maximum query vectors per local native window, from 1 to 1024.
+        /// Exact re-ranking uses the same budget check and shrinks this window
+        /// automatically to fit `memory_bytes`; distributed workers still use
+        /// the 256-query wire window.
+        pub query_window: usize, default = 1024
         /// CPU workers per window; zero selects the process CPU limit.
         pub parallelism: usize, default = 0
         /// Concurrent object/vector block reads, from 1 to 64.
@@ -63,9 +66,11 @@ impl datafusion::common::config::ConfigExtension for VectorBatchConfig {
 }
 impl VectorBatchConfig {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.query_window == 0 || self.query_window > 256 {
+        if self.query_window == 0
+            || self.query_window > crate::vector_batch::native::MAX_EXACT_RERANK_QUERIES
+        {
             return Err(plan_error(
-                "lakesoul_vector_batch.query_window must be between 1 and 256",
+                "lakesoul_vector_batch.query_window must be between 1 and 1024",
             ));
         }
         if self.parallelism > 256 {
@@ -519,7 +524,7 @@ mod tests {
     fn vector_batch_config_has_bounded_memory_and_concurrency() {
         let mut config = VectorBatchConfig::default();
         config.validate().unwrap();
-        config.query_window = 257;
+        config.query_window = crate::vector_batch::native::MAX_EXACT_RERANK_QUERIES + 1;
         assert!(config.validate().is_err());
         config.query_window = 1;
         config.parallelism = 257;

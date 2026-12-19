@@ -16,7 +16,7 @@
 //! existing mappings remain valid on Unix, so a query that already opened an
 //! entry is never invalidated underneath itself.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -26,14 +26,22 @@ use uuid::Uuid;
 pub const SEGMENTS_NAMESPACE: &str = "segments";
 pub const PK_NAMESPACE: &str = "pk";
 
+struct Entry {
+    size: u64,
+    /// Recency tick; unique per live entry and ordered in `order`.
+    tick: u64,
+}
+
 struct State {
-    entries: HashMap<PathBuf, u64>,
-    order: VecDeque<PathBuf>,
+    entries: HashMap<PathBuf, Entry>,
+    /// Recency order in O(log n): the first entry is the LRU victim.
+    order: BTreeMap<u64, PathBuf>,
     used: u64,
     capacity: u64,
     root: Option<PathBuf>,
     /// Namespace directories already created under `root`.
     dirs: HashMap<String, PathBuf>,
+    clock: u64,
 }
 
 pub struct IndexDiskCache {
@@ -57,11 +65,12 @@ impl IndexDiskCache {
         Self {
             state: Mutex::new(State {
                 entries: HashMap::new(),
-                order: VecDeque::new(),
+                order: BTreeMap::new(),
                 used: 0,
                 capacity,
                 root,
                 dirs: HashMap::new(),
+                clock: 0,
             }),
         }
     }
@@ -90,7 +99,7 @@ impl IndexDiskCache {
                     .and_then(|name| name.to_str())
                     == Some(namespace)
             })
-            .map(|(_, size)| *size)
+            .map(|(_, entry)| entry.size)
             .sum()
     }
 
@@ -154,7 +163,7 @@ impl IndexDiskCache {
     /// Look up a resident entry and mark it recently used.
     pub fn lookup(&self, path: &Path) -> Option<u64> {
         let mut state = self.state.lock();
-        let size = *state.entries.get(path)?;
+        let size = state.entries.get(path)?.size;
         touch(&mut state, path);
         Some(size)
     }
@@ -163,7 +172,7 @@ impl IndexDiskCache {
     pub fn adopt(&self, path: &Path) -> Option<u64> {
         {
             let mut state = self.state.lock();
-            if let Some(size) = state.entries.get(path).copied() {
+            if let Some(size) = state.entries.get(path).map(|entry| entry.size) {
                 touch(&mut state, path);
                 return Some(size);
             }
@@ -174,9 +183,10 @@ impl IndexDiskCache {
         }
         let size = meta.len();
         let mut state = self.state.lock();
-        if state.entries.contains_key(path) {
+        if let Some(entry) = state.entries.get(path) {
+            let size = entry.size;
             touch(&mut state, path);
-            return state.entries.get(path).copied();
+            return Some(size);
         }
         if !Self::insert_locked(&mut state, path.to_path_buf(), size) {
             return None;
@@ -197,22 +207,23 @@ impl IndexDiskCache {
             let _ = std::fs::remove_file(&path);
             return false;
         }
-        if let Some(old_size) = state.entries.remove(&path) {
-            state.used = state.used.saturating_sub(old_size);
-            remove_from_order(&mut state.order, &path);
+        if let Some(old) = state.entries.remove(&path) {
+            state.used = state.used.saturating_sub(old.size);
+            state.order.remove(&old.tick);
         }
         while state.used + size > state.capacity {
-            let Some(oldest) = state.order.pop_front() else {
+            let Some((_, oldest)) = state.order.pop_first() else {
                 break;
             };
-            if let Some(old_size) = state.entries.remove(&oldest) {
-                state.used = state.used.saturating_sub(old_size);
+            if let Some(old) = state.entries.remove(&oldest) {
+                state.used = state.used.saturating_sub(old.size);
                 let _ = std::fs::remove_file(&oldest);
             }
         }
-        state.entries.insert(path.clone(), size);
+        let tick = next_tick(state);
+        state.entries.insert(path.clone(), Entry { size, tick });
         state.used = state.used.saturating_add(size);
-        state.order.push_back(path);
+        state.order.insert(tick, path);
         true
     }
 
@@ -220,24 +231,32 @@ impl IndexDiskCache {
     pub fn invalidate(&self, path: &Path) -> Option<u64> {
         let mut state = self.state.lock();
         let old = state.entries.remove(path);
-        if let Some(old) = old {
-            state.used = state.used.saturating_sub(old);
-            remove_from_order(&mut state.order, path);
+        if let Some(old) = &old {
+            state.used = state.used.saturating_sub(old.size);
+            state.order.remove(&old.tick);
         }
         let _ = std::fs::remove_file(path);
-        old
+        old.map(|entry| entry.size)
     }
 }
 
+fn next_tick(state: &mut State) -> u64 {
+    let tick = state.clock;
+    state.clock = state.clock.wrapping_add(1);
+    tick
+}
+
+/// `O(log n)` recency update: no linear scan of the whole cache on every hit.
 fn touch(state: &mut State, path: &Path) {
-    remove_from_order(&mut state.order, path);
-    state.order.push_back(path.to_path_buf());
-}
-
-fn remove_from_order(order: &mut VecDeque<PathBuf>, path: &Path) {
-    if let Some(position) = order.iter().position(|candidate| candidate == path) {
-        order.remove(position);
+    let Some(old_tick) = state.entries.get(path).map(|entry| entry.tick) else {
+        return;
+    };
+    state.order.remove(&old_tick);
+    let tick = next_tick(state);
+    if let Some(entry) = state.entries.get_mut(path) {
+        entry.tick = tick;
     }
+    state.order.insert(tick, path.to_path_buf());
 }
 
 /// Global shared index disk cache configured by `LAKESOUL_INDEX_SSD_BYTES`

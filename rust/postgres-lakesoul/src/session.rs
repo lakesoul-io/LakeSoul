@@ -1391,7 +1391,14 @@ mod tests {
             let sql = format!("SELECT * FROM lakesoul_vector_search_batch_from_table('{name}', 'vec', '{query_name}', 'qid', 'qvec', 1, 4, 'L2', 'exact', 1)");
             let explain = context.sql(&format!("EXPLAIN ANALYZE {sql}")).await?.collect().await?;
             let explain = datafusion::arrow::util::pretty::pretty_format_batches(&explain)?.to_string();
-            assert!(explain.contains("batch_windows=4"), "expected four 256-query windows:\n{explain}");
+            assert!(
+                explain.contains("window_max=1024"),
+                "expected the 1024-query local exact window:\n{explain}"
+            );
+            assert!(
+                explain.contains("batch_windows=1"),
+                "expected one 1024-query window for 1000 queries:\n{explain}"
+            );
             let rows = context.sql(&sql).await?.collect().await?;
             assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1000);
             let mut qids: Vec<i64> = rows.iter().flat_map(|batch| batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()).collect();
