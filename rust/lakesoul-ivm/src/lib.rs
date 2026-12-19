@@ -73,12 +73,15 @@
 //!
 //! A keyed refresh probes state tables by primary key.  The persistent lookup
 //! builds a sorted per-file key index and keeps it in the process-wide local
-//! disk cache, enabled with `LAKESOUL_CACHE` (`LAKESOUL_CACHE_PATH`,
-//! `LAKESOUL_CACHE_SIZE`).  Without the cache the index is unavailable and
-//! every keyed probe falls back to reading the whole state table (the runtime
-//! logs a warning when that happens), so an incremental refresh can read the
-//! full source instead of the changed keys.  Enable the cache wherever
-//! incremental views are maintained.
+//! disk cache.  The index tier has its own `LAKESOUL_INDEX_SSD_BYTES` budget
+//! (default 1 GiB; set it to 0 to disable the index tier) rooted at
+//! `LAKESOUL_CACHE_PATH`; `LAKESOUL_CACHE=0` disables all disk tiers.
+//! `LAKESOUL_CACHE_SIZE` sizes only the data-page cache.  Without the index
+//! tier, every keyed probe falls back to reading the selected file groups
+//! (which may already be bucket-pruned when the state table is bucketed; the
+//! runtime logs a warning when that happens), so an incremental refresh can
+//! read the selected files or full source instead of only the changed keys.
+//! Enable the index tier wherever incremental views are maintained.
 //!
 //! # Retention
 //!

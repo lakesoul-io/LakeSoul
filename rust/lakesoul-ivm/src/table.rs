@@ -71,9 +71,18 @@ struct CachedLookupSource {
 struct LookupSourceCache {
     entries: HashMap<String, CachedLookupSource>,
     order: VecDeque<String>,
+    generation: u64,
 }
 
 impl LookupSourceCache {
+    fn reset_if_generation_changed(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.entries.clear();
+            self.order.clear();
+            self.generation = generation;
+        }
+    }
+
     fn get(&self, key: &str) -> Option<CachedLookupSource> {
         self.entries.get(key).cloned()
     }
@@ -1850,20 +1859,32 @@ impl IvmTable {
         if group.files.is_empty() {
             return Ok(None);
         }
-        let cache_key = self.lookup_source_cache_key(group, columns, types);
-        if let Some(cached) = lookup_source_cache().lock().unwrap().get(&cache_key) {
-            return Ok(Some((
-                cached.template.instantiate(memory_pool),
-                cached.config.clone(),
-            )));
+        let generation = crate::config::generation();
+        let cache_key = self.lookup_source_cache_key(group, columns, types, generation);
+        {
+            let mut cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.reset_if_generation_changed(generation);
+            if let Some(cached) = cache.get(&cache_key) {
+                return Ok(Some((
+                    cached.template.instantiate(Arc::clone(&memory_pool)),
+                    cached.config.clone(),
+                )));
+            }
         }
         let build_lock = lookup_source_lock(&cache_key);
         let _build_guard = build_lock.lock().await;
-        if let Some(cached) = lookup_source_cache().lock().unwrap().get(&cache_key) {
-            return Ok(Some((
-                cached.template.instantiate(memory_pool),
-                cached.config.clone(),
-            )));
+        {
+            let cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(&cache_key) {
+                return Ok(Some((
+                    cached.template.instantiate(Arc::clone(&memory_pool)),
+                    cached.config.clone(),
+                )));
+            }
         }
         let session = lakesoul_io::session::LakeSoulIOSession::try_new(
             self.lookup_reader_io(group),
@@ -1889,10 +1910,11 @@ impl IvmTable {
             template.instantiate(Arc::clone(&memory_pool)),
             config.clone(),
         );
-        lookup_source_cache()
+        let mut cache = lookup_source_cache()
             .lock()
-            .unwrap()
-            .insert(cache_key, CachedLookupSource { template, config });
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.reset_if_generation_changed(generation);
+        cache.insert(cache_key, CachedLookupSource { template, config });
         Ok(Some(result))
     }
 
@@ -1901,6 +1923,7 @@ impl IvmTable {
         group: &PartitionFiles,
         columns: &[String],
         types: &[DataType],
+        generation: u64,
     ) -> String {
         let schema = self
             .schema
@@ -1917,8 +1940,11 @@ impl IvmTable {
             })
             .collect::<Vec<_>>()
             .join("\u{1f}");
+        // The generation changes whenever the process-wide IVM config is
+        // replaced, so a cached template never outlives the object-store
+        // options and locks it was built with.  Credentials stay out of keys.
         format!(
-            "{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{:?}\u{1e}{}",
+            "{generation}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{:?}\u{1e}{}",
             self.table_id,
             group.partition_desc,
             group.files.join("\u{1f}"),
@@ -3092,5 +3118,111 @@ mod epoch_column_tests {
             .delete_table_by_table_info_cascade(&stored_info)
             .await
             .unwrap();
+    }
+}
+
+/// Process-wide lookup-source cache invalidation when the installed IVM
+/// configuration (and therefore the effective object-store options) changes.
+#[cfg(test)]
+mod lookup_source_cache_tests {
+    use super::*;
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+
+    fn test_table(dir: &std::path::Path) -> IvmTable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        IvmTable {
+            table_id: format!("lookup-cache-{}", uuid::Uuid::new_v4()),
+            table_name: "lookup_cache_test".to_string(),
+            namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
+            table_path: format!("file://{}/lookup_cache_test", dir.display()),
+            schema,
+            primary_keys: vec!["id".to_string()],
+            range_partition_columns: Vec::new(),
+            internal_columns: Vec::new(),
+            bucket_columns: vec!["id".to_string()],
+            hash_bucket_num: "1".to_string(),
+            cdc_column: None,
+            file_format: PhysicalFormat::Parquet,
+            allow_fallback: true,
+        }
+    }
+
+    fn config_with_endpoint(endpoint: &str) -> crate::config::IvmRuntimeConfig {
+        let mut config = crate::config::IvmRuntimeConfig::default();
+        config
+            .object_store_options
+            .insert("fs.s3a.endpoint".to_string(), endpoint.to_string());
+        config
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lookup_template_cache_invalidates_when_config_is_replaced() {
+        static CACHE_ENV: std::sync::Once = std::sync::Once::new();
+        CACHE_ENV.call_once(|| {
+            let cache_dir = std::env::temp_dir().join(format!(
+                "lakesoul-ivm-lookup-cache-test-{}",
+                std::process::id()
+            ));
+            // SAFETY: set once before the first locator/cache use in this
+            // test process.
+            unsafe {
+                std::env::set_var("LAKESOUL_CACHE", "1");
+                std::env::set_var("LAKESOUL_CACHE_PATH", cache_dir);
+            }
+        });
+        crate::config::install(config_with_endpoint("http://marker-a"));
+        let dir = tempfile::tempdir().unwrap();
+        let table = test_table(dir.path());
+        let batch = RecordBatch::try_new(
+            table.schema.clone(),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as _,
+                Arc::new(arrow::array::Int64Array::from(vec![10, 20, 30])) as _,
+            ],
+        )
+        .unwrap();
+        let files = table.write_batch(batch).await.unwrap();
+        assert_eq!(files.len(), 1);
+        let group = PartitionFiles {
+            partition_desc: files[0].partition_desc.clone(),
+            files: vec![files[0].path.clone()],
+        };
+        let columns = vec!["id".to_string()];
+        let types = vec![DataType::Int64];
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+
+        let (_, config_a) = table
+            .open_lookup_source(&group, &columns, &types, Arc::clone(&pool))
+            .await
+            .unwrap()
+            .expect("lookup source opens");
+        assert_eq!(
+            config_a
+                .object_store_options()
+                .get("fs.s3a.endpoint")
+                .map(String::as_str),
+            Some("http://marker-a")
+        );
+
+        crate::config::install(config_with_endpoint("http://marker-b"));
+        let (_, config_b) = table
+            .open_lookup_source(&group, &columns, &types, pool)
+            .await
+            .unwrap()
+            .expect("lookup source reopens");
+        assert_eq!(
+            config_b
+                .object_store_options()
+                .get("fs.s3a.endpoint")
+                .map(String::as_str),
+            Some("http://marker-b"),
+            "a replaced runtime configuration must not reuse old lookup templates"
+        );
+        crate::config::install(crate::config::IvmRuntimeConfig::default());
     }
 }
