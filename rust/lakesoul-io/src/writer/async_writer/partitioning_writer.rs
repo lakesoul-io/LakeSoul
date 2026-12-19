@@ -45,7 +45,7 @@ use futures::StreamExt;
 use rootcause::{Report, bail, report};
 use tokio::{
     sync::{
-        Semaphore,
+        Notify, Semaphore,
         mpsc::{Receiver, Sender, channel},
     },
     task::JoinHandle,
@@ -95,8 +95,15 @@ impl<T: Send + 'static> AbortOnDrop<T> {
     }
 
     async fn join(mut self) -> std::result::Result<T, tokio::task::JoinError> {
-        let handle = self.handle.take().expect("task already joined");
-        handle.await
+        // Await through the guard without taking the handle out first: if the
+        // caller's future is dropped (timeout/select), Drop still aborts the
+        // task instead of detaching it.
+        let result = match self.handle.as_mut() {
+            Some(handle) => handle.await,
+            None => panic!("task already joined"),
+        };
+        self.handle = None;
+        result
     }
 }
 
@@ -135,6 +142,9 @@ struct BucketWriterParams {
     /// Set when the writer is dropped without an explicit flush, so closing
     /// the input channel is treated as cancellation instead of end-of-input.
     cancelled: Arc<AtomicBool>,
+    /// Wakes the router immediately on explicit abort or drop, independently
+    /// of the data channel (so queued batches are discarded, not drained).
+    cancel_notify: Arc<Notify>,
 }
 
 struct WriterOutcome {
@@ -158,6 +168,7 @@ pub struct PartitioningAsyncWriter {
     io_session: Arc<LakeSoulIOSession>,
     metrics: MetricsSet,
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 }
 
 impl PartitioningAsyncWriter {
@@ -165,10 +176,12 @@ impl PartitioningAsyncWriter {
         let io_config = io_session.io_config().clone();
         let schema = io_config.target_schema.0.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
         let params = Arc::new(build_params(
             io_config.clone(),
             &io_session,
             Arc::clone(&cancelled),
+            Arc::clone(&cancel_notify),
         )?);
         let capacity = io_config.receiver_capacity.max(1);
         let (sender, receiver) =
@@ -183,6 +196,7 @@ impl PartitioningAsyncWriter {
             io_session,
             metrics: MetricsSet::new(),
             cancelled,
+            cancel_notify,
         })
     }
 }
@@ -212,6 +226,7 @@ fn build_params(
     io_config: LakeSoulIOConfig,
     io_session: &LakeSoulIOSession,
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 ) -> Result<BucketWriterParams> {
     let target_schema = io_config.target_schema.0.clone();
     let stable_sort = io_config.stable_sort();
@@ -290,6 +305,13 @@ fn build_params(
         io_config.get_hash_bucket_num()?.max(1)
     };
     let bucket_columns = io_config.hash_partitioning_columns_slice().to_vec();
+    if !primary_keys.starts_with(&bucket_columns) {
+        bail!(
+            "hash partitioning columns {:?} must be a prefix of primary keys {:?}",
+            bucket_columns,
+            primary_keys
+        );
+    }
     let physical_format = io_config.physical_format()?;
     let mut writer_io_config = io_config.clone();
     writer_io_config.target_schema = IOSchema(uniform_schema(writer_schema.clone()));
@@ -313,6 +335,7 @@ fn build_params(
         stable_sort,
         sort_gate,
         cancelled,
+        cancel_notify,
     })
 }
 
@@ -359,18 +382,22 @@ async fn run_worker(
 
     let mut index = 0u64;
     let mut failure: Option<Report> = None;
-    let mut external_abort = false;
-    while let Some(item) = input.recv().await {
+    loop {
+        if params.cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        let item = tokio::select! {
+            biased;
+            _ = params.cancel_notify.notified() => None,
+            item = input.recv() => item,
+        };
+        let Some(item) = item else {
+            break;
+        };
         let batch = match item {
             Ok(batch) => batch,
             Err(error) => {
-                if let DataFusionError::Internal(ref msg) = error
-                    && msg == "external abort"
-                {
-                    external_abort = true;
-                } else {
-                    failure = Some(report!("partitioning writer input: {error}"));
-                }
+                failure = Some(report!("partitioning writer input: {error}"));
                 break;
             }
         };
@@ -395,7 +422,15 @@ async fn run_worker(
         } else {
             batch
         };
-        if let Err(error) = route_batch(&batch, &params, &senders).await {
+        let routed = tokio::select! {
+            biased;
+            _ = params.cancel_notify.notified() => None,
+            routed = route_batch(&batch, &params, &senders) => Some(routed),
+        };
+        let Some(routed) = routed else {
+            break;
+        };
+        if let Err(error) = routed {
             failure = Some(match error {
                 RouteError::Bucket { bucket, error } => {
                     let bucket_failure = match handles[bucket].take() {
@@ -421,10 +456,10 @@ async fn run_worker(
     }
 
     let cancelled = params.cancelled.load(Ordering::SeqCst);
-    if failure.is_some() || external_abort || cancelled {
+    if failure.is_some() || cancelled {
         abort_bucket_tasks(&mut handles).await;
         drop(senders);
-        if external_abort || cancelled {
+        if cancelled {
             return Ok(WriterOutcome {
                 outputs: Vec::new(),
                 metrics: Vec::new(),
@@ -539,17 +574,7 @@ async fn bucket_worker(
     while let Some(item) = input.recv().await {
         let batch = match item {
             Ok(batch) => batch,
-            Err(error) => {
-                if let DataFusionError::Internal(ref msg) = error
-                    && msg == "external abort"
-                {
-                    return Ok(WriterOutcome {
-                        outputs: Vec::new(),
-                        metrics: Vec::new(),
-                    });
-                }
-                return Err(report!("bucket {bucket} input: {error}"));
-            }
+            Err(error) => return Err(report!("bucket {bucket} input: {error}")),
         };
         if batch.num_rows() == 0 {
             continue;
@@ -1041,6 +1066,7 @@ async fn write_routed_batch(
 impl Drop for PartitioningAsyncWriter {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_one();
         if let Some(task) = self.task.as_ref() {
             task.abort();
         }
@@ -1110,13 +1136,12 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         let Some(task) = self.task.take() else {
             return Ok(());
         };
-        if let Some(sender) = self.sender.take() {
-            let _ = sender
-                .send(Err(DataFusionError::Internal("external abort".to_string())))
-                .await;
-        }
+        self.sender.take();
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_one();
         match task.join().await {
             Ok(Ok(_)) | Ok(Err(_)) => Ok(()),
+            Err(error) if error.is_cancelled() => Ok(()),
             Err(error) => Err(report!("partitioning writer task failed: {error}")),
         }
     }

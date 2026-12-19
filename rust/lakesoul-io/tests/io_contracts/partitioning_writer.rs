@@ -13,10 +13,12 @@ use std::time::Duration;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
+use lakesoul_io::helpers::{compute_scalar_hash, extract_hash_bucket_id};
 use lakesoul_io::session::LakeSoulIOSession;
 use lakesoul_io::writer::{create_writer, create_writer_with_io_config};
 use tempfile::tempdir;
@@ -282,4 +284,186 @@ async fn multi_bucket_range_rolling_preserves_rows() {
             .unwrap_or(&output.file_path);
         assert!(std::path::Path::new(path).exists(), "{}", output.file_path);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_in_flight_flush_aborts_worker_tree() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 16)
+        .with_option("pool_size", "16MB")
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    for i in 0..80 {
+        writer
+            .write_record_batch(batch(i * 1000, 1000, 500))
+            .await
+            .unwrap();
+    }
+    let mut flush = Box::new(writer).flush_and_close();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if !data_files(dir.path()).is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "flush never wrote a file"
+        );
+        tokio::select! {
+            result = flush.as_mut() => panic!("flush finished before cancellation: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    let at_cancel = data_files(dir.path()).len();
+    drop(flush);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = data_files(dir.path()).len();
+    assert!(
+        after <= at_cancel,
+        "cancelled flush kept writing: {at_cancel} -> {after}"
+    );
+}
+
+#[tokio::test]
+async fn abort_discards_queued_batches_without_draining() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_receiver_capacity(32)
+        .with_file_rolling_rows(1)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    for i in 0..16 {
+        writer
+            .write_record_batch(batch(i * 10, 1, 10))
+            .await
+            .unwrap();
+    }
+    assert!(
+        data_files(dir.path()).is_empty(),
+        "worker started before abort"
+    );
+    Box::new(writer).abort_and_close().await.unwrap();
+    assert!(
+        data_files(dir.path()).is_empty(),
+        "abort drained the queued batches"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        data_files(dir.path()).is_empty(),
+        "files appeared after abort returned"
+    );
+}
+
+#[tokio::test]
+async fn validates_hash_columns_are_a_primary_key_prefix() {
+    let dir = tempdir().unwrap();
+    let bad = pk_config(dir.path(), 2)
+        .with_hash_partitioning_columns(vec!["v".to_string()])
+        .build();
+    let error = match create_writer_with_io_config(bad).await {
+        Ok(_) => panic!("accepted hash columns outside the primary key prefix"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("must be a prefix of primary keys"),
+        "unexpected error: {error}"
+    );
+
+    let good = LakeSoulIOConfig::builder()
+        .with_prefix(dir.path().display().to_string())
+        .with_thread_num(4)
+        .with_schema(schema())
+        .with_primary_keys(vec!["k".to_string(), "v".to_string()])
+        .with_hash_partitioning_columns(vec!["k".to_string()])
+        .with_hash_bucket_num("2")
+        .set_dynamic_partition(true)
+        .build();
+    let mut writer = create_writer_with_io_config(good).await.unwrap();
+    writer.write_record_batch(batch(0, 10, 10)).await.unwrap();
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 10);
+}
+
+fn keys_in_bucket(bucket: u32, count: usize) -> Vec<i64> {
+    let mut keys = Vec::with_capacity(count);
+    let mut candidate = 0i64;
+    while keys.len() < count {
+        if compute_scalar_hash(&ScalarValue::Int64(Some(candidate))) % 2 == bucket {
+            keys.push(candidate);
+        }
+        candidate += 1;
+    }
+    keys
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_bucket_rolling_windows_are_independent() {
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("p", DataType::Utf8, false),
+        Field::new("v", DataType::Utf8, true),
+    ]));
+    let config = LakeSoulIOConfig::builder()
+        .with_prefix(dir.path().display().to_string())
+        .with_thread_num(4)
+        .with_schema(schema.clone())
+        .with_primary_key("k")
+        .with_hash_bucket_num("2")
+        .with_range_partition("p".to_string())
+        .set_dynamic_partition(true)
+        .with_file_rolling_rows(100)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    let make_batch = |keys: Vec<i64>| {
+        let rows = keys.len();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(keys)) as ArrayRef,
+                Arc::new(StringArray::from_iter_values((0..rows).map(|_| "a")))
+                    as ArrayRef,
+                Arc::new(StringArray::from_iter_values((0..rows).map(|_| "x")))
+                    as ArrayRef,
+            ],
+        )
+        .unwrap()
+    };
+    let bucket0 = keys_in_bucket(0, 80);
+    let bucket1 = keys_in_bucket(1, 80);
+    // Four batches routed 60/60/20/20 to buckets 0/1/0/1: each bucket has
+    // 80 rows total, below the 100-row threshold, even though the combined
+    // input exceeds it.
+    writer
+        .write_record_batch(make_batch(bucket0[..60].to_vec()))
+        .await
+        .unwrap();
+    writer
+        .write_record_batch(make_batch(bucket1[..60].to_vec()))
+        .await
+        .unwrap();
+    writer
+        .write_record_batch(make_batch(bucket0[60..].to_vec()))
+        .await
+        .unwrap();
+    writer
+        .write_record_batch(make_batch(bucket1[60..].to_vec()))
+        .await
+        .unwrap();
+    let outputs = writer.flush_and_close().await.unwrap();
+    let mut row_counts: Vec<usize> = outputs.iter().map(|o| o.row_count).collect();
+    row_counts.sort_unstable();
+    assert_eq!(row_counts, vec![80, 80], "outputs: {outputs:?}");
+    let mut buckets: Vec<u32> = outputs
+        .iter()
+        .map(|output| {
+            extract_hash_bucket_id(&output.file_path).expect("bucket suffix in file name")
+        })
+        .collect();
+    buckets.sort_unstable();
+    assert_eq!(buckets, vec![0, 1], "outputs: {outputs:?}");
 }
