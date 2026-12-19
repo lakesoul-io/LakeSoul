@@ -3074,10 +3074,7 @@ impl IvmRuntime {
         let range_partitions = state_range_partition_columns(source, &primary_keys);
         if let Some(existing) = self.metadata().get_state(view_id, role).await? {
             let table = self.open_table_by_id(&existing.table_id).await?;
-            if table.schema == schema
-                && table.primary_keys == primary_keys
-                && table.hash_bucket_num == mv.hash_bucket_num
-            {
+            if table.matches_state_layout(&schema, &primary_keys, &mv.hash_bucket_num) {
                 return Ok(Some(table));
             }
             self.metadata().unregister_state(view_id, role).await?;

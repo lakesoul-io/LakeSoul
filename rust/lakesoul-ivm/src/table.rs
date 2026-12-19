@@ -718,6 +718,22 @@ impl IvmTable {
         }
     }
 
+    /// Whether this table's strict schema, primary keys and hash bucket count
+    /// match an expected state layout.
+    ///
+    /// Callers pass the expected bucket count explicitly so each operator
+    /// keeps its source-vs-target choice visible.
+    pub fn matches_state_layout(
+        &self,
+        schema: &SchemaRef,
+        primary_keys: &[String],
+        expected_buckets: &str,
+    ) -> bool {
+        self.schema.as_ref() == schema.as_ref()
+            && self.primary_keys.as_slice() == primary_keys
+            && self.hash_bucket_num == expected_buckets
+    }
+
     /// Open an existing LakeSoul table (internal or user-created) from its
     /// metadata.  Missing IVM properties fall back to their defaults, so a
     /// table created by plain DDL can be opened as well.

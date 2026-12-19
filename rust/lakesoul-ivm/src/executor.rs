@@ -3411,6 +3411,44 @@ impl IvmSqlExecutor {
         Ok(Some(table))
     }
 
+    /// Reuse the registered `StateRole::State` table when its schema matches
+    /// and its bucket count follows `expected_buckets`; otherwise unregister
+    /// and drop it so the caller can create a fresh state table.
+    ///
+    /// This keeps the executor's [`schema_matches`] semantics rather than the
+    /// runtime's strict schema equality.
+    async fn reuse_or_drop_state_table(
+        &self,
+        view_id: &str,
+        schema: &SchemaRef,
+        expected_buckets: &str,
+    ) -> Result<Option<String>> {
+        let Some(existing) = self
+            .runtime
+            .metadata()
+            .get_state(view_id, StateRole::State)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let table = self.runtime.open_table_by_id(&existing.table_id).await?;
+        if schema_matches(&table.schema, schema)
+            && table.hash_bucket_num == expected_buckets
+        {
+            return Ok(Some(table.table_id));
+        }
+        self.runtime
+            .metadata()
+            .unregister_state(view_id, StateRole::State)
+            .await?;
+        let _ = self
+            .runtime
+            .client()
+            .drop_table(&table.table_name, &table.namespace)
+            .await;
+        Ok(None)
+    }
+
     /// The value-count state table of the view, reusing the registered one when
     /// its schema still matches and recreating it otherwise.
     async fn ensure_state_table(
@@ -3606,27 +3644,11 @@ impl IvmSqlExecutor {
                 .collect::<Result<Vec<_>>>()?;
             let schema =
                 multi_agg_state_schema_for(&source.schema, group_keys, &columns)?;
-            if let Some(existing) = self
-                .runtime
-                .metadata()
-                .get_state(spec.view_id(), StateRole::State)
+            if let Some(table_id) = self
+                .reuse_or_drop_state_table(spec.view_id(), &schema, &mv.hash_bucket_num)
                 .await?
             {
-                let table = self.runtime.open_table_by_id(&existing.table_id).await?;
-                if schema_matches(&table.schema, &schema)
-                    && table.hash_bucket_num == mv.hash_bucket_num
-                {
-                    return Ok(Some(table.table_id));
-                }
-                self.runtime
-                    .metadata()
-                    .unregister_state(spec.view_id(), StateRole::State)
-                    .await?;
-                let _ = self
-                    .runtime
-                    .client()
-                    .drop_table(&table.table_name, &table.namespace)
-                    .await;
+                return Ok(Some(table_id));
             }
             let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
             let (domain, creator) = self.internal_identity(mv).await?;
@@ -3693,27 +3715,11 @@ impl IvmSqlExecutor {
             value_expr,
         )?;
 
-        if let Some(existing) = self
-            .runtime
-            .metadata()
-            .get_state(spec.view_id(), StateRole::State)
+        if let Some(table_id) = self
+            .reuse_or_drop_state_table(spec.view_id(), &schema, &mv.hash_bucket_num)
             .await?
         {
-            let table = self.runtime.open_table_by_id(&existing.table_id).await?;
-            if schema_matches(&table.schema, &schema)
-                && table.hash_bucket_num == mv.hash_bucket_num
-            {
-                return Ok(Some(table.table_id));
-            }
-            self.runtime
-                .metadata()
-                .unregister_state(spec.view_id(), StateRole::State)
-                .await?;
-            let _ = self
-                .runtime
-                .client()
-                .drop_table(&table.table_name, &table.namespace)
-                .await;
+            return Ok(Some(table_id));
         }
 
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];

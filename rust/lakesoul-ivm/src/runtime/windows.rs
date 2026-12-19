@@ -2691,10 +2691,7 @@ impl IvmRuntime {
         let keys = multi_window_index_primary_keys(&view.source);
         if let Some(existing) = self.metadata().get_state(&view.view_id, role).await? {
             let state = self.open_table_by_id(&existing.table_id).await?;
-            if state.schema == schema
-                && state.primary_keys == keys
-                && state.hash_bucket_num == view.source.hash_bucket_num
-            {
+            if state.matches_state_layout(&schema, &keys, &view.source.hash_bucket_num) {
                 let empty = state.current_files(&self.client).await?.is_empty();
                 if empty && !view.source.current_files(&self.client).await?.is_empty() {
                     let ids = self.sync_multi_window_index(view, &state, spec).await?;

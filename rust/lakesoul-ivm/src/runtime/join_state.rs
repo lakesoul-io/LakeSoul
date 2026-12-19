@@ -468,9 +468,7 @@ impl super::IvmRuntime {
         let primary_keys = join_side_state_primary_keys(source, join_keys, layout);
         if let Some(existing) = self.metadata().get_state(view_id, role).await? {
             let table = self.open_table_by_id(&existing.table_id).await?;
-            if table.schema == schema
-                && table.primary_keys == primary_keys
-                && table.hash_bucket_num == source.hash_bucket_num
+            if table.matches_state_layout(&schema, &primary_keys, &source.hash_bucket_num)
             {
                 return Ok(Some(table));
             }
