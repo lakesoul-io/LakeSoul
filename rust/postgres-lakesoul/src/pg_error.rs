@@ -25,6 +25,20 @@ pub(crate) fn sqlstate_error(code: &SqlState, message: impl Into<String>) -> PgW
     user_error(code.code(), message)
 }
 
+/// A setting value PostgreSQL would reject with `22023 invalid_parameter_value`,
+/// raised inside query execution (for example by `set_config`) and mapped back
+/// to that SQLSTATE by the statement error mapper.
+#[derive(Debug)]
+pub(crate) struct InvalidParameterValue(pub String);
+
+impl std::fmt::Display for InvalidParameterValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for InvalidParameterValue {}
+
 /// An INSERT passes through only metadata serialization failures and deadlocks.
 pub(crate) fn metadata_retry_sqlstate(code: &SqlState) -> bool {
     *code == SqlState::T_R_SERIALIZATION_FAILURE

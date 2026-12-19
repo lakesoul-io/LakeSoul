@@ -27,7 +27,7 @@ dependencies = [
  "regex",
  "toml 1.1.8+spec-1.1.0",
  "windows-registry 0.100.0",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2572,7 +2572,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
-source = "git+https://github.com/meta-soul/datafusion.git?rev=5e4d271c1d648699dd5c3989a4842c14e69e9ced#5e4d271c1d648699dd5c3989a4842c14e69e9ced"
+source = "git+https://github.com/meta-soul/datafusion.git?rev=bcede10682ae87cc5b58da7c4ca10d21531c4e4a#bcede10682ae87cc5b58da7c4ca10d21531c4e4a"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2833,7 +2833,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
-source = "git+https://github.com/meta-soul/datafusion.git?rev=5e4d271c1d648699dd5c3989a4842c14e69e9ced#5e4d271c1d648699dd5c3989a4842c14e69e9ced"
+source = "git+https://github.com/meta-soul/datafusion.git?rev=bcede10682ae87cc5b58da7c4ca10d21531c4e4a#bcede10682ae87cc5b58da7c4ca10d21531c4e4a"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2916,8 +2916,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "032f0b56b1783d1b454bbb34f119b4157474948cf7e8e0f90f87287ddb27a0b9"
+source = "git+https://github.com/meta-soul/datafusion.git?rev=bcede10682ae87cc5b58da7c4ca10d21531c4e4a#bcede10682ae87cc5b58da7c4ca10d21531c4e4a"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -3156,7 +3155,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
-source = "git+https://github.com/meta-soul/datafusion.git?rev=5e4d271c1d648699dd5c3989a4842c14e69e9ced#5e4d271c1d648699dd5c3989a4842c14e69e9ced"
+source = "git+https://github.com/meta-soul/datafusion.git?rev=bcede10682ae87cc5b58da7c4ca10d21531c4e4a#bcede10682ae87cc5b58da7c4ca10d21531c4e4a"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -3301,7 +3300,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
-source = "git+https://github.com/meta-soul/datafusion.git?rev=5e4d271c1d648699dd5c3989a4842c14e69e9ced#5e4d271c1d648699dd5c3989a4842c14e69e9ced"
+source = "git+https://github.com/meta-soul/datafusion.git?rev=bcede10682ae87cc5b58da7c4ca10d21531c4e4a#bcede10682ae87cc5b58da7c4ca10d21531c4e4a"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3848,7 +3847,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6817,7 +6816,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7811,7 +7810,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f20e42e8c8822a2518ccbd6e2dce90a27132d87a29815ca601ce9eafd9f7425"
 dependencies = [
- "ahash 0.8.12",
+ "ahash 0.7.9",
  "arrayvec",
  "async-channel",
  "flurry",
@@ -8076,6 +8075,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
+ "ryu",
  "serde",
  "serde_json",
  "sqllogictest",
@@ -8382,7 +8382,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -8401,7 +8401,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -8657,7 +8657,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9226,7 +9226,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9307,7 +9307,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10371,7 +10371,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12360,7 +12360,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

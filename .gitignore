@@ -42,6 +42,7 @@ __pycache__/
 /rust/lakesoul-io/temp_dir/
 /rust/lakesoul-io/lakesoul_cache_dir/
 /rust/lakesoul-vector/lakesoul_cache_dir/
+/rust/postgres-lakesoul/lakesoul_cache_dir/
 /rust/lakesoul-io-c/lakesoul_c_bindings.h
 /rust/lakesoul-io-java/target/
 /rust/lakesoul-io-java/.idea/

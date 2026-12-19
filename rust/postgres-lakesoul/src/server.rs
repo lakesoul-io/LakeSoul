@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use crate::auth::DomainAccess;
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, SchemaError};
 use datafusion::error::DataFusionError;
@@ -271,6 +270,14 @@ fn map_statement_error(error: PgWireError) -> PgWireError {
         }
         if let Some(acl) = cause.downcast_ref::<crate::policy_rules::AclError>() {
             return Some(acl.to_pg_error());
+        }
+        if let Some(invalid) =
+            cause.downcast_ref::<crate::pg_error::InvalidParameterValue>()
+        {
+            return Some(sqlstate_error(
+                &SqlState::INVALID_PARAMETER_VALUE,
+                invalid.to_string(),
+            ));
         }
         use lakesoul_metadata::LakeSoulMetaDataError;
         if let Some(metadata) = cause.downcast_ref::<LakeSoulMetaDataError>() {
@@ -543,6 +550,7 @@ impl LakeSoulQueryRouter {
                 // not a transaction: undo it (and delete what it staged)
                 // before this statement can stage into it.
                 crate::transaction::reconcile(&state, client.transaction_status()).await;
+                let _activity = crate::transaction::expire_idle_block(&state).await?;
                 // The SQL text is only known here: `RUST_LOG=info,lakesoul_sql=debug`
                 // turns it on without enabling debug for every target.
                 debug!(
@@ -588,6 +596,16 @@ impl LakeSoulQueryRouter {
                 // sent cannot write the stale pre-hook one back.
                 transaction_status = client.transaction_status();
                 for response in responses {
+                    let response = crate::pg_float::rewrite_float_text(response);
+                    let response = match crate::pg_numeric::rewrite_numeric_text(response)
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            execution.end_after_send(StatementOutcome::Failed);
+                            state.cancellation.finish_execution(&execution);
+                            return Err(error);
+                        }
+                    };
                     let response = guard_response(response, &execution);
                     let is_copy_in = matches!(response, Response::CopyIn(_));
                     // The socket write is bounded as well: a client that stops
@@ -1101,6 +1119,10 @@ impl LakeSoulStartupHandler {
                 session.parameters.set_default(name, value);
             }
         }
+        crate::transaction::apply_startup_idle_timeout(
+            &session.parameters,
+            client.metadata(),
+        )?;
         // Seed the metadata the `SHOW`/`SET` paths read from the settings the
         // session was actually created with, and report the real time zone:
         // pgwire's own startup `ParameterStatus` is a fixed `Etc/UTC`.
@@ -1718,10 +1740,14 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
                 return Err(error);
             }
         };
-        Ok(responses
+        responses
             .into_iter()
-            .map(|response| guard_response(response, &execution))
-            .collect())
+            .map(|response| {
+                let response = crate::pg_float::rewrite_float_text(response);
+                let response = crate::pg_numeric::rewrite_numeric_text(response)?;
+                Ok(guard_response(response, &execution))
+            })
+            .collect()
     }
 }
 
@@ -1731,13 +1757,13 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
 /// query); the response is then left untouched.
 fn plan_column_types(
     portal: &Portal<<DfSessionService as ExtendedQueryHandler>::Statement>,
-) -> Option<Vec<DataType>> {
+) -> Option<Vec<datafusion::arrow::datatypes::Field>> {
     let (_, plan) = portal.statement.statement.1.as_ref()?;
     Some(
         plan.schema()
             .fields()
             .iter()
-            .map(|field| field.data_type().clone())
+            .map(|field| field.as_ref().clone())
             .collect(),
     )
 }
@@ -1922,6 +1948,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // See the simple-query path: a block the client never learned about
         // must not receive this statement.
         crate::transaction::reconcile(&state, client.transaction_status()).await;
+        let _activity = crate::transaction::expire_idle_block(&state).await?;
         let portal = message
             .name
             .clone()
@@ -2151,6 +2178,14 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                 }
             }
             None => response,
+        };
+        let response = crate::pg_float::rewrite_float_text(response);
+        let response = match crate::pg_numeric::rewrite_numeric_text(response) {
+            Ok(response) => response,
+            Err(error) => {
+                execution.end(StatementOutcome::Failed);
+                return Err(error);
+            }
         };
         Ok(guard_response(response, &execution))
     }

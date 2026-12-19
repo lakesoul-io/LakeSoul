@@ -284,14 +284,23 @@ impl SessionDefaults {
                 self.restore_metadata_key(metadata, &name);
                 return Ok(false);
             }
-            "datestyle" | "intervalstyle" | "bytea_output" | "extra_float_digits"
-            | "application_name" => {
+            // `default_transaction_read_only` is kept in the metadata by both
+            // `SET` and `SET SESSION CHARACTERISTICS`; the next `BEGIN`
+            // reads it from there.
+            "datestyle"
+            | "intervalstyle"
+            | "bytea_output"
+            | "extra_float_digits"
+            | "application_name"
+            | "default_transaction_read_only" => {
                 self.restore_metadata_key(metadata, &name);
                 return Ok(false);
             }
             // Stored in `PgParameters`, not in the session config; the
             // caller already reset the override.
             TIME_TRAVEL_PARAMETER => return Ok(false),
+            // Also stored in `PgParameters`; the caller already reset it.
+            crate::transaction::IDLE_TIMEOUT_PARAMETER => return Ok(false),
             // pgvector spells the vector-search probe count as
             // `ivfflat.probes`; both names address the same option.
             "ivfflat.probes" => {
@@ -492,6 +501,26 @@ impl SessionSettingsHook {
                     }
                 }
                 Some(assign_row_security(values, client))
+            }
+            Set::SingleAssignment {
+                scope,
+                hivevar: false,
+                variable,
+                values,
+            } if normalized_parameter(variable)
+                .eq_ignore_ascii_case(crate::transaction::IDLE_TIMEOUT_PARAMETER) =>
+            {
+                Some(assign_idle_timeout(scope, values, client))
+            }
+            Set::SingleAssignment {
+                scope,
+                hivevar: false,
+                variable,
+                values,
+            } if normalized_parameter(variable)
+                .eq_ignore_ascii_case(DEFAULT_READ_ONLY_PARAMETER) =>
+            {
+                Some(assign_default_read_only(scope, values, client))
             }
             Set::SetTimeZone { local, value } => {
                 if *local {
@@ -1231,6 +1260,138 @@ fn invalid_row_security_value(value: &str) -> PgWireError {
         "ERROR".to_string(),
         INVALID_PARAMETER_VALUE.to_string(),
         format!("invalid value for parameter \"row_security\": \"{value}\""),
+    )))
+}
+
+/// `SET idle_in_transaction_session_timeout = ...`.
+///
+/// The value is stored in PostgreSQL's display form (`5s`, `100ms`, `0` to
+/// disable) in `PgParameters`, the same map `set_config` writes: `SHOW` and
+/// the statement-boundary check in [`crate::transaction::expire_idle_block`]
+/// then read the same spelling. `SET ... TO DEFAULT` returns to the startup
+/// value. `SET LOCAL` is accepted but, like every setting
+/// except the time zone, is not rolled back with the block yet.
+fn assign_idle_timeout(
+    scope: &Option<ContextModifier>,
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    if matches!(scope, Some(ContextModifier::Global)) {
+        return Err(feature_not_supported(
+            "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
+        ));
+    }
+    if values.len() != 1 {
+        return Err(invalid_idle_timeout_value(
+            &values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    let raw = match &values[0] {
+        Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("default") => None,
+        Expr::Value(literal) => Some(
+            literal
+                .clone()
+                .into_string()
+                .unwrap_or_else(|| expr_text(&values[0])),
+        ),
+        other => Some(expr_text(other)),
+    };
+    let millis = match raw.as_deref().map(str::trim) {
+        None => None,
+        Some(raw) => Some(
+            crate::transaction::parse_timeout_millis(raw)
+                .ok_or_else(|| invalid_idle_timeout_value(raw))?,
+        ),
+    };
+    if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+        let parameters = &session.session.parameters;
+        match millis {
+            // `DEFAULT` goes back to the connection's startup value.
+            None => {
+                parameters.reset(crate::transaction::IDLE_TIMEOUT_PARAMETER);
+            }
+            // An explicit value, `0` included, overrides the startup value.
+            Some(millis) => {
+                parameters.set(
+                    crate::transaction::IDLE_TIMEOUT_PARAMETER,
+                    &crate::transaction::format_timeout_millis(millis),
+                );
+            }
+        }
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+/// The GUC a `BEGIN` without an access mode reads.
+const DEFAULT_READ_ONLY_PARAMETER: &str = "default_transaction_read_only";
+
+/// `SET default_transaction_read_only = on|off|DEFAULT`.
+///
+/// Stored in the connection metadata, where `SET SESSION CHARACTERISTICS AS
+/// TRANSACTION READ ONLY` also stores it and `RESET` clears it; the next
+/// `BEGIN` without an access mode reads it from there. `DEFAULT` clears it
+/// too, so blocks are read-write again.
+fn assign_default_read_only(
+    scope: &Option<ContextModifier>,
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    if matches!(scope, Some(ContextModifier::Global)) {
+        return Err(feature_not_supported(
+            "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
+        ));
+    }
+    let raw = match values {
+        [Expr::Identifier(ident)] if ident.value.eq_ignore_ascii_case("default") => None,
+        [Expr::Value(literal)] => Some(
+            literal
+                .clone()
+                .into_string()
+                .unwrap_or_else(|| expr_text(&values[0])),
+        ),
+        [other] => Some(expr_text(other)),
+        _ => Some(
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+    };
+    match raw {
+        None => {
+            client.metadata_mut().remove(DEFAULT_READ_ONLY_PARAMETER);
+        }
+        Some(raw) => {
+            let read_only = crate::transaction::parse_bool_setting(&raw).ok_or_else(|| {
+                PgWireError::UserError(Box::new(ErrorInfo::new(
+                    "ERROR".to_string(),
+                    INVALID_PARAMETER_VALUE.to_string(),
+                    format!(
+                        "parameter \"{DEFAULT_READ_ONLY_PARAMETER}\" requires a Boolean value"
+                    ),
+                )))
+            })?;
+            client.metadata_mut().insert(
+                DEFAULT_READ_ONLY_PARAMETER.to_string(),
+                if read_only { "on" } else { "off" }.to_string(),
+            );
+        }
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+fn invalid_idle_timeout_value(value: &str) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_string(),
+        INVALID_PARAMETER_VALUE.to_string(),
+        format!(
+            "invalid value for parameter \"idle_in_transaction_session_timeout\": \"{value}\""
+        ),
     )))
 }
 

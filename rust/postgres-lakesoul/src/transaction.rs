@@ -41,7 +41,9 @@ use datafusion::common::{DFSchema, ParamValues};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast::{DiscardObject, Statement};
+use datafusion::sql::sqlparser::ast::{
+    DiscardObject, Set, Statement, TransactionAccessMode, TransactionMode, UtilityOption,
+};
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
@@ -57,13 +59,13 @@ use lakesoul_metadata_proto::entity::{CommitOp, FileOp};
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
 use pgwire::api::store::PortalStore;
-use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
 use tokio_postgres::error::SqlState;
 use tracing::{debug, warn};
 
 use crate::ddl_transaction::{DdlChanges, PendingAcl, PendingCatalog};
-use crate::pg_error::{metadata_sqlstate, sqlstate_error};
+use crate::pg_error::{metadata_sqlstate, sqlstate_error, user_error};
 use crate::server::ConnectionSession;
 use crate::session::PgSession;
 use crate::transaction_settings::{BlockSettings, SettingsMark, TimeZoneState};
@@ -71,6 +73,181 @@ use crate::transaction_settings::{BlockSettings, SettingsMark, TimeZoneState};
 /// How long a `COMMIT` with an unknown outcome waits for the catalog reload of
 /// its DDL before answering (see `reload_after_unknown_ddl`).
 const UNKNOWN_DDL_RELOAD_WAIT: Duration = Duration::from_secs(1);
+
+/// Transaction block gauges and outcome counter, as exported to Prometheus.
+const OPEN_TRANSACTIONS: &str = "lakesoul_open_transactions";
+const STAGED_FILES: &str = "lakesoul_staged_files";
+const COMMITS_TOTAL: &str = "lakesoul_transaction_commits_total";
+
+/// Every series of `lakesoul_transaction_commits_total`: the four ways a block
+/// ends in [`LakeSoulTransactionHook::respond`].
+const COMMIT_OUTCOMES: [&str; 4] = ["commit", "rollback", "failure", "unknown"];
+
+/// The GUC that bounds how long a block may sit idle between statements.
+pub(crate) const IDLE_TIMEOUT_PARAMETER: &str = "idle_in_transaction_session_timeout";
+
+/// `25P03 idle_in_transaction_session_timeout` (not a pgwire `SqlState`
+/// constant).
+const IDLE_TIMEOUT_SQLSTATE: &str = "25P03";
+
+/// PostgreSQL's `FATAL 25P03`, which closes the connection after the message.
+fn idle_timeout_error() -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "FATAL".to_string(),
+        IDLE_TIMEOUT_SQLSTATE.to_string(),
+        "terminating connection due to idle-in-transaction timeout".to_string(),
+    )))
+}
+
+/// The largest value PostgreSQL accepts for an integer GUC (`INT_MAX`).
+const MAX_TIMEOUT_MILLIS: u64 = i32::MAX as u64;
+
+/// Parses a PostgreSQL time value (bare milliseconds, `ms`, `us`, `s`, `min`,
+/// `h`, `d`) into milliseconds; `0` disables the timeout.
+///
+/// As in PostgreSQL, unit names are case-sensitive and the result must fit an
+/// `int` (at most `INT_MAX` milliseconds); anything else is `None`, which
+/// every caller reports as `22023`.
+pub(crate) fn parse_timeout_millis(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    let (number, factor) = if let Some(value) = text.strip_suffix("ms") {
+        (value, 1.0)
+    } else if let Some(value) = text.strip_suffix("us") {
+        (value, 0.001)
+    } else if let Some(value) = text.strip_suffix("min") {
+        (value, 60_000.0)
+    } else if let Some(value) = text.strip_suffix('s') {
+        (value, 1000.0)
+    } else if let Some(value) = text.strip_suffix('h') {
+        (value, 3_600_000.0)
+    } else if let Some(value) = text.strip_suffix('d') {
+        (value, 86_400_000.0)
+    } else {
+        (text, 1.0)
+    };
+    let number: f64 = number.trim().parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    let millis = (number * factor).round();
+    (millis <= MAX_TIMEOUT_MILLIS as f64).then_some(millis as u64)
+}
+
+/// The value as PostgreSQL displays a millisecond GUC: `0`, or the largest
+/// unit (`d`, `h`, `min`, `s`, `ms`) that divides it exactly, so `5000` shows
+/// as `5s` and `100` as `100ms`.
+pub(crate) fn format_timeout_millis(millis: u64) -> String {
+    if millis == 0 {
+        return "0".to_string();
+    }
+    const UNITS: [(u64, &str); 5] = [
+        (86_400_000, "d"),
+        (3_600_000, "h"),
+        (60_000, "min"),
+        (1_000, "s"),
+        (1, "ms"),
+    ];
+    let (size, unit) = UNITS
+        .into_iter()
+        .find(|(size, _)| millis.is_multiple_of(*size))
+        .unwrap_or((1, "ms"));
+    format!("{}{unit}", millis / size)
+}
+
+/// Seeds the connection's `idle_in_transaction_session_timeout` default from
+/// its startup packet: a direct startup parameter, or `-c name=value` in the
+/// libpq `options` string. `SHOW`, `RESET` and the timeout check then all see
+/// it, as in PostgreSQL. An invalid value is PostgreSQL's `FATAL 22023`.
+pub(crate) fn apply_startup_idle_timeout(
+    parameters: &crate::pg_settings::PgParameters,
+    metadata: &std::collections::HashMap<String, String>,
+) -> PgWireResult<()> {
+    let raw = metadata.get(IDLE_TIMEOUT_PARAMETER).cloned().or_else(|| {
+        metadata.get("options").and_then(|options| {
+            crate::read_only::libpq_option(IDLE_TIMEOUT_PARAMETER, options)
+        })
+    });
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let millis = parse_timeout_millis(&raw).ok_or_else(|| {
+        PgWireError::UserError(Box::new(ErrorInfo::new(
+            "FATAL".to_string(),
+            "22023".to_string(),
+            format!(
+                "invalid value for parameter \"{IDLE_TIMEOUT_PARAMETER}\": \"{raw}\""
+            ),
+        )))
+    })?;
+    parameters.set_default(IDLE_TIMEOUT_PARAMETER, &format_timeout_millis(millis));
+    Ok(())
+}
+
+/// Exports the transaction metrics at zero, so the first block shows up in
+/// `increase()`. Call once at startup, after installing the metrics recorder.
+pub fn register_metrics() {
+    metrics::describe_gauge!(
+        OPEN_TRANSACTIONS,
+        "Transaction blocks open on connections of this server"
+    );
+    metrics::describe_gauge!(
+        STAGED_FILES,
+        "Files staged by open transaction blocks and not yet published"
+    );
+    metrics::describe_counter!(
+        COMMITS_TOTAL,
+        "Transaction blocks ended, grouped by outcome"
+    );
+    metrics::gauge!(OPEN_TRANSACTIONS).set(0.0);
+    metrics::gauge!(STAGED_FILES).set(0.0);
+    for outcome in COMMIT_OUTCOMES {
+        metrics::counter!(COMMITS_TOTAL, "outcome" => outcome).increment(0);
+    }
+}
+
+/// The open-block and staged-file gauges, owned by the block state.
+///
+/// A block ends on commit, rollback, a failed publication, a cancel, a
+/// connection drop or the stale-block reconcile. The decrement lives in this
+/// owner's `Drop` rather than at those call sites: whatever path drops the
+/// state releases exactly what it added, once.
+#[derive(Debug)]
+struct BlockGauges {
+    /// Files the block holds and has reported on the gauge.
+    staged_files: usize,
+}
+
+impl BlockGauges {
+    fn opened() -> Self {
+        metrics::gauge!(OPEN_TRANSACTIONS).increment(1.0);
+        Self { staged_files: 0 }
+    }
+
+    fn staged_files(&self) -> usize {
+        self.staged_files
+    }
+
+    fn add_staged(&mut self, files: usize) {
+        self.staged_files += files;
+        metrics::gauge!(STAGED_FILES).increment(files as f64);
+    }
+
+    /// After `ROLLBACK TO SAVEPOINT`: files staged after the savepoint are no
+    /// longer held by the block.
+    fn restore_staged(&mut self, files: usize) {
+        debug_assert!(files <= self.staged_files, "savepoint staged-file count");
+        let released = self.staged_files.saturating_sub(files);
+        metrics::gauge!(STAGED_FILES).decrement(released as f64);
+        self.staged_files = files;
+    }
+}
+
+impl Drop for BlockGauges {
+    fn drop(&mut self) {
+        metrics::gauge!(STAGED_FILES).decrement(self.staged_files as f64);
+        metrics::gauge!(OPEN_TRANSACTIONS).decrement(1.0);
+    }
+}
 
 /// Isolation a block runs under.
 ///
@@ -103,8 +280,18 @@ pub(crate) struct TransactionState {
     pub metadata: Arc<tokio::sync::Mutex<Option<lakesoul_metadata::MetadataTransaction>>>,
     /// Files the block created, for its limits. Rewrite `Del` operations name
     /// published files and are not counted: the block holds nothing for them.
-    pub staged_files: usize,
-    /// Bytes the block created, for its limits.
+    /// The count also drives the `lakesoul_staged_files` gauge, so the two
+    /// cannot diverge; the gauge and `lakesoul_open_transactions` are owned by
+    /// this field and released when the block state drops.
+    gauges: BlockGauges,
+    /// When the connection last reached a statement boundary of this block.
+    /// `idle_in_transaction_session_timeout` is measured from here; see
+    /// [`expire_idle_block`].
+    pub last_activity: Instant,
+    /// Set by `BEGIN READ ONLY` or `SET TRANSACTION READ ONLY`: statements
+    /// that change data or schema are refused with `25006`.
+    pub read_only: bool,
+    /// Byte count of the block's files, for its limits.
     pub staged_bytes: u64,
     /// The transactional session settings at `BEGIN` and the session values
     /// that `SET LOCAL` overrides hide.
@@ -129,6 +316,9 @@ pub(crate) struct Savepoint {
     pub staged_files: usize,
     pub staged_bytes: u64,
     pub settings: SettingsMark,
+    /// The block's access mode at the savepoint: `ROLLBACK TO` restores it,
+    /// as PostgreSQL restores `transaction_read_only` with the subtransaction.
+    pub read_only: bool,
 }
 
 impl TransactionState {
@@ -142,7 +332,9 @@ impl TransactionState {
             pending_acl: PendingAcl::default(),
             savepoints: Vec::new(),
             metadata: Arc::new(tokio::sync::Mutex::new(None)),
-            staged_files: 0,
+            gauges: BlockGauges::opened(),
+            last_activity: Instant::now(),
+            read_only: false,
             staged_bytes: 0,
             settings,
             temp_created: Vec::new(),
@@ -159,9 +351,10 @@ impl TransactionState {
             ddl: self.ddl.clone(),
             catalog: self.catalog.clone(),
             pending_acl: self.pending_acl.clone(),
-            staged_files: self.staged_files,
+            staged_files: self.gauges.staged_files(),
             staged_bytes: self.staged_bytes,
             settings: self.settings.mark(settings),
+            read_only: self.read_only,
         }
     }
 
@@ -173,8 +366,9 @@ impl TransactionState {
         self.ddl = savepoint.ddl;
         self.catalog = savepoint.catalog;
         self.pending_acl = savepoint.pending_acl;
-        self.staged_files = savepoint.staged_files;
+        self.gauges.restore_staged(savepoint.staged_files);
         self.staged_bytes = savepoint.staged_bytes;
+        self.read_only = savepoint.read_only;
         let settings = self.settings.rollback_to(&savepoint.settings);
         self.savepoints.truncate(index + 1);
         (discarded, settings)
@@ -286,7 +480,8 @@ impl StagedWriteSink for BlockSink {
         // The block holds unreferenced files until `COMMIT`: bound both count
         // and size, so an open block cannot fill the warehouse.
         let over_files = self.limits.max_staged_files_per_transaction > 0
-            && state.staged_files + files > self.limits.max_staged_files_per_transaction;
+            && state.gauges.staged_files() + files
+                > self.limits.max_staged_files_per_transaction;
         let over_bytes = self.limits.max_staged_bytes_per_transaction > 0
             && state.staged_bytes + bytes
                 > self.limits.max_staged_bytes_per_transaction as u64;
@@ -308,7 +503,7 @@ impl StagedWriteSink for BlockSink {
                 },
             )));
         }
-        state.staged_files += files;
+        state.gauges.add_staged(files);
         state.staged_bytes += bytes;
         state.pending.push(write);
         Ok(())
@@ -479,6 +674,86 @@ pub(crate) async fn reconcile(session: &ConnectionSession, status: TransactionSt
     StagedFiles::new(&session.session.context, state.pending)
         .discard()
         .await;
+}
+
+/// Applies `idle_in_transaction_session_timeout` at a statement boundary.
+///
+/// The timeout is lazy: the connection loop is upstream and a hook cannot
+/// close the socket, so an idle block is expired when the connection sends
+/// its next statement. Its metadata transaction is rolled back and its staged
+/// files and temporary tables are removed here, and that statement is answered
+/// `FATAL 25P03` (pgwire closes the connection after a fatal response). A
+/// client that never sends another message keeps its block - and its files -
+/// until it disconnects, where `Drop for ConnectionSession` deletes them.
+///
+/// Idle time is the wait between statements, as in PostgreSQL, whose timer
+/// runs only while the backend waits for the client: the returned
+/// [`StatementActivity`] restarts the block's clock when the statement that
+/// holds it finishes, so a statement's own run time never counts.
+pub(crate) async fn expire_idle_block(
+    session: &ConnectionSession,
+) -> PgWireResult<StatementActivity> {
+    let activity = StatementActivity(Arc::clone(&session.transaction));
+    let timeout = idle_timeout(session);
+    let expired = match (timeout, session.transaction.lock().as_ref()) {
+        (Some(timeout), Some(state)) => state.last_activity.elapsed() > timeout,
+        _ => false,
+    };
+    if !expired {
+        return Ok(activity);
+    }
+    warn!(
+        parameter = IDLE_TIMEOUT_PARAMETER,
+        "a transaction block outlived its idle timeout; terminating the connection"
+    );
+    let state = session.transaction.lock().take();
+    clear_sink(session);
+    if let Some(state) = state {
+        if !state.ddl.is_empty() {
+            session.settings.bump();
+        }
+        rollback_metadata(&state.metadata).await;
+        StagedFiles::new(&session.session.context, state.pending)
+            .discard()
+            .await;
+        rollback_temp_tables(&session.session, &state.temp_created, &state.temp_dropped);
+    }
+    Err(idle_timeout_error())
+}
+
+/// Restarts the idle clock of the connection's block when dropped.
+///
+/// Held by a statement from its idle check until it finishes: from then on
+/// the server is waiting for the client again. A statement that ended the
+/// block (`COMMIT`, `ROLLBACK`) finds no block to touch.
+#[must_use = "hold it until the statement finishes, so its run time is not idle time"]
+pub(crate) struct StatementActivity(SharedTransaction);
+
+impl Drop for StatementActivity {
+    fn drop(&mut self) {
+        touch(&self.0);
+    }
+}
+
+/// Restarts the idle clock of the block in `transaction`, if there is one.
+fn touch(transaction: &SharedTransaction) {
+    if let Some(state) = transaction.lock().as_mut() {
+        state.last_activity = Instant::now();
+    }
+}
+
+/// Restarts the block's idle clock after a message that is part of a running
+/// statement, such as `CopyData`: the client is sending, not idle.
+pub(crate) fn touch_block_activity(session: &ConnectionSession) {
+    touch(&session.transaction);
+}
+
+/// The connection's effective `idle_in_transaction_session_timeout` (a `SET`
+/// or `set_config` value, else the startup value, else off), if non-zero.
+fn idle_timeout(session: &ConnectionSession) -> Option<Duration> {
+    let raw = session.session.parameters.get(IDLE_TIMEOUT_PARAMETER)?;
+    let millis = parse_timeout_millis(&raw)?;
+    (millis > 0).then(|| Duration::from_millis(millis))
 }
 
 async fn rollback_metadata(
@@ -896,11 +1171,16 @@ impl LakeSoulTransactionHook {
         debug!(
             isolation = ?state.isolation,
             elapsed_ms = state.started.elapsed().as_millis() as u64,
-            staged_files = state.staged_files,
+            staged_files = state.gauges.staged_files(),
             staged_bytes = state.staged_bytes,
             outcome,
             "transaction block ended"
         );
+    }
+
+    /// Counts a block that ended, by how it ended.
+    fn count_end(outcome: &'static str) {
+        metrics::counter!(COMMITS_TOTAL, "outcome" => outcome).increment(1);
     }
 
     /// The response for a transaction-family statement, `None` for anything
@@ -919,8 +1199,13 @@ impl LakeSoulTransactionHook {
             );
             return Ok(None);
         };
+        if let Some(error) =
+            read_only_rejection(&session, statement, client.transaction_status())
+        {
+            return Err(error);
+        }
         match statement {
-            Statement::StartTransaction { .. } => {
+            Statement::StartTransaction { modes, .. } => {
                 let status = client.transaction_status();
                 let stale = {
                     let mut block = session.transaction.lock();
@@ -951,8 +1236,10 @@ impl LakeSoulTransactionHook {
                     &session.session,
                     client.metadata(),
                 ));
-                *session.transaction.lock() =
-                    Some(TransactionState::new(Self::ISOLATION, settings));
+                let mut state = TransactionState::new(Self::ISOLATION, settings);
+                state.read_only = access_mode(modes)
+                    .unwrap_or_else(|| default_transaction_read_only(&session, &*client));
+                *session.transaction.lock() = Some(state);
                 install_sink(&session);
                 Ok(Some(Response::TransactionStart(Tag::new("BEGIN"))))
             }
@@ -1069,16 +1356,16 @@ impl LakeSoulTransactionHook {
                 let Some(state) = state else {
                     return Ok(Some(Response::TransactionEnd(Tag::new("COMMIT"))));
                 };
-                Self::log_end(&state, "commit");
-                let TransactionState {
-                    pending,
-                    ddl,
-                    metadata,
-                    settings,
-                    temp_created,
-                    temp_dropped,
-                    ..
-                } = state;
+                Self::log_end(&state, if failed { "rollback" } else { "commit" });
+                // The fields are moved out one by one: the gauge owner stays
+                // alive until the block's work (publication or cleanup) ends.
+                let mut state = state;
+                let pending = std::mem::take(&mut state.pending);
+                let ddl = std::mem::take(&mut state.ddl);
+                let metadata = Arc::clone(&state.metadata);
+                let settings = state.settings;
+                let temp_created = std::mem::take(&mut state.temp_created);
+                let temp_dropped = std::mem::take(&mut state.temp_dropped);
                 let has_ddl = !ddl.is_empty();
                 let has_views = !ddl.views.is_empty();
                 let comments_changed = ddl.comments_changed;
@@ -1103,6 +1390,7 @@ impl LakeSoulTransactionHook {
                     staged.discard().await;
                     rollback_temp_tables(&session.session, &temp_created, &temp_dropped);
                     crate::transaction_settings::report(client, changed?).await?;
+                    Self::count_end("rollback");
                     return Ok(Some(Response::TransactionEnd(Tag::new("ROLLBACK"))));
                 }
                 let publication = Self::publish_detached(
@@ -1178,9 +1466,23 @@ impl LakeSoulTransactionHook {
                         if has_ddl {
                             session.settings.bump();
                         }
+                        Self::count_end("commit");
                         Ok(Some(Response::TransactionEnd(Tag::new("COMMIT"))))
                     }
                     Ok(Err(error)) => {
+                        // A lost metadata COMMIT reply is the unknown outcome
+                        // (`40003`), not a failure: the block may be published.
+                        // Counted before anything below can return early.
+                        Self::count_end(
+                            if matches!(
+                                error,
+                                LakeSoulMetaDataError::InsertCommitOutcomeUnknown(_)
+                            ) {
+                                "unknown"
+                            } else {
+                                "failure"
+                            },
+                        );
                         if has_ddl {
                             session.settings.bump();
                         }
@@ -1191,6 +1493,7 @@ impl LakeSoulTransactionHook {
                         // The publication task panicked: the block's outcome is
                         // unknown, so its files are not deleted here either.
                         warn!(%join, "the COMMIT publication task failed");
+                        Self::count_end("unknown");
                         if has_ddl {
                             session.settings.bump();
                         }
@@ -1230,6 +1533,7 @@ impl LakeSoulTransactionHook {
                         &state.temp_dropped,
                     );
                     crate::transaction_settings::report(client, changed?).await?;
+                    Self::count_end("rollback");
                 }
                 Ok(Some(Response::TransactionEnd(Tag::new("ROLLBACK"))))
             }
@@ -1239,6 +1543,56 @@ impl LakeSoulTransactionHook {
                 &SqlState::ACTIVE_SQL_TRANSACTION,
                 "DISCARD ALL cannot run inside a transaction block",
             )),
+            Statement::Set(Set::SetTransaction {
+                modes,
+                session: false,
+                ..
+            }) if access_mode(modes).is_some() => {
+                // `SET TRANSACTION READ ONLY` / `READ WRITE`. Outside a block
+                // PostgreSQL only warns and changes nothing; inside it sets
+                // the block's access mode. LakeSoul has no statement-level
+                // snapshot counter, so switching back to read-write after a
+                // query is accepted here instead of PostgreSQL's `25001`.
+                let read_only = access_mode(modes) == Some(true);
+                if !is_open(&session, client.transaction_status()) {
+                    return Ok(None);
+                }
+                let mut block = session.transaction.lock();
+                if let Some(state) = block.as_mut() {
+                    // PostgreSQL's `check_transaction_read_only`: a
+                    // subtransaction cannot make a read-only block writable.
+                    if !read_only && state.read_only && !state.savepoints.is_empty() {
+                        return Err(sqlstate_error(
+                            &SqlState::ACTIVE_SQL_TRANSACTION,
+                            "cannot set transaction read-write mode inside a read-only transaction",
+                        ));
+                    }
+                    state.read_only = read_only;
+                    return Ok(Some(Response::Execution(Tag::new("SET"))));
+                }
+                Ok(None)
+            }
+            Statement::Set(Set::SetTransaction {
+                modes,
+                session: true,
+                ..
+            }) if access_mode(modes).is_some() => {
+                // `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` sets
+                // `default_transaction_read_only` for the transactions that
+                // follow and leaves an open block's mode alone, as in
+                // PostgreSQL. It is stored where `SET
+                // default_transaction_read_only` stores it, so either spelling
+                // (and `RESET`) is what the next `BEGIN` reads.
+                let value = if access_mode(modes) == Some(true) {
+                    "on"
+                } else {
+                    "off"
+                };
+                client
+                    .metadata_mut()
+                    .insert(DEFAULT_READ_ONLY_PARAMETER.to_string(), value.to_string());
+                Ok(Some(Response::Execution(Tag::new("SET"))))
+            }
             _ => Ok(None),
         }
     }
@@ -1317,6 +1671,124 @@ fn savepoint_name(name: &datafusion::sql::sqlparser::ast::Ident) -> String {
     } else {
         name.value.to_ascii_lowercase()
     }
+}
+
+/// The GUC a `BEGIN` without an access mode reads.
+const DEFAULT_READ_ONLY_PARAMETER: &str = "default_transaction_read_only";
+
+/// Whether a block opened without `READ ONLY`/`READ WRITE` starts read-only:
+/// the connection's `default_transaction_read_only`, whichever way it was set
+/// (`SET`, `SET SESSION CHARACTERISTICS`, `set_config`, startup).
+fn default_transaction_read_only(
+    session: &ConnectionSession,
+    client: &(impl ClientInfo + ?Sized),
+) -> bool {
+    let value = session
+        .session
+        .parameters
+        .display_value(client, DEFAULT_READ_ONLY_PARAMETER);
+    parse_bool_setting(&value).unwrap_or(false)
+}
+
+/// A PostgreSQL boolean setting: `on`/`off`, `true`/`false`, `yes`/`no`,
+/// `1`/`0`, case-insensitive, with PostgreSQL's unique-prefix spellings.
+pub(crate) fn parse_bool_setting(raw: &str) -> Option<bool> {
+    let value = raw.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "on" | "1" => return Some(true),
+        "off" | "of" | "0" => return Some(false),
+        "" | "o" => return None,
+        _ => {}
+    }
+    if "true".starts_with(&value) || "yes".starts_with(&value) {
+        Some(true)
+    } else if "false".starts_with(&value) || "no".starts_with(&value) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The access mode a transaction statement asks for: `Some(true)` for
+/// `READ ONLY`, `Some(false)` for `READ WRITE`, `None` when it sets neither.
+fn access_mode(modes: &[TransactionMode]) -> Option<bool> {
+    modes.iter().find_map(|mode| match mode {
+        TransactionMode::AccessMode(TransactionAccessMode::ReadOnly) => Some(true),
+        TransactionMode::AccessMode(TransactionAccessMode::ReadWrite) => Some(false),
+        TransactionMode::IsolationLevel(_) => None,
+    })
+}
+
+/// PostgreSQL's `25006` for a write inside a read-only block.
+fn read_only_rejection(
+    session: &ConnectionSession,
+    statement: &Statement,
+    status: TransactionStatus,
+) -> Option<PgWireError> {
+    if !is_open(session, status) {
+        return None;
+    }
+    let read_only = session
+        .transaction
+        .lock()
+        .as_ref()
+        .is_some_and(|state| state.read_only);
+    if !read_only {
+        return None;
+    }
+    let command = write_command(statement)?;
+    Some(user_error(
+        "25006",
+        format!("cannot execute {command} in a read-only transaction"),
+    ))
+}
+
+/// The PostgreSQL command tag of a statement that changes data or schema.
+/// Matching this tag is how PostgreSQL words `PreventCommandIfReadOnly`.
+fn write_command(statement: &Statement) -> Option<String> {
+    Some(match statement {
+        Statement::Insert(_) => "INSERT".to_string(),
+        Statement::Update(_) => "UPDATE".to_string(),
+        Statement::Delete(_) => "DELETE".to_string(),
+        Statement::Truncate(_) => "TRUNCATE TABLE".to_string(),
+        Statement::CreateTable(_) => "CREATE TABLE".to_string(),
+        Statement::CreateView(_) => "CREATE VIEW".to_string(),
+        Statement::CreateIndex(_) => "CREATE INDEX".to_string(),
+        Statement::CreateSchema { .. } => "CREATE SCHEMA".to_string(),
+        Statement::AlterTable(_) => "ALTER TABLE".to_string(),
+        Statement::Drop { object_type, .. } => format!("DROP {object_type}"),
+        Statement::Copy { to: false, .. } => "COPY FROM".to_string(),
+        Statement::Merge { .. } => "MERGE".to_string(),
+        // Catalog changes the DDL hooks stage with the block.
+        Statement::Comment { .. } => "COMMENT".to_string(),
+        Statement::AlterView { .. } => "ALTER VIEW".to_string(),
+        Statement::AlterSchema(_) => "ALTER SCHEMA".to_string(),
+        Statement::CreateDatabase { .. } => "CREATE DATABASE".to_string(),
+        Statement::Grant(_) => "GRANT".to_string(),
+        Statement::Revoke(_) => "REVOKE".to_string(),
+        // `EXPLAIN ANALYZE` runs its statement; PostgreSQL names the inner
+        // command in the error.
+        Statement::Explain {
+            analyze,
+            options,
+            statement,
+            ..
+        } if *analyze || explain_option_analyze(options.as_deref()) => {
+            return write_command(statement);
+        }
+        _ => return None,
+    })
+}
+
+/// Whether PostgreSQL-style `EXPLAIN (ANALYZE [true|on|1])` options ask to
+/// run the statement.
+fn explain_option_analyze(options: Option<&[UtilityOption]>) -> bool {
+    options.unwrap_or_default().iter().any(|option| {
+        option.name.value.eq_ignore_ascii_case("analyze")
+            && option.arg.as_ref().is_none_or(|arg| {
+                parse_bool_setting(arg.to_string().trim_matches('\'')).unwrap_or(false)
+            })
+    })
 }
 
 /// PostgreSQL's error for a savepoint command outside a transaction block.
@@ -1494,6 +1966,107 @@ mod staged_limit_tests {
                 1,
                 "the accepted write stays staged"
             );
+        }
+    }
+
+    /// Open blocks, their staged files and the end outcomes are exported, and
+    /// the gauges return to zero when the block state drops.
+    #[test]
+    fn block_metrics_track_blocks_staged_files_and_outcomes() {
+        let recorder =
+            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let (open, closed) = metrics::with_local_recorder(&recorder, || {
+            register_metrics();
+            let transaction = shared();
+            *transaction.lock() = Some(TransactionState::new(
+                Isolation::ReadCommitted,
+                BlockSettings::default(),
+            ));
+            let sink = BlockSink {
+                transaction: Arc::clone(&transaction),
+                limits: crate::limits::Limits::default(),
+            };
+            sink.stage(staged_write(1)).expect("first write");
+            sink.stage(staged_write(1)).expect("second write");
+            // `ROLLBACK TO SAVEPOINT` releases the files staged after it.
+            transaction
+                .lock()
+                .as_mut()
+                .expect("open")
+                .gauges
+                .restore_staged(1);
+            let open = handle.render();
+            drop(sink);
+            drop(transaction);
+            for outcome in COMMIT_OUTCOMES {
+                LakeSoulTransactionHook::count_end(outcome);
+            }
+            (open, handle.render())
+        });
+        for series in ["lakesoul_open_transactions 1", "lakesoul_staged_files 1"] {
+            assert!(
+                open.lines().any(|line| line == series),
+                "{series} missing in:\n{open}"
+            );
+        }
+        for series in [
+            "lakesoul_open_transactions 0",
+            "lakesoul_staged_files 0",
+            "lakesoul_transaction_commits_total{outcome=\"commit\"} 1",
+            "lakesoul_transaction_commits_total{outcome=\"rollback\"} 1",
+            "lakesoul_transaction_commits_total{outcome=\"failure\"} 1",
+            "lakesoul_transaction_commits_total{outcome=\"unknown\"} 1",
+        ] {
+            assert!(
+                closed.lines().any(|line| line == series),
+                "{series} missing in:\n{closed}"
+            );
+        }
+    }
+
+    /// The idle timeout accepts PostgreSQL's time units and bare milliseconds.
+    #[test]
+    fn timeout_values_parse_as_in_postgresql() {
+        for (raw, expected) in [
+            ("0", Some(0)),
+            ("150", Some(150)),
+            ("150ms", Some(150)),
+            ("2s", Some(2000)),
+            ("1.5s", Some(1500)),
+            ("2min", Some(120_000)),
+            ("1h", Some(3_600_000)),
+            ("1000us", Some(1)),
+            ("-1", None),
+            ("soon", None),
+            ("", None),
+            // Units are case-sensitive, as in PostgreSQL.
+            ("5S", None),
+            ("1MIN", None),
+            // The value must fit an `int` of milliseconds.
+            ("2147483647", Some(2_147_483_647)),
+            ("2147483648", None),
+            ("100d", None),
+            ("24d", Some(2_073_600_000)),
+        ] {
+            assert_eq!(parse_timeout_millis(raw), expected, "{raw}");
+        }
+    }
+
+    /// `SHOW` uses PostgreSQL's display form: the largest exact unit.
+    #[test]
+    fn timeout_values_display_as_in_postgresql() {
+        for (millis, expected) in [
+            (0, "0"),
+            (100, "100ms"),
+            (1_500, "1500ms"),
+            (5_000, "5s"),
+            (90_000, "90s"),
+            (120_000, "2min"),
+            (3_600_000, "1h"),
+            (86_400_000, "1d"),
+        ] {
+            assert_eq!(format_timeout_millis(millis), expected, "{millis}");
         }
     }
 }

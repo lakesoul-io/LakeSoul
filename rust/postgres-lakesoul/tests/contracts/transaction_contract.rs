@@ -34,6 +34,11 @@ async fn transaction_block_contract() -> Result<()> {
             insert_then_alter_commits(h).await?;
             concurrent_create_conflicts(h).await?;
             discard_all_cannot_run_inside_a_block(h).await?;
+            set_transaction_after_a_write_is_refused(h).await?;
+            idle_in_transaction_session_timeout_expires_the_block(h).await?;
+            read_only_block_refuses_writes(h).await?;
+            non_staged_statements_are_refused_in_a_block(h).await?;
+            connection_drop_cleans_staged_writes(h).await?;
             commit_ends_a_failed_block(h).await?;
             extended_protocol_commit(h).await?;
             staged_insert_is_invisible_until_commit(h).await?;
@@ -502,6 +507,373 @@ async fn discard_all_cannot_run_inside_a_block(h: &Harness) -> Result<()> {
     Ok(())
 }
 
+/// `SET TRANSACTION ISOLATION LEVEL` after the block staged a write is
+/// PostgreSQL's `25001`: the GUC's assign hook refuses a *changing* level once
+/// a snapshot exists, and the message still says "before any query".
+/// Assigning the block's current level stays a no-op, as in PostgreSQL.
+async fn set_transaction_after_a_write_is_refused(h: &Harness) -> Result<()> {
+    let lake = h.connect_lake().await?;
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7109, 9, 'tx')",
+        &[],
+    )
+    .await
+    .context("INSERT inside a block is staged")?;
+    let error = lake
+        .simple_query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .err()
+        .context("the level cannot change after a write")?;
+    common::ensure_sqlstate(&error, "25001", "SET TRANSACTION after a write")?;
+    let failed = lake
+        .simple_query("SELECT 1")
+        .await
+        .err()
+        .context("the error fails the block")?;
+    common::ensure_sqlstate(&failed, "25P02", "failed block")?;
+    lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+
+    // The extended protocol rejects it at Parse, as the isolation guard does
+    // for the no-block case.
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7110, 10, 'tx')",
+        &[],
+    )
+    .await
+    .context("INSERT inside a block is staged")?;
+    let error = lake
+        .prepare("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .await
+        .err()
+        .context("Parse refuses the level change after a write")?;
+    common::ensure_sqlstate(&error, "25001", "extended Parse after a write")?;
+    lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+
+    // Assigning the block's current level is a no-op in PostgreSQL, not a
+    // failed statement: the row still commits.
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7111, 11, 'tx')",
+        &[],
+    )
+    .await
+    .context("INSERT inside a block is staged")?;
+    lake.simple_query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .await
+        .context("assigning the current level is allowed after a write")?;
+    lake.batch_execute("COMMIT").await.context("COMMIT")?;
+    let visible: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM pk_items WHERE id = 7111", &[])
+        .await?
+        .get(0);
+    assert_eq!(visible, 1, "COMMIT publishes the row after the no-op SET");
+    eprintln!("sql-compat case=set-transaction-after-write sqlstate=25001 noop-level=ok");
+    Ok(())
+}
+
+/// `idle_in_transaction_session_timeout` is enforced lazily at the next
+/// statement boundary: the idle block is discarded and that statement is
+/// `FATAL 25P03`, which closes the connection.
+async fn idle_in_transaction_session_timeout_expires_the_block(
+    h: &Harness,
+) -> Result<()> {
+    let before = h.authoritative_snapshot().await?;
+    let lake = h.connect_lake().await?;
+    // Invalid durations are refused with PostgreSQL's invalid_parameter_value.
+    let error = lake
+        .simple_query("SET idle_in_transaction_session_timeout = 'soon'")
+        .await
+        .err()
+        .context("an invalid duration is refused")?;
+    common::ensure_sqlstate(&error, "22023", "invalid idle timeout")?;
+
+    // 0 disables the timeout: a pause inside a block is harmless.
+    lake.simple_query("SET idle_in_transaction_session_timeout = 0")
+        .await
+        .context("disabling the timeout")?;
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7112, 12, 'tx')",
+        &[],
+    )
+    .await
+    .context("INSERT inside a block is staged")?;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    lake.simple_query("SELECT 1")
+        .await
+        .context("with the timeout off the block stays")?;
+    lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+
+    lake.simple_query("SET idle_in_transaction_session_timeout = '100ms'")
+        .await
+        .context("enabling the timeout")?;
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7113, 13, 'tx')",
+        &[],
+    )
+    .await
+    .context("INSERT inside a block is staged")?;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let error = lake
+        .simple_query("SELECT 1")
+        .await
+        .err()
+        .context("the idle block is expired at the next statement")?;
+    common::ensure_sqlstate(&error, "25P03", "idle-in-transaction timeout")?;
+    assert!(
+        lake.simple_query("SELECT 1").await.is_err(),
+        "a FATAL error closes the connection"
+    );
+    let visible: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM pk_items WHERE id = 7113", &[])
+        .await?
+        .get(0);
+    assert_eq!(visible, 0, "the expired block published nothing");
+    assert_eq!(
+        h.authoritative_snapshot().await?,
+        before,
+        "the expired block left no metadata or files"
+    );
+    eprintln!(
+        "sql-compat case=idle-in-transaction-timeout sqlstate=25P03 outcome=expired"
+    );
+    Ok(())
+}
+
+/// A read-only block refuses writes with PostgreSQL's `25006`, whether it was
+/// opened by `BEGIN READ ONLY` or set by `SET TRANSACTION READ ONLY`.
+async fn read_only_block_refuses_writes(h: &Harness) -> Result<()> {
+    let lake = h.connect_lake().await?;
+    for (write, tag) in [
+        (
+            "INSERT INTO pk_items (id, val, label) VALUES (7114, 14, 'ro')",
+            "INSERT",
+        ),
+        ("UPDATE pk_items SET val = 1 WHERE id = 7114", "UPDATE"),
+        ("DELETE FROM pk_items WHERE id = 7114", "DELETE"),
+        ("TRUNCATE TABLE pk_items", "TRUNCATE TABLE"),
+        ("CREATE TABLE ro_denied (id INTEGER)", "CREATE TABLE"),
+        ("DROP TABLE pk_items", "DROP TABLE"),
+    ] {
+        lake.batch_execute("BEGIN READ ONLY")
+            .await
+            .context("BEGIN READ ONLY")?;
+        let error = lake
+            .simple_query(write)
+            .await
+            .err()
+            .with_context(|| format!("a read-only block refuses {write}"))?;
+        common::ensure_sqlstate(&error, "25006", tag)?;
+        let message = error
+            .as_db_error()
+            .map(|db| db.message().to_string())
+            .unwrap_or_default();
+        assert!(
+            message.contains(&format!("cannot execute {tag} in a read-only transaction")),
+            "{message}"
+        );
+        // The rejected statement fails the block like any other error.
+        let failed = lake
+            .simple_query("SELECT 1")
+            .await
+            .err()
+            .context("the read-only rejection fails the block")?;
+        common::ensure_sqlstate(&failed, "25P02", "failed block")?;
+        lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+    }
+
+    // A block opened read-write becomes read-only, and later writes are
+    // refused; the row staged before `SET TRANSACTION READ ONLY` stays
+    // unpublished because the failed block is rolled back.
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7115, 15, 'ro')",
+        &[],
+    )
+    .await
+    .context("INSERT inside a block is staged")?;
+    lake.batch_execute("SET TRANSACTION READ ONLY")
+        .await
+        .context("SET TRANSACTION READ ONLY")?;
+    let error = lake
+        .execute(
+            "INSERT INTO pk_items (id, val, label) VALUES (7116, 16, 'ro')",
+            &[],
+        )
+        .await
+        .err()
+        .context("a write after SET TRANSACTION READ ONLY is refused")?;
+    common::ensure_sqlstate(&error, "25006", "write after read-only")?;
+    lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+
+    // Reads still run in a read-only block.
+    lake.batch_execute("BEGIN READ ONLY")
+        .await
+        .context("BEGIN READ ONLY")?;
+    lake.simple_query("SELECT count(*) FROM pk_items")
+        .await
+        .context("a read-only block reads")?;
+    lake.batch_execute("COMMIT").await.context("COMMIT")?;
+
+    // Switching back to read-write before any statement is allowed, as in
+    // PostgreSQL.
+    lake.batch_execute("BEGIN READ ONLY")
+        .await
+        .context("BEGIN READ ONLY")?;
+    lake.batch_execute("SET TRANSACTION READ WRITE")
+        .await
+        .context("SET TRANSACTION READ WRITE")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7117, 17, 'rw')",
+        &[],
+    )
+    .await
+    .context("a write after switching to read-write is accepted")?;
+    lake.batch_execute("COMMIT").await.context("COMMIT")?;
+    let visible: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM pk_items WHERE id = 7117", &[])
+        .await?
+        .get(0);
+    assert_eq!(visible, 1, "COMMIT publishes the read-write row");
+    eprintln!("sql-compat case=read-only-block sqlstate=25006 outcome=refused");
+    Ok(())
+}
+
+/// Statements whose metadata LakeSoul does not stage stay refused inside a
+/// block with `0A000` (`TRUNCATE`, `CREATE INDEX`), instead of publishing in a
+/// block that may still roll back.
+async fn non_staged_statements_are_refused_in_a_block(h: &Harness) -> Result<()> {
+    let lake = h.connect_lake().await?;
+    for (statement, tag) in [
+        ("TRUNCATE TABLE pk_items", "TRUNCATE"),
+        (
+            "CREATE INDEX ro_refused_idx ON pk_items (val)",
+            "CREATE INDEX",
+        ),
+    ] {
+        lake.batch_execute("BEGIN").await.context("BEGIN")?;
+        let error = lake
+            .simple_query(statement)
+            .await
+            .err()
+            .with_context(|| format!("{statement} is refused inside a block"))?;
+        common::ensure_sqlstate(&error, "0A000", tag)?;
+        lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+    }
+    eprintln!("sql-compat case=block-refusals sqlstate=0A000 outcome=refused");
+    Ok(())
+}
+
+/// A connection that disappears with an open block has its staged files and
+/// metadata removed by the server's connection-drop path.
+async fn connection_drop_cleans_staged_writes(h: &Harness) -> Result<()> {
+    let before = h.authoritative_snapshot().await?;
+    let lake = h.connect_lake().await?;
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.execute(
+        "INSERT INTO pk_items (id, val, label) VALUES (7118, 18, 'drop')",
+        &[],
+    )
+    .await
+    .context("INSERT inside a block is staged")?;
+    // Dropping the client closes its socket; the server's `Drop for
+    // ConnectionSession` hands the staged files to a deletion task.
+    drop(lake);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if h.authoritative_snapshot().await? == before {
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "the dropped connection left staged writes behind"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let visible: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM pk_items WHERE id = 7118", &[])
+        .await?
+        .get(0);
+    assert_eq!(visible, 0, "a dropped block publishes nothing");
+    eprintln!("sql-compat case=connection-drop-cleanup outcome=discarded");
+    Ok(())
+}
+
+/// The server's `--max-staged-files-per-transaction` refuses a block's second
+/// staged file with `54000` and keeps the first.''
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_file_limit_contract() -> Result<()> {
+    support::run_staged_limit_suite(Some(1), None, |h| {
+        Box::pin(async move {
+            let before = h.authoritative_snapshot().await?;
+            let lake = h.connect_lake().await?;
+            lake.batch_execute("BEGIN").await.context("BEGIN")?;
+            lake.execute(
+                "INSERT INTO pk_items (id, val, label) VALUES (7120, 20, 'limit')",
+                &[],
+            )
+            .await
+            .context("the first staged file fits the limit")?;
+            let error = lake
+                .execute(
+                    "INSERT INTO pk_items (id, val, label) VALUES (7121, 21, 'limit')",
+                    &[],
+                )
+                .await
+                .err()
+                .context("the second staged file exceeds the limit")?;
+            common::ensure_sqlstate(&error, "54000", "staged file limit")?;
+            lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+            assert_eq!(
+                h.authoritative_snapshot().await?,
+                before,
+                "ROLLBACK discards the accepted write and its files"
+            );
+            eprintln!("sql-compat case=staged-file-limit sqlstate=54000 outcome=refused");
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// The server's `--max-staged-bytes-per-transaction` refuses a single write
+/// that would exceed the byte bound with `54000`.''
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_byte_limit_contract() -> Result<()> {
+    support::run_staged_limit_suite(None, Some(1), |h| {
+        Box::pin(async move {
+            let before = h.authoritative_snapshot().await?;
+            let lake = h.connect_lake().await?;
+            lake.batch_execute("BEGIN").await.context("BEGIN")?;
+            let error = lake
+                .execute(
+                    "INSERT INTO pk_items (id, val, label) VALUES (7122, 22, 'limit')",
+                    &[],
+                )
+                .await
+                .err()
+                .context("the file exceeds the byte bound")?;
+            common::ensure_sqlstate(&error, "54000", "staged byte limit")?;
+            lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+            assert_eq!(
+                h.authoritative_snapshot().await?,
+                before,
+                "a refused write leaves nothing behind"
+            );
+            eprintln!("sql-compat case=staged-byte-limit sqlstate=54000 outcome=refused");
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// `COMMIT` in a failed block does not fail: it ends the transaction, and the
 /// connection is usable afterwards.
 async fn commit_ends_a_failed_block(h: &Harness) -> Result<()> {
@@ -949,3 +1321,6 @@ mod keyed_delete_contract;
 
 #[path = "keyed_delete_subqueries.rs"]
 mod keyed_delete_subqueries;
+
+#[path = "transaction_regressions.rs"]
+mod transaction_regressions;
