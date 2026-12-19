@@ -83,11 +83,15 @@ pub async fn create_writer_with_io_config(
         return create_writer(io_session).await;
     }
     let (rolling_rows, rolling_bytes) = rolling_settings(&io_config);
+    let dynamic_partition = io_config.use_dynamic_partition;
     let mut io_config = io_config;
     io_config.file_rolling_rows = rolling_rows;
     io_config.file_rolling_bytes = rolling_bytes;
     let io_session = Arc::new(LakeSoulIOSession::try_new(io_config)?);
-    if rolling_rows == 0 && rolling_bytes == 0 {
+    // The partitioning writer now owns rolling per bucket: a global rolling
+    // wrapper would rerun repartitioning and sorting for every window and
+    // multiply the output files by the bucket count.
+    if dynamic_partition || (rolling_rows == 0 && rolling_bytes == 0) {
         return create_writer(io_session).await;
     }
     Ok(Box::new(RollingAsyncWriter::with_limits(

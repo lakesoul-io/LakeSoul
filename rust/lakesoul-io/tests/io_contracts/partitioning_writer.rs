@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Regression coverage for the bucket-first partitioning writer: shared
+//! memory pools, cancellation, error propagation, rolling windows and range
+//! partitions.
+
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion_common::ScalarValue;
+use datafusion_execution::memory_pool::{
+    GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+};
+use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
+use lakesoul_io::helpers::{compute_scalar_hash, extract_hash_bucket_id};
+use lakesoul_io::session::LakeSoulIOSession;
+use lakesoul_io::writer::{create_writer, create_writer_with_io_config};
+use tempfile::tempdir;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, true),
+    ]))
+}
+
+fn batch(start: i64, rows: usize, payload: usize) -> RecordBatch {
+    let value = "x".repeat(payload);
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(start..start + rows as i64)),
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|_| value.as_str()),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+fn pk_config(prefix: &std::path::Path, buckets: usize) -> LakeSoulIOConfigBuilder {
+    LakeSoulIOConfig::builder()
+        .with_prefix(prefix.display().to_string())
+        .with_thread_num(4)
+        .with_schema(schema())
+        .with_primary_key("k")
+        .with_hash_bucket_num(buckets.to_string())
+        .set_dynamic_partition(true)
+}
+
+fn data_files(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path.display().to_string());
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_pool_bucket_sorts_complete() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 8)
+        .with_option("pool_size", "16MB")
+        .with_file_rolling_rows(20_000)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    for i in 0..160 {
+        writer
+            .write_record_batch(batch(i * 1000, 1000, 1000))
+            .await
+            .unwrap();
+    }
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 160_000);
+}
+
+#[derive(Debug)]
+struct TrackingPool {
+    inner: GreedyMemoryPool,
+    consumers: Mutex<Vec<String>>,
+    peak: AtomicUsize,
+}
+
+impl fmt::Display for TrackingPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TrackingPool")
+    }
+}
+
+impl MemoryPool for TrackingPool {
+    fn name(&self) -> &str {
+        "TrackingPool"
+    }
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.consumers
+            .lock()
+            .unwrap()
+            .push(consumer.name().to_string());
+        self.inner.register(consumer)
+    }
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.inner.unregister(consumer)
+    }
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        self.peak
+            .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+    }
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink)
+    }
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion_common::Result<()> {
+        self.inner.try_grow(reservation, additional)?;
+        self.peak
+            .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+        Ok(())
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
+        datafusion_execution::memory_pool::MemoryLimit::Finite(1024 * 1024 * 1024)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sorts_use_caller_supplied_memory_pool() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 4)
+        .with_option("pool_size", "64MB")
+        .build();
+    let pool = Arc::new(TrackingPool {
+        inner: GreedyMemoryPool::new(1024 * 1024 * 1024),
+        consumers: Mutex::new(Vec::new()),
+        peak: AtomicUsize::new(0),
+    });
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    for i in 0..20 {
+        writer
+            .write_record_batch(batch(i * 1000, 1000, 1000))
+            .await
+            .unwrap();
+    }
+    writer.flush_and_close().await.unwrap();
+    let consumers = pool.consumers.lock().unwrap().clone();
+    let sorters = consumers
+        .iter()
+        .filter(|name| name.contains("ExternalSorter"))
+        .count();
+    assert!(
+        sorters > 0,
+        "writer sorts bypassed the caller pool: {consumers:?}"
+    );
+    assert!(pool.peak.load(Ordering::Relaxed) > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_writer_does_not_write_files() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 4).build();
+    let session = LakeSoulIOSession::try_new(config).unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    for i in 0..10 {
+        writer
+            .write_record_batch(batch(i * 1000, 1000, 100))
+            .await
+            .unwrap();
+    }
+    drop(writer);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let files = data_files(dir.path());
+    assert!(files.is_empty(), "dropped writer produced files: {files:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bucket_io_error_is_not_masked() {
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    let config = pk_config(&blocker.join("table"), 4)
+        .with_file_rolling_rows(1000)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    let mut error = None;
+    for i in 0..200 {
+        if let Err(failure) = writer.write_record_batch(batch(i * 1000, 1000, 100)).await
+        {
+            error = Some(format!("write #{i}: {failure:?}"));
+            break;
+        }
+    }
+    if error.is_none() {
+        error = writer
+            .flush_and_close()
+            .await
+            .err()
+            .map(|failure| format!("flush: {failure:?}"));
+    }
+    let error = error.expect("writer should fail against a file path");
+    assert!(!error.contains("channel closed"), "masked error: {error}");
+    assert!(
+        error.contains("Not a directory"),
+        "unexpected error: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_bucket_range_rolling_preserves_rows() {
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("p", DataType::Utf8, false),
+    ]));
+    let config = LakeSoulIOConfig::builder()
+        .with_prefix(dir.path().display().to_string())
+        .with_thread_num(4)
+        .with_schema(schema.clone())
+        .with_primary_key("k")
+        .with_hash_bucket_num("4")
+        .with_range_partition("p".to_string())
+        .set_dynamic_partition(true)
+        .with_file_rolling_rows(100)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    let mut start = 0i64;
+    for round in 0..4 {
+        let rows = 250usize;
+        let values: Vec<&str> = (0..rows)
+            .map(|index| if (index + round) % 2 == 0 { "a" } else { "b" })
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(start..start + rows as i64))
+                    as ArrayRef,
+                Arc::new(StringArray::from(values)),
+            ],
+        )
+        .unwrap();
+        start += rows as i64;
+        writer.write_record_batch(batch).await.unwrap();
+    }
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1000);
+    let partitions: std::collections::BTreeSet<_> =
+        outputs.iter().map(|o| o.partition_desc.clone()).collect();
+    assert!(
+        partitions.len() >= 2,
+        "range partitions missing: {partitions:?}"
+    );
+    for output in &outputs {
+        let path = output
+            .file_path
+            .strip_prefix("file://")
+            .unwrap_or(&output.file_path);
+        assert!(std::path::Path::new(path).exists(), "{}", output.file_path);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_in_flight_flush_aborts_worker_tree() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 16)
+        .with_option("pool_size", "16MB")
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    for i in 0..80 {
+        writer
+            .write_record_batch(batch(i * 1000, 1000, 500))
+            .await
+            .unwrap();
+    }
+    let mut flush = Box::new(writer).flush_and_close();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if !data_files(dir.path()).is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "flush never wrote a file"
+        );
+        tokio::select! {
+            result = flush.as_mut() => panic!("flush finished before cancellation: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    let at_cancel = data_files(dir.path()).len();
+    drop(flush);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = data_files(dir.path()).len();
+    assert!(
+        after <= at_cancel,
+        "cancelled flush kept writing: {at_cancel} -> {after}"
+    );
+}
+
+#[tokio::test]
+async fn abort_discards_queued_batches_without_draining() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_receiver_capacity(32)
+        .with_file_rolling_rows(1)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    for i in 0..16 {
+        writer
+            .write_record_batch(batch(i * 10, 1, 10))
+            .await
+            .unwrap();
+    }
+    assert!(
+        data_files(dir.path()).is_empty(),
+        "worker started before abort"
+    );
+    Box::new(writer).abort_and_close().await.unwrap();
+    assert!(
+        data_files(dir.path()).is_empty(),
+        "abort drained the queued batches"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        data_files(dir.path()).is_empty(),
+        "files appeared after abort returned"
+    );
+}
+
+#[tokio::test]
+async fn validates_hash_columns_are_a_primary_key_prefix() {
+    let dir = tempdir().unwrap();
+    let bad = pk_config(dir.path(), 2)
+        .with_hash_partitioning_columns(vec!["v".to_string()])
+        .build();
+    let error = match create_writer_with_io_config(bad).await {
+        Ok(_) => panic!("accepted hash columns outside the primary key prefix"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("must be a prefix of primary keys"),
+        "unexpected error: {error}"
+    );
+
+    let good = LakeSoulIOConfig::builder()
+        .with_prefix(dir.path().display().to_string())
+        .with_thread_num(4)
+        .with_schema(schema())
+        .with_primary_keys(vec!["k".to_string(), "v".to_string()])
+        .with_hash_partitioning_columns(vec!["k".to_string()])
+        .with_hash_bucket_num("2")
+        .set_dynamic_partition(true)
+        .build();
+    let mut writer = create_writer_with_io_config(good).await.unwrap();
+    writer.write_record_batch(batch(0, 10, 10)).await.unwrap();
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 10);
+}
+
+fn keys_in_bucket(bucket: u32, count: usize) -> Vec<i64> {
+    let mut keys = Vec::with_capacity(count);
+    let mut candidate = 0i64;
+    while keys.len() < count {
+        if compute_scalar_hash(&ScalarValue::Int64(Some(candidate))) % 2 == bucket {
+            keys.push(candidate);
+        }
+        candidate += 1;
+    }
+    keys
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn per_bucket_rolling_windows_are_independent() {
+    let dir = tempdir().unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("p", DataType::Utf8, false),
+        Field::new("v", DataType::Utf8, true),
+    ]));
+    let config = LakeSoulIOConfig::builder()
+        .with_prefix(dir.path().display().to_string())
+        .with_thread_num(4)
+        .with_schema(schema.clone())
+        .with_primary_key("k")
+        .with_hash_bucket_num("2")
+        .with_range_partition("p".to_string())
+        .set_dynamic_partition(true)
+        .with_file_rolling_rows(100)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    let make_batch = |keys: Vec<i64>| {
+        let rows = keys.len();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(keys)) as ArrayRef,
+                Arc::new(StringArray::from_iter_values((0..rows).map(|_| "a")))
+                    as ArrayRef,
+                Arc::new(StringArray::from_iter_values((0..rows).map(|_| "x")))
+                    as ArrayRef,
+            ],
+        )
+        .unwrap()
+    };
+    let bucket0 = keys_in_bucket(0, 80);
+    let bucket1 = keys_in_bucket(1, 80);
+    // Four batches routed 60/60/20/20 to buckets 0/1/0/1: each bucket has
+    // 80 rows total, below the 100-row threshold, even though the combined
+    // input exceeds it.
+    writer
+        .write_record_batch(make_batch(bucket0[..60].to_vec()))
+        .await
+        .unwrap();
+    writer
+        .write_record_batch(make_batch(bucket1[..60].to_vec()))
+        .await
+        .unwrap();
+    writer
+        .write_record_batch(make_batch(bucket0[60..].to_vec()))
+        .await
+        .unwrap();
+    writer
+        .write_record_batch(make_batch(bucket1[60..].to_vec()))
+        .await
+        .unwrap();
+    let outputs = writer.flush_and_close().await.unwrap();
+    let mut row_counts: Vec<usize> = outputs.iter().map(|o| o.row_count).collect();
+    row_counts.sort_unstable();
+    assert_eq!(row_counts, vec![80, 80], "outputs: {outputs:?}");
+    let mut buckets: Vec<u32> = outputs
+        .iter()
+        .map(|output| {
+            extract_hash_bucket_id(&output.file_path).expect("bucket suffix in file name")
+        })
+        .collect();
+    buckets.sort_unstable();
+    assert_eq!(buckets, vec![0, 1], "outputs: {outputs:?}");
+}
