@@ -1413,6 +1413,42 @@ async fn implicit_batch_is_one_transaction(h: &Harness) -> Result<()> {
         .await?
         .get(0);
     assert_eq!(inserted, 1);
+
+    // The implicit block starts with `default_transaction_read_only`, like a
+    // `BEGIN` without an access mode: its writes are refused with 25006 and
+    // nothing is published.
+    lake.simple_query("SET default_transaction_read_only = on")
+        .await
+        .context("SET default_transaction_read_only = on")?;
+    let before_read_only = h.authoritative_snapshot().await?;
+    let error = lake
+        .simple_query(
+            "INSERT INTO pk_items (id, val, label) VALUES (7505, 5, 'read-only-1'); \
+             INSERT INTO pk_items (id, val, label) VALUES (7506, 6, 'read-only-2')",
+        )
+        .await
+        .expect_err("a write batch under default_transaction_read_only = on");
+    common::ensure_sqlstate(
+        &error,
+        "25006",
+        "write batch in a read-only implicit block",
+    )?;
+    assert_eq!(
+        before_read_only,
+        h.authoritative_snapshot().await?,
+        "a refused read-only implicit batch must not publish anything"
+    );
+    lake.simple_query("RESET default_transaction_read_only")
+        .await
+        .context("RESET default_transaction_read_only")?;
+    let refused: i64 = peer
+        .query_one(
+            "SELECT count(*) FROM pk_items WHERE id IN (7505, 7506)",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(refused, 0);
     eprintln!("sql-compat case=implicit-batch outcome=atomic-commit-and-rollback");
     Ok(())
 }
