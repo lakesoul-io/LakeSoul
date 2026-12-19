@@ -154,6 +154,7 @@ pub struct MirrorCleanDiscovery {
     source: MetaDataClientRef,
     namespace: String,
     include_mirror_namespace: bool,
+    ivm_view_buckets: u32,
     mode: DiscoveryMode,
     #[cfg(feature = "ivm")]
     ivm_runtime: Option<Arc<lakesoul_ivm::IvmRuntime>>,
@@ -176,6 +177,7 @@ impl MirrorCleanDiscovery {
             source,
             namespace,
             include_mirror_namespace,
+            ivm_view_buckets: super::compaction_discovery::DEFAULT_IVM_VIEW_BUCKETS,
             mode: DiscoveryMode::Sql,
             #[cfg(feature = "ivm")]
             ivm_runtime: None,
@@ -184,6 +186,13 @@ impl MirrorCleanDiscovery {
             #[cfg(feature = "ivm")]
             ivm_value_columns: None,
         }
+    }
+
+    /// Set the hash bucket count for newly created IVM cleanup views.
+    /// Existing view tables keep their recorded layout.
+    pub fn with_ivm_view_buckets(mut self, buckets: u32) -> Self {
+        self.ivm_view_buckets = buckets;
+        self
     }
 
     fn checked_namespace(&self) -> Result<String> {
@@ -620,6 +629,9 @@ impl MirrorCleanDiscovery {
             IvmRuntimeConfig, IvmTable, IvmTableOptions, MinMaxKind,
             min_max_groups_mv_schema_for, row_mv_schema_for,
         };
+        if self.ivm_view_buckets == 0 {
+            return Err(invalid("discovery view bucket count must be positive"));
+        }
         let ns_name = if valid_mirror_namespace(&self.namespace) {
             self.namespace.clone()
         } else {
@@ -801,20 +813,23 @@ impl MirrorCleanDiscovery {
             {
                 continue;
             }
+            let mut options = IvmTableOptions::new(
+                *name,
+                format!("{parent_path}/{name}"),
+                schema.clone(),
+            )
+            .with_namespace(ns_name.clone())
+            .with_domain(part_info.domain.clone())
+            .with_creator(part_info.creator.clone())
+            .with_primary_keys(primary_keys.clone())
+            .with_bucket_columns(bucket_columns.clone())
+            .with_cdc_column(IVM_ROW_KINDS_COLUMN);
+            // Discovery views span all target tables, so their layout is a
+            // coordinator setting rather than one target table's bucket count.
+            // Existing tables keep their layout until recreated.
+            options.hash_bucket_num = self.ivm_view_buckets.to_string();
             runtime
-                .create_table(
-                    IvmTableOptions::new(
-                        *name,
-                        format!("{parent_path}/{name}"),
-                        schema.clone(),
-                    )
-                    .with_namespace(ns_name.clone())
-                    .with_domain(part_info.domain.clone())
-                    .with_creator(part_info.creator.clone())
-                    .with_primary_keys(primary_keys.clone())
-                    .with_bucket_columns(bucket_columns.clone())
-                    .with_cdc_column(IVM_ROW_KINDS_COLUMN),
-                )
+                .create_table(options)
                 .await
                 .map_err(|error| invalid(error.to_string()))?;
         }

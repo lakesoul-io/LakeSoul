@@ -26,6 +26,8 @@ use super::compaction::CompactionFile;
 use super::compaction_coordinator::{CompactionCoordinator, LoadedSnapshot};
 
 pub const DEFAULT_MIRROR_NAMESPACE: &str = "lakesoul_meta";
+/// Default hash bucket count for newly created IVM discovery view tables.
+pub const DEFAULT_IVM_VIEW_BUCKETS: u32 = 4;
 
 pub struct DiscoveryConfig {
     /// Namespace (PostgreSQL database in the destination endpoint) holding the
@@ -43,6 +45,9 @@ pub struct DiscoveryConfig {
     /// failure falls back to the plain-SQL scan, then to per-partition
     /// discovery.
     pub ivm_enabled: bool,
+    /// Hash bucket count for discovery view tables created by
+    /// `ensure_ivm_views`. Existing tables keep their recorded layout.
+    pub ivm_view_buckets: u32,
 }
 
 impl Default for DiscoveryConfig {
@@ -53,6 +58,7 @@ impl Default for DiscoveryConfig {
             excluded_tables: BTreeSet::new(),
             include_mirror_namespace: false,
             ivm_enabled: false,
+            ivm_view_buckets: DEFAULT_IVM_VIEW_BUCKETS,
         }
     }
 }
@@ -762,7 +768,7 @@ impl CompactionCoordinator {
     }
 
     /// The IVM statements maintaining the discovery views, in dependency
-    /// order: heads → refs / ops_raw → ops → ready → active. The active
+    /// order: heads → refs / ops_raw → ready → active. The active
     /// statement's refresh (with upstream refresh enabled) replays the
     /// whole chain incrementally.
     #[cfg(feature = "ivm")]
@@ -788,13 +794,6 @@ impl CompactionCoordinator {
                         u.op_pos, u.path, u.file_op, u.size, u.file_exist_cols \
                  FROM (SELECT *, unnest(mirror_file_ops(file_ops)) AS u \
                        FROM {ns}.data_commit_info WHERE committed) t"
-            ),
-            format!(
-                "INSERT INTO {ns}.compaction_ops \
-                 SELECT table_id, partition_desc, commit_id, timestamp, \
-                        op_pos, path, file_op, size, file_exist_cols, \
-                        CASE WHEN file_op = 'del' THEN 1 ELSE 0 END AS is_del \
-                 FROM {ns}.compaction_ops_raw"
             ),
             format!(
                 "INSERT INTO {ns}.compaction_bad_refs \
@@ -827,10 +826,10 @@ impl CompactionCoordinator {
                         r.commit_id AS commit_id, r.commit_pos AS commit_pos, \
                         o.op_pos AS op_pos, o.path AS path, o.size AS size, \
                         o.file_exist_cols AS file_exist_cols, \
-                        o.timestamp AS commit_ts, o.is_del AS is_del, \
+                        o.timestamp AS commit_ts, \
                         o.file_op AS file_op \
                  FROM {ns}.compaction_refs r \
-                 JOIN {ns}.compaction_ops o \
+                 JOIN {ns}.compaction_ops_raw o \
                    ON o.table_id = r.table_id AND o.partition_desc = r.partition_desc \
                   AND o.commit_id = r.commit_id \
                  JOIN {ns}.compaction_ready d \
@@ -840,14 +839,14 @@ impl CompactionCoordinator {
                 "INSERT INTO {ns}.compaction_del_max \
                  SELECT table_id, partition_desc, path, \
                         MAX(commit_pos * 4294967296 + op_pos) AS max_del \
-                 FROM {ns}.compaction_joined WHERE is_del = 1 \
+                 FROM {ns}.compaction_joined WHERE file_op = 'del' \
                  GROUP BY table_id, partition_desc, path"
             ),
             format!(
                 "INSERT INTO {ns}.compaction_lookup \
                  SELECT j.table_id, j.partition_desc, j.commit_id, \
                         j.commit_pos, j.op_pos, j.size, j.file_exist_cols, \
-                        j.commit_ts, j.is_del, j.file_op, m.{del_max_value_column} AS max_del \
+                        j.commit_ts, j.file_op, m.{del_max_value_column} AS max_del \
                  FROM {ns}.compaction_joined j \
                  LEFT JOIN {ns}.compaction_del_max m \
                    ON m.table_id = j.table_id AND m.partition_desc = j.partition_desc \
@@ -858,7 +857,7 @@ impl CompactionCoordinator {
                  SELECT table_id, partition_desc, commit_id, commit_pos, \
                         op_pos, path, size, file_exist_cols, commit_ts \
                  FROM {ns}.compaction_lookup \
-                 WHERE is_del = 0 \
+                 WHERE file_op <> 'del' \
                    AND (max_del IS NULL OR commit_pos * 4294967296 + op_pos > max_del)"
             ),
         ]
@@ -888,6 +887,9 @@ impl CompactionCoordinator {
             IvmRuntime, IvmRuntimeConfig, IvmTable, IvmTableOptions,
             fanout_mv_schema_for,
         };
+        if self.config.ivm_view_buckets == 0 {
+            return Err(invalid("discovery view bucket count must be positive"));
+        }
         let ns_name = self.mirror_namespace()?.to_owned();
         let ns = format!("\"{ns_name}\"");
         // The executor plans against this plain session: the LakeSoul
@@ -1036,37 +1038,6 @@ impl CompactionCoordinator {
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| invalid(error.to_string()))?;
-        let ops_schema = {
-            // The projection omits __ivm_pos (the fan-out identity column);
-            // the row view materializes it after the projected columns.
-            let mut fields: Vec<_> = ops_raw_schema
-                .fields()
-                .iter()
-                .filter(|field| {
-                    field.name() != IVM_ROW_KINDS_COLUMN
-                        && field.name() != IVM_EPOCH_COLUMN
-                        && field.name() != IVM_FANOUT_POS_COLUMN
-                })
-                .cloned()
-                .collect();
-            fields.push(Arc::new(Field::new("is_del", DataType::Int64, false)));
-            fields.push(Arc::new(Field::new(
-                IVM_FANOUT_POS_COLUMN,
-                DataType::Int64,
-                false,
-            )));
-            fields.push(Arc::new(Field::new(
-                IVM_ROW_KINDS_COLUMN,
-                DataType::Utf8,
-                false,
-            )));
-            fields.push(Arc::new(Field::new(
-                IVM_EPOCH_COLUMN,
-                DataType::Int64,
-                false,
-            )));
-            Arc::new(Schema::new(fields))
-        };
         // SELECT DISTINCT maintains as a count-only SUM/COUNT view: keys
         // plus sum_v / count_v / __ivm_nonnull_count and the bookkeeping.
         let sum_count_schema = |table: &lakesoul_ivm::IvmTable| {
@@ -1112,7 +1083,6 @@ impl CompactionCoordinator {
             (1, "size", "size"),
             (1, "file_exist_cols", "file_exist_cols"),
             (1, "timestamp", "commit_ts"),
-            (1, "is_del", "is_del"),
             (1, "file_op", "file_op"),
         ]
         .iter()
@@ -1139,7 +1109,7 @@ impl CompactionCoordinator {
         let joined_schema = lakesoul_ivm::multi_join_mv_schema_for(
             &[
                 refs_schema.clone(),
-                ops_schema.clone(),
+                ops_raw_schema.clone(),
                 ready_schema.clone(),
             ],
             &joined_source_pks,
@@ -1187,7 +1157,6 @@ impl CompactionCoordinator {
                 "file_exist_cols",
             ),
             (lakesoul_ivm::JoinSide::Left, "commit_ts", "commit_ts"),
-            (lakesoul_ivm::JoinSide::Left, "is_del", "is_del"),
             (lakesoul_ivm::JoinSide::Left, "file_op", "file_op"),
             (
                 lakesoul_ivm::JoinSide::Right,
@@ -1292,21 +1261,6 @@ impl CompactionCoordinator {
                 ],
             ),
             (
-                "compaction_ops",
-                ops_schema,
-                vec![
-                    "table_id".into(),
-                    "partition_desc".into(),
-                    "commit_id".into(),
-                    IVM_FANOUT_POS_COLUMN.into(),
-                ],
-                vec![
-                    "table_id".into(),
-                    "partition_desc".into(),
-                    "commit_id".into(),
-                ],
-            ),
-            (
                 "compaction_bad_refs",
                 Arc::new(Schema::new(vec![
                     text_field(&part_table.schema, "table_id"),
@@ -1392,20 +1346,23 @@ impl CompactionCoordinator {
             {
                 continue;
             }
+            let mut options = IvmTableOptions::new(
+                *name,
+                format!("{parent_path}/{name}"),
+                schema.clone(),
+            )
+            .with_namespace(ns_name.clone())
+            .with_domain(part_info.domain.clone())
+            .with_creator(part_info.creator.clone())
+            .with_primary_keys(primary_keys.clone())
+            .with_bucket_columns(bucket_columns.clone())
+            .with_cdc_column(IVM_ROW_KINDS_COLUMN);
+            // Discovery views span all target tables, so their layout is a
+            // coordinator setting rather than one target table's bucket count.
+            // Existing tables keep their layout until recreated.
+            options.hash_bucket_num = self.config.ivm_view_buckets.to_string();
             runtime
-                .create_table(
-                    IvmTableOptions::new(
-                        *name,
-                        format!("{parent_path}/{name}"),
-                        schema.clone(),
-                    )
-                    .with_namespace(ns_name.clone())
-                    .with_domain(part_info.domain.clone())
-                    .with_creator(part_info.creator.clone())
-                    .with_primary_keys(primary_keys.clone())
-                    .with_bucket_columns(bucket_columns.clone())
-                    .with_cdc_column(IVM_ROW_KINDS_COLUMN),
-                )
+                .create_table(options)
                 .await
                 .map_err(|error| invalid(error.to_string()))?;
         }
@@ -1740,6 +1697,13 @@ mod tests {
         let error = coordinator.scan_candidates().await.unwrap_err().to_string();
         assert!(error.contains("NULL mirror JSON array"), "{error}");
         Ok(())
+    }
+
+    #[test]
+    fn discovery_config_defaults_to_four_view_buckets() {
+        let config = DiscoveryConfig::default();
+        assert_eq!(config.ivm_view_buckets, DEFAULT_IVM_VIEW_BUCKETS);
+        assert_eq!(config.ivm_view_buckets, 4);
     }
 
     #[test]
