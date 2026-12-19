@@ -213,12 +213,17 @@ Candidates are deduplicated by `HashMap<IndexKey, (birth_version, score)>`, keep
 ### 4.5 Row reads
 
 - **pk locator (preferred)**: each data file maintains a sorted `pk → row number` mapping (built on demand from the primary key columns), and candidates are binary-searched directly to a row range; both Parquet and Vortex are supported, and only matching rows are read;
+- **format-independent candidate scoring**: exact re-rank consumes stored vectors through the LakeSoul IO candidate-row reader. Single-query reads resolve sparse candidate rows in one sorted row-selection scan and deliberately avoid expanding them into full logical blocks; multi-query batches reuse cached decoded blocks and coalesce physically adjacent cache misses into one bounded scan (up to the block fill byte budget), so adjacent logical blocks do not repeatedly decode the same Vortex chunk or Parquet page. Vector code never branches on the file format;
 - **pk IN filter (fallback)**: candidates are encoded as `pk IN (...)` and injected into the scan, which merge-on-read then reads (for composite primary keys this is the Cartesian product of per-column INs; correctness is guaranteed by merge);
 - **merge-on-read**: multiple versions of the same primary key are merged keeping the latest, CDC delete tombstones are filtered out, and the latest row is finally returned.
 
 ### 4.6 Batch queries
 
-The native batch entry point executes in **bounded windows**: a single call processes at most `query_window` (default 256) queries, probes in parallel within a window grouped by bucket/file, reuses one snapshot, index and FastScan block, and then merges the global top-k; `io_concurrency` (default 8) bounds concurrent object/block reads, and `memory_bytes` (default 128 MiB) bounds transient memory. Queries beyond the window are split into multiple windows executed sequentially, rather than one SQL statement each.
+The native batch entry point executes in **bounded windows**: a single call processes at most `query_window` (default 1024 for local exact re-rank, 256 for index-only and distributed workers) queries, probes in parallel within a window grouped by bucket/file, reuses one snapshot, index and FastScan block, and then merges the global top-k. Exact scoring touches most of the candidate vector column on wide datasets, so a larger local window avoids repeatedly scanning the same data files for every 256 queries; the window is automatically halved until it fits `memory_bytes` (default 128 MiB), which bounds transient memory. `io_concurrency` (default 8) bounds concurrent object/block reads. Queries beyond the window are split into multiple windows executed sequentially, rather than one SQL statement each.
+
+**Exact optimization targets** (to be verified on the benchmark datasets; these are goals, not measurements): exact batch QPS 2–4× higher on Deep/GIST-sized tables where candidate reads touch nearly the whole vector column per 256-query window, while keeping the same `memory_bytes` ceiling; single-query exact removes intermediate Arrow/per-row materialisation and must not regress p50/p99; and all Parquet/Vortex, CDC, upsert and snapshot semantics remain byte-for-byte result compatible. Full benchmark validation should compare same-query window counts, decoded bytes, object-store reads, peak RSS, and returned IDs/distances against the baseline.
+
+**Local A/B validation snapshot** (2026-12-18; synthetic 300k × 960 Vortex table, 1024 queries, `top_k=10`, 256 MiB decoded-block cache, 1 GiB index/page cache, local files, `test-fast` Python extension): changing the window from 256 to 1024 moved median batch QPS from 316 to 735 (**2.33×**) while `VmHWM` stayed at 829 → 828 MiB and all returned Top-10 IDs matched. Single-query exact (`top_k=100`, 100 queries) measured a 153 ms cold first query, 19.1 ms p50 and 26.1 ms p99. These local synthetic numbers are not a replacement for the standard MinIO SIFT/GIST/Deep/GloVe benchmark; use the same-query baseline comparison for release claims.
 
 ## 5. Caching (in depth)
 
@@ -478,7 +483,8 @@ table.search_batch(
 
 ### 10.4 Window design for batch queries
 
-- at most `query_window` (default 256) queries per call; beyond that the call is split into multiple windows executed sequentially;
+- at most `query_window` queries per call (default 1024 for local exact re-rank, 256 for index-only and distributed workers); beyond that the call is split into multiple windows executed sequentially;
+- exact windows are reduced automatically to fit `memory_bytes`, so a larger window never raises the per-call memory ceiling; distributed workers keep the 256-query wire window;
 - within a window, probes run in parallel grouped by bucket/file, reusing one snapshot, index and FastScan block;
 - `io_concurrency` (default 8) bounds concurrent object/block reads, and `memory_bytes` (default 128 MiB) bounds transient memory;
 - in this way batch amortizes shard resolution and scheduling while keeping memory bounded.

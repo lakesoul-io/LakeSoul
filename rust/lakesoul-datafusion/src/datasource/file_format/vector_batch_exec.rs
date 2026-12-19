@@ -414,7 +414,7 @@ impl DisplayAs for VectorBatchSearchExec {
     fn fmt_as(&self, _format: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
         write!(
             f,
-            "VectorBatchSearchExec: column={}, metric={}, top_k={}, nprobe={}, rerank={}, window_max=256, metrics=[batch_windows, batch_output_batches, batch_queries, batch_shard_probes, batch_cluster_loads(total), batch_rerank_blocks(total), batch_shared_block_reuses(total), batch_peak_workers(max)]",
+            "VectorBatchSearchExec: column={}, metric={}, top_k={}, nprobe={}, rerank={}, window_max=1024, metrics=[batch_windows, batch_output_batches, batch_queries, batch_shard_probes, batch_cluster_loads(total), batch_rerank_blocks(total), batch_shared_block_reuses(total), batch_peak_workers(max)]",
             self.column,
             self.metric,
             self.options.top_k,
@@ -495,6 +495,24 @@ impl ExecutionPlan for VectorBatchSearchExec {
                 "no vector batch work memory available".into(),
             ));
         }
+        // Index-only execution keeps its historical 256-query default. Exact
+        // scoring may use the larger local window, reduced below to fit the
+        // byte budget. Distributed workers keep the 256-query wire window.
+        let mut query_window = if options.exact {
+            config.query_window
+        } else {
+            config
+                .query_window
+                .min(crate::vector_batch::native::DEFAULT_QUERY_WINDOW)
+        };
+        if context
+            .session_config()
+            .get_extension::<crate::vector_batch::distributed::NativeBatchDistribution>()
+            .is_some()
+        {
+            query_window =
+                query_window.min(crate::vector_batch::native::DEFAULT_QUERY_WINDOW);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let input = execute_stream(self.input.clone(), context.clone())?;
         let reservation =
@@ -513,7 +531,7 @@ impl ExecutionPlan for VectorBatchSearchExec {
             current_bytes: 0,
             input_bytes: 0,
             retained_source_bytes: retained_inline_bytes(&self.input)?,
-            query_window: config.query_window,
+            query_window,
             metrics,
             started,
             seen: HashSet::new(),

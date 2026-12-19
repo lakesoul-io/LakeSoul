@@ -251,6 +251,138 @@ async fn native_batch_snapshot_partitions_exact_scores_and_sql() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_batch_single_query_exact_l2_and_ip() {
+    for metric in ["L2", "IP"] {
+        let fixture = Fixture::new(metric).await;
+        let snapshot = NativeBatchSnapshot::prepare(
+            fixture.provider(),
+            &fixture.context.state(),
+            "vec",
+            metric,
+        )
+        .await
+        .unwrap();
+        let query = fixture.vectors[7].clone();
+        let top_k = 10;
+        let options = NativeBatchOptions {
+            top_k,
+            nprobe: 4,
+            exact: true,
+            exact_overfetch: 1,
+            parallelism: 2,
+            ..Default::default()
+        };
+        let results = snapshot
+            .search(
+                std::slice::from_ref(&query),
+                &options,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        let mut expected: Vec<(i64, f64)> = fixture
+            .vectors
+            .iter()
+            .enumerate()
+            .map(|(id, vector)| {
+                let distance = if metric == "L2" {
+                    vector
+                        .iter()
+                        .zip(&query)
+                        .map(|(a, b)| (a - b) * (a - b))
+                        .sum::<f32>()
+                        .sqrt() as f64
+                } else {
+                    -vector.iter().zip(&query).map(|(a, b)| a * b).sum::<f32>() as f64
+                };
+                (id as i64, distance)
+            })
+            .collect();
+        expected.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        expected.truncate(top_k);
+        let actual: Vec<(i64, f64)> = results[0]
+            .iter()
+            .map(|hit| (hit.id, hit.distance))
+            .collect();
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.0, expected.0, "{metric}: {actual:?} != {expected:?}");
+            assert!(
+                (actual.1 - expected.1).abs() < 1e-5,
+                "{metric}: {actual:?} != {expected:?}"
+            );
+        }
+        drop(snapshot);
+        fixture.cleanup().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_batch_exact_handles_more_than_the_legacy_window() {
+    let fixture = Fixture::new("L2").await;
+    let query = fixture.vectors[7].clone();
+    let queries = vec![query.clone(); 300];
+    let top_k = 10;
+    let mut expected: Vec<i64> = (0..fixture.vectors.len() as i64).collect();
+    // Sort by exact distance, then id (the exact native batch order).
+    expected.sort_by(|&a, &b| {
+        let left: f32 = fixture.vectors[a as usize]
+            .iter()
+            .zip(&query)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        let right: f32 = fixture.vectors[b as usize]
+            .iter()
+            .zip(&query)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        left.total_cmp(&right).then(a.cmp(&b))
+    });
+    expected.truncate(top_k);
+
+    let request = crate::vector_batch::VectorBatchRequest {
+        column: "vec".to_string(),
+        queries: queries.clone(),
+        top_k,
+        nprobe: 4,
+        parallelism: 2,
+        batch_size: 0,
+        exact: true,
+        exact_overfetch: 1,
+        metric: "L2".to_string(),
+    };
+    let results = fixture
+        .provider()
+        .vector_batch_search(&fixture.context.state(), &request)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), queries.len());
+    for hits in &results {
+        assert_eq!(hits, &expected);
+    }
+
+    let json = serde_json::to_string(&queries).unwrap();
+    let sql = format!(
+        "SELECT query_id, rank, id FROM lakesoul_vector_search_batch('lakesoul.default.{}','vec','{}',{top_k},4,'L2','exact',1) ORDER BY query_id, rank",
+        fixture.name, json
+    );
+    let batches = fixture
+        .context
+        .sql(&sql)
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        queries.len() * top_k
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_batch_read_lease_preserves_query_across_drop() {
     let fixture = Fixture::new("L2").await;
     let snapshot = NativeBatchSnapshot::prepare(

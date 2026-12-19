@@ -221,12 +221,17 @@ if pending 非空:
 ### 4.5 行读取
 
 - **pk locator（优先）**：每个数据文件维护一份排序的 `pk → 行号` 映射（按需从主键列构建），候选直接二分定位到行范围；支持 Parquet 和 Vortex，只读命中的行；
+- **格式无关的候选向量评分**：exact 精排通过 LakeSoul IO 的统一候选行读取接口获取表中的原始向量。单条查询用一次排序后的 row-selection scan 读取稀疏候选行，不把它们展开成完整逻辑块；批量查询复用已解码块，并把物理相邻的缓存 miss 合并成一次有界扫描（受块填充字节预算限制），避免相邻逻辑块反复解码同一个 Vortex chunk 或 Parquet page。向量检索层不按文件格式分支；
 - **pk IN 过滤（回退）**：把候选编码成 `pk IN (...)` 注入 scan，交给 merge-on-read 读取（复合主键时为各列 IN 的笛卡尔积，正确性由 merge 保证）；
 - **merge-on-read**：同一主键多版本合并保留最新、过滤 CDC 删除墓碑，最终返回最新行。
 
 ### 4.6 批量查询
 
-原生批量入口按**有界 window** 执行：一次调用最多处理 `query_window`（默认 256）个 query，window 内按 bucket/文件分组并行探测，复用同一份快照、索引和 FastScan block，再合并全局 top-k；`io_concurrency`（默认 8）限制并发对象/block 读，`memory_bytes`（默认 128 MiB）限制瞬时内存。超过 window 的 query 会切成多个 window 顺序执行，而不是逐条 SQL。
+原生批量入口按**有界 window** 执行：一次调用最多处理 `query_window`（本地 exact 精排默认 1024，index-only 与分布式 worker 默认 256）个 query，window 内按 bucket/文件分组并行探测，复用同一份快照、索引和 FastScan block，再合并全局 top-k。exact 评分在宽数据集上会触及大部分候选向量列，更大的本地 window 避免每 256 个 query 就重复扫描相同数据文件；window 会自动减半直到满足 `memory_bytes`（默认 128 MiB），因此不会抬高瞬时内存上限。`io_concurrency`（默认 8）限制并发对象/block 读。超过 window 的 query 会切成多个 window 顺序执行，而不是逐条 SQL。
+
+**exact 优化目标**（需在基准数据集上验证，以下是目标而非实测值）：在 Deep/GIST 规模、每个 256-query 窗口几乎触及整列向量的场景，exact batch QPS 达到当前基线的 2–4 倍，同时保持同一 `memory_bytes` 上限；single exact 去掉中间 Arrow/逐行物化且 p50/p99 不回退；Parquet/Vortex、CDC、upsert 和快照语义返回结果完全一致。完整基准验证应在同 query 下对比窗口数、解码字节、对象存储读取量、峰值 RSS 以及返回 ID/距离。
+
+**本地 A/B 验证快照**（2026-12-18；合成的 300k × 960 Vortex 表、1024 条 query、`top_k=10`、256 MiB decoded-block 缓存、1 GiB 索引/页缓存、本地文件、`test-fast` Python 扩展）：窗口从 256 增加到 1024 后，batch 中位 QPS 从 316 提升到 735（**2.33×**），`VmHWM` 保持 829 → 828 MiB，返回的 Top-10 ID 完全一致。single exact（`top_k=100`、100 条 query）冷启动首条 153 ms、p50 19.1 ms、p99 26.1 ms。这些是本地合成数据结果，不替代标准 MinIO SIFT/GIST/Deep/GloVe 基准；对外性能结论仍应以同 query 的基线对比为准。
 
 ## 5. 缓存机制（重点）
 
@@ -492,7 +497,8 @@ table.search_batch(
 
 ### 10.4 批量查询的 window 设计
 
-- 一次调用最多 `query_window`（默认 256）个 query；超过则切成多个 window 顺序执行；
+- 一次调用最多 `query_window` 个 query（本地 exact 精排默认 1024，index-only 与分布式 worker 默认 256）；超过则切成多个 window 顺序执行；
+- exact window 会自动缩小到满足 `memory_bytes`，不会抬高单次调用内存上限；分布式 worker 保持 256-query 线协议窗口；
 - window 内按 bucket/文件分组并行探测，复用同一份 snapshot、索引和 FastScan block；
 - `io_concurrency`（默认 8）限制并发对象/block 读，`memory_bytes`（默认 128 MiB）限制瞬时内存；
 - 这样 batch 摊薄了 shard 解析与调度成本，同时保持内存有界。

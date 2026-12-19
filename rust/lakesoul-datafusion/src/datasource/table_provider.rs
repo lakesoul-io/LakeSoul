@@ -1971,11 +1971,18 @@ impl LakeSoulTableProvider {
                     ..Default::default()
                 };
                 options.validate()?;
-                let mut chunk_size = if request.batch_size == 0 {
-                    256
+                let local_default = if options.exact {
+                    crate::vector_batch::native::MAX_EXACT_RERANK_QUERIES
                 } else {
-                    request.batch_size.min(256)
+                    256
                 };
+                let mut chunk_size = if request.batch_size == 0 {
+                    local_default
+                } else {
+                    request.batch_size.min(local_default)
+                }
+                .max(1)
+                .min(request.queries.len().max(1));
                 while chunk_size > 1
                     && snapshot.estimated_work_bytes(chunk_size, &options)?
                         > options.memory_bytes

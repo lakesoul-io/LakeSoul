@@ -3606,6 +3606,10 @@ pub fn vector_exact_block_cache_enabled() -> bool {
 const DECODED_BLOCK_NAMESPACE: &str = "vector";
 /// Bump when the encoded block payload layout or key derivation changes.
 const DECODED_BLOCK_LAYOUT_VERSION: u32 = 1;
+/// Upper bound on one coalesced cache-miss read.  Adjacent logical blocks are
+/// decoded in one format scan (avoiding repeated Vortex chunk / Parquet page
+/// work at block boundaries); shared by every supported file format.
+const BLOCK_FILL_BYTES: usize = 4 * 1024 * 1024;
 
 fn decoded_block_cache() -> &'static DecodedBlockCache {
     static CACHE: LazyLock<DecodedBlockCache> = LazyLock::new(|| {
@@ -3749,31 +3753,62 @@ impl BlockSource {
         format!("{}/{block}", self.cache_key_prefix)
     }
 
-    fn get_block(&self, block: u32) -> Option<DecodedBlock> {
+    fn rows_in_block(&self, block: u32) -> Option<usize> {
         let start = block as usize * self.block_rows;
         if start >= self.rows {
             return None;
         }
-        let end = (start + self.block_rows).min(self.rows);
-        let expected_len = (end - start) * self.row_bytes;
-        let key = self.cache_key(block);
-        let block_bytes = decoded_block_cache().get_or_insert_with(
-            DECODED_BLOCK_NAMESPACE,
-            &key,
-            || {
-                let indices: Vec<u64> = (start..end).map(|row| row as u64).collect();
-                let bytes = GLOBAL_RUNTIME.block_on(read_vector_block(
-                    &self.entry,
-                    &self.location,
-                    &self.field,
-                    self.dim,
-                    self.elem,
-                    &indices,
-                ))?;
-                (bytes.len() == expected_len).then_some(bytes)
-            },
-        )?;
+        Some((start + self.block_rows).min(self.rows) - start)
+    }
+
+    fn block_byte_len(&self, block: u32) -> Option<usize> {
+        self.rows_in_block(block)?.checked_mul(self.row_bytes)
+    }
+
+    fn has_cached_block(&self, block: u32) -> bool {
+        decoded_block_cache().contains(DECODED_BLOCK_NAMESPACE, &self.cache_key(block))
+    }
+
+    fn cached_block(&self, block: u32) -> Option<DecodedBlock> {
+        let expected_len = self.block_byte_len(block)?;
+        let block_bytes =
+            decoded_block_cache().get(DECODED_BLOCK_NAMESPACE, &self.cache_key(block))?;
         (block_bytes.len() == expected_len).then_some(block_bytes)
+    }
+
+    fn cache_block(&self, block: u32, bytes: &[u8]) -> Option<()> {
+        if !decoded_block_cache().enabled()
+            || bytes.len() != self.block_byte_len(block)?
+        {
+            return None;
+        }
+        let cached = decoded_block_cache().put_slice(
+            DECODED_BLOCK_NAMESPACE,
+            &self.cache_key(block),
+            bytes,
+        );
+        cached.then_some(())
+    }
+
+    /// Read a contiguous physical row range in one format-level scan.
+    ///
+    /// This is the format-independent read primitive behind exact candidate
+    /// scoring: `CachedFile` dispatches to the Vortex or Parquet reader and the
+    /// caller receives row-major little-endian vector bytes.
+    fn read_row_range(&self, start: usize, end: usize) -> Option<Vec<u8>> {
+        if start >= end || end > self.rows {
+            return None;
+        }
+        let rows: Vec<u64> = (start..end).map(|row| row as u64).collect();
+        let bytes = GLOBAL_RUNTIME.block_on(read_vector_block(
+            &self.entry,
+            &self.location,
+            &self.field,
+            self.dim,
+            self.elem,
+            &rows,
+        ))?;
+        (bytes.len() == (end - start) * self.row_bytes).then_some(bytes)
     }
 
     /// Read many scattered rows with one `take` per row window.
@@ -3832,14 +3867,67 @@ impl BlockSource {
         block::take_rows_from_bytes(field, self.dim, self.elem, &rows)
     }
 
+    /// Score selected rows without materialising per-row `Arc`s, Arrow arrays
+    /// or intermediate `Vec<f32>` values.  Rows are resolved by one physical
+    /// row-selection scan through the format-independent reader.
+    ///
+    /// Single-query reads deliberately do not expand sparse candidates into
+    /// full logical blocks: on a high-dimensional column that would decode
+    /// several times more vector bytes than a row-selection scan.
     fn score_rows(
         &self,
         indices: &[u64],
         query: &[f32],
         ascending: bool,
     ) -> Option<Vec<f32>> {
-        let rows = self.take_batch(indices)?;
-        block::score_rows_from_bytes(self.dim, self.elem, &rows, query, ascending)
+        if indices.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut order: Vec<usize> = (0..indices.len()).collect();
+        order.sort_unstable_by_key(|&position| indices[position]);
+        let sorted: Vec<u64> = order.iter().map(|&position| indices[position]).collect();
+        let bytes = GLOBAL_RUNTIME.block_on(read_vector_block(
+            &self.entry,
+            &self.location,
+            &self.field,
+            self.dim,
+            self.elem,
+            &sorted,
+        ))?;
+        if bytes.len() != sorted.len() * self.row_bytes {
+            return None;
+        }
+        let mut scores = vec![0.0f32; indices.len()];
+        for (slot, &position) in order.iter().enumerate() {
+            let start = slot * self.row_bytes;
+            let row = &bytes[start..start + self.row_bytes];
+            scores[position] =
+                block::score_row_bytes(self.dim, self.elem, row, query, ascending)?;
+        }
+        Some(scores)
+    }
+
+    /// Score the requests of one logical block from its decoded bytes.
+    fn score_block(
+        &self,
+        scores: &mut [f32],
+        block_bytes: &[u8],
+        requests: &[(usize, usize, u32)],
+        queries: &[Vec<f32>],
+        ascending: bool,
+        order: &[usize],
+        range: std::ops::Range<usize>,
+    ) -> Option<()> {
+        for &position in order.get(range)? {
+            let request = requests[position];
+            let query = queries.get(request.0)?;
+            let local_row = (request.2 as usize) % self.block_rows;
+            let offset = local_row.checked_mul(self.row_bytes)?;
+            let row = block_bytes.get(offset..offset.checked_add(self.row_bytes)?)?;
+            scores[position] =
+                block::score_row_bytes(self.dim, self.elem, row, query, ascending)?;
+        }
+        Some(())
     }
 }
 
@@ -4108,8 +4196,13 @@ impl VectorBlockSource {
         self.blocks.score_rows(&indices, query, ascending)
     }
     /// Score many queries' candidates, grouped by physical block and row.
-    /// Each requested block is decoded once for this file/window and each
-    /// stored vector is converted once, even when many queries reference it.
+    ///
+    /// Cache hits are read directly from the local decoded-block cache.
+    /// Consecutive cache misses are coalesced into one format-level row scan
+    /// (up to [`BLOCK_FILL_BYTES`]) so adjacent logical blocks do not decode
+    /// the same underlying Vortex chunk or Parquet page twice, then the scanned
+    /// bytes are stored back per block.  This is format-independent: the
+    /// dispatch lives behind [`read_vector_block`].
     /// Returned scores retain `requests` order; query/candidate slots are
     /// caller-owned identifiers. This method must run on a blocking worker.
     pub fn score_batch_rows(
@@ -4119,70 +4212,118 @@ impl VectorBlockSource {
         ascending: bool,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<(Vec<f32>, u64)> {
+        if requests.is_empty() {
+            return Some((Vec::new(), 0));
+        }
         let mut order: Vec<usize> = (0..requests.len()).collect();
         order.sort_unstable_by_key(|&i| requests[i].2);
         let mut scores = vec![0.0f32; requests.len()];
-        let mut active_block = None;
-        let mut current: Option<DecodedBlock> = None;
-        let mut blocks = 0;
-        let mut position = 0;
-        let mut stored = Vec::with_capacity(self.blocks.dim);
-        while position < order.len() {
+        let mut blocks_processed = 0u64;
+
+        // Sorted requests form contiguous physical-block runs.
+        let mut block_plans: Vec<(u32, usize, usize)> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < order.len() {
             if cancel.load(AtomicOrdering::Acquire) {
                 return None;
             }
-            let row = requests[order[position]].2 as u64;
+            let row = requests[order[cursor]].2 as u64;
             if row as usize >= self.blocks.rows {
                 return None;
             }
             let block_id = self.blocks.block_id(row)?;
-            if active_block != Some(block_id) {
-                current = Some(self.blocks.get_block(block_id)?);
-                active_block = Some(block_id);
-                blocks += 1;
-            }
-            let bytes = current.as_deref()?;
-            let offset =
-                (row % self.blocks.block_rows as u64) as usize * self.blocks.row_bytes;
-            let row_bytes =
-                bytes.get(offset..offset.checked_add(self.blocks.row_bytes)?)?;
-            stored.clear();
-            match self.blocks.elem {
-                block::VectorElem::F32 => {
-                    stored.extend(
-                        row_bytes
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
-                    );
-                }
-                block::VectorElem::F64 => {
-                    stored.extend(row_bytes.as_chunks::<8>().0.iter().map(|v| {
-                        f64::from_le_bytes([
-                            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
-                        ]) as f32
-                    }));
-                }
-            }
-            if stored.len() != self.blocks.dim {
-                return None;
-            }
-            while position < order.len() && requests[order[position]].2 as u64 == row {
-                let request = order[position];
-                let query = queries.get(requests[request].0)?;
-                if query.len() != stored.len() {
+            let start = cursor;
+            cursor += 1;
+            while cursor < order.len() {
+                let next_row = requests[order[cursor]].2 as u64;
+                if next_row as usize >= self.blocks.rows {
                     return None;
                 }
-                scores[request] = if ascending {
-                    block::squared_distance_f32(&stored, query)
-                } else {
-                    block::negated_dot_f32(&stored, query)
-                };
-                position += 1;
+                if self.blocks.block_id(next_row)? != block_id {
+                    break;
+                }
+                cursor += 1;
             }
+            block_plans.push((block_id, start, cursor));
         }
-        Some((scores, blocks))
+
+        let mut index = 0usize;
+        while index < block_plans.len() {
+            if cancel.load(AtomicOrdering::Acquire) {
+                return None;
+            }
+            let (block_id, start, end) = block_plans[index];
+            if let Some(decoded) = self.blocks.cached_block(block_id) {
+                self.blocks.score_block(
+                    &mut scores,
+                    decoded.as_ref(),
+                    requests,
+                    queries,
+                    ascending,
+                    &order,
+                    start..end,
+                )?;
+                blocks_processed += 1;
+                index += 1;
+                continue;
+            }
+
+            // Coalesce a run of uncached, physically adjacent blocks into one
+            // reader scan, bounded by bytes so temporary memory stays small.
+            let first_block = block_id;
+            let mut last_block = block_id;
+            let mut group_bytes = self.blocks.block_byte_len(block_id)?;
+            let mut next = index + 1;
+            while next < block_plans.len() {
+                let next_block = block_plans[next].0;
+                if next_block != last_block.checked_add(1)? {
+                    break;
+                }
+                if self.blocks.has_cached_block(next_block) {
+                    break;
+                }
+                let next_bytes = self.blocks.block_byte_len(next_block)?;
+                let Some(total) = group_bytes.checked_add(next_bytes) else {
+                    break;
+                };
+                if total > BLOCK_FILL_BYTES {
+                    break;
+                }
+                group_bytes = total;
+                last_block = next_block;
+                next += 1;
+            }
+
+            let first_row = first_block as usize * self.blocks.block_rows;
+            let end_row = (last_block as usize + 1)
+                .checked_mul(self.blocks.block_rows)?
+                .min(self.blocks.rows);
+            let bytes = self.blocks.read_row_range(first_row, end_row)?;
+            for plan in &block_plans[index..next] {
+                let (block, start, end) = *plan;
+                let block_start = block as usize * self.blocks.block_rows;
+                let offset = block_start
+                    .checked_sub(first_row)?
+                    .checked_mul(self.blocks.row_bytes)?;
+                let length = self.blocks.block_byte_len(block)?;
+                let block_bytes = bytes.get(offset..offset.checked_add(length)?)?;
+                self.blocks.score_block(
+                    &mut scores,
+                    block_bytes,
+                    requests,
+                    queries,
+                    ascending,
+                    &order,
+                    start..end,
+                )?;
+                // Fill the cache after scoring; a failed/disabled cache write
+                // never affects correctness or the current scan.
+                let _ = self.blocks.cache_block(block, block_bytes);
+                blocks_processed += 1;
+            }
+            index = next;
+        }
+        Some((scores, blocks_processed))
     }
 
     /// Exact L2/IP scores of already-resolved rows of this file.
@@ -4557,6 +4698,157 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(score, 64.0);
+    }
+
+    #[tokio::test]
+    async fn vector_block_scores_are_format_independent_and_coalesce_blocks() {
+        use arrow::array::{FixedSizeListBuilder, Float32Builder};
+        use bytes::Bytes;
+        use object_store::ObjectStore;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, path::Path};
+
+        let rows = 1_024usize;
+        let dim = 4usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                false,
+            ),
+        ]));
+        let mut vectors = FixedSizeListBuilder::new(Float32Builder::new(), dim as i32);
+        for row in 0..rows {
+            vectors.values().append_slice(&[row as f32, 1.0, -1.0, 2.0]);
+            vectors.append(true);
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
+                Arc::new(vectors.finish()) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let store = Arc::new(InMemory::new());
+        store
+            .put(
+                &Path::from("vector-scores.parquet"),
+                Bytes::from(bytes).into(),
+            )
+            .await
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = store;
+        let field = Arc::new(Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            false,
+        ));
+        let source = VectorBlockSource::open_cached(
+            Arc::clone(&store),
+            &Path::from("vector-scores.parquet"),
+            PhysicalFormat::Parquet,
+            &["id".to_string()],
+            &[DataType::Int64],
+            &field,
+        )
+        .await
+        .expect("vector block source");
+
+        // A direct single-query read returns scores in caller row order.
+        let query = [0.5f32, 1.0, -1.0, 2.0];
+        let direct = tokio::task::spawn_blocking({
+            let source = Arc::clone(&source);
+            let query = query.to_vec();
+            move || source.score_rows(&[900, 3, 300], &query, true)
+        })
+        .await
+        .unwrap()
+        .expect("direct row scores");
+        let expected = |row: usize| {
+            let stored = [row as f32, 1.0, -1.0, 2.0];
+            stored
+                .iter()
+                .zip(query)
+                .map(|(stored, query)| (stored - query).powi(2))
+                .sum::<f32>()
+        };
+        for (score, row) in direct.iter().zip([900usize, 3, 300]) {
+            assert!((score - expected(row)).abs() < 1e-5);
+        }
+
+        // Inner-product scoring uses the negated dot product in the reader
+        // convention; verify the raw-byte path preserves that sign.
+        let ip_query = [1.0f32, -2.0, 3.0, 0.5];
+        let direct_ip = tokio::task::spawn_blocking({
+            let source = Arc::clone(&source);
+            let query = ip_query.to_vec();
+            move || source.score_rows(&[900, 3, 300], &query, false)
+        })
+        .await
+        .unwrap()
+        .expect("direct inner-product scores");
+        for (score, row) in direct_ip.iter().zip([900usize, 3, 300]) {
+            let stored = [row as f32, 1.0, -1.0, 2.0];
+            let expected: f32 = -stored
+                .iter()
+                .zip(ip_query)
+                .map(|(stored, query)| stored * query)
+                .sum::<f32>();
+            assert!((score - expected).abs() < 1e-5);
+        }
+
+        // Batch scoring spans several logical blocks, including repeated rows
+        // referenced by multiple queries, and is repeatable on cache hits.
+        let queries = vec![query.to_vec(), [9.0f32, 0.0, 0.0, 0.0].to_vec()];
+        let requests = vec![
+            (0usize, 0usize, 3u32),
+            (1, 0, 3),
+            (0, 1, 260),
+            (1, 1, 511),
+            (0, 2, 700),
+            (1, 2, 1_020),
+            (0, 3, 1_023),
+        ];
+        for _ in 0..2 {
+            let (scores, blocks) = tokio::task::spawn_blocking({
+                let source = Arc::clone(&source);
+                let requests = requests.clone();
+                let queries = queries.clone();
+                move || {
+                    source.score_batch_rows(
+                        &requests,
+                        &queries,
+                        true,
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                }
+            })
+            .await
+            .unwrap()
+            .expect("batch row scores");
+            assert!(blocks > 1, "candidate rows span multiple physical blocks");
+            for (score, &(query_index, _candidate, row)) in scores.iter().zip(&requests) {
+                let stored = [row as f32, 1.0, -1.0, 2.0];
+                let expected: f32 = stored
+                    .iter()
+                    .zip(&queries[query_index])
+                    .map(|(stored, query)| (stored - query).powi(2))
+                    .sum();
+                assert!((score - expected).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]
