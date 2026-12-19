@@ -1630,6 +1630,7 @@ impl IvmRuntime {
                         partition_desc: lakesoul_io::constant::DEFAULT_PARTITION_DESC
                             .to_string(),
                         files,
+                        total_bytes: 0,
                     }],
                 );
                 let raw = project_frame(
@@ -1652,6 +1653,7 @@ impl IvmRuntime {
                             partition_desc: lakesoul_io::constant::DEFAULT_PARTITION_DESC
                                 .to_string(),
                             files: mv_files,
+                            total_bytes: 0,
                         }],
                     )))?;
                 let mut now_frames = vec![now.clone()];
@@ -1829,6 +1831,7 @@ impl IvmRuntime {
                             partition_desc: lakesoul_io::constant::DEFAULT_PARTITION_DESC
                                 .to_string(),
                             files: base_files,
+                            total_bytes: 0,
                         }],
                     );
                     let base_frame = apply_side_filter(
@@ -1963,6 +1966,7 @@ impl IvmRuntime {
                                     lakesoul_io::constant::DEFAULT_PARTITION_DESC
                                         .to_string(),
                                 files,
+                                total_bytes: 0,
                             }],
                         );
                         let base_frame = apply_side_filter(

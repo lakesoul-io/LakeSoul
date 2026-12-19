@@ -212,6 +212,13 @@ impl LakeSoulFormatRegistry {
             let mut opts = VortexTableOptions::default();
             opts.projection_pushdown = true;
             opts.predicate_pushdown = true;
+            // LakeSoulScanExec already parallelises across hash buckets, lanes
+            // and files; Vortex's default per-file concurrency is 4 * host
+            // available_parallelism, which multiplies to thousands of split
+            // tasks when merge-on-read opens dozens of files per lane.  Keep
+            // one split stream per file scan and let the scan plan schedule
+            // the files.
+            opts.scan_concurrency = Some(1);
             opts
         };
 

@@ -12,14 +12,15 @@
 //! function whose signature never exposes a visitor type, so callers do not
 //! re-monomorphise the visitor chain.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    DataType as SqlDataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, LimitClause, ObjectName, Query,
-    SetExpr, Statement, TableAliasColumnDef, TableFactor, Value, ValueWithSpan, Visit,
-    VisitMut, Visitor, VisitorMut,
+    CteAsMaterialized, DataType as SqlDataType, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
+    LimitClause, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement,
+    TableAliasColumnDef, TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
@@ -292,7 +293,7 @@ fn invalid_bytea_literal(text: &str) -> PgWireError {
 /// is not implemented here, so the query never reaches the catalog scan.
 /// LakeSoul's catalog keeps the primary-key columns in the table provider, so
 /// the hook answers pgjdbc's outer six-column projection directly from those
-
+///
 /// Whether a statement is a catalog-projection query needing rewrite.
 pub fn is_catalog_projection_query(statement: &Statement) -> bool {
     is_catalog_projection_query_impl(statement)
@@ -468,6 +469,203 @@ impl VisitorMut for SettingsTableVisitor {
     }
 }
 
+/// Materialize `WITH` CTEs that are referenced more than once.
+///
+/// PostgreSQL materializes a CTE by default and DataFusion inlines it unless
+/// the statement says `AS MATERIALIZED`.  For a CTE with more than one
+/// reference, inlining evaluates the body once per reference (for example a
+/// TPC-H revenue CTE used by both the main query and a scalar subquery).
+/// Marking those CTEs as `MATERIALIZED` restores single evaluation; DataFusion
+/// spills the buffered result when it exceeds the memory budget.
+///
+/// Explicit `MATERIALIZED` / `NOT MATERIALIZED`, recursive `WITH`, and queries
+/// that do not parse are left alone.
+pub fn rewrite_multi_use_ctes(sql: &str) -> Option<String> {
+    if !sql.to_ascii_lowercase().contains("with") {
+        return None;
+    }
+    let mut statements =
+        datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser::new()
+            .parse(sql)
+            .ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let query = match &mut statements[0] {
+        Statement::Query(query) => query,
+        Statement::Insert(insert) => insert.source.as_deref_mut()?,
+        _ => return None,
+    };
+    let with = query.with.as_ref()?;
+    if with.recursive {
+        return None;
+    }
+    let candidates: HashSet<String> = with
+        .cte_tables
+        .iter()
+        .filter(|cte| {
+            cte.materialized.is_none()
+                && cte.alias.name.quote_style.is_none()
+                && cte_body_is_expensive(&cte.query)
+        })
+        .map(|cte| cte.alias.name.value.to_ascii_lowercase())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    {
+        let mut counter = CteReferenceCounter {
+            candidates: &candidates,
+            counts: &mut counts,
+        };
+        let _ = Visit::visit(&*query, &mut counter);
+    }
+    let selected: HashSet<String> = counts
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(name, _)| name)
+        .collect();
+    if selected.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    if let Some(with) = &mut query.with {
+        for cte in &mut with.cte_tables {
+            if cte.materialized.is_none()
+                && cte.alias.name.quote_style.is_none()
+                && selected.contains(&cte.alias.name.value.to_ascii_lowercase())
+            {
+                cte.materialized = Some(CteAsMaterialized::Materialized);
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| statements[0].to_string())
+}
+
+struct CteReferenceCounter<'a> {
+    candidates: &'a HashSet<String>,
+    counts: &'a mut HashMap<String, usize>,
+}
+
+impl Visitor for CteReferenceCounter<'_> {
+    type Break = ();
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        if relation.0.len() == 1
+            && let Some(ObjectNamePart::Identifier(ident)) = relation.0.first()
+            && ident.quote_style.is_none()
+        {
+            let name = ident.value.to_ascii_lowercase();
+            if self.candidates.contains(&name) {
+                *self.counts.entry(name).or_default() += 1;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Whether a CTE body is more expensive than a single base-table scan.
+///
+/// Plain scans are left inline so each reference can still prune partitions
+/// and apply its own filters; marking them `MATERIALIZED` disables both.
+fn cte_body_is_expensive(query: &Query) -> bool {
+    let mut visitor = CteCostVisitor::default();
+    let _ = Visit::visit(query, &mut visitor);
+    visitor.expensive
+}
+
+#[derive(Default)]
+struct CteCostVisitor {
+    expensive: bool,
+    relations: usize,
+}
+
+impl Visitor for CteCostVisitor {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if query.with.is_some()
+            || query.order_by.is_some()
+            || query.limit_clause.is_some()
+            || query.fetch.is_some()
+            || !query.locks.is_empty()
+            || query.for_clause.is_some()
+            || query.settings.is_some()
+            || query.format_clause.is_some()
+            || !query.pipe_operators.is_empty()
+        {
+            self.expensive = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        let grouped = match &select.group_by {
+            GroupByExpr::All(_) => true,
+            GroupByExpr::Expressions(exprs, _) => !exprs.is_empty(),
+        };
+        if select.distinct.is_some()
+            || grouped
+            || select.having.is_some()
+            || select.prewhere.is_some()
+            || select.top.is_some()
+            || select.into.is_some()
+            || select.qualify.is_some()
+            || !select.named_window.is_empty()
+            || !select.lateral_views.is_empty()
+            || !select.connect_by.is_empty()
+            || !select.cluster_by.is_empty()
+            || !select.distribute_by.is_empty()
+            || !select.sort_by.is_empty()
+            || select.from.len() > 1
+            || select.from.iter().any(|table| !table.joins.is_empty())
+        {
+            self.expensive = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(
+        &mut self,
+        table_factor: &TableFactor,
+    ) -> ControlFlow<Self::Break> {
+        match table_factor {
+            TableFactor::Table { args: None, .. } => ControlFlow::Continue(()),
+            _ => {
+                self.expensive = true;
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    fn pre_visit_relation(&mut self, _relation: &ObjectName) -> ControlFlow<Self::Break> {
+        self.relations += 1;
+        if self.relations > 1 {
+            self.expensive = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if matches!(
+            expr,
+            Expr::Function(_)
+                | Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+        ) {
+            self.expensive = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Whether a statement references the virtual `pg_cursors` relation.
 pub fn references_pg_cursors(statement: &Statement) -> bool {
     references_pg_cursors_impl(statement)
@@ -503,7 +701,48 @@ fn references_pg_cursors_impl(statement: &Statement) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_scalar_function_aliases;
+    use super::{rewrite_multi_use_ctes, rewrite_scalar_function_aliases};
+
+    #[test]
+    fn multi_use_ctes_are_materialized() {
+        let sql = "WITH revenue AS (SELECT s_suppkey, sum(l_extendedprice) AS total FROM lineitem GROUP BY s_suppkey) \
+                   SELECT s_suppkey, total FROM revenue WHERE total = (SELECT max(total) FROM revenue)";
+        let rewritten = rewrite_multi_use_ctes(sql).expect("rewrite");
+        assert!(
+            rewritten.to_ascii_lowercase().contains("as materialized"),
+            "{rewritten}"
+        );
+        assert_eq!(
+            rewritten
+                .to_ascii_lowercase()
+                .matches("as materialized")
+                .count(),
+            1,
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn plain_scan_multi_use_cte_is_left_inline() {
+        let sql = "WITH t AS (SELECT part, b FROM tbl) \
+                   SELECT part, b FROM t WHERE part = 0 \
+                   UNION ALL SELECT part, b FROM t WHERE part = 1";
+        assert_eq!(rewrite_multi_use_ctes(sql), None);
+    }
+
+    #[test]
+    fn single_use_and_explicit_ctes_are_left_alone() {
+        for sql in [
+            "WITH once AS (SELECT 1 AS x) SELECT * FROM once",
+            "WITH revenue AS NOT MATERIALIZED (SELECT 1 AS total) SELECT max(total) FROM revenue",
+            "WITH revenue AS MATERIALIZED (SELECT 1 AS total) SELECT max(total) FROM revenue",
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t",
+            "SELECT 1",
+            "WITH broken AS (SELECT",
+        ] {
+            assert_eq!(rewrite_multi_use_ctes(sql), None, "{sql}");
+        }
+    }
 
     #[test]
     fn generate_series_alias_names_its_column() {

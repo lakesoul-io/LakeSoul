@@ -6619,13 +6619,13 @@ impl IvmRuntime {
         for partition in self.client.get_all_partition_info(&source.table_id).await? {
             let files = self
                 .client
-                .get_data_files_of_single_partition(&partition)
+                .get_data_file_infos_of_single_partition(&partition)
                 .await?;
             if !files.is_empty() {
-                groups.push(PartitionFiles {
-                    partition_desc: partition.partition_desc.clone(),
+                groups.push(PartitionFiles::from_infos(
+                    partition.partition_desc.clone(),
                     files,
-                });
+                ));
             }
             cursors.push(Cursor {
                 source_table_id: source.table_id.clone(),
@@ -7129,6 +7129,12 @@ impl IvmRuntime {
                 continue;
             }
 
+            let total_bytes = partition
+                .added_files
+                .iter()
+                .filter(|file| file.size > 0)
+                .map(|file| file.size as u64)
+                .sum();
             added_files.push(PartitionFiles {
                 partition_desc: partition.partition_desc.clone(),
                 files: partition
@@ -7136,6 +7142,7 @@ impl IvmRuntime {
                     .iter()
                     .map(|file| file.path.clone())
                     .collect(),
+                total_bytes,
             });
             before_versions.insert(
                 partition.partition_desc.clone(),
