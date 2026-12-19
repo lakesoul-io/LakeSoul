@@ -3394,7 +3394,8 @@ async fn sql_vector_search_cdc_drops_tombstones() {
     // tombstone vectors, and the candidate reader drops them.
     table.rebuild_vector_index().await.unwrap();
 
-    let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
     use_exact_rerank(&ctx).await;
     ctx.sql("SET lakesoul_vector_search.nprobe = 4")
         .await
@@ -3554,6 +3555,8 @@ async fn sql_vector_search_cdc_drops_tombstones() {
         index_hits >= 5,
         "index CDC recall {index_hits}/10, returned={index_ids:?}"
     );
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
 }
 
 fn partitioned_vector_schema() -> SchemaRef {
