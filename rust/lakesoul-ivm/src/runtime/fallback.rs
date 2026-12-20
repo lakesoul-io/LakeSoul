@@ -658,11 +658,7 @@ impl IvmRuntime {
             } else {
                 Arc::new(self.table_provider(table))
             };
-            context.register_table(table.table_name.as_str(), provider.clone())?;
-            // The qualified name only resolves when the namespace schema is
-            // registered (the executor's session may not have it).
-            let qualified = format!("{}.{}", table.namespace, table.table_name);
-            let _ = context.register_table(qualified.as_str(), provider);
+            register_fallback_relation(&context, table, provider)?;
         }
         self.ensure_fallback_keys_sql(&context, view).await?;
 
@@ -909,9 +905,7 @@ impl IvmRuntime {
         for table in &view.tables {
             let provider: Arc<dyn datafusion::catalog::TableProvider> =
                 Arc::new(self.table_provider(table));
-            let _ = context.register_table(table.table_name.as_str(), provider.clone());
-            let qualified = format!("{}.{}", table.namespace, table.table_name);
-            let _ = context.register_table(qualified.as_str(), provider);
+            register_fallback_relation(&context, table, provider)?;
         }
         self.ensure_fallback_keys_sql(&context, view).await?;
         view.mv.truncate(&self.client).await?;
@@ -959,6 +953,45 @@ impl IvmRuntime {
         }
         Ok(())
     }
+}
+
+/// Register a fallback source under every name the statement may resolve it
+/// through: bare (`lineitem`), the PostgreSQL search_path schema
+/// (`public.lineitem`) and the metadata namespace
+/// (`<namespace>.lineitem`).
+fn register_fallback_relation(
+    context: &SessionContext,
+    table: &IvmTable,
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Result<()> {
+    let mut names = vec![
+        table.table_name.clone(),
+        format!("public.{}", table.table_name),
+        format!("{}.{}", table.namespace, table.table_name),
+    ];
+    names.sort();
+    names.dedup();
+    let default_schema = context
+        .copied_config()
+        .options()
+        .catalog
+        .default_schema
+        .clone();
+    let mut registered: Vec<(String, String)> = Vec::new();
+    for name in names {
+        let reference = TableReference::from(name.as_str());
+        let schema = reference
+            .schema()
+            .unwrap_or(default_schema.as_str())
+            .to_string();
+        let key = (schema, reference.table().to_string());
+        if registered.contains(&key) {
+            continue;
+        }
+        registered.push(key);
+        register_relation(context, &name, provider.clone())?;
+    }
+    Ok(())
 }
 
 /// The delete rows retracting the active rows of the recomputed partitions.

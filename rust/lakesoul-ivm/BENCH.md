@@ -423,6 +423,40 @@ Incremental refresh per round (median of the printed rounds):
 | deletepath (P=1000) | H=20, K=5 | 3.2 s → 2.5 s | ~152 | 4218 | 862 |
 | newpartition (P=1000) | H=20, K=5 | 2.5 s → 2.0 s | 112 | 201 | 44 |
 
+### View layout and cache (1M rows, 2026-12)
+
+The discovery view tables used the default 4 hash buckets.  A keyed probe
+without the persistent pk locator reads the whole bucket slice, so each
+refresh touches roughly a quarter of its MV even when the delta is one
+commit.  The coordinator now creates the discovery views with 64 buckets
+(existing tables keep their layout until recreated), the `compaction_ops`
+projection view is folded away (`is_del` is derived from `file_op` in the
+`del_max` filter and the `active` filter), and the disk cache bounds the
+remaining probes.  The 1M-row chain (P=10000, H=20, K=5, delta = 1 appended
+commit) measures:
+
+| configuration | chain refresh | active-view scan | full SQL replay |
+|---|---|---|---|
+| 4 buckets, cache off (pre-change chain) | 6.6 s | 0.15 s | 1.1 s |
+| 64 buckets, cache off, ops fused | 3.4 s | 0.17 s | 1.2 s |
+| 64 buckets, cache on (pre-change chain) | 1.9 s warm (2.5 s cold) | 0.16 s | 1.1 s |
+
+Per-view epochs at 64 buckets (ops view fused away): heads 431, refs 53,
+ops_raw 78, refs_keys 176, bad_refs 721, ready 86, joined 478, del_max
+370, lookup 471, active 333 ms.  Layout is the dominant lever for the
+probe-bound views; the remaining hot spots are `bad_refs` (anti-join
+side-state maintenance plus probes against the mirror commits),
+`heads` (top-k rank-state maintenance) and the `joined`/`lookup` probes.
+Explicit full-table reads (`current_table_frame`) do not occur in this
+chain — every view's `full_scans` counter is zero; the cost is
+bucket-slice reads and per-view epoch overhead.  Even the best
+configuration stays above the local replay: eleven view refreshes each
+pay planning, a file write and a metadata commit, and the coordinator
+scans the whole active view every tick.  On local disk the one-pass
+replay is therefore the cheaper backend at 1M rows; the IVM backend's
+bounded IO pays off where a tick must not re-read the whole mirror
+(object storage), which is what the deployment default targets.
+
 Readings:
 
 * **IO is delta-local**: files read / rows scanned / rows written are constant

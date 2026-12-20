@@ -163,6 +163,25 @@ pub(crate) fn join_side_needs_state(source: &IvmTable, join_keys: &[String]) -> 
     source_keys != join_keys
 }
 
+/// Whether the join keys form a plain prefix of the source primary key.
+///
+/// Such a source is already sorted/bucketed by the join key: a keyed lookup
+/// can probe its own PK locator by the prefix columns without a duplicate
+/// side-state table.  This mirrors the multi-join plain-PK-prefix rule and
+/// keeps large fact sources (for example `lineitem` joined on `l_orderkey`)
+/// from being copied into a state table at bootstrap.
+pub(crate) fn join_keys_form_pk_prefix(source: &IvmTable, join_keys: &[String]) -> bool {
+    !join_keys.is_empty()
+        && join_keys.len() <= source.primary_keys.len()
+        && join_keys
+            .iter()
+            .zip(&source.primary_keys)
+            .all(|(key, primary)| key == primary)
+        && join_keys
+            .iter()
+            .all(|key| !source.range_partition_columns.contains(key))
+}
+
 /// Encoder for the hidden join-key column.
 pub(crate) struct JoinKeyEncoder {
     keys: Vec<String>,
@@ -560,6 +579,38 @@ impl super::IvmRuntime {
 }
 
 impl super::IvmRuntime {
+    /// Warm the source's persistent primary-key lookup index for a join side
+    /// state that was just created from the full source.  The next window's
+    /// delta update reads the before image by source primary key; building
+    /// that index during the cold/sync window keeps steady-state refreshes
+    /// from paying the full file-index construction cost.
+    pub(crate) async fn warm_join_side_source_index(
+        &self,
+        source: &IvmTable,
+        window: &super::SourceWindow,
+    ) -> crate::error::Result<()> {
+        if window.added_files.is_empty() || source.primary_keys.is_empty() {
+            return Ok(());
+        }
+        let context = super::refresh_session();
+        let delta =
+            self.groups_table_frame(&context, source, window.added_files.clone())?;
+        let pk_exprs = source
+            .primary_keys
+            .iter()
+            .map(|key| datafusion::prelude::col(key.as_str()))
+            .collect::<Vec<_>>();
+        let contribution = delta.select(pk_exprs)?.distinct()?;
+        // Execute the lookup now: constructing the lazy frame only plans it
+        // and leaves the per-file primary-key indexes to be built by the
+        // first warm refresh instead of the cold one.
+        let before = self
+            .lookup_source_before_by_pks(&context, source, window, contribution)
+            .await?;
+        let _ = before.collect().await?;
+        Ok(())
+    }
+
     /// Incrementally replace a side state from one source window.
     ///
     /// The source row identity is stable while its join key can change.  The
@@ -624,14 +675,14 @@ impl super::IvmRuntime {
             .ok()
             .filter(|count| *count > 1)
             .unwrap_or(1);
+        let bucket_columns = source.effective_bucket_columns();
         let route_columns = if bucket_count > 1
-            && !source.bucket_columns.is_empty()
-            && source
-                .bucket_columns
+            && !bucket_columns.is_empty()
+            && bucket_columns
                 .iter()
                 .all(|column| pk_names.contains(&column.as_str()))
         {
-            Some(source.bucket_columns.clone())
+            Some(bucket_columns.to_vec())
         } else {
             None
         };
@@ -814,6 +865,26 @@ mod tests {
             ),
             vec![IVM_JOIN_KEY_COLUMN.to_string(), "id".to_string()]
         );
+    }
+
+    #[test]
+    fn detects_plain_pk_prefix_join_keys() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("order_key", DataType::Int64, false),
+            Field::new("line_no", DataType::Int32, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        let mut table = source(schema);
+        table.primary_keys = vec!["order_key".to_string(), "line_no".to_string()];
+        assert!(join_side_needs_state(&table, &["order_key".to_string()]));
+        assert!(join_keys_form_pk_prefix(&table, &["order_key".to_string()]));
+        assert!(join_keys_form_pk_prefix(
+            &table,
+            &["order_key".to_string(), "line_no".to_string()]
+        ));
+        assert!(!join_keys_form_pk_prefix(&table, &["line_no".to_string()]));
+        assert!(!join_keys_form_pk_prefix(&table, &["payload".to_string()]));
+        assert!(!join_keys_form_pk_prefix(&table, &[]));
     }
 
     #[test]

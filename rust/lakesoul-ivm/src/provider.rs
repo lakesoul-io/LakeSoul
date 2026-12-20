@@ -27,6 +27,8 @@ use std::task::{Context, Poll};
 
 use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::Statistics;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::utils::split_conjunction;
@@ -37,6 +39,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet,
 };
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -319,6 +322,7 @@ impl IvmTableProvider {
             .filter(|count| *count > 1);
         let mut split = Vec::with_capacity(groups.len());
         for group in groups {
+            let total_bytes = group.total_bytes;
             if group.files.len() <= 1 {
                 split.push(group);
                 continue;
@@ -333,12 +337,17 @@ impl IvmTableProvider {
                 split.push(PartitionFiles {
                     partition_desc: group.partition_desc,
                     files: buckets.into_values().flatten().collect(),
+                    total_bytes,
                 });
             } else {
-                for files in buckets.into_values() {
+                // File sizes are tracked per metadata partition, not per
+                // bucket file; keep the group's total on its first bucket so
+                // the plan's summed estimate stays the table total.
+                for (index, files) in buckets.into_values().enumerate() {
                     split.push(PartitionFiles {
                         partition_desc: group.partition_desc.clone(),
                         files,
+                        total_bytes: if index == 0 { total_bytes } else { 0 },
                     });
                 }
             }
@@ -356,10 +365,12 @@ impl IvmTableProvider {
                 split.push(group);
                 continue;
             }
-            for file in group.files {
+            let total_bytes = group.total_bytes;
+            for (index, file) in group.files.into_iter().enumerate() {
                 split.push(PartitionFiles {
                     partition_desc: group.partition_desc.clone(),
                     files: vec![file],
+                    total_bytes: if index == 0 { total_bytes } else { 0 },
                 });
             }
         }
@@ -586,6 +597,8 @@ pub(crate) struct IvmStreamExec {
     properties: Arc<PlanProperties>,
     refresh_io: Option<Arc<Mutex<RefreshIo>>>,
     file_counts: Arc<Vec<usize>>,
+    /// Summed recorded file sizes of the scanned groups, or `0` when unknown.
+    estimated_bytes: u64,
     gate: Arc<tokio::sync::Semaphore>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -605,6 +618,7 @@ impl IvmStreamExec {
         refresh_io: Option<Arc<Mutex<RefreshIo>>>,
         file_counts: Arc<Vec<usize>>,
     ) -> Self {
+        let estimated_bytes = groups.iter().map(|group| group.total_bytes).sum();
         Self {
             table,
             groups,
@@ -622,6 +636,7 @@ impl IvmStreamExec {
             )),
             refresh_io,
             file_counts,
+            estimated_bytes,
             gate: Arc::new(tokio::sync::Semaphore::new(
                 crate::runtime::keyed_plan::max_active_tasks(),
             )),
@@ -674,6 +689,7 @@ impl IvmStreamExec {
         file_counts: Vec<usize>,
     ) -> Self {
         let partitions = groups.len().max(1);
+        let estimated_bytes = groups.iter().map(|group| group.total_bytes).sum();
         Self {
             table: self.table.clone(),
             groups: Arc::new(groups),
@@ -691,6 +707,7 @@ impl IvmStreamExec {
             )),
             refresh_io: self.refresh_io.clone(),
             file_counts: Arc::new(file_counts),
+            estimated_bytes,
             gate: Arc::new(tokio::sync::Semaphore::new(
                 crate::runtime::keyed_plan::max_active_tasks(),
             )),
@@ -731,6 +748,7 @@ impl IvmStreamExec {
                 groups.push(PartitionFiles {
                     partition_desc: DEFAULT_PARTITION_DESC.to_string(),
                     files: Vec::new(),
+                    total_bytes: 0,
                 });
                 filters.push(Vec::new());
                 file_counts.push(0);
@@ -797,6 +815,22 @@ impl ExecutionPlan for IvmStreamExec {
         Some(self.metrics.clone_inner())
     }
 
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DataFusionResult<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&self.schema);
+        if self.estimated_bytes > 0 {
+            // Recorded file sizes are compressed bytes, not the Arrow data the
+            // scan emits; DataFusion uses the relative sizes to decide which
+            // side of a hash join to build.
+            statistics.total_byte_size =
+                Precision::Inexact(self.estimated_bytes as usize);
+        }
+        Ok(Arc::new(statistics))
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         Vec::new()
     }
@@ -829,6 +863,7 @@ impl ExecutionPlan for IvmStreamExec {
                 .unwrap_or_else(|| PartitionFiles {
                     partition_desc: DEFAULT_PARTITION_DESC.to_string(),
                     files: Vec::new(),
+                    total_bytes: 0,
                 });
         if group.files.is_empty() {
             drop(tx);
@@ -982,6 +1017,7 @@ mod tests {
         let groups = vec![PartitionFiles {
             partition_desc: "-5".to_string(),
             files: vec!["a.parquet".to_string(), "b.parquet".to_string()],
+            total_bytes: 0,
         }];
         let split = IvmTableProvider::split_append_only_files(groups);
         assert_eq!(split.len(), 2);
@@ -1021,11 +1057,17 @@ mod tests {
         let groups = vec![PartitionFiles {
             partition_desc: "-5".to_string(),
             files: files.clone(),
+            total_bytes: 1024,
         }];
         let provider = runtime.table_provider_groups(&table, groups.clone());
 
         let split = provider.split_bucket_groups(groups.clone());
         assert_eq!(split.len(), 4, "one group per hash bucket");
+        assert_eq!(
+            split.iter().map(|group| group.total_bytes).sum::<u64>(),
+            1024,
+            "splitting buckets keeps the plan's summed byte estimate"
+        );
         assert!(
             split.iter().all(|group| group.files.len() == 1),
             "each bucket keeps its own files: {split:?}"
@@ -1048,12 +1090,48 @@ mod tests {
     }
 
     #[test]
+    fn scan_statistics_sum_the_groups_byte_estimates() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let groups = vec![
+            PartitionFiles {
+                partition_desc: "-5".to_string(),
+                files: vec!["a.vortex".to_string()],
+                total_bytes: 123,
+            },
+            PartitionFiles {
+                partition_desc: "-5".to_string(),
+                files: vec!["b.vortex".to_string()],
+                total_bytes: 456,
+            },
+        ];
+        let filters = vec![Vec::new(); groups.len()];
+        let file_counts = vec![1; groups.len()];
+        let exec = IvmStreamExec::new(
+            table(schema.clone()),
+            Arc::new(groups),
+            Arc::new(filters),
+            None,
+            schema,
+            None,
+            true,
+            2,
+            None,
+            Arc::new(file_counts),
+        );
+        let statistics = exec
+            .statistics_from_inputs(&[], &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(statistics.total_byte_size, Precision::Inexact(579));
+    }
+
+    #[test]
     fn split_for_tasks_covers_every_group_once() {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let groups = (0..5)
             .map(|index| PartitionFiles {
                 partition_desc: "-5".to_string(),
                 files: vec![format!("file-{index}.vortex")],
+                total_bytes: 0,
             })
             .collect::<Vec<_>>();
         let filters = vec![Vec::new(); groups.len()];

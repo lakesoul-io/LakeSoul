@@ -801,20 +801,23 @@ impl MirrorCleanDiscovery {
             {
                 continue;
             }
+            let mut options = IvmTableOptions::new(
+                *name,
+                format!("{parent_path}/{name}"),
+                schema.clone(),
+            )
+            .with_namespace(ns_name.clone())
+            .with_domain(part_info.domain.clone())
+            .with_creator(part_info.creator.clone())
+            .with_primary_keys(primary_keys.clone())
+            .with_bucket_columns(bucket_columns.clone())
+            .with_cdc_column(IVM_ROW_KINDS_COLUMN);
+            // A keyed probe reads a whole bucket slice; 64 buckets bound
+            // that slice on large mirrors.  Existing tables keep their
+            // layout until recreated.
+            options.hash_bucket_num = "64".to_string();
             runtime
-                .create_table(
-                    IvmTableOptions::new(
-                        *name,
-                        format!("{parent_path}/{name}"),
-                        schema.clone(),
-                    )
-                    .with_namespace(ns_name.clone())
-                    .with_domain(part_info.domain.clone())
-                    .with_creator(part_info.creator.clone())
-                    .with_primary_keys(primary_keys.clone())
-                    .with_bucket_columns(bucket_columns.clone())
-                    .with_cdc_column(IVM_ROW_KINDS_COLUMN),
-                )
+                .create_table(options)
                 .await
                 .map_err(|error| invalid(error.to_string()))?;
         }

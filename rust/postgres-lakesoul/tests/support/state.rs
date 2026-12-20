@@ -469,6 +469,67 @@ pub(super) async fn namespace_table_names(
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
+/// `(table_id, table_name, table_path)` for every public table in `namespace`.
+pub(super) async fn namespace_table_records(
+    client: &Client,
+    namespace: &str,
+) -> Result<Vec<(String, String, String)>> {
+    let rows = bounded(
+        OPERATION_TIMEOUT,
+        "list metadata tables",
+        client.query(
+            "SELECT table_id, table_name, table_path FROM public.table_info \
+             WHERE table_namespace = $1 AND pg_schema = 'public' ORDER BY table_name",
+            &[&namespace],
+        ),
+    )
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
+}
+
+/// Metadata residue outside the retained fixture tables. `non_fixture_ids`
+/// are the ids of every non-fixture table observed before cleanup; their
+/// partition/commit rows are counted even after the `table_info` rows vanish.
+pub(super) async fn non_fixture_namespace_residue(
+    client: &Client,
+    namespace: &str,
+    protected_ids: &[String],
+    non_fixture_ids: &[String],
+) -> Result<NamespaceResidue> {
+    let row = bounded(
+        OPERATION_TIMEOUT,
+        "count non-fixture metadata residue",
+        client.query_one(
+            "SELECT
+                 (SELECT count(*) FROM public.table_info
+                  WHERE table_namespace = $1
+                    AND NOT COALESCE(table_id = ANY($2::text[]), false)),
+                 (SELECT count(*) FROM public.table_name_id
+                  WHERE table_namespace = $1
+                    AND NOT COALESCE(table_id = ANY($2::text[]), false)),
+                 (SELECT count(*) FROM public.table_path_id
+                  WHERE table_namespace = $1
+                    AND NOT COALESCE(table_id = ANY($2::text[]), false)),
+                 (SELECT count(*) FROM public.partition_info
+                  WHERE table_id = ANY($3::text[])),
+                 (SELECT count(*) FROM public.data_commit_info
+                  WHERE table_id = ANY($3::text[]))",
+            &[&namespace, &protected_ids, &non_fixture_ids],
+        ),
+    )
+    .await?;
+    Ok(NamespaceResidue {
+        table_info: row.try_get(0)?,
+        table_name_id: row.try_get(1)?,
+        table_path_id: row.try_get(2)?,
+        partition_info: row.try_get(3)?,
+        data_commit_info: row.try_get(4)?,
+    })
+}
+
 /// Tables in PostgreSQL-only schemas, which the public drop-by-name path
 /// cannot address. Cleanup removes them by table id before deleting the
 /// namespace.

@@ -613,6 +613,43 @@ fn hoisted_expressions(plan: &LogicalPlan) -> HashMap<String, Expr> {
     exprs
 }
 
+/// The alias a computed grouping key carries when no projection above the
+/// aggregate names it: a hoisted alias whose expression is the key, or the
+/// aggregate output field's own name when it is a plain identifier (an
+/// unaliased key's field name is the expression text, which the identifier
+/// check rejects).
+fn computed_group_key_alias(
+    aggregate: &datafusion::logical_expr::Aggregate,
+    index: usize,
+    expr: &Expr,
+    hoisted: &HashMap<String, Expr>,
+) -> Option<String> {
+    for (name, value) in hoisted {
+        if resolve_hoisted(value, hoisted) == *expr {
+            return Some(name.clone());
+        }
+    }
+    // The aggregate's own output field name: the subquery alias when the
+    // optimizer kept one.  When it is the expression text instead (a
+    // computed grouping key whose select alias the optimizer dropped),
+    // synthesize an identifier: expression text carries commas and
+    // parentheses that break downstream SQL generation.
+    let field = aggregate.schema.fields().get(index)?;
+    let name = field.name();
+    let identifier = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_');
+    if identifier {
+        Some(name.clone())
+    } else {
+        Some(format!("__ivm_group_{index}"))
+    }
+}
+
 /// Replace the hoisted aliases a predicate refers to by their expressions.
 fn resolve_hoisted(expr: &Expr, hoisted: &HashMap<String, Expr>) -> Expr {
     resolve_hoisted_with(expr, hoisted, &mut std::collections::HashSet::new())
@@ -668,7 +705,18 @@ fn value_argument(
     let resolved = resolve_hoisted(arg, hoisted);
     let inner = if strip_cast {
         match &resolved {
-            Expr::Cast(cast) => cast.expr.as_ref(),
+            // A decimal cast can round each row before the sum; it is part of
+            // the aggregate's semantics.  A non-decimal cast is the planner's
+            // numeric coercion and the aggregate accumulator applies the same
+            // conversion, so dropping it keeps the existing layout.
+            Expr::Cast(cast)
+                if !matches!(
+                    cast.field.data_type(),
+                    DataType::Decimal128(..) | DataType::Decimal256(..)
+                ) =>
+            {
+                cast.expr.as_ref()
+            }
             other => other,
         }
     } else {
@@ -680,7 +728,12 @@ fn value_argument(
     }
 }
 
-/// A `SUM`/`AVG` argument (numeric coercion casts are dropped).
+/// A `SUM`/`AVG` argument.
+///
+/// A decimal cast is preserved: an explicit `CAST(x AS DECIMAL(p, s))` rounds
+/// each row before the sum, and dropping it changes the result (for example
+/// `SUM(CAST(price * (1 - discount) AS DECIMAL(18,2)))`).  A non-decimal
+/// numeric coercion is idempotent per row and is dropped.
 fn sum_value_argument(arg: &Expr, hoisted: &HashMap<String, Expr>) -> Result<AggValue> {
     value_argument(arg, hoisted, true)
 }
@@ -891,6 +944,18 @@ fn analyze_grouping_sets(
                     .unwrap_or_else(|| column.name.clone()),
                 _ => projection
                     .and_then(|projection| projection_alias(projection, expr))
+                    .or_else(|| {
+                        let index = aggregate
+                            .group_expr
+                            .iter()
+                            .position(|group| strip_alias(group) == strip_alias(expr))?;
+                        computed_group_key_alias(
+                            aggregate,
+                            index,
+                            strip_alias(expr),
+                            &hoisted_expressions(&aggregate.input),
+                        )
+                    })
                     .ok_or_else(|| unsupported("GROUP BY expressions need an alias"))?,
             };
             let rendered = match strip_alias(expr) {
@@ -1211,7 +1276,7 @@ pub(super) fn analyze_aggregate(
 
     let mut group_keys = Vec::with_capacity(aggregate.group_expr.len());
     let mut group_exprs = Vec::with_capacity(aggregate.group_expr.len());
-    for expr in &aggregate.group_expr {
+    for (index, expr) in aggregate.group_expr.iter().enumerate() {
         // The select alias names the materialized key column.
         let alias = projection.and_then(|projection| projection_alias(projection, expr));
         let mut inner = expr;
@@ -1233,7 +1298,14 @@ pub(super) fn analyze_aggregate(
                 group_exprs.push(column.name.clone());
             }
             other => {
+                // The optimizer may substitute a derived projection's
+                // expression into the grouping key, leaving no alias above
+                // the aggregate; the aggregate's own output field still
+                // carries the subquery alias name.
                 let name = alias
+                    .or_else(|| {
+                        computed_group_key_alias(aggregate, index, other, &hoisted_exprs)
+                    })
                     .ok_or_else(|| unsupported("GROUP BY expressions need an alias"))?;
                 let resolved = resolve_hoisted(other, &hoisted_exprs);
                 group_keys.push(name);
@@ -3022,8 +3094,9 @@ fn analyze_computed_agg(
 ///
 /// Only derived steps qualify: their MV is internal and can carry the hidden
 /// row count without changing a user target.  The aggregate layout must be
-/// `SUM` plus scalars over the group keys, with plain group keys and a keyed
-/// source so a contribution can subtract the old value.
+/// decomposable into the accumulator plan, with plain group keys (or none,
+/// for a global view) and a keyed source so a contribution can subtract the
+/// old value.
 #[allow(clippy::too_many_arguments)]
 fn multi_agg_mv_state_eligible(
     derived: bool,
@@ -3038,7 +3111,6 @@ fn multi_agg_mv_state_eligible(
         || having.is_some()
         || having_lookup
         || !group_exprs.is_empty()
-        || group_keys.is_empty()
         || source.primary_keys.is_empty()
     {
         return Ok(false);
@@ -3058,7 +3130,7 @@ fn peel_plain(plan: &LogicalPlan) -> &LogicalPlan {
 }
 
 /// Whether an expression contains a scalar subquery.
-fn has_scalar_subquery(expr: &Expr) -> bool {
+pub(super) fn has_scalar_subquery(expr: &Expr) -> bool {
     let mut found = false;
     let _ = expr.apply(|node| {
         if matches!(node, Expr::ScalarSubquery(_)) {
@@ -3160,6 +3232,235 @@ fn combine_filters(previous: Option<String>, pushed: Option<String>) -> Option<S
 /// Build the maintained view of a grouped statement whose `HAVING` compares
 /// an aggregate against a scalar subquery over another source.
 #[allow(clippy::too_many_arguments)]
+/// Direction of a value expression as the lookup column grows: +1 grows,
+/// -1 shrinks, 0 does not depend on it.  The bool marks a compile-time
+/// constant (whose sign the direction already carries).  `None` is
+/// anything not provably monotonic (products of two varying expressions,
+/// function calls over the lookup, ...).
+fn lookup_value_direction(expr: &Expr, lookup_column: &str) -> Option<(i8, bool)> {
+    match expr {
+        Expr::Column(column) => {
+            if column.name == lookup_column {
+                Some((1, false))
+            } else {
+                Some((0, false))
+            }
+        }
+        Expr::Literal(scalar, _) => Some((scalar_sign(scalar), true)),
+        Expr::Cast(cast) => lookup_value_direction(&cast.expr, lookup_column),
+        Expr::BinaryExpr(binary) => {
+            let left = lookup_value_direction(&binary.left, lookup_column)?;
+            let right = lookup_value_direction(&binary.right, lookup_column)?;
+            match binary.op {
+                Operator::Plus => combine_add(left, right),
+                Operator::Minus => combine_add(left, (-right.0, right.1)),
+                Operator::Multiply => {
+                    if left.1 && right.1 {
+                        Some((0, true))
+                    } else if left.1 || right.1 {
+                        Some((left.0 * right.0, false))
+                    } else {
+                        None
+                    }
+                }
+                Operator::Divide => {
+                    if right.1 && right.0 > 0 {
+                        Some((left.0, false))
+                    } else if right.1 && right.0 < 0 {
+                        Some((-left.0, false))
+                    } else if left.1 && left.0 == 0 {
+                        Some((0, true))
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    if contains_lookup_column(expr, lookup_column) {
+                        None
+                    } else {
+                        Some((0, false))
+                    }
+                }
+            }
+        }
+        _ => {
+            if contains_lookup_column(expr, lookup_column) {
+                None
+            } else {
+                Some((0, false))
+            }
+        }
+    }
+}
+
+fn combine_add(left: (i8, bool), right: (i8, bool)) -> Option<(i8, bool)> {
+    if left.1 && right.1 {
+        // Both constant: the sum's sign is not tracked, but the combined
+        // expression is constant and independent of the lookup.
+        Some((0, true))
+    } else if left.0 == 0 {
+        Some(right)
+    } else if right.0 == 0 {
+        Some(left)
+    } else if left.0 == right.0 {
+        Some((left.0, false))
+    } else {
+        None
+    }
+}
+
+fn scalar_sign(scalar: &datafusion::scalar::ScalarValue) -> i8 {
+    use datafusion::scalar::ScalarValue;
+    let order = |value: i128| match value.cmp(&0) {
+        std::cmp::Ordering::Greater => 1i8,
+        std::cmp::Ordering::Less => -1i8,
+        std::cmp::Ordering::Equal => 0,
+    };
+    let sign = match scalar {
+        ScalarValue::Int8(Some(v)) => order(i128::from(*v)),
+        ScalarValue::Int16(Some(v)) => order(i128::from(*v)),
+        ScalarValue::Int32(Some(v)) => order(i128::from(*v)),
+        ScalarValue::Int64(Some(v)) => order(*v as i128),
+        ScalarValue::Float32(Some(v)) => {
+            if v.is_nan() {
+                0
+            } else if *v > 0.0 {
+                1
+            } else if *v < 0.0 {
+                -1
+            } else {
+                0
+            }
+        }
+        ScalarValue::Float64(Some(v)) => {
+            if v.is_nan() {
+                0
+            } else if *v > 0.0 {
+                1
+            } else if *v < 0.0 {
+                -1
+            } else {
+                0
+            }
+        }
+        ScalarValue::Decimal128(Some(v), _, _) => order(*v),
+        _ => 0,
+    };
+    match sign {
+        -1 => -1,
+        1 => 1,
+        _ => 0,
+    }
+}
+
+fn contains_lookup_column(expr: &Expr, lookup_column: &str) -> bool {
+    expr.exists(|node| {
+        Ok(matches!(node, Expr::Column(column) if column.name == lookup_column))
+    })
+    .unwrap_or(false)
+}
+
+/// Direction of a predicate's truth as the lookup value grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredicateDirection {
+    /// More rows pass as the lookup grows.
+    Increasing,
+    /// Fewer rows pass as the lookup grows.
+    Decreasing,
+    /// Independent of the lookup value.
+    Constant,
+}
+
+/// Whether `expr` (a HAVING predicate with the scalar subquery replaced by
+/// the lookup column) is provably monotonic in the lookup value, and if so
+/// which way its passing set moves.  `None` when not provable (equality
+/// against the lookup, mixed directions, ...).
+fn predicate_lookup_direction(
+    expr: &Expr,
+    lookup_column: &str,
+) -> Option<PredicateDirection> {
+    use PredicateDirection::{Constant, Decreasing, Increasing};
+    match expr {
+        Expr::BinaryExpr(binary) => {
+            use datafusion::logical_expr::Operator;
+            match binary.op {
+                Operator::And | Operator::Or => {
+                    let left = predicate_lookup_direction(&binary.left, lookup_column)?;
+                    let right = predicate_lookup_direction(&binary.right, lookup_column)?;
+                    Some(match (left, right) {
+                        (a, b) if a == b => a,
+                        (Constant, other) | (other, Constant) => other,
+                        _ => return None,
+                    })
+                }
+                Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {
+                    let left = lookup_value_direction(&binary.left, lookup_column)?;
+                    let right = lookup_value_direction(&binary.right, lookup_column)?;
+                    let relative = left.0 - right.0;
+                    let truth = match binary.op {
+                        Operator::Gt | Operator::GtEq => relative,
+                        _ => -relative,
+                    };
+                    match truth {
+                        1 => Some(Increasing),
+                        -1 => Some(Decreasing),
+                        _ => {
+                            if left.1 && right.1 {
+                                Some(Constant)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if contains_lookup_column(expr, lookup_column) {
+                        None
+                    } else {
+                        Some(Constant)
+                    }
+                }
+            }
+        }
+        Expr::Not(inner) => match predicate_lookup_direction(inner, lookup_column)? {
+            Increasing => Some(Decreasing),
+            Decreasing => Some(Increasing),
+            Constant => Some(Constant),
+        },
+        Expr::Cast(cast) => predicate_lookup_direction(&cast.expr, lookup_column),
+        _ => {
+            if contains_lookup_column(expr, lookup_column) {
+                None
+            } else {
+                Some(Constant)
+            }
+        }
+    }
+}
+
+/// The combined direction of the rewritten HAVING conjuncts: decreasing
+/// only when every conjunct is decreasing or lookup-independent and at
+/// least the combination is provably decreasing.
+fn lookup_direction_decreasing(rewritten: &[Expr], lookup: &HavingSubquery) -> bool {
+    if !lookup.join_keys.is_empty() {
+        return false;
+    }
+    let mut combined = PredicateDirection::Constant;
+    for expr in rewritten {
+        let Some(direction) = predicate_lookup_direction(expr, IVM_HAVING_LOOKUP_COLUMN)
+        else {
+            return false;
+        };
+        combined = match (combined, direction) {
+            (a, b) if a == b => a,
+            (PredicateDirection::Constant, other)
+            | (other, PredicateDirection::Constant) => other,
+            _ => return false,
+        };
+    }
+    combined == PredicateDirection::Decreasing
+}
+
 fn analyze_having_aggregate(
     aggregate: &Aggregate,
     group_keys: Vec<String>,
@@ -3218,6 +3519,7 @@ fn analyze_having_aggregate(
         &aggregates,
         &[IVM_HAVING_LOOKUP_COLUMN],
     )?;
+    let decreasing = lookup_direction_decreasing(&rewritten, &lookup);
     Ok(ViewSpec::MultiAgg {
         view_id: request.view_id.clone(),
         source_table_id: source.table_id.clone(),
@@ -3243,6 +3545,7 @@ fn analyze_having_aggregate(
             right_keys: lookup.right_keys,
             column: IVM_HAVING_LOOKUP_COLUMN.to_string(),
             filter: lookup.filter,
+            decreasing,
         }),
         state_table_id: None,
         mv_state: false,
@@ -4046,12 +4349,23 @@ mod tests {
         };
         assert_eq!(normalized(having.as_deref()).as_deref(), Some("bucket > 2"));
 
-        // A group expression needs an alias.
-        assert!(
-            analyze("select v % 10, sum(v) from src group by v % 10")
-                .await
-                .is_err()
-        );
+        // A group expression without an alias materializes under a
+        // synthesized key name (the optimizer dropped the select alias;
+        // the aggregate output field is named by its expression text,
+        // which cannot be a column name).
+        let analyzed = analyze("select v % 10, sum(v) from src group by v % 10")
+            .await
+            .unwrap();
+        let ViewSpec::SumCount {
+            group_keys,
+            group_exprs,
+            ..
+        } = analyzed.spec
+        else {
+            panic!("expected a sum/count spec");
+        };
+        assert_eq!(group_keys, vec!["__ivm_group_0".to_string()]);
+        assert_eq!(group_exprs, vec!["(v % 10)".to_string()]);
     }
 
     #[tokio::test]
@@ -5602,5 +5916,21 @@ mod tests {
         let resolved = resolve_hoisted(&Expr::Column(Column::from_name("v")), &hoisted);
         let rendered = format!("{resolved}").to_ascii_uppercase();
         assert!(rendered.contains("CAST"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn keeps_a_decimal_sum_cast() {
+        // The cast rounds each row before the sum; dropping it changes the
+        // result (for example `SUM(CAST(price * (1 - discount) AS
+        // DECIMAL(18,2)))`).
+        let analyzed =
+            analyze("select g, sum(cast(v as decimal(18,2))) from src group by g")
+                .await
+                .unwrap();
+        let ViewSpec::SumCount { value_expr, .. } = analyzed.spec else {
+            panic!("expected a sum/count spec");
+        };
+        let value_expr = value_expr.expect("a decimal sum keeps its expression");
+        assert!(value_expr.contains("CAST"), "{value_expr}");
     }
 }
