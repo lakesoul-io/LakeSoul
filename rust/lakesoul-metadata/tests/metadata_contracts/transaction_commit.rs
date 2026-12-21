@@ -755,3 +755,108 @@ async fn compaction_registers_only_unpinned_discard_paths() -> Result<()> {
     client.drop_table(&name, NAMESPACE).await?;
     Ok(())
 }
+
+/// Regression test for #1529: schema DDL (`DROP SCHEMA` / `RENAME SCHEMA`)
+/// must lock `pg.views` before `pg.schemas` so it cannot deadlock against a
+/// concurrent `delete from namespace` whose `ON DELETE CASCADE` triggers
+/// lock `pg.views` before `pg.schemas`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_drop_does_not_deadlock_with_namespace_delete() -> Result<()> {
+    use lakesoul_metadata::{MetadataChangeSet, PgSchemaChange};
+    use lakesoul_metadata_proto::entity::Namespace;
+    use std::time::Duration;
+
+    let client = MetaDataClient::from_env().await?;
+    let pool = client.pooled_client().lock().await.clone();
+    let ns_drop = unique_name("ns_drop");
+    let ns_del = unique_name("ns_del");
+    let schema = unique_name("schema");
+
+    let ns_row = |name: &str| Namespace {
+        namespace: name.to_string(),
+        properties: "{}".to_string(),
+        comment: String::new(),
+        domain: "public".to_string(),
+        creator: "test".to_string(),
+    };
+    client.create_namespace(ns_row(&ns_drop)).await?;
+    client.create_namespace(ns_row(&ns_del)).await?;
+    client
+        .commit_metadata_transaction(MetadataChangeSet {
+            schemas: vec![PgSchemaChange::Create {
+                namespace: ns_drop.clone(),
+                schema: schema.clone(),
+                creator: "test".to_string(),
+                domain: "public".to_string(),
+                comment: None,
+                if_not_exists: false,
+            }],
+            ..Default::default()
+        })
+        .await?;
+
+    // Hold RowExclusiveLock on pg.views (matching the first FK cascade step
+    // of `delete from namespace`), then start DROP SCHEMA on another
+    // connection. Before the fix, DROP SCHEMA acquired ShareRowExclusiveLock
+    // on pg.schemas first and waited on pg.views, deadlocking when the first
+    // transaction ran `delete from namespace` and cascaded into pg.schemas.
+    let mut blocker = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let observer = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let blocker_pid: i32 = blocker
+        .query_one("select pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let tx = blocker.transaction().await?;
+    tx.batch_execute("lock table pg.views in row exclusive mode")
+        .await?;
+
+    let drop_client = client.clone();
+    let drop_ns = ns_drop.clone();
+    let drop_schema = schema.clone();
+    let drop_task = tokio::spawn(async move {
+        drop_client
+            .commit_metadata_transaction(MetadataChangeSet {
+                schemas: vec![PgSchemaChange::Drop {
+                    namespace: drop_ns,
+                    schema: drop_schema,
+                    if_exists: false,
+                }],
+                ..Default::default()
+            })
+            .await
+    });
+
+    // Wait until DROP SCHEMA is blocked waiting on our pg.views lock.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "select exists (
+                        select 1 from pg_stat_activity
+                        where $1 = any(pg_blocking_pids(pid))
+                    )",
+                    &[&blocker_pid],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                break Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("DROP SCHEMA never waited on pg.views lock")?;
+
+    tx.execute(
+        "delete from namespace where namespace = $1::TEXT",
+        &[&ns_del],
+    )
+    .await?;
+    tx.commit().await?;
+
+    drop_task.await.expect("drop task join")?;
+
+    client.delete_namespace_by_namespace(&ns_drop).await?;
+    Ok(())
+}

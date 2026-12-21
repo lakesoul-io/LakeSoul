@@ -3308,6 +3308,30 @@ impl MetaDataClient {
         validate_and_sort_data_commits(&mut data)?;
         validate_metadata_changes(&creates, &alters, &drops, &data)?;
 
+        // Schema DDL takes a short metadata lock. A concurrent CREATE TABLE
+        // must not insert a row into a schema that is being renamed or
+        // dropped between the object scan and this transaction.
+        //
+        // Acquire `pg.views` before `pg.schemas` to match the ON DELETE
+        // CASCADE trigger order of `delete from namespace` (see
+        // `script/meta_init.sql` and `V4000001__release_4_1_0.sql`), and take
+        // the table lock before any `table_info` row locks below so concurrent
+        // schema DDL transactions cannot deadlock upgrading `RowShareLock` to
+        // `ShareRowExclusiveLock`.
+        if schemas.iter().any(|change| {
+            matches!(
+                change,
+                PgSchemaChange::Rename { .. } | PgSchemaChange::Drop { .. }
+            )
+        }) {
+            transaction
+                .batch_execute(
+                    "lock table pg.views, pg.schemas, table_info \
+                     in share row exclusive mode",
+                )
+                .await?;
+        }
+
         // A new table has no row to lock until its CREATE is applied.
         let create_ids = creates
             .iter()
@@ -3338,23 +3362,6 @@ impl MetaDataClient {
                     "table {table_id} no longer exists"
                 )));
             }
-        }
-
-        // Schema DDL takes a short metadata lock. A concurrent CREATE TABLE
-        // must not insert a row into a schema that is being renamed or
-        // dropped between the object scan and this transaction.
-        if schemas.iter().any(|change| {
-            matches!(
-                change,
-                PgSchemaChange::Rename { .. } | PgSchemaChange::Drop { .. }
-            )
-        }) {
-            transaction
-                .batch_execute(
-                    "lock table pg.schemas, table_info, pg.views \
-                     in share row exclusive mode",
-                )
-                .await?;
         }
 
         // Drop contained objects before their schema. Table drops come before
