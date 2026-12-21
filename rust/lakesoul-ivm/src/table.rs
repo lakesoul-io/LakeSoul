@@ -3216,6 +3216,7 @@ mod lookup_source_cache_tests {
         let group = PartitionFiles {
             partition_desc: files[0].partition_desc.clone(),
             files: vec![files[0].path.clone()],
+            total_bytes: 0,
         };
         let columns = vec!["id".to_string()];
         let types = vec![DataType::Int64];
