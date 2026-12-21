@@ -75,6 +75,10 @@ but do not use the top-k index path.
   query has only that exact `text_match` plus `ORDER BY text_score DESC LIMIT k`,
   the duplicate upper filter is removed and the scan verification is the single
   exact check.
+- Natural-language punctuation (`-`, `+`, parentheses, colons) is treated as
+  ordinary text; only explicit syntax (quoted phrases, standalone
+  `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, `text:` field prefix,
+  prefix/suffix wildcards, `~`/`^`) uses the query parser.
 - Exact-cover queries (no CDC, one active file, one split, matching analyzer,
   PK/score-only projection) use the index-only fast path. Queries with extra
   predicates (for example `AND id > 0`) or payload projections still read and

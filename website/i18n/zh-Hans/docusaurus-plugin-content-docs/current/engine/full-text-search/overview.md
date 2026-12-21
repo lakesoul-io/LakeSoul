@@ -30,7 +30,8 @@ LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索�
 在 8.84M 文档全量 MS MARCO（真实 MinIO）上，需要区分两层口径：
 
 - **引擎级**（Rust `lakesoul-text` 直接查询 prepared split，旧口径）：p50 从 55.0 ms 降到 5.12 ms，构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB，索引构建从 130.0 s 降到 98.1 s。该数字只衡量索引引擎本身，**不是** Python scan / DataFusion SQL 的端到端延迟。
-- **端到端（index-only 快路径，2026-12-21 查询修复后）**（Python SDK 流式写入 + `build_text_index`，同一张表用 Python 有序 scan 或 DataFusion SQL 查 top-100，单 shard）：MS MARCO 数据写入 92.2 s、索引构建 94.1 s、构建峰值 RSS 6.20 GiB；100 条均匀采样查询中，Python scan p50 为 19.95 ms（41.6 QPS），DataFusion SQL p50 为 20.06 ms（41.4 QPS），两者 top-100 集合与顺序一致。修复前同一口径为 1,762 / 1,599 ms；主要成本曾是 10× 候选过取、精确校验回表、SQL 残余谓词与投影问题、Python 物化。SciFact、TREC-COVID、T2Retrieval、mMARCO 及 CDC/更新/回退路径的结果和边界见 T8。
+- **端到端（index-only 快路径，2026-12-21 查询修复后）**（Python SDK 流式写入 + `build_text_index`，同一张表用 Python 有序 scan 或 DataFusion SQL 查 top-100，单 shard）：MS MARCO 数据写入 92.2 s、索引构建 94.1 s、构建峰值 RSS 6.20 GiB；100 条均匀采样查询中，Python scan p50 为 19.69 ms（42.3 QPS），DataFusion SQL p50 为 20.30 ms（41.5 QPS），两者 top-100 集合与顺序一致。修复前同一口径为 1,762 / 1,599 ms；主要成本曾是 10× 候选过取、精确校验回表、SQL 残余谓词与投影问题、Python 物化。SciFact、TREC-COVID、T2Retrieval、mMARCO 及 CDC/更新/回退路径的结果和边界见 T8。
+- **质量得分（全查询，2026-12-21 查询语法修复后）**：修复 `has_query_syntax` 对自然语言标点的误判后，nDCG@10 为 SciFact **0.661084**、TREC-COVID **0.570176**、T2Retrieval **0.624185**、MS MARCO **0.220687**、mMARCO **0.142536**，与 bm25s/Tantivy/Lucene 基本持平（SciFact/TREC）或与 Tantivy 持平（T2/mMARCO）；完整对照见 T8。
 
 完整对比、查询采样口径和 4-bucket 对照见 [Benchmark](benchmarks.md) 的 T8 一节。Python 排序扫描的接口说明见 [API 参考](api.md) 与[配置](configuration.md)。
 

@@ -385,22 +385,37 @@ latency-optimized endpoint.
 | MS MARCO | 8,841,823 | 92.18 | 94.14 | 186.32 | 6,204.5 |
 | mMARCO | 8,841,823 | 96.77 | 239.99 | 336.76 | 5,536.4 |
 
-**Queries (top-100, one shard, fast path):**
+**Query latency (top-100, one shard, fast path; after the query-syntax fix):**
 
-| Dataset | Queries | Before scan p50 / QPS | Before SQL p50 / QPS | Final scan p50 / QPS | Final SQL p50 / QPS | Set/order match | nDCG@10 | Recall@100 |
-|---|---:|---|---|---|---|---:|---:|---:|
-| SciFact | 300 | 58.13 / 16.96 | 69.48 / 14.28 | **7.20 / 137.8** | **7.62 / 127.4** | 300/300 all | 0.626916 | 0.849222 |
-| TREC-COVID | 50 | 250.80 / 3.97 | 248.84 / 3.79 | **10.71 / 89.2** | **11.13 / 88.3** | 50/50 all | 0.439850 | 0.078649 |
-| T2Retrieval | 100 | 536.08 / 1.84 | 531.11 / 1.86 | **7.93 / 125.2** | **8.27 / 119.0** | 100/100 all | 0.542042 | 0.750313 |
-| MS MARCO | 100 | 1,761.83 / 0.57 | 1,598.55 / 0.62 | **19.95 / 41.6** | **20.06 / 41.4** | 100/100 all | 0.193482 | 0.652500 |
-| mMARCO | 100 | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **15.05 / 57.3** | **15.59 / 55.7** | 100/100 all | 0.112623 | 0.395000 |
+| Dataset | Latency queries | Before scan p50 / QPS | Before SQL p50 / QPS | Final scan p50 / QPS | Final SQL p50 / QPS | Set/order match |
+|---|---:|---|---|---|---|---:|
+| SciFact | 300 all | 58.13 / 16.96 | 69.48 / 14.28 | **6.93 / 142.7** | **7.35 / 135.6** | 300/300 all |
+| TREC-COVID | 50 all | 250.80 / 3.97 | 248.84 / 3.79 | **12.70 / 75.8** | **13.15 / 74.0** | 50/50 all |
+| T2Retrieval | 100 sample | 536.08 / 1.84 | 531.11 / 1.86 | **8.01 / 121.7** | **8.24 / 119.9** | 100/100 all |
+| MS MARCO | 100 sample | 1,761.83 / 0.57 | 1,598.55 / 0.62 | **19.69 / 42.3** | **20.30 / 41.5** | 100/100 all |
+| mMARCO | 100 sample | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **14.96 / 57.6** | **15.47 / 56.1** | 100/100 all |
+
+T2Retrieval/MS MARCO/mMARCO latency uses the 100-query sample; the quality scores below use the full query sets.
+
+**Quality (full query sets, after the query-syntax fix):**
+
+| Dataset | Queries | nDCG@10 | MRR@10 | Recall@10 | Recall@100 | Best other method nDCG |
+|---|---:|---:|---:|---:|---:|---|
+| SciFact (1b) | 300 | **0.661084** | 0.627037 | 0.790944 | **0.889222** | bm25s 0.662213 (-0.0011); Recall@100 above all three baselines |
+| SciFact (4b) | 300 | **0.660019** | 0.627249 | 0.785111 | 0.889222 | differs from 1b through per-shard BM25 statistics |
+| TREC-COVID | 50 | **0.570176** | 0.810833 | 0.015966 | 0.097368 | Lucene 0.573483 (-0.0033); Tantivy 0.568486 (+0.0017) |
+| T2Retrieval | 22,812 | **0.624185** | 0.775995 | 0.609460 | 0.789240 | bm25s 0.629801 (-0.0056); Tantivy 0.624300 (-0.0001) |
+| MS MARCO | 6,980 | **0.220687** | 0.177003 | 0.368350 | 0.625251 | bm25s 0.222503 (-0.0018); Tantivy 0.221119 (-0.0004) |
+| mMARCO | 6,980 | **0.142536** | 0.114828 | 0.238276 | 0.459253 | Lucene 0.153082 (-0.0105); Tantivy 0.142494 (+0.00004) |
 
 **4-bucket check (SDK default):**
 
 | Dataset | Before scan p50 | Before SQL p50 | Final scan p50 / QPS | Final SQL p50 / QPS | Set/order match |
 |---|---:|---:|---|---|---:|
-| SciFact 4b | 177.50 ms | 90.32 ms | **23.75 ms / 41.7** | **12.79 ms / 77.1** | 300/300 all |
+| SciFact 4b | 177.50 ms | 90.32 ms | **22.75 ms / 43.5** | **12.91 ms / 76.4** | 300/300 all |
 | TREC-COVID 4b | 274.87 ms | 138.75 ms | not included in the fast-path retest | not included | - |
+
+SciFact 4b quality is nDCG@10 0.660019 and Recall@100 0.889222.
 
 **Intermediate check (after verification/SQL fixes, before index-only):** SciFact 1b was 27.79 / 31.23 ms, SciFact 4b 58.62 / 33.18 ms, TREC-COVID 295.06 / 286.13 ms and T2Retrieval 479.07 / 472.16 ms. Direct verification and SQL fixes removed part of the cost, but row reads still dominated; index-only reduced latency to the 8–20 ms range.
 
@@ -412,14 +427,28 @@ latency-optimized endpoint.
 4. **SQL projection was ignored.** The text scan returned `id, body` for `SELECT id`; projection is now honoured and covered by a regression test.
 5. **Python metadata pool lifetime.** The process-wide catalog previously initialised its bb8 pool on each query's temporary Tokio runtime; after an empty result the runtime could be destroyed, timing out later queries. The catalog now uses `GLOBAL_RUNTIME`, and `OneReader` explicitly retains and releases index leases.
 6. **Missing trusted coverage proof.** The current fast path is gated by the conservative conditions in Method; CDC, incremental updates, payload projections and extra filters still use verified row reads.
+7. **Natural-language queries misclassified as explicit syntax (quality root cause).** The old `has_query_syntax` sent any query containing `-`, `+`, parentheses, a colon, `*`, etc. to QueryParser; the fix routes only explicit syntax forms through the parser. Evidence and full-query scores are below.
+
+**Quality fix (2026-12-21):**
+
+The old trigger rates were SciFact 131/300, TREC-COVID 40/50, T2Retrieval 144/22,812, MS MARCO 74/6,980 and mMARCO 24/6,980. Natural-language punctuation such as `COVID-19`, `0-dimensional`, `G-CSF`, `Ca2+`, `(SIDS)` and `16:9` was interpreted by QueryParser as negation, phrases or grouping, while bm25s/Tantivy/Lucene all analyze queries as term ORs. Plain-query diagnostics on the same index:
+
+| Dataset | raw nDCG@10 | plain nDCG@10 | raw Recall@100 | plain Recall@100 |
+|---|---:|---:|---:|---:|
+| SciFact | 0.626916 | 0.661084 | 0.849222 | 0.889222 |
+| TREC-COVID | 0.439940 | 0.568882 | 0.078649 | 0.097368 |
+| T2Retrieval | 0.620504 | 0.624595 | 0.784722 | 0.789645 |
+
+After the fix, natural-language punctuation is ordinary text; only quoted phrases, standalone `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, the `text:` field prefix, prefix/suffix wildcards, `~` fuzzy and `^` boost terms use QueryParser. The full-query scores above are post-fix: SciFact/TREC-COVID now match the other implementations, and T2Retrieval matches Tantivy; the remaining ~0.005/0.011 nDCG gap to bm25s/Lucene on T2/mMARCO comes from different jieba implementations (Python jieba, huaban jieba-analysis vs tantivy-jieba), not BM25 ranking. Explicit boolean syntax (`apple AND pie`, `(apple OR banana) AND pie`) keeps its QueryParser semantics and is covered by regression tests.
 
 **Correctness and boundaries:**
 
-- Fast-path results matched the pre-fast path query by query: SciFact 1b/4b 300/300, TREC-COVID 50/50, T2Retrieval 100/100 and mMARCO 100/100; MS MARCO matched all 100 sets and 99/100 orders (one boundary tie at position 87), while scan and SQL agreed 100/100.
-- `pytest tests/text -q`: 21 passed; Rust `text_search_tests`: 8 passed; `lakesoul-text`: 24 + 9 passed.
+- The query-syntax fix intentionally changes rankings for queries with natural-language punctuation, so SciFact/TREC scores improve and per-query results differ from pre-fix; scan and SQL agree on sets and order 100% for all datasets (full queries for SciFact/TREC; samples for T2/MS/mMARCO).
+- Fast-path performance was originally validated against pre-fast IDs query by query; fast and fallback paths now share the same index search and scoring, and fallback paths are covered by update, CDC, payload and mixed-bucket regressions.
+- `pytest tests/text -q`: 22 passed; Rust `text_search_tests`: 8 passed; `lakesoul-text`: 26 + 9 passed; `lakesoul-io`: 285 passed, 1 ignored.
 - CDC tables, updates/appends/compaction, large 4-bucket runs, payload projections and extra predicates remain follow-up work; extra predicates are still evaluated after `LIMIT` and need pushdown before top-k.
-- With four buckets, SQL (12.79 ms) is faster than Python scan (23.75 ms) because SQL reads buckets in parallel while Python merges and sorts them after serial native reads.
-- Quality scope: T2Retrieval/MS MARCO/mMARCO use 100 evenly spaced queries; SciFact/TREC-COVID use all queries.
+- With four buckets, SQL (12.91 ms) is faster than Python scan (22.75 ms) because SQL reads buckets in parallel while Python merges and sorts them after serial native reads.
+- Quality scope: all query sets are full-query; latency scope: SciFact/TREC-COVID full-query, T2Retrieval/MS MARCO/mMARCO 100-query sample.
 
 ### T8 appendix — engine-level reference (old scope, not end-to-end)
 
@@ -451,6 +480,14 @@ the same series as this page:
    sentence.  T2Retrieval nDCG was 0.038 with almost no candidates;
    analyzing plain query text into OR-combined terms raised it to 0.642
    (recall@100 80.5%), matching an independent jieba BM25 baseline.
+3. **Natural-language queries were misclassified as explicit syntax.** The old
+   `has_query_syntax` sent any query containing `-`, `+`, parentheses, a colon
+   or `*` to QueryParser, so `COVID-19`, `0-dimensional`, `G-CSF` and `(SIDS)`
+   in SciFact/TREC-COVID were treated as negation/phrases/grouping and scored
+   well below the other implementations. Since 2026-12-21 only explicit syntax
+   forms use QueryParser and natural-language punctuation stays on the term-OR
+   path; SciFact/TREC-COVID nDCG recovered from 0.6269/0.4399 to
+   0.6611/0.5702 (see T8).
 
 ## Conclusions
 
@@ -475,6 +512,14 @@ the same series as this page:
   Python ordered scan and DataFusion SQL are in the same range; with four
   buckets SQL is faster (see T8). The HTTP gateway is a compatibility layer,
   not the lowest-latency path.
+- **Query syntax determines small-set quality.** Natural-language punctuation
+  (`-`, `+`, parentheses, colons, mid-token `*`) must stay on the term-OR path;
+  only quoted phrases, standalone `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`,
+  the `text:` field prefix, prefix/suffix wildcards and `~`/`^` should use the
+  parser. After the fix, SciFact/TREC-COVID nDCG@10 recovered from
+  0.6269/0.4399 to **0.6611/0.5702**, matching bm25s/Tantivy/Lucene; the
+  remaining ~0.005/0.011 gap to bm25s/Lucene on T2Retrieval/mMARCO comes from
+  jieba implementation differences.
 
 ## Reproducing
 

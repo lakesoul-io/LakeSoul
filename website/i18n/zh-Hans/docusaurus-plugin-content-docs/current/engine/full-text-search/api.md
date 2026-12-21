@@ -196,7 +196,7 @@ LIMIT 10;
 - `text_match` 是精确过滤谓词；有有限 `LIMIT` 时规划器可能走索引候选路径。
 - `text_score` 可以投影到结果，也可以用于 `ORDER BY ... DESC`；需要有限 `LIMIT` 才会走索引 top-k。
 - 带 `ORDER BY text_score(...) DESC` 时，索引返回按各 bucket/split BM25 分数合并的近似全局 top-k；精确校验/上层 `text_match` 负责剔除陈旧候选。
-- 普通查询文本按索引分词器切分为词项后做 OR；引号短语需要 `with_positions=true`。
+- 普通查询文本按索引分词器切分为词项后做 OR；嵌入自然语言中的 `-`、`+`、括号、冒号等按普通标点处理。显式语法（引号短语、独立 `AND/OR/NOT/TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^`）才走 QueryParser；引号短语需要 `with_positions=true`。
 
 ## 5. Rust `lakesoul-text` API
 

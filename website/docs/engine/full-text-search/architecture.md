@@ -312,7 +312,7 @@ It separates two measurement levels:
 - **End to end (index-only fast path, after the query fixes)** (Python SDK
   write + `build_text_index`, then Python ordered scan or DataFusion SQL over
   the same table): MS MARCO data write 92.2 s, index build 94.1 s, peak build
-  RSS 6.20 GiB; top-100 query p50 is 19.95 ms for Python scan and 20.06 ms for
+  RSS 6.20 GiB; top-100 query p50 is 19.69 ms for Python scan and 20.30 ms for
   DataFusion SQL (100-query sample), with identical result sets and orders.
   Before the fixes the same scope measured 1,762 / 1,599 ms; the old cost was
   dominated by the 10× candidate over-fetch, exact verification row reads, SQL

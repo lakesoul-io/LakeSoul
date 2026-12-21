@@ -59,13 +59,19 @@ kept separate:
   (Python SDK streaming write + `build_text_index`; the same table queried
   through Python ordered scan or DataFusion SQL top-100, one shard): MS MARCO
   data write 92.2 s + index build 94.1 s, build peak RSS 6.20 GiB; over 100
-  evenly spaced queries, Python scan p50 was 19.95 ms (41.6 QPS) and
-  DataFusion SQL p50 was 20.06 ms (41.4 QPS); both entries returned identical
+  evenly spaced queries, Python scan p50 was 19.69 ms (42.3 QPS) and
+  DataFusion SQL p50 was 20.30 ms (41.5 QPS); both entries returned identical
   top-100 sets and orders. Before the fixes the same scope measured 1,762 /
   1,599 ms; the old cost was dominated by the 10× candidate over-fetch for
   `LIMIT 100`, exact verification row reads, SQL residual predicate and
   projection issues, and Python materialization. See T8 for SciFact,
   TREC-COVID, T2Retrieval, mMARCO, and CDC/update/fallback scope.
+- **Quality (full query sets, after the 2026-12-21 query-syntax fix):** after
+  fixing `has_query_syntax` to stop treating natural-language punctuation as
+  explicit syntax, nDCG@10 is SciFact **0.661084**, TREC-COVID **0.570176**,
+  T2Retrieval **0.624185**, MS MARCO **0.220687** and mMARCO **0.142536**,
+  matching bm25s/Tantivy/Lucene for SciFact/TREC-COVID and matching Tantivy
+  for T2Retrieval/mMARCO; the full comparison is in T8.
 
 See the T8 section in [Benchmarks](benchmarks.md) for the full comparison,
 query sampling, and 4-bucket sensitivity check. Python ordered scan options are

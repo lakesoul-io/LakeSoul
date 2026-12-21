@@ -281,22 +281,37 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 | MS MARCO | 8,841,823 | 92.18 | 94.14 | 186.32 | 6,204.5 |
 | mMARCO | 8,841,823 | 96.77 | 239.99 | 336.76 | 5,536.4 |
 
-**查询（top-100，1 shard，快路径）**：
+**查询延迟（top-100，1 shard，快路径；查询语法修复后）**：
 
-| 数据集 | 查询数 | 优化前 scan p50 / QPS | 优化前 SQL p50 / QPS | 最终 scan p50 / QPS | 最终 SQL p50 / QPS | 集合/顺序一致 | nDCG@10 | Recall@100 |
-|---|---:|---|---|---|---|---:|---:|---:|
-| SciFact | 300 | 58.13 / 16.96 | 69.48 / 14.28 | **7.20 / 137.8** | **7.62 / 127.4** | 300/300 全部 | 0.626916 | 0.849222 |
-| TREC-COVID | 50 | 250.80 / 3.97 | 248.84 / 3.79 | **10.71 / 89.2** | **11.13 / 88.3** | 50/50 全部 | 0.439850 | 0.078649 |
-| T2Retrieval | 100 | 536.08 / 1.84 | 531.11 / 1.86 | **7.93 / 125.2** | **8.27 / 119.0** | 100/100 全部 | 0.542042 | 0.750313 |
-| MS MARCO | 100 | 1,761.83 / 0.57 | 1,598.55 / 0.62 | **19.95 / 41.6** | **20.06 / 41.4** | 100/100 全部 | 0.193482 | 0.652500 |
-| mMARCO | 100 | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **15.05 / 57.3** | **15.59 / 55.7** | 100/100 全部 | 0.112623 | 0.395000 |
+| 数据集 | 延迟查询数 | 优化前 scan p50 / QPS | 优化前 SQL p50 / QPS | 最终 scan p50 / QPS | 最终 SQL p50 / QPS | 集合/顺序一致 |
+|---|---:|---|---|---|---|---:|
+| SciFact | 300 全查询 | 58.13 / 16.96 | 69.48 / 14.28 | **6.93 / 142.7** | **7.35 / 135.6** | 300/300 全部 |
+| TREC-COVID | 50 全查询 | 250.80 / 3.97 | 248.84 / 3.79 | **12.70 / 75.8** | **13.15 / 74.0** | 50/50 全部 |
+| T2Retrieval | 100 采样 | 536.08 / 1.84 | 531.11 / 1.86 | **8.01 / 121.7** | **8.24 / 119.9** | 100/100 全部 |
+| MS MARCO | 100 采样 | 1,761.83 / 0.57 | 1,598.55 / 0.62 | **19.69 / 42.3** | **20.30 / 41.5** | 100/100 全部 |
+| mMARCO | 100 采样 | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **14.96 / 57.6** | **15.47 / 56.1** | 100/100 全部 |
+
+T2Retrieval/MS MARCO/mMARCO 的延迟仍为 100 条采样；质量得分见下表，均为全查询集。
+
+**质量得分（全查询，查询语法修复后）**：
+
+| 数据集 | 查询数 | nDCG@10 | MRR@10 | Recall@10 | Recall@100 | 对比其他方法（最佳 nDCG） |
+|---|---:|---:|---:|---:|---:|---|
+| SciFact（1b） | 300 | **0.661084** | 0.627037 | 0.790944 | **0.889222** | bm25s 0.662213（-0.0011）；Recall@100 高于三种基线 |
+| SciFact（4b） | 300 | **0.660019** | 0.627249 | 0.785111 | 0.889222 | 与 1b 的差异来自按 shard 的 BM25 统计量 |
+| TREC-COVID | 50 | **0.570176** | 0.810833 | 0.015966 | 0.097368 | Lucene 0.573483（-0.0033）；Tantivy 0.568486（+0.0017） |
+| T2Retrieval | 22,812 | **0.624185** | 0.775995 | 0.609460 | 0.789240 | bm25s 0.629801（-0.0056）；Tantivy 0.624300（-0.0001） |
+| MS MARCO | 6,980 | **0.220687** | 0.177003 | 0.368350 | 0.625251 | bm25s 0.222503（-0.0018）；Tantivy 0.221119（-0.0004） |
+| mMARCO | 6,980 | **0.142536** | 0.114828 | 0.238276 | 0.459253 | Lucene 0.153082（-0.0105）；Tantivy 0.142494（+0.00004） |
 
 **4-bucket 对照（SDK 默认 shard 数）**：
 
 | 数据集 | 优化前 scan p50 | 优化前 SQL p50 | 最终 scan p50 / QPS | 最终 SQL p50 / QPS | 集合/顺序一致 |
 |---|---:|---:|---|---|---:|
-| SciFact 4b | 177.50 ms | 90.32 ms | **23.75 ms / 41.7** | **12.79 ms / 77.1** | 300/300 全部 |
+| SciFact 4b | 177.50 ms | 90.32 ms | **22.75 ms / 43.5** | **12.91 ms / 76.4** | 300/300 全部 |
 | TREC-COVID 4b | 274.87 ms | 138.75 ms | 未纳入本次快路径复测 | 未纳入 | - |
+
+SciFact 4b 的质量得分为 nDCG@10 0.660019、Recall@100 0.889222。
 
 **中间对照（校验/SQL 修复后、index-only 之前）**：SciFact 1b 为 27.79 / 31.23 ms，SciFact 4b 为 58.62 / 33.18 ms，TREC-COVID 为 295.06 / 286.13 ms，T2Retrieval 为 479.07 / 472.16 ms；说明直接分词校验与 SQL 修复降低了一部分成本，但回表仍是主成本，index-only 才把延迟降到 8–20 ms 量级。
 
@@ -308,14 +323,28 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 4. **SQL 投影未裁剪**：旧文本 scan 忽略 projection，`SELECT id` 实际返回 `id, body`；现已裁剪并补充回归。
 5. **Python metadata pool 生命周期**：进程级 catalog 曾在每次查询的临时 Tokio runtime 上初始化 bb8 pool，空结果后 runtime 销毁导致后续查询超时；现将 catalog 绑定到 `GLOBAL_RUNTIME`，并由 `OneReader` 显式保留/释放租约。
 6. **缺少可信覆盖证明**：当前快路径只在 §口径 的保守条件下启用；CDC、增量/更新、payload 与额外过滤仍走精确校验回退。
+7. **自然语言查询被误判为显式语法（质量根因）**：旧 `has_query_syntax` 把任意 `-`、`+`、括号、冒号、`*` 等字符都切到 QueryParser；修复后只有明确语法形式才走查询解析器。证据与全查询得分见下。
+
+**质量得分修复（2026-12-21）**：
+
+旧入口的触发比例为 SciFact 131/300、TREC-COVID 40/50、T2Retrieval 144/22,812、MS MARCO 74/6,980、mMARCO 24/6,980。自然语言中的 `COVID-19`、`0-dimensional`、`G-CSF`、`Ca2+`、`(SIDS)`、`16:9` 等被 QueryParser 当成否定、短语或分组；bm25s/Tantivy/Lucene 基线均按词项 OR 解析。同一索引的 plain-query 诊断：
+
+| 数据集 | raw nDCG@10 | plain nDCG@10 | raw Recall@100 | plain Recall@100 |
+|---|---:|---:|---:|---:|
+| SciFact | 0.626916 | 0.661084 | 0.849222 | 0.889222 |
+| TREC-COVID | 0.439940 | 0.568882 | 0.078649 | 0.097368 |
+| T2Retrieval | 0.620504 | 0.624595 | 0.784722 | 0.789645 |
+
+修复后自然语言标点按普通文本处理；只有引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~` 模糊和 `^` 权重走 QueryParser。上表全查询得分即修复后结果：SciFact/TREC-COVID 已与三种基线基本持平，T2Retrieval 与 Tantivy 持平；T2Retrieval/mMARCO 与 bm25s/Lucene 的约 0.005/0.011 nDCG 差距来自不同 jieba 实现（Python jieba、huaban jieba-analysis vs tantivy-jieba），不是 BM25 排序差异。显式布尔语法（如 `apple AND pie`、`(apple OR banana) AND pie`）保留原有 QueryParser 语义，并已加入回归测试。
 
 **正确性与边界**：
 
-- 快路径结果与优化前逐查询对比：SciFact 1b/4b 300/300、TREC-COVID 50/50、T2Retrieval 100/100、mMARCO 100/100 完全一致；MS MARCO 集合 100/100、顺序 99/100（第 87 位边界同分排序），快路径下 scan 与 SQL 100/100 一致。
-- `pytest tests/text -q` 21 passed；Rust `text_search_tests` 8 passed；`lakesoul-text` 24 + 9 passed。
+- 查询语法修复改变了含自然语言标点查询的排序，因此 SciFact/TREC 的得分提升、逐查询结果与修复前不同，这是预期修正；修复后 scan 与 SQL 在全部数据集上集合与顺序 100% 一致（SciFact/TREC 全查询；T2/MS/mMARCO 采样）。
+- 快路径性能验证（查询语法修复前）曾与优化前逐查询 ID 完全一致；当前快路径与回退路径共用同一索引搜索/打分，回退路径由更新、CDC、payload 与混合 bucket 回归测试覆盖。
+- `pytest tests/text -q` 22 passed；Rust `text_search_tests` 8 passed；`lakesoul-text` 26 + 9 passed；`lakesoul-io` 285 passed、1 ignored。
 - CDC 表、更新/追加/compaction、4-bucket 大语料、payload 投影与额外谓词仍是后续工作；额外谓词在 `LIMIT` 之后求值的问题需要把过滤下推到 top-k 之前。
-- 4-bucket 下 SQL 快路径（12.79 ms）仍快于 Python scan（23.75 ms）：SQL 并行读取 bucket，Python scan 在 Python 侧合并再排序。
-- 质量口径：T2Retrieval/MS MARCO/mMARCO 为 100 条等距采样；SciFact/TREC-COVID 为全查询。
+- 4-bucket 下 SQL 快路径（12.91 ms）仍快于 Python scan（22.75 ms）：SQL 并行读取 bucket，Python scan 在 Python 侧合并再排序。
+- 质量口径：全部为全查询集；延迟口径：SciFact/TREC-COVID 为全查询，T2Retrieval/MS MARCO/mMARCO 为 100 条等距采样。
 
 ### T8 附录 — 引擎级参考（旧口径，非端到端）
 
@@ -337,6 +366,7 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 
 1. **Split 构建时后台合并的竞态。** 构建 200 万文档的 shard 时可能失败并报 Tantivy 的 *"segments that were merged could not be found"*：后台 merge 策略在读取 segment 列表与执行强制合并之间退休了这些 segment。现在构建 split 期间禁用后台合并，显式合并看到的是稳定的 segment 列表。
 2. **中文查询被解析为短语。** 当字段带位置索引时，Tantivy 会把不含空白的字面量转成短语查询，于是中文整句只能匹配包含该整句的文档。T2Retrieval 的 nDCG 只有 0.038、几乎没有候选；将普通查询文本按分词结果做 OR 组合后升到 0.642（recall@100 80.5%），与独立的 jieba BM25 基线一致。
+3. **自然语言查询被误判为显式语法。** 旧 `has_query_syntax` 把任意 `-`、`+`、括号、冒号、`*` 等字符都切到 QueryParser；SciFact/TREC-COVID 的 `COVID-19`、`0-dimensional`、`G-CSF`、`(SIDS)` 等被当作否定/短语/分组，nDCG 明显低于其他实现。2026-12-21 已改为只有明确语法形式才走 QueryParser，自然语言标点按普通文本分析；SciFact/TREC-COVID 的 nDCG 从 0.6269/0.4399 恢复到 0.6611/0.5702，详见 T8。
 
 ## 结论
 
@@ -346,7 +376,8 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 - **少用 shard。** 延迟随 shard 数近似线性增长，按 split 的 BM25 统计量还会让全局排序变近似；每个分区从 1 个 shard 起步，只有写入并行度需要时才增加。
 - **候选数 100 是甜点。** Recall@100 在此饱和；更多候选只增延迟，在本文语料上无收益。
 - **端到端入口按实测选择。** 旧结论“scan 一定更快 / SQL 多约 100 ms”不成立：1 shard 下 Python 有序 scan 与 DataFusion SQL 同量级，4 bucket 时 SQL 更快（见 T8）；HTTP 网关是兼容层，不是最低延迟路径。
-- **热路径已去重。** 查询只对每个不可变 split 打开一次 reader 和主键列；构建对严格递增唯一主键流跳过逐文档删除，并通过流式 bundle 上传避免整索引内存副本。这些改动不改变索引格式、upsert/compaction 语义和质量，详见 T8。
+- **查询语法决定小集质量。** 自然语言查询中的 `-`、`+`、括号、冒号、中间 `*` 应按普通文本分析；只有引号短语、独立 `AND/OR/NOT/TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^` 才走 QueryParser。修复后 SciFact/TREC-COVID 的 nDCG@10 从 0.6269/0.4399 恢复到 **0.6611/0.5702**，与 bm25s/Tantivy/Lucene 持平；T2Retrieval/mMARCO 与 bm25s/Lucene 剩余的约 0.005/0.011 差距来自 jieba 实现差异。
+- **热路径已去重。** 查询只对每个不可变 split 打开一次 reader 和主键列；构建对严格递增唯一主键流跳过逐文档删除，并通过流式 bundle 上传避免整索引内存副本。这些改动不改变索引格式、upsert/compaction 语义，详见 T8。
 
 ## 复现
 

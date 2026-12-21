@@ -213,6 +213,6 @@ SQL / scan / Daft
 2026-12 在完整 BEIR 数据集、真实 MinIO 上的复测见 [Benchmark 的 T8 一节](benchmarks.md)。该节区分两层口径：
 
 - **引擎级**（Rust `lakesoul-text` 直接查询 prepared split）：查询主键列复用使 MS MARCO p50 从 55.0 ms 降到 5.12 ms；流式构建和上传使构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB；删除路径消融证明逐文档 `delete_term` 是此前构建时间和内存的主要来源。
-- **端到端（index-only 快路径，查询修复后）**（Python SDK 写入 + `build_text_index`，Python 有序 scan / DataFusion SQL 查同一张表）：MS MARCO 数据写入 92.2 s、索引构建 94.1 s、构建峰值 RSS 6.20 GiB；top-100 查询 p50 为 Python scan 19.95 ms / DataFusion SQL 20.06 ms（100 条采样），两者结果集合与顺序一致。修复前同口径为 1,762 / 1,599 ms；旧成本来自 10× 候选过取、精确校验回表、SQL 残余谓词/投影问题与 Python 物化，而不是引擎内 BM25 打分本身。
+- **端到端（index-only 快路径，查询修复后）**（Python SDK 写入 + `build_text_index`，Python 有序 scan / DataFusion SQL 查同一张表）：MS MARCO 数据写入 92.2 s、索引构建 94.1 s、构建峰值 RSS 6.20 GiB；top-100 查询 p50 为 Python scan 19.69 ms / DataFusion SQL 20.30 ms（100 条采样），两者结果集合与顺序一致。修复前同口径为 1,762 / 1,599 ms；旧成本来自 10× 候选过取、精确校验回表、SQL 残余谓词/投影问题与 Python 物化，而不是引擎内 BM25 打分本身。
 
 完整数据、消融、采样口径与已知问题见 T8。

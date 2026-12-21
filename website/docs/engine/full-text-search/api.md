@@ -239,8 +239,11 @@ predicates, fallback without an index) are in the
 - With `ORDER BY text_score(...) DESC`, the index returns an approximate global
   top-k merged from per-bucket BM25 scores; exact verification / the residual
   `text_match` predicate removes stale candidates.
-- Plain query text is analyzed into OR terms; quoted phrases require
-  `with_positions=true`.
+- Plain query text is analyzed into OR terms; embedded `-`, `+`, parentheses
+  and colons in natural language are ordinary punctuation. Only explicit syntax
+  (quoted phrases, standalone `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`,
+  `text:` field prefix, prefix/suffix wildcards, `~`/`^`) uses the parser;
+  quoted phrases require `with_positions=true`.
 
 ## 5. Rust `lakesoul-text` API
 
