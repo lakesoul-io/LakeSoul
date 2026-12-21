@@ -6260,7 +6260,7 @@ mod tests {
     }
     async fn execute_lookup_rows(
         state: &SessionState,
-        config: FileScanConfig,
+        config: super::MergeScanInput,
         io: &LakeSoulIOConfig,
         id: i64,
     ) -> Vec<i64> {
@@ -6275,7 +6275,7 @@ mod tests {
         .unwrap()
         .expect("locator applies");
         assert_eq!(inputs.len(), 1);
-        let mut stream = inputs[0].execute(0, state.task_ctx()).unwrap();
+        let mut stream = inputs[0].plan.execute(0, state.task_ctx()).unwrap();
         let mut rows = Vec::new();
         while let Some(batch) = stream.next().await {
             let batch = batch.unwrap();
