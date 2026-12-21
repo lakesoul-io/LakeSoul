@@ -10,9 +10,9 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 ///
 /// Optimizer rules may duplicate a subtree (for example the dimension side of
 /// an existence join).  That is only exact when the subtree contains no
-/// volatile expressions, no row-limiting operators (`LIMIT`, top-k sort fetch,
-/// scan fetch/skip pushdown or `DISTINCT ON`), and no subqueries whose plans
-/// could contain them.
+/// volatile expressions, no order-sensitive aggregates or windows, no
+/// row-limiting operators (`LIMIT`, top-k sort fetch, scan fetch/skip pushdown
+/// or `DISTINCT ON`), and no subqueries whose plans could contain them.
 pub(crate) fn plan_is_repeatable(plan: &LogicalPlan) -> bool {
     let mut repeatable = true;
     let result = plan.apply_with_subqueries(|node| {
@@ -20,6 +20,7 @@ pub(crate) fn plan_is_repeatable(plan: &LogicalPlan) -> bool {
             node,
             LogicalPlan::Extension(_)
                 | LogicalPlan::Limit(_)
+                | LogicalPlan::Window(_)
                 | LogicalPlan::Distinct(datafusion::logical_expr::Distinct::On(_))
         ) {
             repeatable = false;
@@ -41,6 +42,15 @@ pub(crate) fn plan_is_repeatable(plan: &LogicalPlan) -> bool {
             let nondeterministic = expr
                 .exists(|expr| {
                     Ok(expr.is_volatile_node()
+                        || matches!(expr, Expr::WindowFunction(_))
+                        || matches!(
+                            expr,
+                            Expr::AggregateFunction(function)
+                                if !function
+                                    .func
+                                    .order_sensitivity()
+                                    .is_insensitive()
+                        )
                         || matches!(
                             expr,
                             Expr::ScalarSubquery(_)

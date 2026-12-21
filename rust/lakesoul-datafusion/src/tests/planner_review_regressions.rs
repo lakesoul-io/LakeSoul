@@ -487,22 +487,6 @@ fn f5_anti_join_is_not_estimated_as_tiny() {
 // Finding 7: every provider build lists data files of every partition.
 // ---------------------------------------------------------------------------
 
-/// Median wall time of `f` over `runs` calls.
-async fn median_ms<F, Fut>(runs: usize, mut f: F) -> f64
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let mut times = Vec::with_capacity(runs);
-    for _ in 0..runs {
-        let started = Instant::now();
-        f().await;
-        times.push(started.elapsed().as_secs_f64() * 1000.0);
-    }
-    times.sort_by(f64::total_cmp);
-    times[runs / 2]
-}
-
 #[test]
 fn f7_provider_build_cost_scales_with_partitions() {
     // The thread-local query counter counts the metadata queries issued while
@@ -527,7 +511,7 @@ fn f7_provider_build_cost_scales_with_partitions() {
                 .await?;
                 tables.push((partitions, name));
             }
-            let mut planning = Vec::new();
+            let mut queries = Vec::new();
             for (partitions, name) in &tables {
                 let table_id = LakeSoulTable::for_name(name)
                     .await?
@@ -562,37 +546,43 @@ fn f7_provider_build_cost_scales_with_partitions() {
                     cached_queries, 0,
                     "second size hint lookup must hit the cache"
                 );
-
-                // First statement on a fresh session (= a new PG connection):
-                // the per-session provider cache is empty, while the
-                // process-wide size hint is already warm.
-                let sql = format!("SELECT * FROM {name} WHERE part = 0");
-                let plan_ms = median_ms(5, || {
-                    let client = Arc::clone(&client);
-                    let sql = sql.clone();
-                    async move {
-                        let ctx = lakesoul_session(client).await.unwrap();
-                        ctx.sql(&sql)
-                            .await
-                            .unwrap()
-                            .create_physical_plan()
-                            .await
-                            .unwrap();
-                    }
-                })
-                .await;
                 eprintln!(
                     "f7: {partitions:>4} partitions: cold size hint used \
-                     {cold_queries} metadata queries, cached lookup used \
-                     {cached_queries}; fresh-session plan with cached hint \
-                     {plan_ms:.1} ms"
+                     {cold_queries} metadata queries, cached lookup used {cached_queries}"
                 );
-                planning.push(plan_ms);
+                queries.push(format!("SELECT * FROM {name} WHERE part = 0"));
             }
+            // First statement on a fresh session (= a new PG connection): the
+            // per-session provider cache is empty, while the process-wide size
+            // hint is already warm. Interleave both tables in each round so CPU
+            // contention affects both measurements similarly.
+            let mut times = [Vec::new(), Vec::new()];
+            for _ in 0..7 {
+                for (index, sql) in queries.iter().enumerate() {
+                    let started = Instant::now();
+                    let ctx = lakesoul_session(Arc::clone(&client)).await?;
+                    ctx.sql(sql).await?.create_physical_plan().await?;
+                    times[index].push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let planning: Vec<f64> = times
+                .iter_mut()
+                .map(|samples| {
+                    samples.sort_by(f64::total_cmp);
+                    samples[samples.len() / 2]
+                })
+                .collect();
+            eprintln!(
+                "f7: fresh-session plan with cached hint: {:.1} ms (1 partition), \
+                 {:.1} ms (1000 partitions)",
+                planning[0], planning[1]
+            );
             // The query reads one partition in both cases; planning it should
-            // not grow with the table's partition count.
+            // not grow with the table's partition count. The cold metadata
+            // query count above is the deterministic check; this loose timing
+            // bound guards against the old per-partition query pattern (~15x).
             assert!(
-                planning[1] < planning[0] * 3.0,
+                planning[1] < planning[0] * 6.0,
                 "planning a one-partition SELECT took {:.1} ms on a 1000-partition \
                  table vs {:.1} ms on a 1-partition table",
                 planning[1],
@@ -842,6 +832,105 @@ fn f6_non_repeatable_materialized_ctes_stay_single_eval() {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => failures.push(error),
                 Err(error) => failures.push(format!("volatile run {run}: {error}")),
+            }
+        }
+        workers.abort_all();
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    });
+}
+
+#[test]
+fn f6_order_sensitive_materialized_ctes_stay_single_eval() {
+    crate::tests::distributed_tests::run_distributed_test(async {
+        let client = Arc::new(MetaDataClient::from_env().await?);
+        let name = unique("pr1512_f6_order_sensitive");
+        let schema = i64_schema(&["part", "k"]);
+        crate::tests::create_table_with_file_format(
+            Arc::clone(&client),
+            &name,
+            LakeSoulIOConfigBuilder::new()
+                .with_schema(Arc::clone(&schema))
+                .with_range_partitions(vec!["part".to_string()])
+                .build(),
+            lakesoul_io::file_format::PhysicalFormat::Parquet,
+        )
+        .await?;
+        let data: Vec<_> = (0..24).map(|part| vec![part, part]).collect();
+        LakeSoulTable::for_name(&name)
+            .await?
+            .execute_upsert(rows_batch(schema, &data))
+            .await?;
+
+        let (urls, mut workers) = crate::tests::distributed_tests::spawn_workers(3).await;
+        let factory = crate::tests::distributed_tests::distributed_factory_sized(
+            Arc::clone(&client),
+            urls,
+            3,
+            Some(1),
+            false,
+        )?;
+
+        let queries = [
+            (
+                "distinct_on",
+                format!(
+                    "WITH t AS MATERIALIZED (SELECT DISTINCT ON (k % 2) k, \
+                     k % 2 AS g FROM {name}) \
+                     SELECT a.k AS x, b.k AS y FROM t a JOIN t b ON a.g = b.g"
+                ),
+                2usize,
+            ),
+            (
+                "row_number",
+                format!(
+                    "WITH t AS MATERIALIZED (SELECT k, row_number() OVER () AS rn \
+                     FROM {name}) \
+                     SELECT a.k AS x, b.k AS y FROM t a JOIN t b ON a.rn = b.rn"
+                ),
+                24usize,
+            ),
+            (
+                "first_value",
+                format!(
+                    "WITH t AS MATERIALIZED (SELECT first_value(k) AS k FROM {name}) \
+                     SELECT a.k AS x, b.k AS y FROM t a CROSS JOIN t b"
+                ),
+                1usize,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for run in 0..4 {
+            for (label, sql, expected_rows) in &queries {
+                let ctx = factory
+                    .create_session(&crate::session::LakeSoulSessionOptions::default())?;
+                let result = async {
+                    let df = ctx.sql(sql).await?;
+                    let optimized = df.clone().into_optimized_plan()?;
+                    let plan_text = optimized.display_indent().to_string();
+                    if !plan_text.contains("MaterializedCte") {
+                        return Ok::<_, datafusion::error::DataFusionError>(Err(format!(
+                            "{label} run {run}: order-sensitive CTE was inlined:\n{plan_text}"
+                        )));
+                    }
+                    let actual = rows(&df.collect().await?);
+                    if actual.len() != *expected_rows
+                        || actual
+                            .iter()
+                            .any(|row| row.len() != 2 || row[0] != row[1])
+                    {
+                        return Ok(Err(format!(
+                            "{label} run {run}: references disagreed: {actual:?}"
+                        )));
+                    }
+                    Ok(Ok(()))
+                }
+                .await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => failures.push(error),
+                    Err(error) => failures.push(format!("{label} run {run}: {error}")),
+                }
             }
         }
         workers.abort_all();
