@@ -35,13 +35,16 @@ use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::datasource::default_table_source::DefaultTableSource;
 use datafusion::logical_expr::TableSource;
-use datafusion::logical_expr::{Expr, LogicalPlan, Sort, TableScan};
+use datafusion::logical_expr::{Expr, Filter, LogicalPlan, Sort, TableScan};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
+use crate::datasource::table_provider::LakeSoulTableProvider;
+use crate::text_index::TextIndexTableConfig;
 use crate::udf::text_search_marker::{
     TEXT_SCORE_FUNCTION, find_user_text_match, is_marker_expr, marker_expr,
-    parse_text_score_call,
+    parse_text_match_call, parse_text_score_call, rewrite_with_configs,
 };
 
 /// Logical optimizer rule for the text-search pushdown (see module docs).
@@ -79,15 +82,19 @@ impl OptimizerRule for TextSearchPushdownRule {
         // and moves `text_score` into the index node: neither can see the rows
         // a block has staged for this table. Leave the plan alone then.
         let Some(found) = detect(&plan) else {
-            return Ok(Transformed::no(plan));
+            // Even without an ordered, limited index search, the residual
+            // `text_match` must use the table's analyzer rather than the
+            // UDF's default tokenizer.
+            return configure_text_matches(plan);
         };
         if crate::write_mode::table_source_has_staged_writes(&found.source) {
-            return Ok(Transformed::no(plan));
+            return configure_text_matches(plan);
         }
         let Some(with_marker) = rewrite_plan(plan.clone(), &found, true) else {
-            return Ok(Transformed::no(plan));
+            return configure_text_matches(plan);
         };
-        Ok(Transformed::yes(with_marker))
+        let configured = configure_text_matches(with_marker)?;
+        Ok(Transformed::yes(configured.data))
     }
 }
 
@@ -279,6 +286,67 @@ fn fetch_value(fetch: Option<&Expr>) -> Option<usize> {
     }
 }
 
+/// Rewrite a user-facing two-argument `text_match` on this filter node to
+/// the table's configured analyzer form, so physical evaluation does not
+/// silently fall back to the UDF's default tokenizer.
+///
+/// The optimizer calls a top-down rule on every node, so configure only the
+/// node given here. Rewriting descendants while visiting an ancestor would
+/// turn the predicate into the configured form before the pushdown rule sees
+/// the child `Sort`/`Limit`, preventing index pushdown.
+fn configure_text_matches(plan: LogicalPlan) -> DFResult<Transformed<LogicalPlan>> {
+    let LogicalPlan::Filter(filter) = &plan else {
+        return Ok(Transformed::no(plan));
+    };
+    if find_user_text_match(&filter.predicate).is_none() {
+        return Ok(Transformed::no(plan));
+    }
+    let Some(configs) = table_scan_text_configs(&filter.input) else {
+        return Ok(Transformed::no(plan));
+    };
+    let predicate = rewrite_with_configs(&filter.predicate, &configs);
+    if predicate == filter.predicate {
+        return Ok(Transformed::no(plan));
+    }
+    Ok(Transformed::yes(LogicalPlan::Filter(Filter::new(
+        predicate,
+        Arc::clone(&filter.input),
+    ))))
+}
+
+/// The text-index configuration of the LakeSoul table directly under a
+/// filter, when there is one.
+fn table_scan_text_configs(plan: &LogicalPlan) -> Option<Vec<TextIndexTableConfig>> {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let source = scan.source.downcast_ref::<DefaultTableSource>()?;
+            let provider = source
+                .table_provider
+                .as_ref()
+                .downcast_ref::<LakeSoulTableProvider>()?;
+            Some(provider.text_index_configs.clone())
+        }
+        LogicalPlan::Projection(projection) => table_scan_text_configs(&projection.input),
+        LogicalPlan::Filter(filter) => table_scan_text_configs(&filter.input),
+        LogicalPlan::SubqueryAlias(alias) => table_scan_text_configs(&alias.input),
+        LogicalPlan::Sort(sort) => table_scan_text_configs(&sort.input),
+        LogicalPlan::Limit(limit) => table_scan_text_configs(&limit.input),
+        _ => None,
+    }
+}
+
+/// A single user-facing `text_match(column, query)` call, not a conjunction
+/// with other predicates.
+fn is_exact_user_text_match(expr: &Expr) -> bool {
+    let Expr::ScalarFunction(call) = expr else {
+        return false;
+    };
+    if call.func.name() != "text_match" || call.args.len() != 2 {
+        return false;
+    }
+    parse_text_match_call(expr).is_some()
+}
+
 /// Rebuild the plan with the marker appended to the target scan and the
 /// relevance `Sort` (when present) removed.
 ///
@@ -289,6 +357,21 @@ fn rewrite_plan(
     found: &Detected,
     remove_sort: bool,
 ) -> Option<LogicalPlan> {
+    // Ordered index execution requests scores, which enables the reader's
+    // exact post-merge verification with the index's own analyzer header.
+    // When the filter is only the same `text_match` that produced the search,
+    // keep the verification in the scan and drop this redundant FilterExec.
+    // Leaving it above the scan both verifies candidates twice and evaluates
+    // them with the default 2-argument analyzer, which can drop rows when the
+    // table uses another tokenizer (for example hyphenated query terms).
+    if found.order_by
+        && let LogicalPlan::Filter(filter) = &plan
+        && is_exact_user_text_match(filter.predicate.as_ref())
+        && parse_text_match_call(&filter.predicate)
+            == Some((found.column.clone(), found.query.clone()))
+    {
+        return rewrite_plan((*filter.input).clone(), found, remove_sort);
+    }
     if let LogicalPlan::TableScan(scan) = &plan
         && Arc::ptr_eq(&scan.source, &found.source)
     {

@@ -38,7 +38,9 @@ use rootcause::compat::boxed_error::IntoBoxedError;
 use lakesoul_common::IndexKind;
 use lakesoul_io::config::{
     LakeSoulIOConfig, LakeSoulIOConfigBuilder, OPTION_KEY_FILE_FILTER_PUSHDOWN,
-    OPTION_KEY_TEXT_SEARCH_COLUMN, OPTION_KEY_TEXT_SEARCH_QUERY,
+    OPTION_KEY_TEXT_SEARCH_COLUMN, OPTION_KEY_TEXT_SEARCH_EXPECTED_POSITIONS,
+    OPTION_KEY_TEXT_SEARCH_EXPECTED_STORED, OPTION_KEY_TEXT_SEARCH_EXPECTED_TOKENIZER,
+    OPTION_KEY_TEXT_SEARCH_INDEX_ONLY, OPTION_KEY_TEXT_SEARCH_QUERY,
     OPTION_KEY_TEXT_SEARCH_SCORES, OPTION_KEY_TEXT_SEARCH_TOP_K,
     OPTION_KEY_TEXT_SEARCH_VERIFY,
 };
@@ -152,6 +154,23 @@ impl LakeSoulTextSearchExec {
         );
         let mut resolved_shards = Vec::with_capacity(index_prefixes.len());
         let mut leases = Vec::with_capacity(index_prefixes.len());
+        // When the query asks only for the primary key and/or the internal
+        // score, use the same narrowed reader schema for every bucket so
+        // index-only and verified buckets produce concat-compatible batches.
+        let ordered_reader_schema =
+            if self.text_search.order_by || self.text_search.expose_score {
+                index_only_reader_schema(&self.schema, &self.primary_keys)
+            } else {
+                None
+            };
+        // Narrow, exact-cover fast path: only PK/score projections, no CDC
+        // column, and one split whose recorded data file is the only active
+        // file of this bucket may skip the row read and verification.
+        let mut index_only_eligible = self.text_search.order_by
+            && self.cdc_column.is_empty()
+            && file_uris.len() == 1
+            && self.primary_keys.len() == 1
+            && ordered_reader_schema.is_some();
         for (index_prefix, _bucket) in index_prefixes {
             let view =
                 self.catalog
@@ -168,8 +187,18 @@ impl LakeSoulTextSearchExec {
                         )
                     })?;
             let Some(view) = view else {
+                index_only_eligible = false;
                 continue;
             };
+            if index_only_eligible {
+                let same_config = serde_json::from_slice::<TextIndexConfig>(&view.header)
+                    .ok()
+                    .is_some_and(|header| header == self.config);
+                let exact_single_file = view.segments.len() == 1
+                    && view.segments[0].data_files.len() == 1
+                    && view.segments[0].data_files[0] == file_uris[0];
+                index_only_eligible = same_config && exact_single_file;
+            }
             if !lakesoul_io::index::cache::is_loaded(
                 IndexKind::Text,
                 index_prefix.trim_end_matches('/'),
@@ -217,12 +246,31 @@ impl LakeSoulTextSearchExec {
             });
         }
 
+        index_only_eligible &= resolved_shards.len() == 1;
+        let reader_schema =
+            ordered_reader_schema.unwrap_or_else(|| Arc::clone(&self.file_schema));
         let mut builder = LakeSoulIOConfigBuilder::default()
             .with_files(file_uris)
             .with_primary_keys(self.primary_keys.clone())
-            .with_schema(Arc::clone(&self.file_schema))
+            .with_schema(reader_schema)
             .with_prefix(derive_prefix(&first))
             .with_option(OPTION_KEY_FILE_FILTER_PUSHDOWN, "true");
+        if index_only_eligible {
+            builder = builder
+                .with_option(OPTION_KEY_TEXT_SEARCH_INDEX_ONLY, "true")
+                .with_option(
+                    OPTION_KEY_TEXT_SEARCH_EXPECTED_TOKENIZER,
+                    self.config.tokenizer.clone(),
+                )
+                .with_option(
+                    OPTION_KEY_TEXT_SEARCH_EXPECTED_POSITIONS,
+                    self.config.with_positions.to_string(),
+                )
+                .with_option(
+                    OPTION_KEY_TEXT_SEARCH_EXPECTED_STORED,
+                    self.config.stored.to_string(),
+                );
+        }
         if !self.cdc_column.is_empty() {
             builder = builder.with_option(
                 lakesoul_io::config::OPTION_KEY_CDC_COLUMN,
@@ -423,7 +471,9 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
             error = tracing::field::Empty,
         );
         let entered = span.enter();
+        let profile = std::env::var_os("LAKESOUL_TEXT_SEARCH_PROFILE").is_some();
 
+        let resolve_started = std::time::Instant::now();
         let mut configs = Vec::with_capacity(self.file_groups.len());
         for (group, values) in self.file_groups.iter().zip(&self.partition_values) {
             let config = tokio::task::block_in_place(|| {
@@ -432,6 +482,7 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
             })?;
             configs.push(config);
         }
+        let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
         let schema = Arc::clone(&self.schema);
 
         fn read_bucket(
@@ -453,6 +504,7 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
             Ok(batches)
         }
 
+        let read_started = std::time::Instant::now();
         let batches = tokio::task::block_in_place(|| {
             if configs.len() == 1 {
                 let config = configs.pop().expect("one config");
@@ -481,12 +533,30 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
                 Ok::<_, DataFusionError>(batches)
             })
         })?;
+        let read_ms = read_started.elapsed().as_secs_f64() * 1000.0;
+        let input_batches = batches.len();
+        let input_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        let sort_started = std::time::Instant::now();
         let batches = if self.text_search.order_by {
             let primary_key = self.primary_keys.first().map(String::as_str);
             order_by_score(batches, self.text_search.top_k, &schema, primary_key)?
         } else {
-            batches
+            project_batches(batches, &schema)?
         };
+        let sort_ms = sort_started.elapsed().as_secs_f64() * 1000.0;
+        let output_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        if profile {
+            eprintln!(
+                "text_search_exec buckets={} resolve_ms={:.3} read_ms={:.3} sort_ms={:.3} input_batches={} input_rows={} output_rows={}",
+                self.file_groups.len(),
+                resolve_ms,
+                read_ms,
+                sort_ms,
+                input_batches,
+                input_rows,
+                output_rows
+            );
+        }
         let stream = futures::stream::iter(batches.into_iter().map(Ok));
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream))
             as SendableRecordBatchStream;
@@ -510,6 +580,76 @@ impl DisplayAs for LakeSoulTextSearchExec {
             self.text_search.order_by
         )
     }
+}
+
+/// Project non-ordered reader batches to the executor's visible schema.
+fn project_batches(
+    batches: Vec<arrow::record_batch::RecordBatch>,
+    schema: &SchemaRef,
+) -> DFResult<Vec<arrow::record_batch::RecordBatch>> {
+    let mut projected = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.schema() == *schema {
+            if batch.num_rows() > 0 {
+                projected.push(batch);
+            }
+            continue;
+        }
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        for field in schema.fields() {
+            let index = batch.schema().index_of(field.name())?;
+            columns.push(Arc::clone(batch.column(index)));
+        }
+        let batch =
+            arrow::record_batch::RecordBatch::try_new(Arc::clone(schema), columns)?;
+        if batch.num_rows() > 0 {
+            projected.push(batch);
+        }
+    }
+    Ok(projected)
+}
+
+/// The reader output schema for the index-only text fast path: the projected
+/// PK column plus the internal score column used for ordering. Any other
+/// requested column requires the normal row read.
+fn index_only_reader_schema(
+    exec_schema: &SchemaRef,
+    primary_keys: &[String],
+) -> Option<SchemaRef> {
+    if primary_keys.len() != 1 {
+        return None;
+    }
+    let pk = &primary_keys[0];
+    let mut pk_seen = false;
+    let mut score_seen = false;
+    let mut fields: Vec<Field> = Vec::with_capacity(exec_schema.fields().len() + 1);
+    for field in exec_schema.fields() {
+        if field.name() == pk {
+            if !matches!(field.data_type(), DataType::UInt64 | DataType::Int64) {
+                return None;
+            }
+            pk_seen = true;
+            fields.push(field.as_ref().clone());
+        } else if field.name() == TEXT_SCORE_FIELD {
+            if field.data_type() != &DataType::Float32 {
+                return None;
+            }
+            score_seen = true;
+            fields.push(field.as_ref().clone());
+        } else {
+            return None;
+        }
+    }
+    if !pk_seen {
+        return None;
+    }
+    if !score_seen {
+        fields.push(Field::new(TEXT_SCORE_FIELD, DataType::Float32, true));
+    }
+    Some(Arc::new(Schema::new_with_metadata(
+        fields,
+        exec_schema.metadata().clone(),
+    )))
 }
 
 /// Merge the per-bucket batches into one batch ordered by BM25 score and

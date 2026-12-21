@@ -8,7 +8,9 @@ import json
 import math
 import logging
 import numbers
+import os
 import re
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -2859,6 +2861,7 @@ class LakeSoulScan:
             and TEXT_SEARCH_SCORE_COLUMN not in read_columns
         ):
             read_columns.append(TEXT_SEARCH_SCORE_COLUMN)
+        read_started = time.perf_counter()
         reader = (
             self.to_arrow_dataset()
             .scanner(columns=read_columns, filter=self._filter)
@@ -2870,6 +2873,9 @@ class LakeSoulScan:
             # Empty ordered results otherwise leave the native reader (and its
             # index leases / metadata pool connections) alive until GC.
             reader.close()
+        read_ms = (time.perf_counter() - read_started) * 1000.0
+        candidate_rows = table.num_rows
+        sort_started = time.perf_counter()
         sorting: list[tuple[str, str]] = [
             (TEXT_SEARCH_SCORE_COLUMN, "descending")
         ]
@@ -2877,6 +2883,13 @@ class LakeSoulScan:
         if primary_keys and primary_keys[0] in table.column_names:
             sorting.append((primary_keys[0], "ascending"))
         table = table.sort_by(sorting).slice(0, limit)
+        sort_ms = (time.perf_counter() - sort_started) * 1000.0
+        if os.environ.get("LAKESOUL_TEXT_SEARCH_PROFILE"):
+            print(
+                f"python_text_scan candidates={candidate_rows} output={table.num_rows} read_ms={read_ms:.3f} sort_ms={sort_ms:.3f}",
+                file=sys.stderr,
+                flush=True,
+            )
         if (
             not self._text_order_requested_scores()
             and TEXT_SEARCH_SCORE_COLUMN in table.column_names
@@ -3067,6 +3080,21 @@ class LakeSoulScan:
             reader_options["text_search_scores"] = "true"
             reader_options["text_search_verify"] = "true"
             reader_options["text_search_top_k"] = str(max(10 * limit, 100))
+            cfg = next((c for c in configs if c.get("column") == column), None)
+            if cfg is not None:
+                # The native reader enables the exact-cover index-only fast
+                # path only when the index header matches this analyzer and a
+                # single split covers the bucket's only active data file.
+                reader_options["text_search_index_only"] = "true"
+                reader_options["text_search_expected_tokenizer"] = str(
+                    cfg.get("tokenizer", "jieba")
+                )
+                reader_options["text_search_expected_positions"] = str(
+                    bool(cfg.get("with_positions", True))
+                ).lower()
+                reader_options["text_search_expected_stored"] = str(
+                    bool(cfg.get("stored", False))
+                ).lower()
         else:
             if "text_search_limit" in reader_options:
                 raise ValueError(

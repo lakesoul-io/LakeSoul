@@ -156,16 +156,13 @@ async fn resolve_all_shards(
 }
 
 fn resolve_reader_shards(
-    runtime: &tokio::runtime::Runtime,
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
     vector_columns: &[String],
 ) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
-    if vector_columns.is_empty() {
-        return Ok(runtime.block_on(resolve_text_shards(file_urls, options)));
-    }
-    // Checked vector guards and their database connections must outlive
-    // the per-call Arrow reader, including an FFI close outside Tokio.
+    // Process-wide catalogs own bb8 pools and connection drivers. Both kinds
+    // must initialize and use those drivers on the process-wide runtime,
+    // including text scans whose per-call runtime ends with an empty result.
     lakesoul_io::session::GLOBAL_RUNTIME.block_on(resolve_all_shards(
         file_urls,
         options,
@@ -208,10 +205,8 @@ fn _sync_reader(
         .build()?;
 
     let vector_columns = crate::index::vector_search_columns(&options);
-    let (shards, leases) = resolve_reader_shards(&runtime, &file_urls, &options, &vector_columns)
-        .map_err(|error| {
-        PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
-    })?;
+    let (shards, leases) = resolve_reader_shards(&file_urls, &options, &vector_columns)
+        .map_err(|error| PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}")))?;
     let checked_vector = leases.iter().any(|lease| lease.is_checked());
     let _cleanup_context = checked_vector.then(|| lakesoul_io::session::GLOBAL_RUNTIME.enter());
     let config = builder
@@ -289,10 +284,10 @@ fn _one_reader(
                 filter.clone(),
                 options.clone(),
             );
-            let (shards, leases) =
-                resolve_reader_shards(&runtime, &files, &options, &vector_columns).map_err(
-                    |error| PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}")),
-                )?;
+            let (shards, leases) = resolve_reader_shards(&files, &options, &vector_columns)
+                .map_err(|error| {
+                    PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
+                })?;
             let config = builder
                 .with_resolved_index_shards(shards)
                 .with_index_leases(leases)
@@ -402,6 +397,8 @@ impl Drop for CheckedVectorSyncReader {
 struct OneReader {
     schema: SchemaRef,
     runtime: Arc<tokio::runtime::Runtime>,
+    lease_runtime: Arc<tokio::runtime::Runtime>,
+    leases: Vec<Arc<IndexLease>>,
     stream: SelectAll<SendableRecordBatchStream>,
     checked_vector: bool,
 }
@@ -425,7 +422,9 @@ impl OneReader {
             Arc::new(runtime)
         };
         let mut ss = vec![];
+        let mut leases = Vec::new();
         for reader in readers.iter_mut() {
+            leases.extend(reader.io_config().index_leases().iter().cloned());
             runtime.block_on(reader.start())?;
             if let Some(s) = reader.stream() {
                 ss.push(s);
@@ -435,6 +434,8 @@ impl OneReader {
         Ok(Self {
             schema,
             runtime,
+            lease_runtime: Arc::clone(&lakesoul_io::session::GLOBAL_RUNTIME),
+            leases,
             stream: s,
             checked_vector,
         })
@@ -447,6 +448,12 @@ impl Drop for OneReader {
             let _entered = self.runtime.enter();
             drop(std::mem::replace(&mut self.stream, SelectAll::new()));
         }
+        // Keep leases independent of LakeSoulReader/config lifetime. Drop all
+        // copies while the process-wide runtime is entered so LeaseHandle can
+        // schedule its PostgreSQL release even for unchecked text leases and
+        // readers that finish with zero result batches.
+        let _entered = self.lease_runtime.enter();
+        self.leases.clear();
     }
 }
 

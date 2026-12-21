@@ -2668,6 +2668,7 @@ impl LakeSoulTableProvider {
         request: crate::udf::text_search_marker::TextSearchRequest,
         partition_filters: &[Expr],
         limit: Option<usize>,
+        projection: Option<&[usize]>,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let record_fallback = |reason: &'static str| {
             let span = tracing::Span::current();
@@ -2747,8 +2748,19 @@ impl LakeSoulTableProvider {
         let catalog = self.client.index_catalog::<lakesoul_text::TextSplitEntry>(
             lakesoul_common::IndexKind::Text,
         );
+        // Honour the scan projection for non-partitioned tables. The reader
+        // still receives the full file schema so verification can read the
+        // text column; the executor projects its output to this schema.
+        // Partition columns keep the full schema for now because they are
+        // materialised by the reader path rather than stored in files.
+        let projected_schema = if self.table_partition_cols().is_empty() {
+            let projection_indices = self.scan_projection(projection)?;
+            project_schema(&self.scan_schema, projection_indices.as_ref())?
+        } else {
+            self.scan_schema.clone()
+        };
         let exec = crate::datasource::file_format::LakeSoulTextSearchExec::try_new(
-            self.scan_schema.clone(),
+            projected_schema,
             self.file_schema.clone(),
             self.table_partition_cols().to_vec(),
             groups,
@@ -3182,6 +3194,7 @@ impl LakeSoulTableProvider {
                     request,
                     &classified.partition_pruning,
                     limit,
+                    projection,
                 )
                 .await?
         {

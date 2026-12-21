@@ -173,6 +173,19 @@ def test_ordered_scan_to_daft_matches_sql() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+def test_repeated_zero_result_scan_releases_multibucket_leases() -> None:
+    table, table_path = _create_table("text_scan_order_lease_release", hash_bucket_num=4)
+    try:
+        for _ in range(12):
+            empty = _ordered_scan(table, "no_such_term_83d1", 5).to_arrow_table()
+            assert empty.num_rows == 0
+            matches = _ordered_scan(table, "apple", 3).to_arrow_table()
+            assert matches.column("id").to_pylist() == _sql_ids(table, "apple", 3)
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
 def test_ordered_scan_validates_limit() -> None:
     table, table_path = _create_table("text_scan_order_validation")
     try:

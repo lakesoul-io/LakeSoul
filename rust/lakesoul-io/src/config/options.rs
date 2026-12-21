@@ -75,6 +75,18 @@ pub static OPTION_KEY_TEXT_SEARCH_VERIFY: &str = "text_search_verify";
 /// `__lakesoul_text_score` column (default false).  Requesting scores also
 /// enables the verification pass, which drops stale candidates.
 pub static OPTION_KEY_TEXT_SEARCH_SCORES: &str = "text_search_scores";
+/// Text search: opt in to returning PK/score candidates directly from the
+/// index when one immutable split covers the bucket's only active data file,
+/// the index configuration matches the table, and no CDC column or residual
+/// filter is present.  The reader still validates every precondition.
+pub static OPTION_KEY_TEXT_SEARCH_INDEX_ONLY: &str = "text_search_index_only";
+/// Text search: analyzer configuration the caller expects the index header
+/// to match before `text_search_index_only` may bypass row verification.
+pub static OPTION_KEY_TEXT_SEARCH_EXPECTED_TOKENIZER: &str =
+    "text_search_expected_tokenizer";
+pub static OPTION_KEY_TEXT_SEARCH_EXPECTED_POSITIONS: &str =
+    "text_search_expected_positions";
+pub static OPTION_KEY_TEXT_SEARCH_EXPECTED_STORED: &str = "text_search_expected_stored";
 /// Vortex: target row block size (rows) for every column of a written file.
 /// Unset keeps the Vortex writer default (8192 rows); columns declared in a
 /// table's `vector_index_columns` property have a separate small-block default.

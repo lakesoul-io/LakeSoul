@@ -370,7 +370,39 @@ async fn sql_text_search_orders_by_bm25() {
         explain.contains("order_by=true"),
         "plan must mark the relevance order:\n{explain}"
     );
+    assert!(
+        !explain.contains("FilterExec: text_match"),
+        "ordered exact text_match is verified by the scan; re-filtering above it \
+         would use the default analyzer and truncate before matching:\n{explain}"
+    );
+    let df = ctx.sql(&sql).await.unwrap();
+    assert_eq!(
+        df.schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        vec!["id"],
+        "the text scan must honour the SQL projection"
+    );
     assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![1, 2]);
+
+    let projected = format!(
+        "select id, body from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 2"
+    );
+    let df = ctx.sql(&projected).await.unwrap();
+    assert_eq!(
+        df.schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "body"]
+    );
+    let batches = df.collect().await.unwrap();
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 2);
 
     let sql = format!(
         "select id from {base} where text_match(body, 'apple') \
@@ -410,6 +442,66 @@ async fn sql_text_search_orders_by_bm25() {
          order by text_score(body, 'apple') desc limit 5"
     );
     assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![2, 3, 5, 6]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_text_match_uses_table_tokenizer() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_sql_tokenizer";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let mut configs = text_configs();
+    configs[0].params.tokenizer = "en_stem".to_string();
+    configs[0].params.with_positions = false;
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(client.clone(), table_name, builder.build(), &configs)
+        .await
+        .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[
+            (1, "running fast"),
+            (2, "runs fast"),
+            (3, "banana"),
+        ]))
+        .await
+        .unwrap();
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+
+    // A normal predicate must use the table's `en_stem` analyzer, not the
+    // UDF's default tokenizer: both "running" and "runs" stem to "run".
+    let sql = format!("select id from {base} where text_match(body, 'runs') order by id");
+    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![1, 2]);
+
+    // The ordered index path must apply the same analyzer in its exact
+    // verification, and must not re-check the predicate above the scan.
+    let sql = format!(
+        "select id from {base} where text_match(body, 'runs') \
+         order by text_score(body, 'runs') desc limit 10"
+    );
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {sql}")).await;
+    assert!(
+        explain.contains("LakeSoulTextSearchExec"),
+        "plan must use the text-index exec:\n{explain}"
+    );
+    assert!(
+        !explain.contains("FilterExec: text_match"),
+        "ordered exact text_match must be verified only in the scan:\n{explain}"
+    );
+    let mut ids = query_ids_in_order(&ctx, &sql).await;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2]);
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);

@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use tantivy::collector::TopDocs;
 use tantivy::fastfield::Column;
 use tantivy::schema::TantivyDocument;
+use tantivy::tokenizer::TokenStream;
 use tantivy::{Index, IndexWriter};
 
 use crate::TextError;
@@ -55,6 +56,38 @@ pub fn matching_ids_with(
     query: &str,
     analyzer: Option<&str>,
 ) -> Result<HashSet<u64>> {
+    if rows.is_empty() {
+        return Ok(HashSet::new());
+    }
+    // Natural-language queries are ORs over analyzer-produced terms. Building
+    // a temporary Tantivy index for each merge-on-read batch is unnecessary
+    // for this exact predicate. Tokenize the query once and inspect each
+    // current row directly. Explicit Tantivy syntax retains the parser path
+    // below so phrase/boolean/field semantics stay unchanged.
+    if analyzer.is_none() && !crate::search::has_query_syntax(query) {
+        let query_terms: HashSet<String> = crate::bm25::query_terms(config, query)?
+            .into_iter()
+            .collect();
+        let mut matched = HashSet::new();
+        if query_terms.is_empty() {
+            return Ok(matched);
+        }
+        let mut analyzer = crate::bm25::analyzer_for(config)?;
+        for (id, text) in rows {
+            let Some(text) = text.as_deref().filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            let mut stream = analyzer.token_stream(text);
+            while stream.advance() {
+                if query_terms.contains(&stream.token().text) {
+                    matched.insert(*id);
+                    break;
+                }
+            }
+        }
+        return Ok(matched);
+    }
+
     Ok(matching_scores_with(config, rows, query, analyzer)?
         .into_keys()
         .collect())
@@ -175,6 +208,89 @@ mod tests {
         let rows = vec![(1, None), (2, Some(String::new()))];
         let matched = matching_scores(&config(), &rows, "anything").unwrap();
         assert!(matched.is_empty());
+    }
+
+    #[test]
+    fn plain_query_fast_path_matches_tantivy_verifier() {
+        for (tokenizer, rows, query) in [
+            (
+                "default",
+                vec![
+                    (1, Some("apple apple pie".to_string())),
+                    (2, Some("banana apple".to_string())),
+                    (3, Some("banana tart".to_string())),
+                    (4, None),
+                    (5, Some(String::new())),
+                ],
+                "apple tart",
+            ),
+            (
+                "jieba",
+                vec![
+                    (1, Some("机器学习与向量检索".to_string())),
+                    (2, Some("全文检索使用倒排索引".to_string())),
+                    (3, Some("向量索引结构".to_string())),
+                ],
+                "机器学习 向量",
+            ),
+            (
+                "en_stem",
+                vec![
+                    (1, Some("running runners".to_string())),
+                    (2, Some("run".to_string())),
+                    (3, Some("apple".to_string())),
+                ],
+                "runs",
+            ),
+            (
+                "whitespace",
+                vec![
+                    (1, Some("Apple banana".to_string())),
+                    (2, Some("apple Banana".to_string())),
+                    (3, Some("banana".to_string())),
+                ],
+                "Apple",
+            ),
+            (
+                "raw",
+                vec![
+                    (1, Some("apple pie".to_string())),
+                    (2, Some("apple".to_string())),
+                    (3, Some("Apple pie".to_string())),
+                ],
+                "apple pie",
+            ),
+        ] {
+            let config = TextIndexConfig {
+                column_name: "body".to_string(),
+                tokenizer: tokenizer.to_string(),
+                with_positions: true,
+                stored: false,
+            };
+            let fast = matching_ids_with(&config, &rows, query, None).unwrap();
+            let tantivy = matching_scores_with(&config, &rows, query, None)
+                .unwrap()
+                .into_keys()
+                .collect::<HashSet<_>>();
+            assert_eq!(fast, tantivy, "tokenizer={tokenizer}, query={query:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_query_syntax_keeps_tantivy_semantics() {
+        let rows = vec![
+            (1, Some("apple pie".to_string())),
+            (2, Some("apple tart".to_string())),
+            (3, Some("banana pie".to_string())),
+        ];
+        let config = config();
+        let fast_api = matching_ids(&config, &rows, "apple AND pie").unwrap();
+        let tantivy = matching_scores(&config, &rows, "apple AND pie")
+            .unwrap()
+            .into_keys()
+            .collect::<HashSet<_>>();
+        assert_eq!(fast_api, tantivy);
+        assert_eq!(fast_api, HashSet::from([1]));
     }
 
     #[test]
