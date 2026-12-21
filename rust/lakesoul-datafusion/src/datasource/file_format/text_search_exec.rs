@@ -482,7 +482,8 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
             })
         })?;
         let batches = if self.text_search.order_by {
-            order_by_score(batches, self.text_search.top_k, &schema)?
+            let primary_key = self.primary_keys.first().map(String::as_str);
+            order_by_score(batches, self.text_search.top_k, &schema, primary_key)?
         } else {
             batches
         };
@@ -514,10 +515,14 @@ impl DisplayAs for LakeSoulTextSearchExec {
 /// Merge the per-bucket batches into one batch ordered by BM25 score and
 /// truncated to the global `top_k`, then project to `output_schema` (which
 /// drops the internal score column).
+///
+/// Ties are broken by the primary key ascending so the global top-k is
+/// deterministic and matches the Python ordered scan's ranking.
 fn order_by_score(
     batches: Vec<arrow::record_batch::RecordBatch>,
     top_k: usize,
     output_schema: &SchemaRef,
+    primary_key: Option<&str>,
 ) -> DFResult<Vec<arrow::record_batch::RecordBatch>> {
     let batches: Vec<_> = batches
         .into_iter()
@@ -536,16 +541,25 @@ fn order_by_score(
                 ))
             })?;
     let combined = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-    let indices = arrow::compute::lexsort_to_indices(
-        &[arrow::compute::SortColumn {
-            values: Arc::clone(combined.column(score_index)),
+    let mut sort_columns = vec![arrow::compute::SortColumn {
+        values: Arc::clone(combined.column(score_index)),
+        options: Some(arrow::compute::SortOptions {
+            descending: true,
+            nulls_first: false,
+        }),
+    }];
+    if let Some(primary_key) = primary_key
+        && let Ok(pk_index) = combined.schema().index_of(primary_key)
+    {
+        sort_columns.push(arrow::compute::SortColumn {
+            values: Arc::clone(combined.column(pk_index)),
             options: Some(arrow::compute::SortOptions {
-                descending: true,
+                descending: false,
                 nulls_first: false,
             }),
-        }],
-        None,
-    )?;
+        });
+    }
+    let indices = arrow::compute::lexsort_to_indices(&sort_columns, None)?;
     let limit = top_k.min(indices.len());
     let sorted = arrow::compute::take_record_batch(&combined, &indices.slice(0, limit))?;
     let mut columns = Vec::with_capacity(output_schema.fields().len());

@@ -392,6 +392,25 @@ async fn sql_text_search_orders_by_bm25() {
     );
     assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![2, 3]);
 
+    // Equal BM25 scores are ordered by primary key ascending so the global
+    // top-k is deterministic (and matches the Python ordered scan). Rows 5 and
+    // 6 land in a new delta split, so their score is compared with separate
+    // split statistics; the tie between them must still resolve as 5, 6.
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[
+            (5, "apple apple banana"),
+            (6, "apple apple banana"),
+        ]))
+        .await
+        .unwrap();
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 5"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![2, 3, 5, 6]);
+
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
 }
