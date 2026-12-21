@@ -61,6 +61,8 @@ WHERE text_match(body, 'lakehouse');
 - 查询串是标量表达式；支持参数。
 - 多个 `text_match` 谓词按普通布尔过滤求值。
 - 索引路径返回的候选会再由 `text_match`（或 I/O 层的精确校验）对当前行复核，陈旧索引项不会作为结果返回。
+- 残余 `text_match` 会改写为表配置的分词器；当查询只有该精确 `text_match` 且有 `ORDER BY text_score DESC LIMIT k` 时，上层重复过滤会被去掉，由索引精确校验负责。
+- 满足精确覆盖条件（无 CDC、单活动文件、单 split、配置一致、仅投影 PK/score）时走 index-only 快路径；带额外谓词（如 `AND id > 0`）或 payload 投影的查询仍走回表校验，额外谓词在 `LIMIT` 之后求值。
 
 ## 分词器
 

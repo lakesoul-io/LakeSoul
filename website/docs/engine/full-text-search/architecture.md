@@ -158,7 +158,8 @@ SQL / scan / Daft
   ├─ per split: analyze query → TopDocs (BM25) → materialize primary keys
   ├─ merge candidates by primary key (keep highest score)
   ├─ inject a primary-key candidate filter
-  └─ read current rows (merge-on-read / CDC) → exact verification → return real matches
+  ├─ exact-cover fast path (no CDC, one active file, one split, matching analyzer, PK/score only) → return candidates and scores
+  └─ otherwise read current rows (merge-on-read / CDC) → exact verification → return real matches
 ```
 
 ### 4.1 Entry points
@@ -300,7 +301,7 @@ or reopens an existing local directory and must prepare its reader again.
 ## 8. Performance re-measurement
 
 The 2026-12 re-test on full BEIR corpora and real MinIO is documented in
-[Benchmarks T8](benchmarks.md#t8--2026-12-end-to-end-retest-python-scan--datafusion-sql-minio-one-shard).
+[Benchmarks T8](benchmarks.md#t8--2026-12-end-to-end-retest-python-scan--datafusion-sql-minio).
 It separates two measurement levels:
 
 - **Engine level** (Rust `lakesoul-text` querying a prepared split directly):
@@ -308,12 +309,14 @@ It separates two measurement levels:
   streaming build/upload cuts peak build RSS from 15.8 GiB to 5.3 GiB; a
   delete-path ablation shows per-document `delete_term` was the main source of
   the old build time and memory.
-- **End to end** (Python SDK write + `build_text_index`, then Python ordered
-  scan or DataFusion SQL over the same table): MS MARCO data write 109.7 s,
-  index build 94.2 s, peak build RSS 6.29 GiB; top-100 query p50 is 1,762 ms for
-  Python scan and 1,599 ms for DataFusion SQL (100-query sample). End-to-end
-  cost is dominated by the 10× candidate over-fetch, exact verification row
-  reads, SQL planning, and Python scan materialization rather than BM25 scoring
-  inside the engine.
+- **End to end (index-only fast path, after the query fixes)** (Python SDK
+  write + `build_text_index`, then Python ordered scan or DataFusion SQL over
+  the same table): MS MARCO data write 92.2 s, index build 94.1 s, peak build
+  RSS 6.20 GiB; top-100 query p50 is 19.95 ms for Python scan and 20.06 ms for
+  DataFusion SQL (100-query sample), with identical result sets and orders.
+  Before the fixes the same scope measured 1,762 / 1,599 ms; the old cost was
+  dominated by the 10× candidate over-fetch, exact verification row reads, SQL
+  residual predicate/projection issues, and Python scan materialization rather
+  than BM25 scoring inside the engine.
 
 See T8 for the complete tables, sampling, and known limitations.

@@ -71,6 +71,14 @@ but do not use the top-k index path.
 - Candidates from the index path are re-checked against current rows by
   `text_match` (or the I/O exact verification pass), so stale index entries are
   not returned.
+- Residual `text_match` predicates are rewritten to the table analyzer. When the
+  query has only that exact `text_match` plus `ORDER BY text_score DESC LIMIT k`,
+  the duplicate upper filter is removed and the scan verification is the single
+  exact check.
+- Exact-cover queries (no CDC, one active file, one split, matching analyzer,
+  PK/score-only projection) use the index-only fast path. Queries with extra
+  predicates (for example `AND id > 0`) or payload projections still read and
+  verify rows; extra predicates are evaluated after `LIMIT`.
 
 ## Tokenizers
 

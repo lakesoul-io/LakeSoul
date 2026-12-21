@@ -248,7 +248,8 @@ let hits = prepared.search("quick fox", 10)?;
 - `PreparedTextIndex::open(&index)`：固定 searcher snapshot，按 segment 缓存主键 fast-field 列；`search`/`search_with(query, top_k, analyzer)` 复用这些资源。
 - `search_index(&index, query, top_k)` 与 `search_index_with(..., analyzer)`：一次性查询兼容入口；内部不再在命中循环里重开主键列。
 - `search_splits(&indexes, query, top_k_per_split, top_k)`：逐 split 查询后调用 `merge_hits`，按主键保留最高分并排序。
-- `verify::matching_ids` / `matching_scores`：对一组当前行 `(pk, Option<text>)` 重建内存小 Tantivy 索引，返回精确匹配结果与分数，供验证使用。
+- `verify::matching_ids` / `matching_scores`：对一组当前行 `(pk, Option<text>)` 返回精确匹配结果与分数。普通 OR 查询复用 analyzer 直接做词项匹配；显式 Tantivy 语法或批内分数使用内存小 Tantivy 索引。
+- 精确覆盖快路径（`text_search_index_only`）：单个 split 完整覆盖 bucket 唯一活动文件、analyzer 配置一致、无 CDC、仅 PK/score 投影且无额外过滤时，直接返回候选 PK 与分数；其余情况回退行校验。
 
 ### 5.3 构建/查询约定
 

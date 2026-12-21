@@ -38,9 +38,15 @@ the index instead of a full scan.
 - **Streaming bundle upload**: `LSTX v1` bundles compute CRCs while streaming and
   upload in chunks through the generic `object_store` API; the index does not
   depend on Parquet, Vortex, or a particular object store.
-- **Exact verification**: splits return BM25 candidates, then current row text is
-  checked exactly, so superseded or deleted rows are not returned. Stale
-  candidates can still consume candidate budget; compact after heavy updates.
+- **Exact verification and index-only fast path**: splits return BM25
+  candidates, then current row text is checked exactly, so superseded or
+  deleted rows are not returned. For ordered PK/score queries on tables without
+  CDC, where one split fully covers the bucket's only active file and the index
+  analyzer matches the table configuration, candidates and scores can be
+  returned directly from the index without row reads. Updates, appends,
+  compaction, CDC, payload projections and extra filters fall back to exact
+  verification. Stale candidates can still consume candidate budget; compact
+  after heavy updates.
 
 On full MS MARCO (8.84M documents, real MinIO), two measurement levels must be
 kept separate:
@@ -49,14 +55,17 @@ kept separate:
   scope): query p50 55.0 ms → 5.12 ms, build peak RSS 15.8 GiB → 5.3 GiB, index
   build 130.0 s → 98.1 s. This measures the index engine only, **not** Python
   scan or DataFusion SQL end-to-end latency.
-- **End to end** (Python SDK streaming write + `build_text_index`; the same table
-  queried through Python ordered scan or DataFusion SQL top-100, one shard):
-  data write 109.7 s + index build 94.2 s, build peak RSS 6.29 GiB; over 100
-  evenly spaced queries, Python scan p50 was 1,762 ms (0.57 QPS) and DataFusion
-  SQL p50 was 1,599 ms (0.62 QPS); both entries returned identical top-100
-  results. End-to-end cost is dominated by the 10× candidate over-fetch for
-  `LIMIT 100`, exact verification row reads, SQL planning, and Python scan
-  materialization.
+- **End to end (index-only fast path, after the 2026-12-21 query fixes)**
+  (Python SDK streaming write + `build_text_index`; the same table queried
+  through Python ordered scan or DataFusion SQL top-100, one shard): MS MARCO
+  data write 92.2 s + index build 94.1 s, build peak RSS 6.20 GiB; over 100
+  evenly spaced queries, Python scan p50 was 19.95 ms (41.6 QPS) and
+  DataFusion SQL p50 was 20.06 ms (41.4 QPS); both entries returned identical
+  top-100 sets and orders. Before the fixes the same scope measured 1,762 /
+  1,599 ms; the old cost was dominated by the 10× candidate over-fetch for
+  `LIMIT 100`, exact verification row reads, SQL residual predicate and
+  projection issues, and Python materialization. See T8 for SciFact,
+  TREC-COVID, T2Retrieval, mMARCO, and CDC/update/fallback scope.
 
 See the T8 section in [Benchmarks](benchmarks.md) for the full comparison,
 query sampling, and 4-bucket sensitivity check. Python ordered scan options are

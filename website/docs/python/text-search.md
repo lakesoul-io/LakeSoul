@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul provides full-text search built on a **Tantivy** index. The index is stored on the same object store as the table data, is built incrementally as data is written, and is queried through the scan API, through Daft, or through the DataFusion SQL engine.
 
-Because a row may be updated after it was indexed, the index can contain stale versions of it. Every search therefore runs an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches.
+Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score queries on tables without CDC, where one split fully covers a bucket's only active file and the analyzer configuration matches, the exact-cover fast path returns candidates and scores directly from the index; updates, appends, compaction, CDC, payload projections and extra filters still use verification.
 
 The Python SDK supports:
 

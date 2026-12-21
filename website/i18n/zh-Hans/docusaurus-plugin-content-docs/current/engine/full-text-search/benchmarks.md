@@ -7,7 +7,7 @@ sidebar_label: 性能基准
 
 LakeSoul 的全文检索基于 **倒排索引**（Tantivy），随数据写入增量维护。每次写入都会在数据文件之外生成不可变的索引 *delta*；compaction 将它们合并成新的 split，并清除被删除行的索引项。检索时先取每个 split 的 BM25 top-k，按主键合并候选，再对候选行的当前文本做**精确校验**后才返回。本文记录用于量化该行为的 benchmark 套件、在真实检索语料上的实测结果，以及每个实验的结论。
 
-> **版本说明**：T1–T7 是此前在本地 NVMe 上完成的场景矩阵（100K/2M 文档子集，32 核），用于分析更新、重建、分词器和 SQL/网关路径。2026-12 对查询主键列解析、构建删除路径和 bundle 上传做了优化，并按生产表路径重测了端到端 Python scan / DataFusion SQL（真实 MinIO，主表 1 shard，4-bucket 对照）；详见 [T8 端到端复测](#t8--2026-12-端到端复测python-scan--datafusion-sqlminio单-shard)。两轮实验的机器、数据规模和访问路径不同，T1–T7 的绝对延迟不能直接横向比较。
+> **版本说明**：T1–T7 是此前在本地 NVMe 上完成的场景矩阵（100K/2M 文档子集，32 核），用于分析更新、重建、分词器和 SQL/网关路径。2026-12 对查询主键列解析、构建删除路径和 bundle 上传做了优化，并按生产表路径重测了端到端 Python scan / DataFusion SQL（真实 MinIO，主表 1 shard，4-bucket 对照）；详见 [T8 端到端复测](#t8--2026-12-端到端复测python-scan--datafusion-sqlminio)。两轮实验的机器、数据规模和访问路径不同，T1–T7 的绝对延迟不能直接横向比较。
 
 Benchmark 由一个自包含的 Rust 场景执行器
 （`rust/lakesoul-datafusion/benches/text_index_bench.rs`）实现，由
@@ -258,54 +258,64 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 
 ![T7 网关](/img/text-benchmark/t7_gateway.png)
 
-### T8 — 2026-12 端到端复测：Python scan / DataFusion SQL（MinIO，单 shard）
+### T8 — 2026-12 端到端复测：Python scan / DataFusion SQL（MinIO）
 
-> **修正说明**：此前 T8 直接调用 `lakesoul-text` 的 `PreparedTextIndex`/`write_split`（crate 级 harness），只衡量索引引擎内部路径，不能代表生产端到端延迟。本版按真实表路径重测：Python SDK 流式写入数据到 MinIO 并调用 `build_text_index()`；查询走 Python 有序 scan 与 DataFusion SQL，二者查同一张表、同一份索引。旧的引擎级结果移到本节末尾作为历史对照。
+> **口径说明**：此前 T8 直接调用 `lakesoul-text` 的 `PreparedTextIndex`/`write_split`（crate 级 harness），只衡量索引引擎内部路径，不能代表生产端到端延迟。本版按真实表路径重测：Python SDK 流式写入数据到 MinIO 并调用 `build_text_index()`；查询走 Python 有序 scan 与 DataFusion SQL，二者查同一张表、同一份索引。随后对查询执行链做了修复，并在满足精确覆盖条件时启用 index-only 快路径；旧引擎级结果保留在文末附录。
 
 **口径**：
 
-- 表数据和 `.split` 都存放在真实 MinIO（bucket `lakesoul-text-bm25-bench`，前缀 `benchmark-20261221-python-1b/`）。
-- `hash_bucket_num=1`，与旧引擎级/单索引基线口径一致，避免跨 shard BM25 统计差异；SDK 默认 4，4-bucket 对照见下。
+- 表数据和 `.split` 都存放在真实 MinIO（bucket `lakesoul-text-bm25-bench`，前缀 `rootcause-20261221/`）。
+- `hash_bucket_num=1`，与旧引擎级/单索引基线口径一致；SDK 默认 4，4-bucket 对照见下。
 - 构建：Python `write_arrow` 流式写入（`auto_build_index=False`）后调用 `build_text_index()`；分别记录写数据和索引构建耗时，峰值为进程 `VmHWM`。
-- 查询：top-100；Python 有序 scan 使用 `text_search_order_by=true`、`text_search_limit=100`、`columns=("id",)`；DataFusion SQL 使用 `WHERE text_match(body, q) ORDER BY text_score(body, q) DESC LIMIT 100`。两者每 bucket 候选预算均为 `max(10 × 100, 100) = 1000`；单线程顺序查询；warmup 20 条（TREC-COVID 10 条）；每个入口使用独立进程。
+- 查询：top-100；Python 有序 scan 使用 `text_search_order_by=true`、`text_search_limit=100`、`columns=("id",)`；DataFusion SQL 使用 `WHERE text_match(body, q) ORDER BY text_score(body, q) DESC LIMIT 100`。两者每 bucket 候选预算均为 `max(10 × 100, 100) = 1000`；单线程顺序查询；warmup 20 条；每个入口独立进程；cgroup `CPUQuota=1600%` / `MemoryMax=48G`，jemalloc。
 - 查询集：SciFact（300/300）、TREC-COVID（50/50）使用全部评估查询；T2Retrieval、MS MARCO、mMARCO 使用 100 条等距采样（`stride:100/22812`、`stride:100/6980`、`stride:100/6980`），质量指标仅代表采样集。
-- 一致性：逐查询比较 top-100 集合与顺序；SciFact 1-bucket 的 300 条中 292 条顺序完全相同、top-100 集合全部一致（其余差异来自同分/浮点边界）；TREC-COVID、T2Retrieval、MS MARCO 的采样查询顺序和集合均 100% 一致。
+- 精确覆盖 index-only 快路径：当有序查询只投影主键/分数、表无 CDC 列、当前 bucket 只有一个活动文件且只有一个 split 完整覆盖它、索引 header 与表分词器配置一致、且没有额外过滤时，直接由索引返回候选 PK 与 BM25 分数；其余情况回退到 merge-on-read + 精确校验读路径。CDC、更新、追加、compaction、payload 投影和额外谓词不走快路径。
 
 **构建（Python SDK，1 shard，真实 MinIO）**：
 
 | 数据集 | 文档数 | 写数据 (s) | 构建索引 (s) | 总计 (s) | 构建峰值 RSS (MiB) |
 |---|---:|---:|---:|---:|---:|
-| SciFact | 5,183 | 0.31 | 0.22 | 0.53 | 230.3 |
-| TREC-COVID | 171,332 | 3.48 | 3.56 | 7.04 | 881.3 |
-| T2Retrieval | 118,605 | 5.40 | 20.14 | 25.55 | 1,147.8 |
-| MS MARCO | 8,841,823 | 109.74 | 94.15 | 203.90 | 6,293.1 |
-| mMARCO | 8,841,823 | 106.73 | 241.05 | 347.78 | 5,491.7 |
+| SciFact | 5,183 | 0.32 | 0.23 | 0.55 | 226.6 |
+| TREC-COVID | 171,332 | 6.98 | 3.24 | 10.22 | 705.7 |
+| T2Retrieval | 118,605 | 8.35 | 20.43 | 28.79 | 913.9 |
+| MS MARCO | 8,841,823 | 92.18 | 94.14 | 186.32 | 6,204.5 |
+| mMARCO | 8,841,823 | 96.77 | 239.99 | 336.76 | 5,536.4 |
 
-**查询（top-100，1 shard）**：
+**查询（top-100，1 shard，快路径）**：
 
-| 数据集 | 查询数 | Python scan p50 (ms) / QPS | DataFusion SQL p50 (ms) / QPS | top-100 集合一致 | 顺序一致 | nDCG@10 | Recall@100 |
-|---|---:|---|---|---:|---:|---:|---:|
-| SciFact | 300 | 58.13 / 16.96 | 69.48 / 14.28 | 100% | 97.3% | 0.626916 | 0.849222 |
-| TREC-COVID | 50 | 250.80 / 3.97 | 248.84 / 3.79 | 100% | 100% | 0.439850 | 0.078649 |
-| T2Retrieval | 100 | 536.08 / 1.84 | 531.11 / 1.86 | 100% | 100% | 0.542042 | 0.750313 |
-| MS MARCO | 100 | 1,761.83 / 0.57 | 1,598.55 / 0.62 | 100% | 100% | 0.193482 | 0.652500 |
-| mMARCO | 100 | 1,771.34 / 0.56 | 1,581.02 / 0.62 | 100% | 100% | 0.112623 | 0.395000 |
+| 数据集 | 查询数 | 优化前 scan p50 / QPS | 优化前 SQL p50 / QPS | 最终 scan p50 / QPS | 最终 SQL p50 / QPS | 集合/顺序一致 | nDCG@10 | Recall@100 |
+|---|---:|---|---|---|---|---:|---:|---:|
+| SciFact | 300 | 58.13 / 16.96 | 69.48 / 14.28 | **7.20 / 137.8** | **7.62 / 127.4** | 300/300 全部 | 0.626916 | 0.849222 |
+| TREC-COVID | 50 | 250.80 / 3.97 | 248.84 / 3.79 | **10.71 / 89.2** | **11.13 / 88.3** | 50/50 全部 | 0.439850 | 0.078649 |
+| T2Retrieval | 100 | 536.08 / 1.84 | 531.11 / 1.86 | **7.93 / 125.2** | **8.27 / 119.0** | 100/100 全部 | 0.542042 | 0.750313 |
+| MS MARCO | 100 | 1,761.83 / 0.57 | 1,598.55 / 0.62 | **19.95 / 41.6** | **20.06 / 41.4** | 100/100 全部 | 0.193482 | 0.652500 |
+| mMARCO | 100 | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **15.05 / 57.3** | **15.59 / 55.7** | 100/100 全部 | 0.112623 | 0.395000 |
 
 **4-bucket 对照（SDK 默认 shard 数）**：
 
-| 数据集 | 构建写+索引 (s) | 峰值 RSS (MiB) | Python scan p50 / QPS | DataFusion SQL p50 / QPS | top-100 集合 | 顺序一致 |
-|---|---:|---:|---|---|---:|---:|
-| SciFact | 0.80 + 0.46 = 1.26 | 249.9 | 177.50 ms / 5.78 | 90.32 ms / 11.16 | 100% | 97.0% |
-| TREC-COVID | 4.45 + 3.84 = 8.28 | 821.5 | 274.87 ms / 3.56 | 138.75 ms / 7.05 | 100% | 100% |
+| 数据集 | 优化前 scan p50 | 优化前 SQL p50 | 最终 scan p50 / QPS | 最终 SQL p50 / QPS | 集合/顺序一致 |
+|---|---:|---:|---|---|---:|
+| SciFact 4b | 177.50 ms | 90.32 ms | **23.75 ms / 41.7** | **12.79 ms / 77.1** | 300/300 全部 |
+| TREC-COVID 4b | 274.87 ms | 138.75 ms | 未纳入本次快路径复测 | 未纳入 | - |
 
-**结论与剩余差距**：
+**中间对照（校验/SQL 修复后、index-only 之前）**：SciFact 1b 为 27.79 / 31.23 ms，SciFact 4b 为 58.62 / 33.18 ms，TREC-COVID 为 295.06 / 286.13 ms，T2Retrieval 为 479.07 / 472.16 ms；说明直接分词校验与 SQL 修复降低了一部分成本，但回表仍是主成本，index-only 才把延迟降到 8–20 ms 量级。
 
-- **端到端比引擎级慢两个数量级**：MS MARCO top-100 的 Python scan p50 为 1,762 ms、DataFusion SQL 为 1,599 ms，而旧引擎级 prepared 路径为 5.12 ms；mMARCO 为 1,771 / 1,581 ms vs 3.85 ms；T2Retrieval 同口径为 536 / 531 ms vs 0.43 ms。主要成本是 `LIMIT 100` 触发的 10× 候选过取（每 shard 1,000 个候选）、精确校验回表读取当前行、DataFusion 规划开销，以及 Python scan 的候选物化；BM25 打分本身不是瓶颈。
-- **Python scan 与 DataFusion SQL 结果一致**：在 1 shard 下，T2Retrieval、MS MARCO、TREC-COVID 的 top-100 顺序和集合均逐条一致；SciFact 集合 100% 一致，顺序 97.3% 一致（少数同分/浮点边界）。说明排序扫描的候选预算、校验、排序 tie-break 与 SQL 对齐。
-- **多 shard 明显更慢**：4 个 bucket 时 SciFact scan p50 从 58 ms 升到 178 ms、SQL 从 69 ms 升到 90 ms；TREC-COVID scan 从 251 ms 升到 275 ms、SQL 从 249 ms 升到 139 ms。Python scan 会物化每 bucket 候选并串行读取，fan-out 成本高于 SQL 的并行 bucket 执行。生产若追求延迟，优先考虑 1–2 个 bucket，或使用 SQL/专门的高层 API。
-- **已知问题**：4-bucket Python scan 在遇到一条零结果查询后，可能触发 `bb8` metadata pool 超时，使后续查询报 `text index ... was not resolved by the caller`；DataFusion SQL 不受影响；1-bucket 基准未触发。该问题需在推荐多 bucket 零结果查询前修复。
-- **复测范围限制**：T2Retrieval/MS MARCO/mMARCO 的查询质量基于 100 条等距采样，不能直接与旧的全查询质量表比较；4-bucket 的 T2/MS MARCO/mMARCO 完整结果未纳入。
-- **构建**：MS MARCO 的 Python 写数据 109.7 s、索引构建 94.2 s、峰值 RSS 6.29 GiB；mMARCO 为 106.7 s + 241.1 s、峰值 RSS 5.49 GiB；索引构建本身与旧引擎级接近，端到端额外成本主要是湖仓数据写入。SciFact/TREC/T2 的 1-bucket 构建路径均正常。
+**根因与修复**：
+
+1. **每批候选校验重建临时 Tantivy 索引**。旧 `matching_ids` 调用 `matching_scores_with`，为候选行创建内存 writer、提交后再查。自然语言查询实际是 analyzer 词项 OR；修复后普通 OR 查询直接分词匹配，显式 Tantivy 语法保留原解析路径并复用 analyzer。消融：1000 行时 SciFact 7.51 ms vs 30.49 ms、T2Retrieval 71.93 ms vs 192.72 ms（ID 一致）。
+2. **回表与候选预算占主成本**。TREC-COVID 在快路径前的阶段探针中，`read_ms` 约 270–295 ms，验证约 0.8–29 ms，排序 < 0.5 ms。只优化校验不足以接近引擎级，必须消除回表。
+3. **SQL 残余 `text_match` 分词器不一致**。旧 SQL 物理计划中的残余 `FilterExec` 使用 2 参数默认 `jieba`，而表配置是 `default`；SciFact 的 9 条含 `-`/`+` 的查询因此少行（同一查询 2 参数匹配 1046 行、4 参数表配置匹配 1174 行）。修复：逻辑下推规则把残余 `text_match` 改写为表配置 analyzer；有序且只有该精确 `text_match` 时去掉重复 `FilterExec`。
+4. **SQL 投影未裁剪**：旧文本 scan 忽略 projection，`SELECT id` 实际返回 `id, body`；现已裁剪并补充回归。
+5. **Python metadata pool 生命周期**：进程级 catalog 曾在每次查询的临时 Tokio runtime 上初始化 bb8 pool，空结果后 runtime 销毁导致后续查询超时；现将 catalog 绑定到 `GLOBAL_RUNTIME`，并由 `OneReader` 显式保留/释放租约。
+6. **缺少可信覆盖证明**：当前快路径只在 §口径 的保守条件下启用；CDC、增量/更新、payload 与额外过滤仍走精确校验回退。
+
+**正确性与边界**：
+
+- 快路径结果与优化前逐查询对比：SciFact 1b/4b 300/300、TREC-COVID 50/50、T2Retrieval 100/100、mMARCO 100/100 完全一致；MS MARCO 集合 100/100、顺序 99/100（第 87 位边界同分排序），快路径下 scan 与 SQL 100/100 一致。
+- `pytest tests/text -q` 21 passed；Rust `text_search_tests` 8 passed；`lakesoul-text` 24 + 9 passed。
+- CDC 表、更新/追加/compaction、4-bucket 大语料、payload 投影与额外谓词仍是后续工作；额外谓词在 `LIMIT` 之后求值的问题需要把过滤下推到 top-k 之前。
+- 4-bucket 下 SQL 快路径（12.79 ms）仍快于 Python scan（23.75 ms）：SQL 并行读取 bucket，Python scan 在 Python 侧合并再排序。
+- 质量口径：T2Retrieval/MS MARCO/mMARCO 为 100 条等距采样；SciFact/TREC-COVID 为全查询。
 
 ### T8 附录 — 引擎级参考（旧口径，非端到端）
 

@@ -122,14 +122,15 @@ SQL / scan / Daft
   ├─ 每个 split：分析查询 → TopDocs（BM25）→ 主键物化
   ├─ 按主键合并候选（保留最高分）
   ├─ 注入候选主键过滤条件
-  └─ 读取当前行（merge-on-read / CDC 后）→ 精确校验 → 返回真实命中行
+  ├─ 精确覆盖快路径（无 CDC、单活动文件、单 split、配置一致、仅 PK/score）→ 直接返回候选与分数
+  └─ 其他场景：读取当前行（merge-on-read / CDC 后）→ 精确校验 → 返回真实命中行
 ```
 
 ### 4.1 入口差异
 
 - **Scan API**：默认是低层候选接口：每个 bucket 的 reader 取 `text_search_top_k` 个候选，结果上限约为 `top_k × shard 数`，不保证全局顺序。设置 `text_search_order_by=true` + `text_search_limit=k` 后，Python 层在候选上按 `max(10 × k, 100)` 每 bucket 预算收集、按 BM25 分数降序（同分按主键升序）排序并截断到 `k`，返回与 DataFusion SQL `LIMIT k` 一致的全局 top-k；请求 `text_search_scores=true` 时额外返回 `__lakesoul_text_score`。
 - **Daft `text_search`**：如上取每 bucket 候选（默认按 `max(top_k × 3, 16)` 过取），在 Daft 中按分数全局排序并截断到 `top_k`。
-- **SQL**：`text_match` + 有限 `LIMIT` 下推为 `LakeSoulTextSearchExec`；它按 bucket 读取索引，默认候选数为 `max(10 × LIMIT, 100)`，再由扫描上的精确谓词/校验过滤。`ORDER BY text_score(...) DESC` 启用按分数返回；`text_score` 可以投影。
+- **SQL**：`text_match` + 有限 `LIMIT` 下推为 `LakeSoulTextSearchExec`；它按 bucket 读取索引，默认候选数为 `max(10 × LIMIT, 100)`，再由扫描上的精确谓词/校验过滤。`ORDER BY text_score(...) DESC` 启用按分数返回；`text_score` 可以投影。精确的单一 `text_match` 有序查询会在逻辑优化阶段改写为表配置 analyzer 并去掉重复的 `FilterExec`；仅投影 PK/score 且满足 §4.2 快路径条件时直接使用 index-only 结果，否则回退精确校验。
 - **ES 兼容网关**：使用同一套底层索引和精确校验，对外提供 Elasticsearch 风格 `_search`；细节见[网关文档](../../connectors/elasticsearch-gateway.md)。
 
 ### 4.2 精确校验
@@ -138,16 +139,19 @@ SQL / scan / Daft
 
 ```text
 候选主键 → 当前行（merge-on-read + CDC 墓碑过滤）
-         → matching_scores(config, rows, query)
-              用同一分词器对当前文本重建内存小 Tantivy 索引并求值
-         → 丢弃不匹配/已删除的行，保留当前 BM25 分数
+         → matching_ids(config, rows, query)
+              普通 OR 查询：复用 analyzer 直接做词项匹配
+              显式 Tantivy 语法：保留原 QueryParser 语义
+         → 丢弃不匹配/已删除的行，保留候选 BM25 分数
 ```
+
+对于**精确覆盖**的查询（无 CDC、单活动文件、单 split 完整覆盖、索引 header 与表 analyzer 一致、只投影 PK/score、无额外过滤），reader 直接返回索引候选 PK 与分数，跳过上面的回表和校验。这个快路径是保守优化；不满足条件时自动回退。
 
 因此：
 
 - 已更新为不再匹配的文本、空文本或已删除的行不会出现在结果中；
 - 精确性指的是“候选行的匹配判定”；若一个 shard 长期未 compact，旧索引项仍可能占用 top-k/候选预算，导致真正的新行进入不了候选集。大量更新后应执行 rebuild/compaction；
-- 精确校验会增加每批候选的 CPU 开销；SQL 可在上层 `text_match` 已负责复核时关闭 I/O 层重复校验，但请求分数时仍需要校验。
+- 精确校验会增加每批候选的 CPU 开销；SQL 在残余 `text_match` 已由索引校验承担时去掉重复 `FilterExec`，请求分数时仍保留校验（除非命中精确覆盖快路径）。
 
 ### 4.3 查询热路径
 
@@ -209,6 +213,6 @@ SQL / scan / Daft
 2026-12 在完整 BEIR 数据集、真实 MinIO 上的复测见 [Benchmark 的 T8 一节](benchmarks.md)。该节区分两层口径：
 
 - **引擎级**（Rust `lakesoul-text` 直接查询 prepared split）：查询主键列复用使 MS MARCO p50 从 55.0 ms 降到 5.12 ms；流式构建和上传使构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB；删除路径消融证明逐文档 `delete_term` 是此前构建时间和内存的主要来源。
-- **端到端**（Python SDK 写入 + `build_text_index`，Python 有序 scan / DataFusion SQL 查同一张表）：MS MARCO 数据写入 109.7 s、索引构建 94.2 s、构建峰值 RSS 6.29 GiB；top-100 查询 p50 为 Python scan 1,762 ms / DataFusion SQL 1,599 ms（100 条采样）。端到端主要成本来自 10× 候选过取、精确校验回表、SQL 规划与 Python scan 物化，而不是引擎内 BM25 打分本身。
+- **端到端（index-only 快路径，查询修复后）**（Python SDK 写入 + `build_text_index`，Python 有序 scan / DataFusion SQL 查同一张表）：MS MARCO 数据写入 92.2 s、索引构建 94.1 s、构建峰值 RSS 6.20 GiB；top-100 查询 p50 为 Python scan 19.95 ms / DataFusion SQL 20.06 ms（100 条采样），两者结果集合与顺序一致。修复前同口径为 1,762 / 1,599 ms；旧成本来自 10× 候选过取、精确校验回表、SQL 残余谓词/投影问题与 Python 物化，而不是引擎内 BM25 打分本身。
 
 完整数据、消融、采样口径与已知问题见 T8。

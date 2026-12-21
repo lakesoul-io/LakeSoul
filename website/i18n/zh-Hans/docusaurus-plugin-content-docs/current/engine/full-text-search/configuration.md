@@ -120,7 +120,7 @@ table.build_text_index(
 | `text_search_order_by` | `false` | 为 `true` 时按 BM25 分数降序、同分按主键升序做全局排序；需要同时设置 `text_search_limit` |
 | `text_search_limit` | - | 全局返回行数，语义同 SQL `LIMIT k`；排序模式自动使用 `max(10 × k, 100)` 的每 bucket 候选预算 |
 | `text_search_top_k` | `10` | 低层候选模式：每个 shard/bucket 的候选数量，不是全局返回上限；排序模式会被 SQL 等价预算覆盖 |
-| `text_search_scores` | `false` | 暴露 `__lakesoul_text_score`（BM25 分数）并启用精确校验；排序模式内部总是请求分数 |
+| `text_search_scores` | `false` | 暴露 `__lakesoul_text_score`（BM25 分数）；请求分数通常启用精确校验，精确覆盖快路径可直接返回索引分数；排序模式内部总是请求分数 |
 | `text_search_verify` | `true` | 对当前行执行精确校验；请求分数或排序时始终启用 |
 
 与 DataFusion SQL 一致的排序扫描示例：
@@ -162,7 +162,7 @@ rows = (
 ### 4.3 SQL
 
 - `text_score`/`text_match` 的查询语法和限制见[文本 SQL 参考](sql-reference.md)。
-- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。
+- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。精确覆盖的 PK/score 有序查询（无 CDC、单文件、单 split、配置一致、无额外过滤）会走 index-only 快路径；其他查询回退精确校验。
 - `ORDER BY text_score(...) DESC` 决定相关性排序；`text_score` 可以投影，也可以用别名排序。
 
 ## 5. 运行时环境变量

@@ -151,7 +151,7 @@ table.build_text_index(
 | `text_search_order_by` | `false` | When `true`, global BM25 descending sort with primary-key ascending tie-break; requires `text_search_limit` |
 | `text_search_limit` | - | Global row limit, same as SQL `LIMIT k`; ordering mode uses the `max(10 × k, 100)` per-bucket candidate budget |
 | `text_search_top_k` | `10` | Low-level candidate mode: candidates **per shard/bucket**, not a global row cap; overridden in ordering mode |
-| `text_search_scores` | `false` | Expose `__lakesoul_text_score` (BM25) and enable exact verification; ordering mode requests scores internally |
+| `text_search_scores` | `false` | Expose `__lakesoul_text_score` (BM25); requesting scores normally enables verification, while the exact-cover fast path can return index scores directly; ordering mode requests scores internally |
 | `text_search_verify` | `true` | Verify candidates against current rows; always enabled when scores or ordering are requested |
 
 SQL-equivalent ordered scan:
@@ -196,7 +196,7 @@ retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
 ### 4.3 SQL
 
 - Query syntax and limits: [Text SQL reference](sql-reference.md).
-- The index top-k path requires a finite `LIMIT`; the SQL candidate budget per
+- The index top-k path requires a finite `LIMIT`; exact-cover ordered PK/score queries (no CDC, one file, one split, matching analyzer, no extra filter) use the index-only fast path, while other queries fall back to verification. The SQL candidate budget per
   bucket is `max(10 × LIMIT, 100)`, and the residual `text_match` predicate or
   I/O exact verification removes stale candidates.
 - `ORDER BY text_score(...) DESC` defines relevance ordering; `text_score` is

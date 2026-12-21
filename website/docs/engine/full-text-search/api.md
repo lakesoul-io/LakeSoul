@@ -308,8 +308,14 @@ let hits = prepared.search("quick fox", 10)?;
   the hit loop.
 - `search_splits(&indexes, query, top_k_per_split, top_k)` searches each split
   and calls `merge_hits` to keep the best score per key.
-- `verify::matching_ids` / `matching_scores` build a tiny in-memory Tantivy index
-  over current `(pk, Option<text>)` rows and return exact matches with scores.
+- `verify::matching_ids` / `matching_scores` evaluate current `(pk, Option<text>)`
+  rows and return exact matches with scores. Plain OR queries reuse the analyzer
+  for direct term matching; explicit Tantivy syntax or in-batch scores use a tiny
+  in-memory Tantivy index.
+- The exact-cover index-only path (`text_search_index_only`) returns candidate
+  PKs and scores directly when one split covers a bucket's only active file with
+  matching analyzer configuration, no CDC, PK/score-only projection, and no extra
+  filter; all other cases use row verification.
 
 ### 5.3 Contracts
 

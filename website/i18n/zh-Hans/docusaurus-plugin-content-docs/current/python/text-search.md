@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul 提供基于 **Tantivy** 的全文检索能力。索引与表数据存放在同一对象存储上，随数据写入增量构建，可通过 scan API、Daft 或 DataFusion SQL 引擎进行检索。
 
-由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此每次检索都会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。
+由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于无 CDC、单活动文件、单 split 完整覆盖且 analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数；更新、追加、compaction、CDC、payload 投影与额外过滤仍走精确校验。
 
 Python SDK 支持：
 
