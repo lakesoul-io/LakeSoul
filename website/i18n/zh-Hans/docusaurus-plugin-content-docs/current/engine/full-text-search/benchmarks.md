@@ -287,9 +287,9 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 |---|---:|---|---|---|---|---:|
 | SciFact | 300 全查询 | 58.13 / 16.96 | 69.48 / 14.28 | **6.93 / 142.7** | **7.35 / 135.6** | 300/300 全部 |
 | TREC-COVID | 50 全查询 | 250.80 / 3.97 | 248.84 / 3.79 | **12.70 / 75.8** | **13.15 / 74.0** | 50/50 全部 |
-| T2Retrieval | 100 采样 | 536.08 / 1.84 | 531.11 / 1.86 | **8.01 / 121.7** | **8.24 / 119.9** | 100/100 全部 |
+| T2Retrieval | 100 采样 | 536.08 / 1.84 | 531.11 / 1.86 | **7.94 / 120.4** | **8.10 / 120.7** | 100/100 全部 |
 | MS MARCO | 100 采样 | 1,761.83 / 0.57 | 1,598.55 / 0.62 | **19.69 / 42.3** | **20.30 / 41.5** | 100/100 全部 |
-| mMARCO | 100 采样 | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **14.96 / 57.6** | **15.47 / 56.1** | 100/100 全部 |
+| mMARCO | 100 采样 | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **13.66 / 62.9** | **14.38 / 61.6** | 100/100 全部 |
 
 T2Retrieval/MS MARCO/mMARCO 的延迟仍为 100 条采样；质量得分见下表，均为全查询集。
 
@@ -300,9 +300,9 @@ T2Retrieval/MS MARCO/mMARCO 的延迟仍为 100 条采样；质量得分见下�
 | SciFact（1b） | 300 | **0.661084** | 0.627037 | 0.790944 | **0.889222** | bm25s 0.662213（-0.0011）；Recall@100 高于三种基线 |
 | SciFact（4b） | 300 | **0.660019** | 0.627249 | 0.785111 | 0.889222 | 与 1b 的差异来自按 shard 的 BM25 统计量 |
 | TREC-COVID | 50 | **0.570176** | 0.810833 | 0.015966 | 0.097368 | Lucene 0.573483（-0.0033）；Tantivy 0.568486（+0.0017） |
-| T2Retrieval | 22,812 | **0.624185** | 0.775995 | 0.609460 | 0.789240 | bm25s 0.629801（-0.0056）；Tantivy 0.624300（-0.0001） |
+| T2Retrieval | 22,812 | **0.626140** | 0.777706 | 0.611616 | 0.790229 | bm25s 0.629801（-0.0037）；Tantivy 0.624300（+0.0018） |
 | MS MARCO | 6,980 | **0.220687** | 0.177003 | 0.368350 | 0.625251 | bm25s 0.222503（-0.0018）；Tantivy 0.221119（-0.0004） |
-| mMARCO | 6,980 | **0.142536** | 0.114828 | 0.238276 | 0.459253 | Lucene 0.153082（-0.0105）；Tantivy 0.142494（+0.00004） |
+| mMARCO | 6,980 | **0.146956** | 0.118067 | 0.246347 | 0.469210 | Lucene 0.153082（-0.0061）；Tantivy 0.142494（+0.0045） |
 
 **4-bucket 对照（SDK 默认 shard 数）**：
 
@@ -335,13 +335,13 @@ SciFact 4b 的质量得分为 nDCG@10 0.660019、Recall@100 0.889222。
 | TREC-COVID | 0.439940 | 0.568882 | 0.078649 | 0.097368 |
 | T2Retrieval | 0.620504 | 0.624595 | 0.784722 | 0.789645 |
 
-修复后自然语言标点按普通文本处理；只有引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~` 模糊和 `^` 权重走 QueryParser。上表全查询得分即修复后结果：SciFact/TREC-COVID 已与三种基线基本持平，T2Retrieval 与 Tantivy 持平；T2Retrieval/mMARCO 与 bm25s/Lucene 的约 0.005/0.011 nDCG 差距来自不同 jieba 实现（Python jieba、huaban jieba-analysis vs tantivy-jieba），不是 BM25 排序差异。显式布尔语法（如 `apple AND pie`、`(apple OR banana) AND pie`）保留原有 QueryParser 语义，并已加入回归测试。
+修复后自然语言标点按普通文本处理；只有引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~` 模糊和 `^` 权重走 QueryParser。随后又修正了 `jieba` 分析器：`tantivy-jieba` 会把 `；`、`：`、空白等作为 token 计入文档长度，而 bm25s/Lucene 只保留词字符；现在 `jieba` 过滤纯标点/空白 token 并按词序重排位置（中文引号短语仍只匹配连续词序列）。重建索引后 T2Retrieval nDCG@10 从 0.624185 升到 **0.626140**（高于 Tantivy 0.624300），mMARCO 从 0.142536 升到 **0.146956**（高于 Tantivy 0.142494）。剩余与 bm25s/Lucene 约 0.003/0.006 的差距来自 jieba 词典/分词模式实现差异（Python jieba、huaban jieba-analysis vs tantivy-jieba），不是 BM25 排序差异。显式布尔语法（如 `apple AND pie`、`(apple OR banana) AND pie`）保留原有 QueryParser 语义，并已加入回归测试。
 
 **正确性与边界**：
 
-- 查询语法修复改变了含自然语言标点查询的排序，因此 SciFact/TREC 的得分提升、逐查询结果与修复前不同，这是预期修正；修复后 scan 与 SQL 在全部数据集上集合与顺序 100% 一致（SciFact/TREC 全查询；T2/MS/mMARCO 采样）。
+- 查询语法与 `jieba` 标点过滤修复改变了含自然语言标点查询的排序/文档长度，因此 SciFact/TREC/T2/mMARCO 的得分提升、逐查询结果与修复前不同，这是预期修正；修复后 scan 与 SQL 在全部数据集上集合与顺序 100% 一致（SciFact/TREC 全查询；T2/MS/mMARCO 采样；T2/mMARCO 过滤版 100/100）。
 - 快路径性能验证（查询语法修复前）曾与优化前逐查询 ID 完全一致；当前快路径与回退路径共用同一索引搜索/打分，回退路径由更新、CDC、payload 与混合 bucket 回归测试覆盖。
-- `pytest tests/text -q` 22 passed；Rust `text_search_tests` 8 passed；`lakesoul-text` 26 + 9 passed；`lakesoul-io` 285 passed、1 ignored。
+- `pytest tests/text -q` 22 passed；Rust `text_search_tests` 8 passed；`lakesoul-text` 27 + 9 passed；`lakesoul-io` 285 passed、1 ignored。
 - CDC 表、更新/追加/compaction、4-bucket 大语料、payload 投影与额外谓词仍是后续工作；额外谓词在 `LIMIT` 之后求值的问题需要把过滤下推到 top-k 之前。
 - 4-bucket 下 SQL 快路径（12.91 ms）仍快于 Python scan（22.75 ms）：SQL 并行读取 bucket，Python scan 在 Python 侧合并再排序。
 - 质量口径：全部为全查询集；延迟口径：SciFact/TREC-COVID 为全查询，T2Retrieval/MS MARCO/mMARCO 为 100 条等距采样。

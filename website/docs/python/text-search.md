@@ -277,7 +277,8 @@ Plain query text is analyzed into terms that are OR-combined (each term contribu
 - Only explicit syntax uses Tantivy's query parser: quoted phrases, standalone uppercase `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, the `text:` field prefix, prefix/suffix wildcards, `~` fuzzy and `^` boost terms.
 - Parentheses alone no longer trigger the parser; grouping such as `(apple OR pie)` still does through its `OR`, while `(SIDS)` is ordinary punctuation.
 - Quoted phrases match consecutive positions; they need `with_positions=true` (the default). With positions disabled, phrase syntax cannot match.
-- The analyzer is fixed at index time by `tokenizer`. The `jieba` analyzer segments Chinese words and lowercases the tokens; `default`/`en_stem` are Tantivy's word-boundary analyzers. The SQL/Daft surface has no query-time analyzer override — searching a jieba index with the query string is always consistent with how the text was indexed (the ES-compatible gateway's `match` query does accept an `analyzer`).
+- The analyzer is fixed at index time by `tokenizer`. The `jieba` analyzer segments Chinese words, drops pure punctuation/whitespace tokens and lowercases the rest; `default`/`en_stem` are Tantivy's word-boundary analyzers. The SQL/Daft surface has no query-time analyzer override — searching a jieba index with the query string is always consistent with how the text was indexed (the ES-compatible gateway's `match` query does accept an `analyzer`).
+- The `jieba` analyzer now keeps only tokens containing a letter, digit or CJK character and renumbers positions contiguously; punctuation therefore no longer enters BM25 document lengths or matching, and quoted Chinese phrases match only contiguous token sequences. Existing jieba indexes remain searchable; rebuild them to obtain the corrected document lengths and phrase behavior.
 
 ## How it works
 

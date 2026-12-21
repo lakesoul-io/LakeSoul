@@ -48,7 +48,7 @@ property. Each entry is a JSON object:
 |---|---|---|
 | `default` | Tantivy default word-boundary tokenization + lowercasing | English / Latin text without stemming |
 | `en_stem` | `default` plus English stemming | English search, often better recall/quality |
-| `jieba` | Chinese segmentation + lowercasing | Chinese or mixed Chinese/English (default) |
+| `jieba` | Chinese segmentation, punctuation/whitespace filtering + lowercasing; positions renumbered | Chinese or mixed Chinese/English (default) |
 | `whitespace` | Split on whitespace | Pre-tokenized text or identifiers |
 | `raw` | Entire value as one token | Exact-value matching/enumerations |
 

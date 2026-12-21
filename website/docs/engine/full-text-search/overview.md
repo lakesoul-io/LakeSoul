@@ -66,12 +66,12 @@ kept separate:
   `LIMIT 100`, exact verification row reads, SQL residual predicate and
   projection issues, and Python materialization. See T8 for SciFact,
   TREC-COVID, T2Retrieval, mMARCO, and CDC/update/fallback scope.
-- **Quality (full query sets, after the 2026-12-21 query-syntax fix):** after
-  fixing `has_query_syntax` to stop treating natural-language punctuation as
-  explicit syntax, nDCG@10 is SciFact **0.661084**, TREC-COVID **0.570176**,
-  T2Retrieval **0.624185**, MS MARCO **0.220687** and mMARCO **0.142536**,
-  matching bm25s/Tantivy/Lucene for SciFact/TREC-COVID and matching Tantivy
-  for T2Retrieval/mMARCO; the full comparison is in T8.
+- **Quality (full query sets, after the 2026-12-21 query-syntax and jieba
+  punctuation-filter fixes):** nDCG@10 is SciFact **0.661084**, TREC-COVID
+  **0.570176**, T2Retrieval **0.626140**, MS MARCO **0.220687** and mMARCO
+  **0.146956**. SciFact/TREC-COVID match bm25s/Tantivy/Lucene; T2Retrieval and
+  mMARCO are above Tantivy and about 0.003/0.006 below bm25s/Lucene through
+  jieba implementation differences. The full comparison is in T8.
 
 See the T8 section in [Benchmarks](benchmarks.md) for the full comparison,
 query sampling, and 4-bucket sensitivity check. Python ordered scan options are
