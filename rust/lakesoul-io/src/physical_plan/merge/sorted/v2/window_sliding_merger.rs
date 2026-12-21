@@ -7,6 +7,7 @@
 //! before doing row-level comparisons.
 
 use crate::Result;
+use crate::physical_plan::DedupPolicy;
 use crate::physical_plan::merge::sorted::cursor::CursorValues;
 use crate::physical_plan::merge::sorted::sorted_stream_merger::CursorStream;
 use crate::physical_plan::merge::sorted::v2::batch_range::BatchRange;
@@ -78,7 +79,7 @@ impl<C: CursorValues + Send + Sync + 'static> WindowSlidingMerger<C> {
     /// * `fields_map` - The fields map from source schemas to target schema
     /// * `target_batch_size` - The target batch size for generated record batch
     pub(crate) fn new(
-        streams: Vec<(CursorStream<C>, bool)>,
+        streams: Vec<(CursorStream<C>, DedupPolicy)>,
         schema: SchemaRef,
         streams_num: usize,
         target_batch_size: usize,
@@ -91,8 +92,8 @@ impl<C: CursorValues + Send + Sync + 'static> WindowSlidingMerger<C> {
         let streams: Vec<CursorStreamWithId<C>> = streams
             .into_iter()
             .enumerate()
-            .map(|(idx, (stream, require_dedup))| {
-                let stream = if require_dedup {
+            .map(|(idx, (stream, dedup))| {
+                let stream = if dedup == DedupPolicy::Required {
                     let dedup_stream = DeduplicateStream::new_from_stream(stream)?;
                     dedup_stream.create_deduplicated_stream()
                 } else {
@@ -561,7 +562,11 @@ mod tests {
         let fields_map = vec![vec![0, 1], vec![0, 1], vec![0, 1]];
         let cm = Arc::new(ColumnMapping::from_fields_map(&fields_map, 2));
         let combiner = WindowSlidingMerger::new(
-            vec![(s1, true), (s2, true), (s3, true)],
+            vec![
+                (s1, super::DedupPolicy::Required),
+                (s2, super::DedupPolicy::Required),
+                (s3, super::DedupPolicy::Required),
+            ],
             schema,
             3,
             10,

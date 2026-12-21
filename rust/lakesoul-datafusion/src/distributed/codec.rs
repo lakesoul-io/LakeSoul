@@ -72,7 +72,8 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use lakesoul_io::config::LakeSoulIOConfigBuilder;
 use lakesoul_io::file_format::{PhysicalFormat, vortex_scan_session};
 use lakesoul_io::physical_plan::{
-    LakeSoulScanConfig, LakeSoulScanExec, ScanFile, ScanWorkUnit,
+    DedupPolicy, LakeSoulScanConfig, LakeSoulScanExec, MergeSource, ScanFile,
+    ScanWorkUnit,
 };
 use lakesoul_io::pk_locator::{Key, KeyConstraint, KeyValue};
 use lakesoul_metadata_proto::entity::TableInfo;
@@ -193,6 +194,14 @@ pub struct LakeSoulScanWorkUnitProto {
     pub lane: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DedupPolicyProto {
+    Unspecified = 0,
+    Required = 1,
+    ProvenUnique = 2,
+}
+
 /// A descriptor file, not a read: no credentials, no object-store metadata
 /// beyond the size the descriptor already carried.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -210,6 +219,12 @@ pub struct LakeSoulScanFileProto {
     pub range_start: Option<i64>,
     #[prost(int64, optional, tag = "5")]
     pub range_end: Option<i64>,
+    #[prost(uint64, optional, tag = "6")]
+    pub precedence: Option<u64>,
+    #[prost(enumeration = "DedupPolicyProto", tag = "7")]
+    pub dedup_policy: i32,
+    #[prost(bool, optional, tag = "8")]
+    pub single_input_bypass: Option<bool>,
 }
 
 /// A finite candidate set on a prefix of a table's primary keys.
@@ -796,6 +811,14 @@ impl LakeSoulScanCodec {
                         .files
                         .iter()
                         .map(|file| LakeSoulScanFileProto {
+                            precedence: Some(file.source.precedence as u64),
+                            dedup_policy: match file.source.dedup {
+                                DedupPolicy::Required => DedupPolicyProto::Required,
+                                DedupPolicy::ProvenUnique => {
+                                    DedupPolicyProto::ProvenUnique
+                                }
+                            } as i32,
+                            single_input_bypass: Some(file.source.single_input_bypass),
                             path: file.path.clone(),
                             size: file.size,
                             physical_format: file.physical_format.name().to_string(),
@@ -1045,7 +1068,26 @@ fn scan_file_from_proto(file: LakeSoulScanFileProto) -> DFResult<ScanFile> {
             );
         }
     };
+    let precedence = file
+        .precedence
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            DataFusionError::Internal("missing or invalid scan precedence".into())
+        })?;
+    let dedup = match DedupPolicyProto::try_from(file.dedup_policy) {
+        Ok(DedupPolicyProto::Required) => DedupPolicy::Required,
+        Ok(DedupPolicyProto::ProvenUnique) => DedupPolicy::ProvenUnique,
+        _ => return internal_err!("invalid scan dedup policy {}", file.dedup_policy),
+    };
+    let single_input_bypass = file.single_input_bypass.ok_or_else(|| {
+        DataFusionError::Internal("missing scan single_input_bypass".into())
+    })?;
     Ok(ScanFile {
+        source: MergeSource {
+            precedence,
+            dedup,
+            single_input_bypass,
+        },
         path: file.path,
         size: file.size,
         physical_format,
@@ -1750,12 +1792,14 @@ mod tests {
             ScanWorkUnit {
                 files: vec![
                     ScanFile {
+                        source: MergeSource::from_file_path(2, "", false),
                         path: format!("s3://bucket/t/a.{}", format.extension()),
                         size: Some(4096),
                         physical_format: format,
                         range: None,
                     },
                     ScanFile {
+                        source: MergeSource::from_file_path(0, "/compactdir", true),
                         path: format!("s3://bucket/t/b.{}", format.extension()),
                         size: None,
                         physical_format: format,
@@ -1770,6 +1814,7 @@ mod tests {
             },
             ScanWorkUnit {
                 files: vec![ScanFile {
+                    source: MergeSource::from_file_path(0, "", false),
                     path: "s3://bucket/t/c.parquet".to_string(),
                     size: Some(1024),
                     physical_format: PhysicalFormat::Parquet,
@@ -1926,6 +1971,7 @@ mod tests {
                 for (after_file, before_file) in
                     after_unit.files.iter().zip(&before_unit.files)
                 {
+                    assert_eq!(after_file.source, before_file.source);
                     assert_eq!(after_file.path, before_file.path);
                     assert_eq!(after_file.size, before_file.size);
                     assert_eq!(after_file.physical_format, before_file.physical_format);
@@ -1933,6 +1979,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn decoded_scan_merges_by_precedence_and_deduplicates_across_batches() {
+        use arrow::array::Int32Array;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use parquet::arrow::ArrowWriter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let write = |name: &str, ids: Vec<i32>, values: Vec<i32>, source| {
+            let path = dir.path().join(name);
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(values)),
+                ],
+            )
+            .unwrap();
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            ScanFile {
+                source,
+                path: format!("file://{}", path.display()),
+                physical_format: PhysicalFormat::Parquet,
+                size: Some(path.metadata().unwrap().len()),
+                range: None,
+            }
+        };
+        let files = vec![
+            write(
+                "delta.parquet",
+                vec![1, 2, 2],
+                vec![11, 20, 21],
+                MergeSource::from_file_path(3, "delta", false),
+            ),
+            write(
+                "base.parquet",
+                vec![1, 3],
+                vec![10, 30],
+                MergeSource::from_file_path(0, "/compactdir/base", true),
+            ),
+        ];
+        let config = LakeSoulScanConfig {
+            table_schema: schema.clone(),
+            output_schema: schema,
+            partition_schema: Arc::new(Schema::empty()),
+            io_config: LakeSoulIOConfigBuilder::new()
+                .with_primary_key("id")
+                .build(),
+            predicate: None,
+            key_constraint: None,
+            parquet_force_view_types: false,
+            read_options: HashMap::new(),
+            limit: None,
+            min_index_rows: 1,
+        };
+        let unit = ScanWorkUnit {
+            files,
+            default_column_value: HashMap::new(),
+            lane: 0,
+        };
+        let scan = LakeSoulScanExec::try_new(config, vec![unit], 1).unwrap();
+        let converter = DefaultPhysicalProtoConverter {};
+        let mut bytes = Vec::new();
+        LakeSoulScanCodec
+            .try_encode(Arc::new(scan), &mut bytes, &converter)
+            .unwrap();
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_batch_size(1));
+        let decoded = LakeSoulScanCodec
+            .try_decode(&bytes, &[], &ctx.task_ctx(), &converter)
+            .unwrap();
+        let batches = datafusion::physical_plan::collect(decoded, ctx.task_ctx())
+            .await
+            .unwrap();
+        let column = |i| {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(i)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(column(0), [Some(1), Some(2), Some(3)]);
+        assert_eq!(column(1), [Some(11), Some(21), Some(30)]);
     }
 
     /// The lazy codec must not claim foreign nodes: the composed codec picks
@@ -1973,6 +2115,21 @@ mod tests {
             ),
             ("lane outside output partitions", |p| {
                 p.work_units[0].lane = 3
+            }),
+            ("missing precedence", |p| {
+                p.work_units[0].files[0].precedence = None
+            }),
+            ("duplicate precedence", |p| {
+                p.work_units[0].files[1].precedence = Some(2)
+            }),
+            ("unspecified dedup", |p| {
+                p.work_units[0].files[0].dedup_policy = 0
+            }),
+            ("unknown dedup", |p| {
+                p.work_units[0].files[0].dedup_policy = 99
+            }),
+            ("missing bypass", |p| {
+                p.work_units[0].files[0].single_input_bypass = None
             }),
             ("missing table schema", |p| p.table_schema = None),
             ("missing output schema", |p| p.output_schema = None),
@@ -2055,6 +2212,9 @@ mod tests {
     #[test]
     fn decode_rejects_malformed_file_ranges() {
         let base = || LakeSoulScanFileProto {
+            precedence: Some(0),
+            dedup_policy: DedupPolicyProto::Required as i32,
+            single_input_bypass: Some(false),
             path: "s3://bucket/t/a.parquet".to_string(),
             physical_format: "parquet".to_string(),
             size: Some(1024),
@@ -2163,6 +2323,7 @@ mod tests {
         };
         let units = vec![ScanWorkUnit {
             files: vec![ScanFile {
+                source: MergeSource::from_file_path(0, "", false),
                 path: "s3://bucket/t/file-0.parquet".to_string(),
                 size: Some(1024),
                 physical_format: PhysicalFormat::Parquet,
@@ -2418,6 +2579,7 @@ mod tests {
         };
         let units = vec![ScanWorkUnit {
             files: vec![ScanFile {
+                source: MergeSource::from_file_path(0, "", false),
                 path: "s3://bucket/t/input.parquet".to_string(),
                 size: Some(1024),
                 physical_format: PhysicalFormat::Parquet,

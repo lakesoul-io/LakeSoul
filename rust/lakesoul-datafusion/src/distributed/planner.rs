@@ -581,7 +581,8 @@ mod tests {
     use lakesoul_io::file_format::LakeSoulFormatRegistry;
     use lakesoul_io::physical_plan::merge::MergeWorkUnit;
     use lakesoul_io::physical_plan::{
-        LakeSoulScanConfig, MergeParquetExec, ScanFile, ScanWorkUnit,
+        LakeSoulScanConfig, MergeInput, MergeParquetExec, MergeSource, ScanFile,
+        ScanWorkUnit,
     };
 
     use super::*;
@@ -745,6 +746,7 @@ mod tests {
         };
         let units = vec![ScanWorkUnit {
             files: vec![ScanFile {
+                source: MergeSource::from_file_path(0, "", false),
                 path: file.to_string(),
                 size: Some(1024),
                 physical_format: format,
@@ -805,8 +807,7 @@ mod tests {
         assert!(Arc::ptr_eq(&plan, &stage), "the gate must keep the plan");
     }
 
-    /// A `MergeParquetExec` over `inputs`, the shape a primary-key work unit
-    /// has: the merge node itself is encodable, its scan children may not.
+    /// A local `MergeParquetExec` over the children of one primary-key work unit.
     fn merge_over(inputs: Vec<Arc<dyn ExecutionPlan>>) -> Arc<dyn ExecutionPlan> {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
         let io_config = LakeSoulIOConfigBuilder::new()
@@ -816,7 +817,6 @@ mod tests {
             .build();
         let work_units = vec![MergeWorkUnit {
             input_range: 0..inputs.len(),
-            files: io_config.files_slice().to_vec(),
             default_column_value: Arc::new(HashMap::new()),
             lane: 0,
         }];
@@ -825,7 +825,14 @@ mod tests {
                 schema,
                 Arc::new(vec!["v".to_string()]),
                 Arc::new(HashMap::new()),
-                inputs,
+                inputs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, plan)| MergeInput {
+                        plan,
+                        source: MergeSource::from_file_path(i, "", false),
+                    })
+                    .collect(),
                 io_config,
                 work_units,
                 1,

@@ -35,6 +35,7 @@ use super::merge_operator::MergeOperator;
 use super::sort_key_range::SortKeyBatchRange;
 use super::v2::window_sliding_merger::WindowSlidingMerger;
 use crate::Result;
+use crate::physical_plan::DedupPolicy;
 use crate::stream::merge_memory::{MergeMemory, merge_error};
 use crate::stream::{
     FieldCursorStream, RowCursorStream, default_column::DefaultColumnStream,
@@ -42,6 +43,7 @@ use crate::stream::{
 
 /// A wrapper of sorted stream.
 pub(crate) struct SortedStream {
+    dedup: DedupPolicy,
     stream: SendableRecordBatchStream,
 }
 
@@ -52,8 +54,8 @@ impl Debug for SortedStream {
 }
 
 impl SortedStream {
-    pub(crate) fn new(stream: SendableRecordBatchStream) -> Self {
-        Self { stream }
+    pub(crate) fn new(stream: SendableRecordBatchStream, dedup: DedupPolicy) -> Self {
+        Self { stream, dedup }
     }
 }
 
@@ -153,7 +155,7 @@ macro_rules! primitive_merge_helper {
 }
 
 macro_rules! merge_helper {
-    ($t:ty, $streams:ident, $col_name:ident, $physical_schema:ident, $merged_schema:ident, $batch_size:ident, $default_column_value:ident, $reservation:ident, $merge_operator:ident, $fields_map:ident, $is_compacted:ident, $ledger:ident) => {{
+    ($t:ty, $streams:ident, $col_name:ident, $physical_schema:ident, $merged_schema:ident, $batch_size:ident, $default_column_value:ident, $reservation:ident, $merge_operator:ident, $fields_map:ident, $ledger:ident) => {{
         let streams = $streams
             .into_iter()
             .map(|s| {
@@ -168,7 +170,7 @@ macro_rules! merge_helper {
                 .with_buffer_ledger($ledger.clone());
                 let stream: CursorStream<ArrayValues<<$t as CursorArray>::Values>> =
                     Box::pin(stream);
-                Ok(stream)
+                Ok((stream, s.dedup))
             })
             .collect::<Result<Vec<_>>>()?;
         create_merger!(
@@ -180,7 +182,6 @@ macro_rules! merge_helper {
             $batch_size,
             $merge_operator,
             $default_column_value,
-            $is_compacted,
             $ledger,
             $reservation
         );
@@ -188,7 +189,7 @@ macro_rules! merge_helper {
 }
 
 macro_rules! create_merger {
-    ($t:ty, $streams:ident, $physical_schema:ident, $merged_schema:ident, $fields_map:ident, $batch_size:ident, $merge_operator:ident, $default_column_value:ident, $is_compacted:ident, $ledger:ident, $reservation:ident) => {{
+    ($t:ty, $streams:ident, $physical_schema:ident, $merged_schema:ident, $fields_map:ident, $batch_size:ident, $merge_operator:ident, $default_column_value:ident, $ledger:ident, $reservation:ident) => {{
         let streams_num = $streams.len();
         if $merge_operator.is_empty()
             || $merge_operator
@@ -221,11 +222,7 @@ macro_rules! create_merger {
                     ),
                 );
                 let combiner = WindowSlidingMerger::new(
-                    $streams
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, s)| (s, !$is_compacted[i]))
-                        .collect(),
+                    $streams,
                     $physical_schema,
                     streams_num,
                     $batch_size,
@@ -328,7 +325,6 @@ pub(crate) fn build_sorted_stream_merger(
     default_column_value: Arc<HashMap<String, String>>,
     merge_operator: Vec<MergeOperator>,
     reservation: MemoryReservation,
-    is_compacted: Vec<bool>,
 ) -> Result<SendableRecordBatchStream> {
     // Allocation-level buffer accounting is disabled: it rebuilt every
     // Arrow buffer owner on the merge hot path and profiling showed it as a
@@ -341,14 +337,14 @@ pub(crate) fn build_sorted_stream_merger(
             .map(|sorted| {
                 let schema = sorted.stream.schema();
                 let ledger = ledger.clone();
-                SortedStream::new(Box::pin(
+                let tracked = sorted
+                    .stream
+                    .map(move |batch| batch.and_then(|batch| ledger.track_batch(batch)));
+                let stream =
                     datafusion_physical_plan::stream::RecordBatchStreamAdapter::new(
-                        schema,
-                        sorted.stream.map(move |batch| {
-                            batch.and_then(|batch| ledger.track_batch(batch))
-                        }),
-                    ),
-                ))
+                        schema, tracked,
+                    );
+                SortedStream::new(Box::pin(stream), sorted.dedup)
             })
             .collect()
     } else {
@@ -363,7 +359,6 @@ pub(crate) fn build_sorted_stream_merger(
         default_column_value,
         merge_operator,
         reservation,
-        is_compacted,
         ledger.clone(),
     )?;
     Ok(ledger.output_stream(stream))
@@ -378,7 +373,6 @@ fn build_sorted_stream_merger_inner(
     default_column_value: Arc<HashMap<String, String>>,
     merge_operator: Vec<MergeOperator>,
     reservation: MemoryReservation,
-    is_compacted: Vec<bool>,
     ledger: MergeMemory,
 ) -> Result<SendableRecordBatchStream> {
     let fields_map = streams
@@ -415,12 +409,12 @@ fn build_sorted_stream_merger_inner(
         if let Some(data_type) = single_primary_key_stream_data_type(&streams, col_name)?
         {
             downcast_primitive! {
-                &data_type => (primitive_merge_helper, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, is_compacted, ledger),
-                DataType::Utf8 => merge_helper!(StringArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, is_compacted, ledger),
-                DataType::Utf8View => merge_helper!(StringViewArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, is_compacted, ledger),
-                DataType::LargeUtf8 => merge_helper!(LargeStringArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, is_compacted, ledger),
-                DataType::Binary => merge_helper!(BinaryArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, is_compacted, ledger),
-                DataType::LargeBinary => merge_helper!(LargeBinaryArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, is_compacted, ledger),
+                &data_type => (primitive_merge_helper, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, ledger),
+                DataType::Utf8 => merge_helper!(StringArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, ledger),
+                DataType::Utf8View => merge_helper!(StringViewArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, ledger),
+                DataType::LargeUtf8 => merge_helper!(LargeStringArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, ledger),
+                DataType::Binary => merge_helper!(BinaryArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, ledger),
+                DataType::LargeBinary => merge_helper!(LargeBinaryArray, streams, col_name, physical_schema, merged_schema, batch_size, default_column_value, reservation, merge_operator, fields_map, ledger),
                 _ => {}
             }
         }
@@ -448,7 +442,7 @@ fn build_sorted_stream_merger_inner(
                 reservation.new_empty(),
             )?;
             let stream: CursorStream<RowValues> = Box::pin(stream);
-            Ok(stream)
+            Ok((stream, s.dedup))
         })
         .collect::<Result<Vec<_>>>()?;
     create_merger!(
@@ -460,7 +454,6 @@ fn build_sorted_stream_merger_inner(
         batch_size,
         merge_operator,
         default_column_value,
-        is_compacted,
         ledger,
         reservation
     );
@@ -477,7 +470,7 @@ impl<C: CursorValues, R: RangeCombinerTrait<C>> SortedStreamMerger<C, R> {
     /// * `batch_size` - The batch size of the RecordBatches.
     /// * `merge_operator` - The merge operator to use.
     pub(crate) fn new_from_streams(
-        streams: Vec<CursorStream<C>>,
+        streams: Vec<(CursorStream<C>, DedupPolicy)>,
         target_schema: SchemaRef,
         range_combiner: R,
     ) -> Result<Self> {
@@ -486,7 +479,13 @@ impl<C: CursorValues, R: RangeCombinerTrait<C>> SortedStreamMerger<C, R> {
         Ok(Self {
             schema: target_schema,
             range_finished: vec![true; streams_num],
-            streams: MergingStreams::new(streams.into_iter().map(|s| s.fuse()).collect()),
+            // The row-wise combiner handles equal keys itself.
+            streams: MergingStreams::new(
+                streams
+                    .into_iter()
+                    .map(|(stream, _)| stream.fuse())
+                    .collect(),
+            ),
             aborted: false,
             range_combiner,
             batch_idx_counter: 0,
@@ -741,7 +740,7 @@ mod tests {
             vec![]
         };
         build_sorted_stream_merger(
-            vec![SortedStream::new(input)],
+            vec![SortedStream::new(input, super::DedupPolicy::Required)],
             Arc::new(vec!["id".into()]),
             batch.schema(),
             batch.schema(),
@@ -749,7 +748,6 @@ mod tests {
             Arc::new(HashMap::new()),
             operators,
             MemoryConsumer::new("merge-memory-test").register(pool),
-            vec![false],
         )
         .unwrap()
     }
@@ -797,7 +795,7 @@ mod tests {
             ))],
         )?;
         let stream = exec.execute(0, context.clone())?;
-        Ok(SortedStream::new(stream))
+        Ok(SortedStream::new(stream, super::DedupPolicy::Required))
     }
 
     #[tokio::test]
@@ -849,7 +847,6 @@ mod tests {
             Arc::new(HashMap::new()),
             vec![],
             a1,
-            vec![false, false, false],
         )
         .unwrap();
         let merged = common::collect(merge_stream).await.unwrap();
@@ -891,7 +888,6 @@ mod tests {
             Arc::new(HashMap::new()),
             vec![],
             reservation,
-            vec![false; 4],
         )?;
         let merged = common::collect(merge_stream).await?;
         #[rustfmt::skip]
@@ -923,7 +919,6 @@ mod tests {
             Arc::new(HashMap::new()),
             vec![],
             reservation,
-            vec![false; 4],
         )?;
         let merged = common::collect(merge_stream).await?;
         assert!(merged.is_empty());
@@ -1114,7 +1109,6 @@ mod tests {
             Arc::new(HashMap::new()),
             vec![],
             a1,
-            vec![false, false, false],
         )
         .unwrap();
         let merged = common::collect(merge_stream).await.unwrap();
@@ -1355,7 +1349,6 @@ mod tests {
                 MergeOperator::UseLast,
             ],
             a1,
-            vec![false, false, false],
         )
         .unwrap();
         let merged = common::collect(merge_stream).await.unwrap();
@@ -1438,7 +1431,6 @@ mod tests {
             Arc::new(HashMap::new()),
             vec![],
             a1,
-            vec![false, false, false],
         )
         .unwrap();
         let merged = common::collect(merge_stream).await.unwrap();
