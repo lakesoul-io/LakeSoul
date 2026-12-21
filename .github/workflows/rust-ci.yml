@@ -155,6 +155,10 @@ jobs:
       - name: Init PG
         run: |
           ./script/meta_init_for_local_test.sh -j 1
+          psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5432/lakesoul_test" \
+            -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET log_lock_waits = 'on';" \
+            -c "SELECT pg_reload_conf();"
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
       # Compile every test target with the one shared TEST_ARGS so the target

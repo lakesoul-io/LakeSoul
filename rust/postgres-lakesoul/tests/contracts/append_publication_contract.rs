@@ -11,7 +11,7 @@ use crate::support::{self, Harness, Outcome, TableIdentity, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_publication_contract() -> Result<()> {
-    support::run_suite(|h| {
+    support::run_exclusive_suite(|h| {
         Box::pin(async move {
             rollback_with_independent_peer(h).await?;
             retries_at_metadata_commit(h).await?;

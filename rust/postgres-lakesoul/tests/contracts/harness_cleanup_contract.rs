@@ -180,7 +180,7 @@ async fn a_gate_left_installed_is_dropped_at_teardown() -> Result<()> {
     let recorded: Arc<Mutex<Option<String>>> = Arc::default();
     let record = Arc::clone(&recorded);
     eprintln!("harness self-test: the cleanup failure reported next is expected");
-    let result = support::run_suite(move |h| {
+    let result = support::run_exclusive_suite(move |h| {
         Box::pin(async move {
             let identity = h.table_identity("pk_items").await?;
             let gate = WriterGate::hold(h, &identity.table_id).await?;

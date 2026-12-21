@@ -95,7 +95,7 @@ fn table(case: &Case, order: Order, dropper: Peer) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_races() -> Result<()> {
-    support::run_suite(|h| Box::pin(run(h))).await
+    support::run_exclusive_suite(|h| Box::pin(run(h))).await
 }
 
 async fn run(h: &Harness) -> Result<()> {

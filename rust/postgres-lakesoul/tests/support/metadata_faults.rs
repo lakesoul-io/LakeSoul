@@ -131,6 +131,11 @@ impl<'h> WriterGate<'h> {
         condition: &str,
         then: &str,
     ) -> Result<Self> {
+        assert!(
+            crate::support::in_exclusive_suite(),
+            "WriterGate must run inside support::run_exclusive_suite or \
+             support::run_exclusive_distributed_insert_suite"
+        );
         // Trigger DDL on the shared table must not queue behind another
         // suite's held insert.
         let faults = METADATA_FAULTS.lock().await;
@@ -342,6 +347,12 @@ impl MetadataProxy {
     /// share lock on `table_info`, so the hold takes [`METADATA_FAULTS`]
     /// for its whole window, like a [`WriterGate`].
     pub async fn hold_statement(&self, text: &str) -> StatementHold<'_> {
+        assert!(
+            crate::support::in_exclusive_suite(),
+            "MetadataProxy::hold_statement must run inside \
+             support::run_exclusive_suite or \
+             support::run_exclusive_distributed_insert_suite"
+        );
         let faults = METADATA_FAULTS.lock().await;
         self.faults.held.send_replace(false);
         self.faults.release.send_replace(false);

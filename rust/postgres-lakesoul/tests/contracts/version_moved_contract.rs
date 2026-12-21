@@ -90,14 +90,17 @@ fn cases() -> Vec<Case> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn version_moved_races() -> Result<()> {
-    support::run_suite(|h| Box::pin(async move { run_cases(h, &cases()).await })).await
+    support::run_exclusive_suite(|h| {
+        Box::pin(async move { run_cases(h, &cases()).await })
+    })
+    .await
 }
 
 /// The same races with every write planned onto two real Flight workers: the
 /// workers write the files and the coordinator publishes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn distributed_version_moved_races() -> Result<()> {
-    support::run_distributed_insert_suite(|h| {
+    support::run_exclusive_distributed_insert_suite(|h| {
         Box::pin(async move { run_cases(h, &cases()).await })
     })
     .await
