@@ -221,6 +221,51 @@ def test_ordered_scan_validates_limit() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+
+
+def test_natural_language_punctuation_stays_on_or_path() -> None:
+    cat = _catalog()
+    name = "text_scan_order_query_syntax"
+    table_path = f"/tmp/lakesoul_test/{name}"
+    try:
+        cat.drop_table(name, if_exists=True)
+    except Exception:
+        pass
+    shutil.rmtree(table_path, ignore_errors=True)
+    table = cat.create_table(
+        name,
+        path=f"file://{table_path}",
+        schema=_schema(),
+        primary_keys=["id"],
+        hash_bucket_num=1,
+        text_index=[{"column": "body", "tokenizer": "default"}],
+    )
+    try:
+        table.write_arrow(
+            _rows_table(
+                [
+                    (1, "COVID-19 vaccine"),
+                    (2, "covid 19 vaccine"),
+                    (3, "banana"),
+                    (4, "apple pie"),
+                    (5, "banana pie"),
+                ]
+            )
+        )
+        # Hyphenated natural-language queries are tokenized as ordinary terms,
+        # so "COVID-19" behaves like "COVID 19" rather than QueryParser syntax.
+        assert _ordered_scan(table, "COVID-19", 10).to_arrow_table().column("id").to_pylist() == [1, 2]
+        assert _ordered_scan(table, "COVID 19", 10).to_arrow_table().column("id").to_pylist() == [1, 2]
+        # Explicit boolean syntax still uses the query parser.
+        assert _ordered_scan(table, "apple AND pie", 10).to_arrow_table().column("id").to_pylist() == [4]
+        assert _ordered_scan(table, "(apple OR banana) AND pie", 10).to_arrow_table().column(
+            "id"
+        ).to_pylist() == [4, 5]
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
 def test_ordered_scan_excludes_stale_rows_and_keeps_candidates_per_bucket() -> None:
     table, table_path = _create_table(
         "text_scan_order_upsert", hash_bucket_num=2, tokenizer="jieba"

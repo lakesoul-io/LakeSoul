@@ -26,17 +26,63 @@ pub struct TextHit {
     pub score: f32,
 }
 
-/// Query-syntax characters that switch parsing to [`QueryParser`].
+/// Whether a query uses explicit search syntax that must go through
+/// [`QueryParser`].
+///
+/// Natural-language queries routinely contain punctuation such as hyphens in
+/// `COVID-19` / `0-dimensional` / `G-CSF`, a leading `+` in `+1`, parentheses
+/// around abbreviations, or colons. Those are only explicit syntax when they
+/// form an operator, phrase, field, or wildcard pattern:
+///
+/// * quoted phrases (`"..."`) and escaped characters (`\`);
+/// * standalone boolean/range operators (`AND`, `OR`, `NOT`, `TO`);
+/// * a leading unary `+`/`-` attached to a word, quote, or group;
+/// * the indexed text-field prefix (`text:`) or primary-key prefix;
+/// * prefix/suffix wildcards (`appl*`, `*.xaml`), fuzzy terms (`apple~1`), and
+///   boosted terms (`apple^2`).
+///
+/// Parentheses alone (for example `(SIDS)`) and embedded punctuation (for
+/// example `COVID-19`, `Ca2+`, `h+`, `c++`, `8*13米`, `16:9`) stay on the
+/// natural-language path and are analyzed into OR-combined terms.
 pub(crate) fn has_query_syntax(query: &str) -> bool {
-    const SYNTAX: &[char] = &[
-        '"', '(', ')', '[', ']', '{', '}', '+', '-', '*', '~', ':', '^', '\\',
-    ];
-    if query.chars().any(|c| SYNTAX.contains(&c)) {
+    if query.contains('"') || query.contains('\\') {
         return true;
     }
-    query
-        .split_whitespace()
-        .any(|word| matches!(word, "AND" | "OR" | "NOT"))
+    for word in query.split_whitespace() {
+        if matches!(word, "AND" | "OR" | "NOT" | "TO") {
+            return true;
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next()
+            && matches!(first, '+' | '-')
+            && chars.next().is_some_and(|next| {
+                next.is_alphabetic() || matches!(next, '(' | '"' | '\'')
+            })
+        {
+            return true;
+        }
+        if word.starts_with("text:") || word.starts_with("__lakesoul_pk:") {
+            return true;
+        }
+        if word.len() > 1 && (word.starts_with('*') || word.ends_with('*')) {
+            return true;
+        }
+        if has_fuzzy_or_boost(word, '~') || has_fuzzy_or_boost(word, '^') {
+            return true;
+        }
+    }
+    false
+}
+
+/// `~` and `^` are only explicit operators when they follow an ASCII word and
+/// are followed by a number; this keeps natural expressions such as
+/// `1~9` and `x^2` on the term-OR path while retaining `apple~1` and `apple^2`.
+fn has_fuzzy_or_boost(word: &str, operator: char) -> bool {
+    let Some((before, after)) = word.split_once(operator) else {
+        return false;
+    };
+    before.chars().any(|c| c.is_ascii_alphabetic())
+        && after.chars().next().is_some_and(|c| c.is_ascii_digit())
 }
 
 /// Build an OR query over the terms the field analyzer produces.
@@ -93,12 +139,13 @@ fn analyzed_query_with(
 
 /// Parse a search query.
 ///
-/// Explicit query syntax (`AND`/`OR`/`NOT`, quoted phrases, parentheses,
-/// field prefixes) goes through Tantivy's parser; clauses that are malformed
-/// are dropped instead of failing the whole query.  Everything else is
-/// treated as natural-language text and analyzed into OR-combined terms.
+/// Explicit query syntax (`AND`/`OR`/`NOT`, quoted phrases, leading unary
+/// operators, field prefixes, wildcard/fuzzy/boost terms) goes through
+/// Tantivy's parser; clauses that are malformed are dropped instead of failing
+/// the whole query. Everything else is treated as natural-language text and
+/// analyzed into OR-combined terms.
 /// Parse a search query, with an optional query-time analyzer override for
-/// plain query text.  Explicit-syntax queries keep the field analyzer.
+/// plain query text. Explicit-syntax queries keep the field analyzer.
 pub(crate) fn parse_user_query_with(
     index: &Index,
     text_field: Field,
@@ -306,6 +353,47 @@ mod tests {
         // 1 and 3 tie on 1.5; the smaller id wins the tie breaker.
         assert_eq!(merged[0], TextHit { id: 1, score: 1.5 });
         assert_eq!(merged[1], TextHit { id: 3, score: 1.5 });
+    }
+
+    #[test]
+    fn natural_language_punctuation_is_not_query_syntax() {
+        for query in [
+            "0-dimensional biomaterials show inductive properties.",
+            "what is the origin of COVID-19",
+            "Deleting Raptor reduces G-CSF levels.",
+            "A high microerythrocyte count protects against severe anemia in homozygous alpha (+)- thalassemia trait subjects.",
+            "AMP-activated protein kinase (AMPK) activation increases fibrosis.",
+            "The ureABIEFGH gene cluster encodes urease maturation proteins : UreD/UreH.",
+            "Replacement of histone H2A with H2A.Z slows gene activation by stabilizing +1 nucleosomes.",
+            "c++和java有什么区别",
+            "8*13米地基怎么设计",
+            "照片16:9与18:9的区别",
+            "what type of substance minimizes h+ and oh- changes",
+        ] {
+            assert!(!has_query_syntax(query), "unexpected syntax: {query}");
+        }
+    }
+
+    #[test]
+    fn explicit_query_syntax_is_still_recognised() {
+        for query in [
+            "\"apple pie\"",
+            "apple AND pie",
+            "apple OR pie",
+            "apple NOT pie",
+            "apple -banana",
+            "+apple banana",
+            "-(apple pie)",
+            "text:apple",
+            "appl*",
+            "*.xaml",
+            "apple~1",
+            "apple^2",
+            "[1 TO 5]",
+            "apple\\ pie",
+        ] {
+            assert!(has_query_syntax(query), "expected explicit syntax: {query}");
+        }
     }
 
     #[test]
