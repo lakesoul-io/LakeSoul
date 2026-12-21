@@ -3308,28 +3308,60 @@ impl MetaDataClient {
         validate_and_sort_data_commits(&mut data)?;
         validate_metadata_changes(&creates, &alters, &drops, &data)?;
 
-        // Schema DDL takes a short metadata lock. A concurrent CREATE TABLE
-        // must not insert a row into a schema that is being renamed or
-        // dropped between the object scan and this transaction.
+        // Acquire metadata table locks upfront in one canonical order:
+        // `pg.views`, `pg.schemas`, `table_info`.
         //
-        // Acquire `pg.views` before `pg.schemas` to match the ON DELETE
-        // CASCADE trigger order of `delete from namespace` (see
-        // `script/meta_init.sql` and `V4000001__release_4_1_0.sql`), and take
-        // the table lock before any `table_info` row locks below so concurrent
-        // schema DDL transactions cannot deadlock upgrading `RowShareLock` to
-        // `ShareRowExclusiveLock`.
-        if schemas.iter().any(|change| {
+        // - `pg.views` precedes `pg.schemas` to match the ON DELETE CASCADE
+        //   trigger order of `delete from namespace` (see
+        //   `script/meta_init.sql` and `V4000001__release_4_1_0.sql`).
+        // - Ordinary mixed changesets (for example `BEGIN; CREATE SCHEMA ...;
+        //   CREATE VIEW ...; COMMIT;` or data + view changesets) must follow
+        //   the same order with `ROW EXCLUSIVE` / `ROW SHARE` locks, or they
+        //   can hold `pg.schemas` or `table_info` and wait on `pg.views` while
+        //   a concurrent schema `Rename`/`Drop` holds `pg.views` and waits on
+        //   them.
+        // - Taking the table lock before any `table_info` row locks below also
+        //   prevents concurrent schema DDL transactions from deadlocking when
+        //   upgrading `RowShareLock` to `ShareRowExclusiveLock`.
+        let has_schema_structural_ddl = schemas.iter().any(|change| {
             matches!(
                 change,
                 PgSchemaChange::Rename { .. } | PgSchemaChange::Drop { .. }
             )
-        }) {
+        });
+        if has_schema_structural_ddl {
             transaction
                 .batch_execute(
                     "lock table pg.views, pg.schemas, table_info \
                      in share row exclusive mode",
                 )
                 .await?;
+        } else {
+            let writes_table_info =
+                !creates.is_empty() || !alters.is_empty() || !drops.is_empty();
+            let mut row_exclusive_tables = Vec::with_capacity(3);
+            if !views.is_empty() {
+                row_exclusive_tables.push("pg.views");
+            }
+            if !schemas.is_empty() {
+                row_exclusive_tables.push("pg.schemas");
+            }
+            if writes_table_info {
+                row_exclusive_tables.push("table_info");
+            }
+            let reads_table_info_only = !data.is_empty() && !writes_table_info;
+            if row_exclusive_tables.len() >= 2
+                || (reads_table_info_only && !row_exclusive_tables.is_empty())
+            {
+                let mut sql = format!(
+                    "lock table {} in row exclusive mode;",
+                    row_exclusive_tables.join(", ")
+                );
+                if reads_table_info_only {
+                    sql.push_str(" lock table table_info in row share mode;");
+                }
+                transaction.batch_execute(&sql).await?;
+            }
         }
 
         // A new table has no row to lock until its CREATE is applied.
