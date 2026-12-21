@@ -1477,18 +1477,21 @@ mod statistics_tests {
         let units = vec![ScanWorkUnit {
             files: vec![
                 ScanFile {
+                    source: MergeSource::from_file_path(0, "a.parquet", false),
                     path: "a.parquet".to_string(),
                     physical_format: PhysicalFormat::Parquet,
                     size: Some(100),
                     range: None,
                 },
                 ScanFile {
+                    source: MergeSource::from_file_path(0, "b.parquet", false),
                     path: "b.parquet".to_string(),
                     physical_format: PhysicalFormat::Parquet,
                     size: Some(80),
                     range: Some(10..30),
                 },
                 ScanFile {
+                    source: MergeSource::from_file_path(0, "c.parquet", false),
                     path: "c.parquet".to_string(),
                     physical_format: PhysicalFormat::Parquet,
                     size: None,
@@ -1502,6 +1505,7 @@ mod statistics_tests {
         assert_eq!(
             estimated_scan_bytes(&[ScanWorkUnit {
                 files: vec![ScanFile {
+                    source: MergeSource::from_file_path(0, "unknown.parquet", false),
                     path: "unknown.parquet".to_string(),
                     physical_format: PhysicalFormat::Parquet,
                     size: None,
