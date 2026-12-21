@@ -85,6 +85,9 @@ fn resolve_s3_options(
         }
     }
 
+    if let Some(endpoint_str) = endpoint.as_deref() {
+        validate_s3_endpoint(endpoint_str)?;
+    }
     let Some(bucket) = bucket else {
         bail!("missing fs.s3a.bucket");
     };
@@ -103,6 +106,23 @@ fn resolve_s3_options(
         virtual_path_style,
         skip_signature,
     })
+}
+
+/// Reject endpoint components that would leak credentials into the backend
+/// identity/Display or silently merge distinct endpoints.  The error never
+/// echoes the endpoint string.
+fn validate_s3_endpoint(endpoint: &str) -> Result<()> {
+    let url = Url::parse(endpoint).map_err(|_| report!("invalid S3 endpoint URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("S3 endpoint must not include userinfo credentials");
+    }
+    if url.query().is_some() {
+        bail!("S3 endpoint must not include a query string");
+    }
+    if url.fragment().is_some() {
+        bail!("S3 endpoint must not include a fragment");
+    }
+    Ok(())
 }
 
 fn build_s3_store(resolved: &ResolvedS3Options) -> Result<AmazonS3> {
@@ -590,6 +610,32 @@ mod tests {
                 ..base.clone()
             })
         );
+    }
+
+    #[test]
+    fn s3_endpoint_rejects_userinfo_query_and_fragment_without_echoing_it() {
+        let marker = "synthetic-secret-marker";
+        for (endpoint, reason) in [
+            (format!("http://user:{marker}@127.0.0.1:9000"), "userinfo"),
+            (format!("http://127.0.0.1:9000/?token={marker}"), "query"),
+            (format!("http://127.0.0.1:9000/#{marker}"), "fragment"),
+        ] {
+            let mut options = HashMap::new();
+            options.insert("fs.s3a.bucket".to_string(), "bucket-a".to_string());
+            options.insert("fs.s3a.endpoint".to_string(), endpoint);
+            let error = match create_s3_store_from_options(&options) {
+                Ok(_) => panic!("accepted unsupported S3 endpoint"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains(reason),
+                "expected {reason} rejection, got: {error}"
+            );
+            assert!(
+                !error.contains(marker),
+                "endpoint secret leaked in error: {error}"
+            );
+        }
     }
 
     #[test]

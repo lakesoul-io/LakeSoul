@@ -1992,6 +1992,8 @@ async fn get_or_load_file(
     let Some(temp) = index_cache.temporary_path(index_disk::PK_NAMESPACE) else {
         return Ok(None);
     };
+    #[cfg(test)]
+    record_test_index_build(&location);
     let built = match &source {
         FileSource::Vortex { file, session } => {
             build_index_file(
@@ -2077,8 +2079,6 @@ async fn get_or_load_file(
         "pk index loaded"
     );
     MISSES.fetch_add(1, AtomicOrdering::Relaxed);
-    #[cfg(test)]
-    record_test_index_build(&location);
     Ok(Some(Arc::new(CachedFile {
         index: Arc::new(index),
         source,
@@ -6298,15 +6298,15 @@ mod tests {
     #[tokio::test]
     async fn different_local_roots_with_same_url_do_not_alias_indexes() {
         enable_locator_cache();
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
-        let meta_a = write_ids_parquet(
-            dir_a.path(),
-            "real.parquet",
-            &(0..5_000).collect::<Vec<_>>(),
-        );
+        let parent = tempfile::tempdir().unwrap();
+        let dir_a = parent.path().join("data)a");
+        let dir_b = parent.path().join("data)b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let meta_a =
+            write_ids_parquet(&dir_a, "real.parquet", &(0..5_000).collect::<Vec<_>>());
         let meta_b = write_ids_parquet(
-            dir_b.path(),
+            &dir_b,
             "real.parquet",
             &(10_000..15_000).collect::<Vec<_>>(),
         );
@@ -6314,8 +6314,8 @@ mod tests {
         let io = locator_io();
         let pool =
             Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)) as Arc<dyn MemoryPool>;
-        let (state_a, url_a) = locator_session(dir_a.path(), Arc::clone(&pool));
-        let (state_b, url_b) = locator_session(dir_b.path(), Arc::clone(&pool));
+        let (state_a, url_a) = locator_session(&dir_a, Arc::clone(&pool));
+        let (state_b, url_b) = locator_session(&dir_b, Arc::clone(&pool));
 
         let rows_a = execute_lookup_rows(
             &state_a,

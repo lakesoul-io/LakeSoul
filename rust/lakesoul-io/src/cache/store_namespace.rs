@@ -129,10 +129,12 @@ fn backend_identity_from_display(display: &str) -> Option<String> {
             return Some(rest[..end].to_string());
         }
     }
-    let start = display.find("LocalFileSystem(")? + "LocalFileSystem(".len();
-    let rest = &display[start..];
-    let end = rest.find(')')?;
-    let root = &rest[..end];
+    // Only match the direct form: `LocalFileSystem` displays its root URL
+    // verbatim, and the root itself may contain `)` (for example a directory
+    // named `data (2026)`).  Strip the one outer display parenthesis instead
+    // of searching for the first `)`.
+    let rest = display.strip_prefix("LocalFileSystem(")?;
+    let root = rest.strip_suffix(')')?;
     root.starts_with("file://")
         .then(|| format!("local|root={root}"))
 }
@@ -261,5 +263,31 @@ mod tests {
         let other = store_cache_namespace_identified(&b);
         assert_eq!(one.token(), two.token());
         assert_ne!(one.token(), other.token());
+    }
+
+    #[test]
+    fn local_roots_with_parentheses_keep_distinct_identities() {
+        let parent = tempfile::tempdir().unwrap();
+        let root_a = parent.path().join("data)a");
+        let root_b = parent.path().join("data)b");
+        let shared_parent_a = parent.path().join("data (2026)").join("tenant_a");
+        let shared_parent_b = parent.path().join("data (2026)").join("tenant_b");
+        for root in [&root_a, &root_b, &shared_parent_a, &shared_parent_b] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let a: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&root_a).unwrap());
+        let b: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&root_b).unwrap());
+        let c: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&shared_parent_a).unwrap());
+        let d: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&shared_parent_b).unwrap());
+        let a_token = store_cache_namespace_identified(&a).token();
+        let b_token = store_cache_namespace_identified(&b).token();
+        let c_token = store_cache_namespace_identified(&c).token();
+        let d_token = store_cache_namespace_identified(&d).token();
+        assert_ne!(a_token, b_token);
+        assert_ne!(c_token, d_token);
     }
 }
