@@ -16,21 +16,32 @@ SPDX-License-Identifier: Apache-2.0
 | 函数 | 返回 | 用途 |
 | --- | --- | --- |
 | `text_match(column, query)` | Boolean | 过滤谓词 |
-| `text_score(column, query)` | BM25 分数 | 只能放在 `ORDER BY` |
+| `text_score(column, query)` | BM25 分数 | 投影到结果集，或用于 `ORDER BY` |
 
-`text_match` 对列求值查询。`text_score` 提供排序分数；目前不能投影到结果集里。
+`text_match` 对列求值查询。`text_score` 提供 BM25 分数，可以投影到结果集（也支持别名），并可用在 `ORDER BY ... DESC` 中参与排序。
 
 ## Top-k 查询
 
 ```sql
-SELECT id, title
+SELECT id, title, text_score(body, 'lakehouse') AS score
 FROM documents
 WHERE text_match(body, 'lakehouse')
 ORDER BY text_score(body, 'lakehouse') DESC
 LIMIT 10;
 ```
 
-规划器识别这个模式，向文本索引请求全局 top-k。索引路径需要 `LIMIT`。
+规划器识别这个模式，向文本索引请求全局 top-k。索引路径需要有限的 `LIMIT`；`text_score` 可以直接出现在 `SELECT`/`ORDER BY` 中，也可以用别名排序。
+
+只过滤、不排序时也可以使用 `text_score`：
+
+```sql
+SELECT id, text_score(body, 'lakehouse') AS score
+FROM documents
+WHERE text_match(body, 'lakehouse')
+LIMIT 10;
+```
+
+`SELECT *` 不会暴露内部使用的分数列。
 
 ## 只过滤、不排序
 
@@ -40,15 +51,16 @@ FROM documents
 WHERE text_match(body, 'lakehouse');
 ```
 
-没有 `ORDER BY text_score(...)` 时，谓词在扫描上精确求值。结果正确，但不走 top-k 路径。
+有有限 `LIMIT` 时，`text_match` 仍可走索引候选路径；如果没有 `ORDER BY text_score(...) DESC`，SQL 不保证结果顺序，但索引仍可能用于生成候选并减少扫描量。没有有限 `LIMIT` 时，规划器回退到精确扫描；结果仍然正确，但不使用 top-k 索引路径。
 
 ## 规则
 
-- `text_score` 必须出现在 `ORDER BY ... DESC` 里；不支持投影它。
+- `text_score` 可以投影到结果集，也可出现在 `ORDER BY ... DESC` 中；别名排序受支持。
 - 没有有限 `LIMIT` 时，规划器回退到精确扫描。
 - 列必须通过 Python SDK 声明了文本索引。
 - 查询串是标量表达式；支持参数。
 - 多个 `text_match` 谓词按普通布尔过滤求值。
+- 索引路径返回的候选会再由 `text_match`（或 I/O 层的精确校验）对当前行复核，陈旧索引项不会作为结果返回。
 
 ## 分词器
 

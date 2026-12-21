@@ -71,9 +71,13 @@ build_partition_text_index(
 
 ## Shard 与维护
 
-- 索引按（分区，哈希 bucket）shard 构建。
-- 新行作为 delta segment 追加；搜索会合并 base 和 delta 结果。
-- delta/base 比例超过 `max_delta_ratio` 时，shard 会被 compact。设置 `rebuild_mode="none"` 可关闭自动 compaction，改由你手动运行。
+- 索引按（分区，哈希 bucket）shard 构建。每个 split 是一个不可变的 `.split` bundle；新行作为 delta split 追加，已有 split 不会被原地修改。
+- 查询读取当前 catalog commit 对应的全部 split，按主键合并候选，并用当前行文本做精确校验。`SplitCache` 会把 split 下载并解包到本地缓存；进程内缓存复用 prepared reader snapshot 和主键 fast-field 列，不按命中逐条重开列。
+- 新写入提交新的索引 commit 后，查询会切换到新 commit 的 split 集合；旧 commit 的在途查询继续持有自己的 snapshot。进程重启后的第一次打开需要支付下载/解包和准备 reader 的一次性成本。
+- 构建器从 shard 的 merge-on-read 行流读取并流式写入 Tantivy。输入主键严格递增且唯一时跳过逐文档 `delete_term`；顺序不满足或出现重复主键时会回退到通用 upsert 路径，重复主键在该批输入中仍以最后一条为准。
+- 同一主键的旧版本可能暂时留在旧 delta split 中；查询期的精确校验负责过滤这些陈旧候选。它们仍会占用候选预算，所以大量更新后应适时 compact。
+- delta/base 比例超过 `max_delta_ratio` 时，`auto` 模式会从该 shard 的全部活跃数据文件重建。旧 generation 的 split 在 GC 宽限期（默认受 reader lease 保护）结束后才会被删除。设置 `rebuild_mode="none"` 可关闭自动 compaction，改由你手动运行。
+- 索引 bundle 是自包含的 `LSTX v1` 对象，只依赖通用 `object_store` 接口；上传按文件流式计算 CRC 并分块写入，不需要在内存中保存完整 bundle。它不依赖底层表使用 Parquet 还是 Vortex，也不依赖某个特定对象存储实现。
 
 ## 下一步
 
