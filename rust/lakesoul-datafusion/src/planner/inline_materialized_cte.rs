@@ -38,8 +38,8 @@ impl OptimizerRule for InlineMaterializedCteRule {
         let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = &plan else {
             return Ok(Transformed::no(plan));
         };
-        // Keep explicit volatile materialized CTEs untouched: evaluating the
-        // body twice would change their semantics.
+        // Keep volatile or row-limiting materialized CTEs untouched:
+        // evaluating the body twice could change their semantics.
         if !plan_is_repeatable(&cte.cte) {
             return Ok(Transformed::no(plan));
         }

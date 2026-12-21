@@ -205,15 +205,13 @@ fn rewrite_outer_aggregate(
         return Ok(None);
     }
 
-    let Some(new_left) = inject_carried_sum(
-        &top_join.left,
-        left_key,
-        right_key,
+    let reuse = ReuseContext {
+        fact_key: right_key,
         quantity_column,
         outer_fact_scan,
-        outer_result_type,
-    )?
-    else {
+        result_type: outer_result_type,
+    };
+    let Some(new_left) = inject_carried_sum(&top_join.left, left_key, &reuse)? else {
         return Ok(None);
     };
     let Some(carried_column) = carried_sum_column(new_left.schema()) else {
@@ -275,24 +273,24 @@ fn schema_matches(left: &DFSchema, right: &DFSchema) -> bool {
         })
 }
 
+/// Invariant inputs to the carried-sum rewrite; only the plan and preserved
+/// `outer_key` change as recursion descends.
+struct ReuseContext<'a> {
+    fact_key: &'a Column,
+    quantity_column: &'a Column,
+    outer_fact_scan: &'a TableScan,
+    result_type: &'a datafusion::arrow::datatypes::DataType,
+}
+
 fn inject_carried_sum(
     plan: &LogicalPlan,
     outer_key: &Column,
-    fact_key: &Column,
-    quantity_column: &Column,
-    outer_fact_scan: &TableScan,
-    result_type: &datafusion::arrow::datatypes::DataType,
+    reuse: &ReuseContext<'_>,
 ) -> DFResult<Option<LogicalPlan>> {
     match plan {
         LogicalPlan::Projection(projection) => {
-            let Some(new_input) = inject_carried_sum(
-                &projection.input,
-                outer_key,
-                fact_key,
-                quantity_column,
-                outer_fact_scan,
-                result_type,
-            )?
+            let Some(new_input) =
+                inject_carried_sum(&projection.input, outer_key, reuse)?
             else {
                 return Ok(None);
             };
@@ -317,14 +315,7 @@ fn inject_carried_sum(
             Ok(Some(LogicalPlan::Projection(rebuilt)))
         }
         LogicalPlan::Filter(filter) => {
-            let Some(new_input) = inject_carried_sum(
-                &filter.input,
-                outer_key,
-                fact_key,
-                quantity_column,
-                outer_fact_scan,
-                result_type,
-            )?
+            let Some(new_input) = inject_carried_sum(&filter.input, outer_key, reuse)?
             else {
                 return Ok(None);
             };
@@ -338,15 +329,8 @@ fn inject_carried_sum(
         LogicalPlan::Join(join) => {
             if join.join_type == JoinType::LeftSemi {
                 // `outer_key` is the preserved key; the fact-side key is
-                // supplied by the caller as `fact_key`.
-                return build_reused_semi(
-                    join,
-                    outer_key,
-                    fact_key,
-                    quantity_column,
-                    outer_fact_scan,
-                    result_type,
-                );
+                // supplied by the caller as `reuse.fact_key`.
+                return build_reused_semi(join, outer_key, reuse);
             }
             if join.join_type != JoinType::Inner
                 || join.filter.is_some()
@@ -354,14 +338,7 @@ fn inject_carried_sum(
             {
                 return Ok(None);
             }
-            if let Some(new_left) = inject_carried_sum(
-                &join.left,
-                outer_key,
-                fact_key,
-                quantity_column,
-                outer_fact_scan,
-                result_type,
-            )? {
+            if let Some(new_left) = inject_carried_sum(&join.left, outer_key, reuse)? {
                 let Ok(rebuilt) = Join::try_new(
                     Arc::new(new_left),
                     Arc::clone(&join.right),
@@ -376,14 +353,7 @@ fn inject_carried_sum(
                 };
                 return Ok(Some(LogicalPlan::Join(rebuilt)));
             }
-            if let Some(new_right) = inject_carried_sum(
-                &join.right,
-                outer_key,
-                fact_key,
-                quantity_column,
-                outer_fact_scan,
-                result_type,
-            )? {
+            if let Some(new_right) = inject_carried_sum(&join.right, outer_key, reuse)? {
                 let Ok(rebuilt) = Join::try_new(
                     Arc::clone(&join.left),
                     Arc::new(new_right),
@@ -407,10 +377,7 @@ fn inject_carried_sum(
 fn build_reused_semi(
     semi: &Join,
     outer_key: &Column,
-    fact_key: &Column,
-    quantity_column: &Column,
-    outer_fact_scan: &TableScan,
-    result_type: &datafusion::arrow::datatypes::DataType,
+    reuse: &ReuseContext<'_>,
 ) -> DFResult<Option<LogicalPlan>> {
     if semi.filter.is_some() || semi.null_aware || semi.on.len() != 1 {
         return Ok(None);
@@ -473,13 +440,13 @@ fn build_reused_semi(
     let Some(inner_sum_column) = sum_argument(&aggregate.aggr_expr[0]) else {
         return Ok(None);
     };
-    if inner_sum_column.name != quantity_column.name {
+    if inner_sum_column.name != reuse.quantity_column.name {
         return Ok(None);
     }
     let LogicalPlan::TableScan(inner_fact_scan) = aggregate.input.as_ref() else {
         return Ok(None);
     };
-    if !same_scan_table(outer_fact_scan, inner_fact_scan)
+    if !same_scan_table(reuse.outer_fact_scan, inner_fact_scan)
         || !inner_fact_scan.filters.is_empty()
         || inner_fact_scan.fetch.is_some()
         || inner_fact_scan.skip.is_some()
@@ -500,13 +467,14 @@ fn build_reused_semi(
     // existence subquery's group key; otherwise the outer join matches a
     // different set of fact rows than the carried sum.
     let Some(outer_fact_key) =
-        resolve_column(&outer_fact_scan.projected_schema, fact_key)
+        resolve_column(&reuse.outer_fact_scan.projected_schema, reuse.fact_key)
     else {
         return Ok(None);
     };
-    let Some(outer_quantity) =
-        resolve_column(&outer_fact_scan.projected_schema, quantity_column)
-    else {
+    let Some(outer_quantity) = resolve_column(
+        &reuse.outer_fact_scan.projected_schema,
+        reuse.quantity_column,
+    ) else {
         return Ok(None);
     };
     if outer_fact_key.name != inner_group_key.name
@@ -515,7 +483,7 @@ fn build_reused_semi(
         return Ok(None);
     }
     let sum_field = aggregate.schema.field(1);
-    if sum_field.data_type() != result_type {
+    if sum_field.data_type() != reuse.result_type {
         return Ok(None);
     }
     let right_key_column = column_at(carry_plan.schema(), 0);
@@ -574,18 +542,6 @@ fn same_scan_table(left: &TableScan, right: &TableScan) -> bool {
         }
         _ => false,
     }
-}
-
-/// Whether a single-column primary key is globally unique.  LakeSoul primary
-/// keys are unique only within a range partition, so the key must also cover
-/// every range-partition column.
-fn single_key_is_globally_unique(provider: &LakeSoulTableProvider, column: &str) -> bool {
-    provider.primary_keys.len() == 1
-        && provider.primary_keys[0] == column
-        && provider
-            .range_partitions
-            .iter()
-            .all(|partition| partition == column)
 }
 
 fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
@@ -680,10 +636,9 @@ fn plan_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             let Ok(provider) = source_as_provider(&scan.source) else {
                 return false;
             };
-            let Some(provider) = provider.downcast_ref::<LakeSoulTableProvider>() else {
-                return false;
-            };
-            single_key_is_globally_unique(provider, &column.name)
+            provider
+                .downcast_ref::<LakeSoulTableProvider>()
+                .is_some_and(|provider| provider.is_globally_unique_on(&column.name))
         }
         _ => false,
     }

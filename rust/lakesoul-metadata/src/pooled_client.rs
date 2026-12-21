@@ -24,6 +24,32 @@ pub enum QueryType {
     RO,
 }
 
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static TEST_QUERY_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Reset the current thread's metadata query count.
+#[cfg(feature = "test-utils")]
+pub fn reset_test_query_count() {
+    TEST_QUERY_COUNT.with(|count| count.set(0));
+}
+
+/// Number of metadata queries issued from the current thread since the last
+/// reset.
+#[cfg(feature = "test-utils")]
+pub fn test_query_count() -> u64 {
+    TEST_QUERY_COUNT.with(|count| count.get())
+}
+
+#[cfg(feature = "test-utils")]
+fn record_test_query() {
+    TEST_QUERY_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(feature = "test-utils"))]
+fn record_test_query() {}
+
 /// The pooled client for the postgres database.
 #[derive(Clone)]
 pub struct PooledClient {
@@ -156,6 +182,7 @@ impl PooledClient {
     where
         T: ?Sized + ToStatement,
     {
+        record_test_query();
         let conn = self.get(query_type).await?;
         conn.query(statement, params).await.map_err(Into::into)
     }
@@ -169,6 +196,7 @@ impl PooledClient {
     where
         T: ?Sized + ToStatement,
     {
+        record_test_query();
         let conn = self.get(query_type).await?;
         conn.query_opt(statement, params).await.map_err(Into::into)
     }
@@ -182,11 +210,13 @@ impl PooledClient {
     where
         T: ?Sized + ToStatement,
     {
+        record_test_query();
         let conn = self.get(query_type).await?;
         conn.execute(statement, params).await.map_err(Into::into)
     }
 
     pub async fn batch_execute(&self, query: &str, query_type: QueryType) -> Result<()> {
+        record_test_query();
         let conn = self.get(query_type).await?;
         conn.batch_execute(query).await.map_err(Into::into)
     }

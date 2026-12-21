@@ -22,6 +22,8 @@ pub use crate::metadata_client::{
 };
 use crate::pooled_client::PgConnection;
 pub use crate::pooled_client::{PooledClient, QueryType};
+#[cfg(feature = "test-utils")]
+pub use crate::pooled_client::{reset_test_query_count, test_query_count};
 pub use error::{LakeSoulMetaDataError, Result};
 use lakesoul_metadata_proto::entity;
 pub use metadata_client::{

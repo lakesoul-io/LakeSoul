@@ -10,11 +10,18 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 ///
 /// Optimizer rules may duplicate a subtree (for example the dimension side of
 /// an existence join).  That is only exact when the subtree contains no
-/// volatile expressions and no subqueries whose plans could contain them.
+/// volatile expressions, no row-limiting operators (`LIMIT` or a scan
+/// fetch/skip pushdown), and no subqueries whose plans could contain them.
 pub(crate) fn plan_is_repeatable(plan: &LogicalPlan) -> bool {
     let mut repeatable = true;
     let result = plan.apply_with_subqueries(|node| {
-        if matches!(node, LogicalPlan::Extension(_)) {
+        if matches!(node, LogicalPlan::Extension(_) | LogicalPlan::Limit(_)) {
+            repeatable = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        if let LogicalPlan::TableScan(scan) = node
+            && (scan.fetch.is_some() || scan.skip.is_some())
+        {
             repeatable = false;
             return Ok(TreeNodeRecursion::Stop);
         }

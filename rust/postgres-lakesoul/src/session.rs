@@ -262,11 +262,6 @@ impl PgSession {
         self.cluster_domain.as_deref()
     }
 
-    /// Whether this connection plans statements on distributed workers.
-    pub fn distributed(&self) -> bool {
-        self.distributed
-    }
-
     /// Replace the databases visible in `pg_database` after an ACL refresh.
     pub(crate) fn replace_visible_databases(
         &self,

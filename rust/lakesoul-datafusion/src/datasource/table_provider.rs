@@ -241,6 +241,14 @@ static TABLE_SIZE_HINTS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, TableSizeHintEntry>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+#[cfg(test)]
+pub(crate) fn clear_table_size_hint(table_id: &str) {
+    TABLE_SIZE_HINTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(table_id);
+}
+
 /// Approximate total compressed size of a table's active files.
 ///
 /// Used only for optimizer cardinality estimates (join ordering); unknown or
@@ -367,6 +375,20 @@ mod send_sync_tests {
 }
 
 impl LakeSoulTableProvider {
+    /// Whether `column` is a single-column primary key that is globally unique.
+    ///
+    /// LakeSoul primary keys are unique only within a range partition, so a
+    /// partition-local key is globally unique only when the column also covers
+    /// every range-partition column.
+    pub(crate) fn is_globally_unique_on(&self, column: &str) -> bool {
+        self.primary_keys.len() == 1
+            && self.primary_keys[0] == column
+            && self
+                .range_partitions
+                .iter()
+                .all(|partition| partition == column)
+    }
+
     /// Build a copy of this provider that reads a pinned snapshot.
     ///
     /// The copy shares the table metadata, options and index configuration;
