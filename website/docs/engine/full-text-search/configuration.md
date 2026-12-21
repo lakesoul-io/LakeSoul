@@ -1,0 +1,243 @@
+---
+sidebar_position: 5
+sidebar_label: Configuration
+---
+
+# Full-text search configuration
+
+<!--
+SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+This page lists **build parameters** (`text_index_columns` table property),
+**maintenance mode**, **query options**, and **runtime environment variables**.
+For API semantics see [API reference](api.md), internals see
+[Architecture and cache](architecture.md), and the short path see
+[Quickstart](quickstart.md).
+
+## 1. Text index build parameters
+
+Declared in `create_table(text_index=[...])` or in the `text_index_columns`
+property. Each entry is a JSON object:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `column` | required | Text column; must be `Utf8`, `LargeUtf8`, or `Utf8View` |
+| `tokenizer` | `jieba` | `jieba`, `default`, `en_stem`, `whitespace`, or `raw` |
+| `with_positions` | `true` | Index term positions for phrase queries; disabling shrinks the index but removes phrase support |
+| `stored` | `false` | Store original text in the index; not needed for search unless reading text directly from the index |
+| `rebuild_mode` | `auto` | `auto`: rebuild a shard from active files when delta exceeds the threshold; `none`: append deltas only |
+| `max_delta_ratio` | `1.0` | Text compaction threshold: rebuild when `delta_docs / base_docs > max_delta_ratio`; must be > 0 |
+| `shard_max_delta_ratio` | `0.1` | Shared index field; **the text auto-build path currently uses only `max_delta_ratio`** |
+| `gc_enabled` | `true` | Best-effort old-split GC after a successful write-path commit |
+| `gc_grace_seconds` | `3600` | Grace period for superseded objects; also protected by read leases |
+| `gc_keep_generations` | `1` | Generations to retain (including the current one) |
+
+> In `rebuild_mode=auto`, the drift check runs **before** the incremental build,
+> using the committed catalog: `base` is the document count of the first split
+> in the current generation and `delta = total split documents - base`. Pure
+> appends therefore accumulate delta too, and a later write triggers a full
+> rebuild once the threshold is exceeded. `rebuild_mode=none` suits append-only
+> tables where compaction is run manually.
+
+### 1.1 Tokenizers
+
+| Tokenizer | Behavior | Suggested use |
+|---|---|---|
+| `default` | Tantivy default word-boundary tokenization + lowercasing | English / Latin text without stemming |
+| `en_stem` | `default` plus English stemming | English search, often better recall/quality |
+| `jieba` | Chinese segmentation + lowercasing | Chinese or mixed Chinese/English (default) |
+| `whitespace` | Split on whitespace | Pre-tokenized text or identifiers |
+| `raw` | Entire value as one token | Exact-value matching/enumerations |
+
+The tokenizer is fixed at table creation. Changing it requires rebuilding the
+index (`rebuild=True`). Query-time tokenizer switching is not supported; query
+text is analyzed with the index tokenizer.
+
+### 1.2 Example
+
+```python
+text_index=[
+    {
+        "column": "body",
+        "tokenizer": "en_stem",
+        "with_positions": False,
+        "stored": False,
+        "rebuild_mode": "auto",
+        "max_delta_ratio": 1.0,
+    }
+]
+```
+
+The same declaration can be set as a table property:
+
+```sql
+ALTER TABLE documents SET (
+    text_index_columns = '[{"column":"body","tokenizer":"en_stem"}]'
+);
+```
+
+Multiple indexed columns maintain independent split sets; specify the target with
+`text_search_column`/`column`, or omit it when only one text column exists.
+
+## 2. Table options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `primary_keys` | required for a text index | Must be a single `Int64` or `UInt64` column; returned as the hit key and used for row lookup/verification |
+| `hash_bucket_num` | Python SDK: `4` when a primary key exists; lower layer: `1` | Number of hash buckets; controls shard count and query fan-out |
+| `text_index_columns` | empty | JSON declaration of text indexes; `text_index=` is the Python SDK shorthand |
+| `index_maintenance` | `inline` (text) | `inline`: maintain after write commit; `deferred`: background maintenance; `off`: no automatic maintenance |
+
+About `hash_bucket_num`:
+
+- More buckets parallelize build and query work, but each bucket takes its own
+  candidates and results are merged; query latency grows with shard count. BM25
+  statistics and index overhead are also per bucket.
+- Start with 1–4 buckets unless write parallelism requires more; set it
+  explicitly for predictable layouts (see T5 in [Benchmarks](benchmarks.md)).
+- Changing bucket count affects shard placement of existing data; rebuild the
+  index and evaluate migration costs before changing it in production.
+
+`index_maintenance` modes:
+
+- **`inline` (default)**: after data commit, the write path builds and commits the
+  index directly. Python `write_arrow`/`write_daft` default to this path; an index
+  failure can return an error while the data commit has already succeeded.
+- **`deferred`**: on DataFusion/SQL write paths, writes commit data only and the
+  background maintenance process catches up. Requires a running
+  `lakesoul index_maintenance` process (or equivalent maintenance entry point),
+  otherwise the index does not catch up automatically. Python
+  `write_arrow`/`write_daft` still maintain text indexes by default; pass
+  `auto_build_index=False` (`auto_build_vector_index=False` for `write_daft`) to
+  skip that and let the background process catch up.
+- **`off`**: no automatic maintenance; use `build_text_index()` / explicit build
+  APIs.
+- `write_ray` does not build secondary indexes.
+
+## 3. Build API parameters
+
+```python
+table.build_text_index(
+    column="body",              # defaults to table properties; required for multiple columns
+    tokenizer="en_stem",        # optional override
+    with_positions=True,
+    stored=False,
+    partition_desc="range=2024-01-01",  # one partition only
+    rebuild=False,              # True: rebuild from all active files
+)
+```
+
+- `table.build_text_index()` uses the table's index configuration and its
+  object-store configuration.
+- Module-level `build_table_text_index` / `build_partition_text_index` accept an
+  explicit `store_config`; when omitted they default to local storage, so pass
+  object-store credentials for S3/object-store tables.
+- `rebuild=True` creates a new generation from active files; `rebuild=False` only
+  appends a delta split for newly covered files.
+- `partition_desc` and `partitions=` (mapping form, e.g. `{"range":
+  "2024-01-01"}`) are mutually exclusive.
+
+## 4. Query options
+
+### 4.1 Scan API (`reader_options`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `text_search_query` | required | Query string |
+| `text_search_column` | inferred | Filled when exactly one text column is declared; required with multiple columns |
+| `text_search_top_k` | `10` | Candidates **per shard/bucket**, not a global row cap |
+| `text_search_scores` | `false` | Expose `__lakesoul_text_score` (BM25) and enable exact verification |
+| `text_search_verify` | `true` | Verify candidates against current rows; always enabled when scores are requested |
+
+```python
+rows = (
+    table.scan()
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_top_k": "20",
+            "text_search_scores": "true",
+        }
+    )
+    .to_arrow_table()
+)
+```
+
+### 4.2 Daft
+
+`lakesoul.daft.text_search` returns global `top_k` rows; per bucket it uses
+`max(top_k × 3, 16)` candidates and sorts globally in Daft. `with_score=True`
+retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
+[API reference](api.md).
+
+### 4.3 SQL
+
+- Query syntax and limits: [Text SQL reference](sql-reference.md).
+- The index top-k path requires a finite `LIMIT`; the SQL candidate budget per
+  bucket is `max(10 × LIMIT, 100)`, and the residual `text_match` predicate or
+  I/O exact verification removes stale candidates.
+- `ORDER BY text_score(...) DESC` defines relevance ordering; `text_score` is
+  projectable and alias ordering is supported.
+
+## 5. Runtime environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LAKESOUL_TEXT_SPLIT_CACHE_DIR` | `lakesoul_text_split_cache` in the system temp dir | Local `SplitCache` materialization root for downloaded/verified `.split` files; must be writable with sufficient capacity |
+| `LAKESOUL_TEXT_PROFILE` | unset | When this environment variable is set, prints `docs/commit/merge/upload` stage timings to stderr at build completion |
+| `LAKESOUL_CACHE` | unset | `0`/`false`/`off` disables the in-process index cache (text queries must reload splits) and unified disk cache tiers; unset enables the in-process shard cache using the adaptive index cache budget (~40% of memory clamped to 1–32 GiB, ~90% of it for the index cache) |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | With a non-zero GC grace period, run write-path old-split GC once every N writes; with zero grace, run every write |
+
+Notes:
+
+- `LAKESOUL_TEXT_SPLIT_CACHE_DIR` is **separate** from the vector cache's
+  `LAKESOUL_CACHE_PATH`; text split materialization does not consume the unified
+  SSD index cache budget.
+- `LAKESOUL_CACHE=0` disables the in-memory prepared-split cache; the local
+  `SplitCache` directory is still managed by `LAKESOUL_TEXT_SPLIT_CACHE_DIR`. To
+  free disk without disabling caches, clean that directory (avoid deleting it
+  while a process is using it; new opens materialize again on demand).
+- In-process cache hits/misses can be seen through `LAKESOUL_VECTOR_SEARCH_PROFILE`
+  diagnostics; build-stage diagnostics use `LAKESOUL_TEXT_PROFILE`.
+- After a process restart, in-memory `PreparedTextIndex`/searcher state is lost;
+  if the `SplitCache` directory survives, only open is needed, not download.
+
+## 6. Tuning guidance
+
+| Goal | Guidance |
+|---|---|
+| Chinese search | Use `jieba`; do not use `en_stem` for Chinese |
+| English search | Start with `default`; evaluate `en_stem` for recall (slower build, slightly larger index) |
+| Smaller index/faster build | Set `with_positions=false` when phrase queries are not needed; keep `stored=false` unless needed |
+| Control query fan-out | Reduce `hash_bucket_num`; one bucket has the cheapest global merge |
+| Control stale versions | Use `rebuild_mode=auto` and tune `max_delta_ratio`; run `build_text_index(rebuild=True)` after heavy updates |
+| Avoid candidate budget starvation | Use a smaller `max_delta_ratio` (more frequent compaction) or rebuild during a maintenance window |
+| Write-latency sensitive | Evaluate `index_maintenance=deferred` with the unified maintenance process, or build manually after writes |
+| Build memory | Avoid full-index in-memory buffering; control per-write volume and inspect merge/upload stages with `LAKESOUL_TEXT_PROFILE` |
+
+## 7. Troubleshooting
+
+| Symptom | Cause | Action |
+|---|---|---|
+| Table creation fails: missing/incorrect primary key | A text index needs one `Int64` or `UInt64` primary key | Set `primary_keys` and ensure the type |
+| `text search requires a text_index_columns property` | Table has no text index declaration | Pass `text_index=[...]` or set `text_index_columns` |
+| Query errors with multiple columns | No search column specified | Set `text_search_column` / `column` |
+| Phrase query misses | Built with `with_positions=false` | Rebuild with `with_positions=true` |
+| Query does not reflect a tokenizer change | Query uses the index-time tokenizer | Run `build_text_index(rebuild=True)` with the new `tokenizer` |
+| Old content still returned after an update | Index candidates include old versions | Confirm exact verification / `text_search_verify` / SQL predicate and cache/commit refresh |
+| First query is slow | Split not materialized or reader not prepared | Warm up queries; ensure `LAKESOUL_TEXT_SPLIT_CACHE_DIR` is writable and on suitable disk |
+| Every query is slow | In-process cache disabled or commit changes every query | Check `LAKESOUL_CACHE=0` and write frequency causing reloads |
+| High disk usage | Accumulated local `SplitCache` or old generations inside GC grace | Inspect `LAKESOUL_TEXT_SPLIT_CACHE_DIR` and GC settings; follow maintenance procedures |
+| Write returns an index error but data is committed | Index maintenance runs after the data commit | Retry `build_text_index()`/`rebuild=True`, or switch to `deferred` background maintenance |
+
+## Next
+
+- [Quickstart](quickstart.md)
+- [API reference](api.md)
+- [Architecture and cache](architecture.md)
+- [Text SQL reference](sql-reference.md)
+- [Index management](index-management.md)
+- [Benchmarks](benchmarks.md)

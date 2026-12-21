@@ -1,5 +1,5 @@
 ---
-sidebar_position: 4
+sidebar_position: 8
 ---
 
 # Text Index Benchmark
@@ -21,6 +21,14 @@ The benchmark is a self-contained Rust scenario runner
 `script/benchmark/text/plot.py` and the gateway scenario in
 `script/benchmark/text/gateway_bench.py`.
 
+> **Version note:** T1–T7 were run earlier on a local NVMe machine using
+> 100K/2M-document subsets (32 cores). In 2026-12 we optimized primary-key
+> column handling in queries, the build delete path, and bundle upload; the
+> full-corpus MinIO re-test over five BEIR datasets is
+> [T8](#t8--2026-12-full-corpus-optimization-retest-minio). Because machine,
+> corpus size, and access path differ, T1–T7 absolute latencies should not be
+> compared directly with the optimization re-test.
+
 ## What the benchmark answers
 
 | # | Experiment | Question it answers |
@@ -32,6 +40,7 @@ The benchmark is a self-contained Rust scenario runner
 | **T5** | Shard count | What does fanning the index out over more shards cost in build time and query latency? |
 | **T6** | End-to-end DataFusion SQL | What do insert throughput and `text_match` + `text_score` query latency look like through the SQL path? |
 | **T7** | End-to-end ES gateway | What do bulk write and `_search` look like over the Elasticsearch-compatible HTTP API? |
+| **T8** | Full-corpus optimization re-test | After the 2026-12 query/build optimizations, how do five full BEIR datasets on real MinIO compare with Tantivy, bm25s and Lucene in latency, QPS, build time, RSS and quality? |
 
 ## Test environment
 
@@ -352,6 +361,112 @@ latency-optimized endpoint.
 
 ![T7 gateway](/img/text-benchmark/t7_gateway.png)
 
+### T8 — 2026-12 full-corpus optimization retest (MinIO)
+
+**Goal.** Compare LakeSoul with mainstream BM25 implementations on the full
+corpora, and quantify the gains and remaining gaps from optimizing primary-key
+column handling, the build delete path, and bundle upload.
+
+**Changes under test:**
+
+- **Queries:** `PreparedTextIndex` opens an immutable split once, fixes a
+  searcher snapshot, and caches the primary-key fast-field `Column<u64>` per
+  segment; the hit loop no longer reopens the column. The production shard cache
+  reuses prepared splits, and `search_index` also hoists column opening out of
+  the hit loop.
+- **Build:** `TextSplitWriter` skips per-document `delete_term` for strictly
+  increasing unique key streams. Arbitrary order and duplicate keys keep the
+  last-write-wins upsert semantics; `TextShardIndexBuilder` falls back to that
+  path when ordering is not proven, and streams batched merge-on-read output.
+- **Packaging:** the `LSTX v1` bundle computes CRCs while streaming files and
+  uploads through the generic `object_store` multipart API, instead of holding
+  two full index copies in memory.
+- **Unchanged:** index format, BM25 parameters, tokenizers, top-k, exact
+  verification, and upsert/compaction semantics. A split remains a standalone
+  `.split` object independent of data-file format and object-store implementation.
+
+**Environment:**
+
+| Item | Value |
+|------|-------|
+| Machine | Linux, 16 logical CPUs, 60 GiB RAM (shared virtual host) |
+| Implementations | Tantivy 0.26.2; bm25s 0.3.17; Lucene 9.11.1; LakeSoul `rust/lakesoul-text` |
+| Datasets | BEIR SciFact (5,183 docs), TREC-COVID (171,332), T2Retrieval (118,605), MS MARCO passage (8,841,823), mMARCO-zh (8,841,823) |
+| BM25 / search | `k1=1.2`, `b=0.75`, top-100, single-thread sequential queries; warmup 20 (10 for TREC-COVID) |
+| Storage | LakeSoul splits written/read on real MinIO; other engines use local indexes |
+| LakeSoul measurement | Optimized prepared query path; build includes forced single-segment merge and MinIO upload |
+
+**Query latency and QPS** (p50 in ms; old = pre-optimization LakeSoul):
+
+| Dataset | Old p50 | New p50 | Best p50 | Old QPS | New QPS | Best QPS |
+|---|---:|---:|---:|---:|---:|---:|
+| SciFact | 0.370 | 0.208 | 0.208 (bm25s) | 2,480 | 4,228 | 4,589 (bm25s) |
+| TREC-COVID | 3.308 | 2.360 | 1.535 (bm25s) | 297 | 422 | 647 (bm25s) |
+| T2Retrieval | 1.086 | 0.431 | 0.552 (Lucene) | 832 | 1,833 | 1,631 (Lucene) |
+| MS MARCO | 55.024 | 5.122 | 5.149 (Lucene) | 17.1 | 117.0 | 137.6 (Lucene) |
+| mMARCO | 43.903 | 3.847 | 3.669 (Lucene) | 21.6 | 163.1 | 197.3 (Lucene) |
+
+- MS MARCO p50 is slightly faster than Lucene; T2Retrieval beats Lucene on both
+  p50 and QPS; SciFact p50 ties bm25s.
+- MS MARCO / mMARCO QPS is still ~85% / 83% of Lucene, with the gap concentrated
+  in p95/p99 tails rather than syntax queries, reader creation, or MinIO.
+- On TREC-COVID, bm25s's in-memory index remains faster (p50 1.535 ms vs
+  2.360 ms), a small-scale, memory-resident advantage.
+
+**Build time and peak RSS** (LakeSoul build includes MinIO upload; peak is
+`VmHWM`):
+
+| Dataset | Old build | New build | Best build | Old peak RSS | New peak RSS | New/Tantivy RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| SciFact | 0.175 s | 0.176 s | 0.159 s (Tantivy) | 51.6 MiB | 45.5 MiB | 1.10× |
+| TREC-COVID | 3.423 s | 3.338 s | 3.101 s (Tantivy) | 562 MiB | 341 MiB | 1.00× |
+| T2Retrieval | 21.429 s | 20.504 s | 18.863 s (Tantivy) | 768 MiB | 536 MiB | 1.00× |
+| MS MARCO | 130.016 s | 98.097 s | 75.843 s (Tantivy) | 15,803 MiB | 5,318 MiB | 1.06× |
+| mMARCO | 292.685 s | 244.726 s | 215.703 s (Tantivy) | 15,856 MiB | 5,204 MiB | 1.10× |
+
+- Peak RSS drops 11.8%–67.2% from the old implementation; the two 8.84M datasets
+  drop ~66%–67% and land near bare Tantivy (1.06× / 1.10×).
+- Build time is still slower than bare Tantivy: ~1.29× on MS MARCO and ~1.13× on
+  mMARCO. The remaining cost is mostly the forced single-segment merge (~21 s on
+  MS MARCO, ~37 s on mMARCO) and upload (~5–6 s). Allowing multiple segments
+  makes T2Retrieval build ~7%–8% faster, but query p50 degrades from 0.430 ms to
+  0.558 ms and QPS from 1,835 to 1,465, so the default remains one segment.
+- Index size is effectively unchanged (MS MARCO 688,589,312 B; mMARCO
+  804,332,799 B).
+
+**Delete-path ablation (MS MARCO, same new code):** switching only the builder
+from strictly increasing mode to per-document `delete_term` upsert mode:
+
+| Metric | Strictly increasing (no deletes) | Forced upsert (delete per doc) |
+|---|---:|---:|
+| Build time | 98.10 s | 123.56 s (+25.46 s) |
+| Build peak RSS | 5,318 MiB | 15,475 MiB (+10.2 GiB) |
+| Commit phase | 0.30 s | 13.71 s |
+| Index size | 688,589,312 B | 688,597,292 B |
+
+This shows per-document deletes (delete queue and its commit/merge cost) were
+the main source of the old build time and RSS, not MinIO or the tokenizer. The
+fast path is enabled only for input proven strictly increasing with unique keys;
+otherwise the full upsert path is used.
+
+**Quality** (raw queries; essentially unchanged by the optimization):
+
+| Dataset | nDCG@10 | MRR@10 | Recall@10 | Recall@100 | Best nDCG@10 |
+|---|---:|---:|---:|---:|---:|
+| SciFact | 0.626916 | 0.591082 | 0.758167 | 0.849222 | 0.662213 (bm25s) |
+| TREC-COVID | 0.439940 | 0.703500 | 0.012137 | 0.078649 | 0.573483 (Lucene) |
+| T2Retrieval | 0.620504 | 0.771814 | 0.605659 | 0.784722 | 0.629801 (bm25s) |
+| MS MARCO | 0.219969 | 0.176520 | 0.366846 | 0.623317 | 0.222503 (bm25s) |
+| mMARCO | 0.141867 | 0.114363 | 0.236915 | 0.457533 | 0.153082 (Lucene) |
+
+- SciFact / TREC-COVID raw scores are lower mainly because of the existing
+  QueryParser path for queries containing syntax characters. A plain-query
+  diagnostic gives SciFact nDCG@10 0.661084 / Recall@100 0.889222 and TREC-COVID
+  nDCG@10 0.568882 / Recall@100 0.097368, comparable to Lucene/Tantivy.
+- mMARCO trails Lucene (nDCG@10 0.1419 vs 0.1531) mainly due to tokenizer/query
+  semantics and ranking differences; this optimization did not change them.
+  No same-analyzer fully controlled A/B has been run here.
+
 ## What the benchmark found
 
 Two engine bugs surfaced while running the full matrix; both are fixed in
@@ -417,6 +532,9 @@ Useful scenario switches: `--scenario build|search|stream|trigger|sql`,
 
 ## See also
 
+- [Quickstart](quickstart.md), [API reference](api.md),
+  [Configuration](configuration.md), and [Architecture and cache](architecture.md)
+  for the interfaces and implementation behind T8.
 - [Text search in Python/Daft](/docs/python/text-search) for
   the API, the SQL surface and the ranking functions.
 - [ES-compatible gateway](/docs/connectors/elasticsearch-gateway) for the HTTP

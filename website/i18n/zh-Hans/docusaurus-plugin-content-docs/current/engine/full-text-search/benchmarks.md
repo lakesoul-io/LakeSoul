@@ -1,5 +1,5 @@
 ---
-sidebar_position: 4
+sidebar_position: 8
 sidebar_label: 性能基准
 ---
 
@@ -371,6 +371,7 @@ uv run --with matplotlib python script/benchmark/text/plot.py \
 
 ## 参见
 
+- [快速开始](quickstart.md)、[API 参考](api.md)、[配置](configuration.md)、[架构与缓存](architecture.md)：全量复测对应的接口与实现说明。
 - [Python/Daft 文本检索](../../python/text-search.md)：API、SQL 接口与排序函数。
 - [ES 兼容网关](../../connectors/elasticsearch-gateway.md)：T7 使用的 HTTP 契约。
 - [向量索引 Benchmark](../vector-search/benchmarks.md)：ANN 索引的同类研究（那里陈旧候选**确实**会损失召回）。

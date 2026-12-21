@@ -16,7 +16,7 @@ LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索�
 ## 能获得什么
 
 - **`text_match(column, query)`** 作为过滤谓词。
-- **`text_score(column, query)`** 放在 `ORDER BY` 里做 BM25 排序。
+- **`text_score(column, query)`** 投影 BM25 分数，或放在 `ORDER BY` 里做排序。
 - **Top-k 下推**：`WHERE text_match(...) ORDER BY text_score(...) DESC LIMIT k` 从索引返回全局 top-k。
 - **同一个引擎**：全文结果可以和向量检索、普通 SQL 的 join 和聚合组合。
 
@@ -57,6 +57,10 @@ catalog.create_table(
 
 ## 下一步
 
+- [快速开始](quickstart.md)
+- [API 参考](api.md)
+- [配置](configuration.md)
+- [架构与缓存](architecture.md)
 - [文本 SQL 参考](sql-reference.md)
 - [索引管理](index-management.md)
 - [Benchmark](benchmarks.md)

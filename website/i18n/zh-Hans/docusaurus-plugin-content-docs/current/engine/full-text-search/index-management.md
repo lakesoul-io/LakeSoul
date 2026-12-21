@@ -1,5 +1,5 @@
 ---
-sidebar_position: 3
+sidebar_position: 7
 sidebar_label: 索引管理
 ---
 
@@ -67,7 +67,7 @@ build_partition_text_index(
 )
 ```
 
-`rebuild=True` 会从活跃数据文件重建每个 shard。`store_config` 接受对象存储凭证；省略时 SDK 读取 `LAKESOUL_OBJECT_STORE_*`。
+`rebuild=True` 会从活跃数据文件重建每个 shard。模块级入口的 `store_config` 接受对象存储凭证；省略时默认按本地存储处理，对象存储表请显式传入，或使用自动读取表的对象存储配置的 `table.build_text_index()`。
 
 ## Shard 与维护
 
@@ -81,5 +81,9 @@ build_partition_text_index(
 
 ## 下一步
 
+- [快速开始](quickstart.md)
+- [API 参考](api.md)
+- [配置](configuration.md)
+- [架构与缓存](architecture.md)
 - [文本 SQL 参考](sql-reference.md)
 - [Benchmark](benchmarks.md)

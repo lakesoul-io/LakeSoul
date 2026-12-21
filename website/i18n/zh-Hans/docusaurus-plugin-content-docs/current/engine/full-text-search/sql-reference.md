@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 6
 sidebar_label: SQL 参考
 ---
 
@@ -78,6 +78,10 @@ WHERE text_match(body, 'lakehouse');
 
 ## 下一步
 
+- [快速开始](quickstart.md)
+- [API 参考](api.md)
+- [配置](configuration.md)
+- [架构与缓存](architecture.md)
 - [索引管理](index-management.md)
 - [Benchmark](benchmarks.md)
 - [向量检索](../vector-search/quickstart.md)
