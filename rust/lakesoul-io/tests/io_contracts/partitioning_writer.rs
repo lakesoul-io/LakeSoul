@@ -357,6 +357,39 @@ async fn abort_discards_queued_batches_without_draining() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abort_publishes_cancellation_before_closing_input() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_receiver_capacity(1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = Arc::new(LakeSoulIOSession::try_new(config).unwrap());
+    for iteration in 0..10_000u64 {
+        let mut writer = create_writer(session.clone()).await.unwrap();
+        writer
+            .write_record_batch(batch((iteration * 2) as i64, 1, 16))
+            .await
+            .unwrap();
+        writer
+            .write_record_batch(batch((iteration * 2 + 1) as i64, 1, 16))
+            .await
+            .unwrap();
+        for _ in 0..(iteration % 300) {
+            std::hint::spin_loop();
+        }
+        Box::new(writer).abort_and_close().await.unwrap();
+    }
+    let files = data_files(dir.path());
+    assert!(
+        files.is_empty(),
+        "abort flushed queued batches: {} files, first {:?}",
+        files.len(),
+        files.first()
+    );
+}
+
 #[tokio::test]
 async fn validates_hash_columns_are_a_primary_key_prefix() {
     let dir = tempdir().unwrap();
@@ -438,22 +471,17 @@ async fn per_bucket_rolling_windows_are_independent() {
     // Four batches routed 60/60/20/20 to buckets 0/1/0/1: each bucket has
     // 80 rows total, below the 100-row threshold, even though the combined
     // input exceeds it.
-    writer
-        .write_record_batch(make_batch(bucket0[..60].to_vec()))
-        .await
-        .unwrap();
-    writer
-        .write_record_batch(make_batch(bucket1[..60].to_vec()))
-        .await
-        .unwrap();
-    writer
-        .write_record_batch(make_batch(bucket0[60..].to_vec()))
-        .await
-        .unwrap();
-    writer
-        .write_record_batch(make_batch(bucket1[60..].to_vec()))
-        .await
-        .unwrap();
+    for keys in [
+        &bucket0[..60],
+        &bucket1[..60],
+        &bucket0[60..],
+        &bucket1[60..],
+    ] {
+        writer
+            .write_record_batch(make_batch(keys.to_vec()))
+            .await
+            .unwrap();
+    }
     let outputs = writer.flush_and_close().await.unwrap();
     let mut row_counts: Vec<usize> = outputs.iter().map(|o| o.row_count).collect();
     row_counts.sort_unstable();

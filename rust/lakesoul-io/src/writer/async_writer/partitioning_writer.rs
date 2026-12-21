@@ -115,6 +115,37 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Cancellation state shared by the writer handle and its worker tree.
+///
+/// [`Cancellation::cancel`] publishes the flag before waking the router so a
+/// router observing a closed input channel also observes cancellation.
+struct Cancellation {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl Cancellation {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        self.notify.notified().await;
+    }
+}
+
 /// The schema and sort/write settings shared by every bucket task.
 struct BucketWriterParams {
     /// Input schema after the optional stable-sort index column was appended.
@@ -139,12 +170,9 @@ struct BucketWriterParams {
     /// Limits concurrent bucket sorts and writes so small shared memory pools
     /// can still hold one spilling sort's merge workspace.
     sort_gate: Arc<Semaphore>,
-    /// Set when the writer is dropped without an explicit flush, so closing
-    /// the input channel is treated as cancellation instead of end-of-input.
-    cancelled: Arc<AtomicBool>,
-    /// Wakes the router immediately on explicit abort or drop, independently
-    /// of the data channel (so queued batches are discarded, not drained).
-    cancel_notify: Arc<Notify>,
+    /// Published before the input channel closes so a dropped or aborted
+    /// writer discards queued batches instead of flushing them on EOF.
+    cancel: Arc<Cancellation>,
 }
 
 struct WriterOutcome {
@@ -167,21 +195,18 @@ pub struct PartitioningAsyncWriter {
     buffered_size: u64,
     io_session: Arc<LakeSoulIOSession>,
     metrics: MetricsSet,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    cancel: Arc<Cancellation>,
 }
 
 impl PartitioningAsyncWriter {
     pub fn try_new(io_session: Arc<LakeSoulIOSession>) -> Result<Self> {
         let io_config = io_session.io_config().clone();
         let schema = io_config.target_schema.0.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
+        let cancel = Arc::new(Cancellation::new());
         let params = Arc::new(build_params(
             io_config.clone(),
             &io_session,
-            Arc::clone(&cancelled),
-            Arc::clone(&cancel_notify),
+            Arc::clone(&cancel),
         )?);
         let capacity = io_config.receiver_capacity.max(1);
         let (sender, receiver) =
@@ -195,8 +220,7 @@ impl PartitioningAsyncWriter {
             buffered_size: 0,
             io_session,
             metrics: MetricsSet::new(),
-            cancelled,
-            cancel_notify,
+            cancel,
         })
     }
 }
@@ -225,8 +249,7 @@ fn sort_concurrency(io_session: &LakeSoulIOSession, bucket_count: usize) -> usiz
 fn build_params(
     io_config: LakeSoulIOConfig,
     io_session: &LakeSoulIOSession,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    cancel: Arc<Cancellation>,
 ) -> Result<BucketWriterParams> {
     let target_schema = io_config.target_schema.0.clone();
     let stable_sort = io_config.stable_sort();
@@ -334,8 +357,7 @@ fn build_params(
         bucket_columns,
         stable_sort,
         sort_gate,
-        cancelled,
-        cancel_notify,
+        cancel,
     })
 }
 
@@ -383,12 +405,12 @@ async fn run_worker(
     let mut index = 0u64;
     let mut failure: Option<Report> = None;
     loop {
-        if params.cancelled.load(Ordering::SeqCst) {
+        if params.cancel.is_cancelled() {
             break;
         }
         let item = tokio::select! {
             biased;
-            _ = params.cancel_notify.notified() => None,
+            _ = params.cancel.wait() => None,
             item = input.recv() => item,
         };
         let Some(item) = item else {
@@ -424,7 +446,7 @@ async fn run_worker(
         };
         let routed = tokio::select! {
             biased;
-            _ = params.cancel_notify.notified() => None,
+            _ = params.cancel.wait() => None,
             routed = route_batch(&batch, &params, &senders) => Some(routed),
         };
         let Some(routed) = routed else {
@@ -455,7 +477,7 @@ async fn run_worker(
         }
     }
 
-    let cancelled = params.cancelled.load(Ordering::SeqCst);
+    let cancelled = params.cancel.is_cancelled();
     if failure.is_some() || cancelled {
         abort_bucket_tasks(&mut handles).await;
         drop(senders);
@@ -1065,8 +1087,7 @@ async fn write_routed_batch(
 
 impl Drop for PartitioningAsyncWriter {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_one();
+        self.cancel.cancel();
         if let Some(task) = self.task.as_ref() {
             task.abort();
         }
@@ -1136,9 +1157,10 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         let Some(task) = self.task.take() else {
             return Ok(());
         };
+        // Publish cancellation before dropping the last sender: otherwise the
+        // router can observe EOF and flush pending rows before the flag is set.
+        self.cancel.cancel();
         self.sender.take();
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancel_notify.notify_one();
         match task.join().await {
             Ok(Ok(_)) | Ok(Err(_)) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
