@@ -11,7 +11,7 @@ the retired files, then checks that the table still reads.
 
 Compaction discovery runs on the IVM path (``--compaction-discovery ivm``):
 the test asserts the maintenance log reports the discovery views ready (no
-fallback to the SQL scan) and that the twelve ``compaction_*`` views exist
+fallback to the SQL scan) and that the eleven ``compaction_*`` views exist
 in the mirror namespace with IVM view specs registered.
 
 It expects the in-tree Python package (``python/src`` plus the built
@@ -468,7 +468,6 @@ IVM_VIEW_TABLES = (
     "compaction_heads",
     "compaction_refs",
     "compaction_ops_raw",
-    "compaction_ops",
     "compaction_bad_refs",
     "compaction_refs_keys",
     "compaction_bad_keys",

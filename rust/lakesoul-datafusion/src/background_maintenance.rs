@@ -29,7 +29,9 @@ use crate::{
     distributed::compaction_coordinator::{
         CompactionCoordinator, ExecutionConfig, PolicyConfig,
     },
-    distributed::compaction_discovery::{DEFAULT_MIRROR_NAMESPACE, DiscoveryConfig},
+    distributed::compaction_discovery::{
+        DEFAULT_IVM_VIEW_BUCKETS, DEFAULT_MIRROR_NAMESPACE, DiscoveryConfig,
+    },
     partition_cleanup::{
         ApplyResult, CleanupCandidate, CleanupKind, PartitionCleaner, PlanResult,
     },
@@ -137,6 +139,14 @@ pub struct BackgroundMaintenanceArgs {
         value_parser = ["ivm", "sql", "legacy"]
     )]
     cleanup_discovery: String,
+    /// Hash bucket count for newly created IVM discovery view tables.
+    #[arg(
+        long,
+        env = "LAKESOUL_DISCOVERY_VIEW_BUCKETS",
+        default_value_t = DEFAULT_IVM_VIEW_BUCKETS,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    discovery_view_buckets: u32,
     #[arg(long, default_value = "100")]
     discard_page_size: NonZeroUsize,
     #[arg(long, default_value = "100")]
@@ -218,7 +228,8 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
                 source.clone(),
                 args.mirror_namespace.clone(),
                 args.include_mirror_namespace,
-            ),
+            )
+            .with_ivm_view_buckets(args.discovery_view_buckets),
         )
     };
     if let Some(discovery) = clean_discovery.as_mut() {
@@ -293,6 +304,7 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
             excluded_tables: args.exclude_table.into_iter().collect(),
             include_mirror_namespace: args.include_mirror_namespace,
             ivm_enabled: args.compaction_discovery == "ivm",
+            ivm_view_buckets: args.discovery_view_buckets,
         },
     )
     .with_execution(
