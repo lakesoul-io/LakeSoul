@@ -53,7 +53,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use crate::physical_plan::merge::{MergeInput, MergeScanInput, merge_input_scan};
 use crate::stream::merge_memory::MergeMemory;
@@ -94,7 +94,9 @@ use object_store::ObjectStoreExt;
 use object_store::path::Path as StorePath;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
+};
 use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::file::metadata::PageIndexPolicy;
 use smallvec::SmallVec;
@@ -112,7 +114,9 @@ use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
 
 use crate::cache::decoded_block::{DecodedBlock, DecodedBlockCache};
-use crate::cache::store_namespace::{StoreCacheNamespace, store_cache_namespace};
+use crate::cache::store_namespace::{
+    StoreCacheNamespace, store_cache_namespace, store_cache_namespace_identified,
+};
 use crate::config::LakeSoulIOConfig;
 use crate::file_format::{
     PhysicalFormat, acquire_metadata_fetch_permit, vortex_scan_session,
@@ -189,6 +193,28 @@ const ROW_ID_RESERVE_CHUNK: usize = 4_096;
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static TEST_INDEX_BUILDS: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn record_test_index_build(location: &StorePath) {
+    let mut builds = TEST_INDEX_BUILDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *builds.entry(location.to_string()).or_default() += 1;
+}
+
+#[cfg(test)]
+fn test_index_builds(location: &StorePath) -> u64 {
+    TEST_INDEX_BUILDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(location.as_ref())
+        .copied()
+        .unwrap_or(0)
+}
+
 /// `(hits, misses)` of the local pk index cache since process start.
 ///
 /// A hit means an index was reused from the local disk cache; a miss means it
@@ -218,6 +244,29 @@ struct CachedVortexFile {
 /// relative path.
 static VORTEX_FILES: LazyLock<Cache<String, Arc<CachedVortexFile>>> =
     LazyLock::new(|| Cache::builder().max_capacity(1024).build());
+
+/// Single-flight locks for building a file's key index.  Several lookup
+/// operators can open the same immutable state file at once (for example one
+/// bucket read by parallel join branches); without a per-key lock every task
+/// scans the file and writes its own copy of the same index before the cache
+/// entry becomes visible.
+static INDEX_BUILD_LOCKS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn index_build_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = INDEX_BUILD_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    if locks.len() >= 4096 {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key.to_string(), Arc::downgrade(&lock));
+    lock
+}
 
 /// Files whose index was rejected (unsorted, oversized, ...).  Remembering the
 /// rejection avoids re-reading the key columns on every query; the TTL keeps a
@@ -996,6 +1045,7 @@ impl LookupSource {
                 } => {
                     take_rows_parquet(
                         store,
+                        &file.entry.namespace.token(),
                         location,
                         *size,
                         &indices,
@@ -1030,6 +1080,46 @@ impl LookupSource {
             });
         }
         Ok(output)
+    }
+
+    /// Turn this opened source into a reusable template.
+    ///
+    /// The template keeps the opened file/index handles but no cursors, so
+    /// each execution stream can instantiate its own `LookupSource` without
+    /// re-opening files or rebuilding the per-file index metadata.
+    pub fn into_template(self) -> LookupSourceTemplate {
+        LookupSourceTemplate {
+            files: self.files,
+            sort_columns: self.sort_columns,
+        }
+    }
+}
+
+/// Reusable opened handles for one bucket's lookup files.
+pub struct LookupSourceTemplate {
+    files: Vec<LookupFile>,
+    sort_columns: Vec<String>,
+}
+
+impl LookupSourceTemplate {
+    /// Instantiate a fresh lookup source with empty per-file cursors.
+    pub fn instantiate(&self, memory_pool: Arc<dyn MemoryPool>) -> LookupSource {
+        let files = self
+            .files
+            .iter()
+            .map(|file| LookupFile {
+                entry: Arc::clone(&file.entry),
+                location: file.location.clone(),
+                projected_schema: Arc::clone(&file.projected_schema),
+                projection_names: file.projection_names.clone(),
+                cursor: IndexCursor::default(),
+            })
+            .collect();
+        LookupSource {
+            files,
+            sort_columns: self.sort_columns.clone(),
+            memory_pool,
+        }
     }
 }
 
@@ -1764,6 +1854,42 @@ enum BuildError {
 
 type BuildResult<T> = std::result::Result<T, BuildError>;
 
+/// Open the format-specific handle needed by the take path.
+async fn open_file_source(
+    io_store: Arc<dyn ObjectStore>,
+    location: &StorePath,
+    format: PhysicalFormat,
+    session: &mut Option<VortexSession>,
+) -> crate::Result<Option<FileSource>> {
+    match format {
+        PhysicalFormat::Vortex => {
+            let session = vortex_session(session);
+            let file = get_vortex_file(io_store, location, &session).await?;
+            Ok(Some(FileSource::Vortex { file, session }))
+        }
+        PhysicalFormat::Parquet => {
+            let _permit = acquire_metadata_fetch_permit()
+                .await
+                .map_err(|error| rootcause::report!(error))?;
+            let size = io_store
+                .head(location)
+                .await
+                .map_err(|error| {
+                    rootcause::report!(
+                        "failed to read metadata of parquet data file {location}: {error}"
+                    )
+                })?
+                .size;
+            Ok(Some(FileSource::Parquet {
+                store: io_store,
+                location: location.clone(),
+                size,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Load (or build once) the mmapped key index and vortex handle of one file.
 ///
 /// `Ok(None)` means the file cannot be indexed (unsorted keys, unsupported
@@ -1789,37 +1915,7 @@ async fn get_or_load_file(
         return Ok(None);
     }
     let io_store = io_store.unwrap_or_else(|| Arc::clone(&store));
-    let namespace = store_cache_namespace(&store);
-    // The handle the take path needs.  Vortex has to open the file; parquet
-    // only needs its size for the reader's metadata fetch.
-    let source = match format {
-        PhysicalFormat::Vortex => {
-            let session = vortex_session(session);
-            let file =
-                get_vortex_file(Arc::clone(&io_store), &location, &session).await?;
-            FileSource::Vortex { file, session }
-        }
-        PhysicalFormat::Parquet => {
-            let _permit = acquire_metadata_fetch_permit()
-                .await
-                .map_err(|error| rootcause::report!(error))?;
-            let size = io_store
-                .head(&location)
-                .await
-                .map_err(|error| {
-                    rootcause::report!(
-                        "failed to read metadata of parquet data file {location}: {error}"
-                    )
-                })?
-                .size;
-            FileSource::Parquet {
-                store: Arc::clone(&io_store),
-                location: location.clone(),
-                size,
-            }
-        }
-        _ => return Ok(None),
-    };
+    let namespace = store_cache_namespace_identified(&store);
     let base_kind = lookup_index_kind(columns, types, defaults);
     // The store namespace is part of the cache kind, the index fingerprint and
     // the on-disk location: two stores serving the same relative path must not
@@ -1828,6 +1924,7 @@ async fn get_or_load_file(
     let kind_hash = index_kind_hash(&kind);
     let source_hash = namespaced_index_source_hash(&namespace, &location);
     let disk_location = namespace.path(&location);
+    let index_started = std::time::Instant::now();
     let rejected_key = format!("{disk_location}#{kind}");
     if REJECTED.get(&rejected_key).await.is_some() {
         return Ok(None);
@@ -1840,7 +1937,17 @@ async fn get_or_load_file(
         return Ok(None);
     };
     if let Some((_, _, index)) = lookup_pk_index(&index_path, kind_hash, source_hash) {
+        let Some(source) =
+            open_file_source(Arc::clone(&io_store), &location, format, session).await?
+        else {
+            return Ok(None);
+        };
         HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        tracing::debug!(
+            location = %location,
+            elapsed_ms = index_started.elapsed().as_millis() as u64,
+            "pk index cache hit"
+        );
         return Ok(Some(Arc::new(CachedFile {
             index: Arc::new(index),
             source,
@@ -1848,10 +1955,45 @@ async fn get_or_load_file(
         })));
     }
 
+    // All callers that miss the cache for this file/key build it one at a
+    // time; later callers observe the inserted entry instead of repeating the
+    // scan and write.
+    let build_lock = index_build_lock(&rejected_key);
+    let _build_guard = build_lock.lock().await;
+    if REJECTED.get(&rejected_key).await.is_some() {
+        return Ok(None);
+    }
+    if let Some((_, _, index)) = lookup_pk_index(&index_path, kind_hash, source_hash) {
+        let Some(source) =
+            open_file_source(Arc::clone(&io_store), &location, format, session).await?
+        else {
+            return Ok(None);
+        };
+        HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        tracing::debug!(
+            location = %location,
+            built = false,
+            elapsed_ms = index_started.elapsed().as_millis() as u64,
+            "pk index loaded"
+        );
+        return Ok(Some(Arc::new(CachedFile {
+            index: Arc::new(index),
+            source,
+            namespace: Arc::clone(&namespace),
+        })));
+    }
+
+    let Some(source) =
+        open_file_source(Arc::clone(&io_store), &location, format, session).await?
+    else {
+        return Ok(None);
+    };
     let max_bytes = (index_cache.capacity() / MAX_INDEX_CACHE_RATIO).max(1);
     let Some(temp) = index_cache.temporary_path(index_disk::PK_NAMESPACE) else {
         return Ok(None);
     };
+    #[cfg(test)]
+    record_test_index_build(&location);
     let built = match &source {
         FileSource::Vortex { file, session } => {
             build_index_file(
@@ -1930,6 +2072,12 @@ async fn get_or_load_file(
         warn!("pk index for {location} exceeds the index cache budget");
         return Ok(None);
     }
+    tracing::debug!(
+        location = %location,
+        built_size = actual_size,
+        elapsed_ms = index_started.elapsed().as_millis() as u64,
+        "pk index loaded"
+    );
     MISSES.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some(Arc::new(CachedFile {
         index: Arc::new(index),
@@ -2309,8 +2457,69 @@ fn row_selection(
 /// The reader is given the offset index and a row selection, so pages whose
 /// rows are all outside the candidate set are never fetched; the projected
 /// columns limit the read to what the scan needs.
+/// Cached Parquet footers/page indexes for point lookups.
+///
+/// Data files are immutable, and the same state/source file is fetched by
+/// many keyed lookup operators during a refresh.  Reading its footer and
+/// offset index on every take made warm refreshes pay an O(metadata-size)
+/// cost per lookup; cache the parsed metadata by location and size.
+const PARQUET_LOOKUP_METADATA_CAPACITY: usize = 256;
+
+type ParquetLookupKey = (String, String, u64);
+type ParquetLookupCache = Mutex<HashMap<ParquetLookupKey, ArrowReaderMetadata>>;
+
+static PARQUET_LOOKUP_METADATA: LazyLock<ParquetLookupCache> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn parquet_lookup_metadata(
+    store: &Arc<dyn ObjectStore>,
+    namespace: &str,
+    location: &StorePath,
+    size: u64,
+) -> crate::Result<ArrowReaderMetadata> {
+    let key = (namespace.to_string(), location.to_string(), size);
+    if let Some(metadata) = PARQUET_LOOKUP_METADATA
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(metadata);
+    }
+    let mut reader = ParquetObjectReader::new(Arc::clone(store), location.clone())
+        .with_file_size(size);
+    let metadata = {
+        let _permit = acquire_metadata_fetch_permit()
+            .await
+            .map_err(|error| rootcause::report!(error))?;
+        ArrowReaderMetadata::load_async(
+            &mut reader,
+            ArrowReaderOptions::new()
+                .with_offset_index_policy(PageIndexPolicy::Optional)
+                .with_column_index_policy(PageIndexPolicy::Skip),
+        )
+        .await
+        .map_err(|error| open_error(location, error))?
+    };
+    {
+        let mut cache = PARQUET_LOOKUP_METADATA
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= PARQUET_LOOKUP_METADATA_CAPACITY
+            && let Some(victim) = cache.keys().next().cloned()
+        {
+            // Arbitrary victim: metadata entries are immutable and cheap to
+            // re-read, so eviction order is not tracked here.
+            cache.remove(&victim);
+        }
+        cache.insert(key, metadata.clone());
+    }
+    Ok(metadata)
+}
+
 async fn take_rows_parquet(
     store: &Arc<dyn ObjectStore>,
+    namespace: &str,
     location: &StorePath,
     size: u64,
     indices: &[u64],
@@ -2324,19 +2533,8 @@ async fn take_rows_parquet(
     // The row selection only needs the offset index to skip pages; the column
     // index (page statistics) would add bytes to every candidate read and is
     // never consulted here.
-    let builder = {
-        let _permit = acquire_metadata_fetch_permit()
-            .await
-            .map_err(|error| rootcause::report!(error))?;
-        ParquetRecordBatchStreamBuilder::new_with_options(
-            reader,
-            ArrowReaderOptions::new()
-                .with_offset_index_policy(PageIndexPolicy::Optional)
-                .with_column_index_policy(PageIndexPolicy::Skip),
-        )
-        .await
-        .map_err(|error| open_error(location, error))?
-    };
+    let metadata = parquet_lookup_metadata(store, namespace, location, size).await?;
+    let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata);
     let rows = builder.metadata().file_metadata().num_rows() as usize;
     let mask = ProjectionMask::columns(
         builder.parquet_schema(),
@@ -3040,6 +3238,7 @@ impl ExecutionPlan for PkLookupExec {
                     } => {
                         take_rows_parquet(
                             store,
+                            &entry.namespace.token(),
                             location,
                             *size,
                             &indices,
@@ -3113,17 +3312,17 @@ impl ExecutionPlan for PkLookupExec {
                             location.clone(),
                         )
                         .with_file_size(*size);
-                        let builder = {
-                            let _permit = acquire_metadata_fetch_permit().await?;
-                            ParquetRecordBatchStreamBuilder::new_with_options(
-                                reader,
-                                ArrowReaderOptions::new()
-                                    .with_offset_index_policy(PageIndexPolicy::Optional)
-                                    .with_column_index_policy(PageIndexPolicy::Skip),
-                            )
-                            .await
-                            .map_err(|error| open_error(location, error)).map_err(locator_error)?
-                        };
+                        let metadata = parquet_lookup_metadata(
+                            store,
+                            &entry.namespace.token(),
+                            location,
+                            *size,
+                        )
+                        .await
+                        .map_err(locator_error)?;
+                        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(
+                            reader, metadata,
+                        );
                         let rows = builder.metadata().file_metadata().num_rows() as usize;
                         let mask = ProjectionMask::columns(
                             builder.parquet_schema(),
@@ -6057,6 +6256,209 @@ mod tests {
             pool.reserved(),
             0,
             "failed candidate materialization releases every reservation"
+        );
+    }
+    async fn execute_lookup_rows(
+        state: &SessionState,
+        config: super::MergeScanInput,
+        io: &LakeSoulIOConfig,
+        id: i64,
+    ) -> Vec<i64> {
+        let inputs = super::try_build_key_inputs(
+            state,
+            io,
+            &[config],
+            &id_constraint([id]),
+            super::MIN_INDEX_ROWS,
+        )
+        .await
+        .unwrap()
+        .expect("locator applies");
+        assert_eq!(inputs.len(), 1);
+        let mut stream = inputs[0].plan.execute(0, state.task_ctx()).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            rows.extend(ids.values().iter().copied());
+        }
+        rows
+    }
+
+    fn locator_io() -> LakeSoulIOConfig {
+        LakeSoulIOConfig::builder()
+            .with_primary_keys(vec!["id".to_string()])
+            .build()
+    }
+
+    #[tokio::test]
+    async fn different_local_roots_with_same_url_do_not_alias_indexes() {
+        enable_locator_cache();
+        let parent = tempfile::tempdir().unwrap();
+        let dir_a = parent.path().join("data)a");
+        let dir_b = parent.path().join("data)b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let meta_a =
+            write_ids_parquet(&dir_a, "real.parquet", &(0..5_000).collect::<Vec<_>>());
+        let meta_b = write_ids_parquet(
+            &dir_b,
+            "real.parquet",
+            &(10_000..15_000).collect::<Vec<_>>(),
+        );
+        let schema = locator_schema();
+        let io = locator_io();
+        let pool =
+            Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)) as Arc<dyn MemoryPool>;
+        let (state_a, url_a) = locator_session(&dir_a, Arc::clone(&pool));
+        let (state_b, url_b) = locator_session(&dir_b, Arc::clone(&pool));
+
+        let rows_a = execute_lookup_rows(
+            &state_a,
+            locator_config(url_a, Arc::clone(&schema), meta_a),
+            &io,
+            7,
+        )
+        .await;
+        assert_eq!(rows_a, vec![7]);
+
+        let rows_b = execute_lookup_rows(
+            &state_b,
+            locator_config(url_b, schema, meta_b),
+            &io,
+            10_007,
+        )
+        .await;
+        assert_eq!(
+            rows_b,
+            vec![10_007],
+            "a different local root under the same URL must not reuse the index"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_backend_reuses_index_across_sessions() {
+        enable_locator_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let file_name = format!("reuse-{}.parquet", uuid::Uuid::new_v4().simple());
+        let meta =
+            write_ids_parquet(dir.path(), &file_name, &(0..5_000).collect::<Vec<_>>());
+        let schema = locator_schema();
+        let io = locator_io();
+
+        let pool =
+            Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)) as Arc<dyn MemoryPool>;
+        let (state, url) = locator_session(dir.path(), pool);
+        assert_eq!(
+            execute_lookup_rows(
+                &state,
+                locator_config(url, Arc::clone(&schema), meta.clone()),
+                &io,
+                7,
+            )
+            .await,
+            vec![7]
+        );
+
+        let pool =
+            Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)) as Arc<dyn MemoryPool>;
+        let (state, url) = locator_session(dir.path(), pool);
+        assert_eq!(
+            execute_lookup_rows(&state, locator_config(url, schema, meta), &io, 4_999,)
+                .await,
+            vec![4_999]
+        );
+        assert_eq!(
+            super::test_index_builds(&ObjectPath::from(file_name.as_str())),
+            1,
+            "sessions pointing at the same backend must share the built index"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cold_open_builds_index_once() {
+        enable_locator_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let file_name = format!("cold-{}.parquet", uuid::Uuid::new_v4().simple());
+        let meta =
+            write_ids_parquet(dir.path(), &file_name, &(0..5_000).collect::<Vec<_>>());
+        let dir_path = dir.path().to_path_buf();
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for worker in 0..8 {
+            let dir_path = dir_path.clone();
+            let file_name = file_name.clone();
+            let meta = meta.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                let schema = locator_schema();
+                let io = locator_io();
+                let pool = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024))
+                    as Arc<dyn MemoryPool>;
+                let (state, store_url) = locator_session(&dir_path, pool);
+                let config = locator_config(store_url, schema, meta);
+                barrier.wait().await;
+                let rows =
+                    execute_lookup_rows(&state, config, &io, 1_000 + worker as i64).await;
+                (file_name, rows, worker)
+            }));
+        }
+        for task in tasks {
+            let (file_name, rows, worker) = task.await.unwrap();
+            assert_eq!(rows, vec![1_000 + worker as i64]);
+            assert_eq!(
+                super::test_index_builds(&ObjectPath::from(file_name.as_str())),
+                1,
+                "eight concurrent cold opens must build the index once"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sorted_parquet_lookup_caches_metadata() {
+        enable_locator_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let file_name = format!("sorted-{}.parquet", uuid::Uuid::new_v4().simple());
+        let meta =
+            write_ids_parquet(dir.path(), &file_name, &(0..5_000).collect::<Vec<_>>());
+        super::PARQUET_LOOKUP_METADATA
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(_, location, _), _| location != &file_name);
+        let schema = locator_schema();
+        let io = locator_io();
+        let pool =
+            Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)) as Arc<dyn MemoryPool>;
+        let (state, url) = locator_session(dir.path(), pool);
+
+        assert_eq!(
+            execute_lookup_rows(
+                &state,
+                locator_config(url.clone(), Arc::clone(&schema), meta.clone()),
+                &io,
+                7,
+            )
+            .await,
+            vec![7]
+        );
+        assert_eq!(
+            super::PARQUET_LOOKUP_METADATA
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .keys()
+                .filter(|(_, location, _)| location == &file_name)
+                .count(),
+            1,
+            "the sorted parquet path must cache its footer metadata"
+        );
+        assert_eq!(
+            execute_lookup_rows(&state, locator_config(url, schema, meta), &io, 4_999,)
+                .await,
+            vec![4_999]
         );
     }
 }
