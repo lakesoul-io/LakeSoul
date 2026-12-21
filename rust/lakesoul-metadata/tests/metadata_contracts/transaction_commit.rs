@@ -755,3 +755,324 @@ async fn compaction_registers_only_unpinned_discard_paths() -> Result<()> {
     client.drop_table(&name, NAMESPACE).await?;
     Ok(())
 }
+
+/// Regression test for #1529: schema DDL (`DROP SCHEMA` / `RENAME SCHEMA`)
+/// must lock `pg.views` before `pg.schemas` so it cannot deadlock against a
+/// concurrent `delete from namespace` whose `ON DELETE CASCADE` triggers
+/// lock `pg.views` before `pg.schemas`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_drop_does_not_deadlock_with_namespace_delete() -> Result<()> {
+    use lakesoul_metadata::{MetadataChangeSet, PgSchemaChange};
+    use lakesoul_metadata_proto::entity::Namespace;
+    use std::time::Duration;
+
+    let client = MetaDataClient::from_env().await?;
+    let pool = client.pooled_client().lock().await.clone();
+    let ns_drop = unique_name("ns_drop");
+    let ns_del = unique_name("ns_del");
+    let schema = unique_name("schema");
+
+    let ns_row = |name: &str| Namespace {
+        namespace: name.to_string(),
+        properties: "{}".to_string(),
+        comment: String::new(),
+        domain: "public".to_string(),
+        creator: "test".to_string(),
+    };
+    client.create_namespace(ns_row(&ns_drop)).await?;
+    client.create_namespace(ns_row(&ns_del)).await?;
+    client
+        .commit_metadata_transaction(MetadataChangeSet {
+            schemas: vec![PgSchemaChange::Create {
+                namespace: ns_drop.clone(),
+                schema: schema.clone(),
+                creator: "test".to_string(),
+                domain: "public".to_string(),
+                comment: None,
+                if_not_exists: false,
+            }],
+            ..Default::default()
+        })
+        .await?;
+
+    // Hold RowExclusiveLock on pg.views (matching the first FK cascade step
+    // of `delete from namespace`), then start DROP SCHEMA on another
+    // connection. Before the fix, DROP SCHEMA acquired ShareRowExclusiveLock
+    // on pg.schemas first and waited on pg.views, deadlocking when the first
+    // transaction ran `delete from namespace` and cascaded into pg.schemas.
+    let mut blocker = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let observer = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let blocker_pid: i32 = blocker
+        .query_one("select pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let tx = blocker.transaction().await?;
+    tx.batch_execute("lock table pg.views in row exclusive mode")
+        .await?;
+
+    let drop_client = client.clone();
+    let drop_ns = ns_drop.clone();
+    let drop_schema = schema.clone();
+    let drop_task = tokio::spawn(async move {
+        drop_client
+            .commit_metadata_transaction(MetadataChangeSet {
+                schemas: vec![PgSchemaChange::Drop {
+                    namespace: drop_ns,
+                    schema: drop_schema,
+                    if_exists: false,
+                }],
+                ..Default::default()
+            })
+            .await
+    });
+
+    // Wait until DROP SCHEMA is blocked waiting on our pg.views lock.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "select exists (
+                        select 1 from pg_stat_activity
+                        where $1 = any(pg_blocking_pids(pid))
+                    )",
+                    &[&blocker_pid],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                break Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("DROP SCHEMA never waited on pg.views lock")?;
+
+    tx.execute(
+        "delete from namespace where namespace = $1::TEXT",
+        &[&ns_del],
+    )
+    .await?;
+    tx.commit().await?;
+
+    drop_task.await.expect("drop task join")?;
+
+    client.delete_namespace_by_namespace(&ns_drop).await?;
+    Ok(())
+}
+
+/// Regression test for mixed transaction blocks (`CREATE SCHEMA` + `CREATE VIEW`)
+/// racing with schema DDL (`DROP SCHEMA` / `RENAME SCHEMA`): ordinary mixed
+/// changesets must lock `pg.views` before `pg.schemas` so they cannot hold
+/// `pg.schemas` while waiting on `pg.views` held by schema DDL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_schema_and_view_changeset_locks_views_before_schemas() -> Result<()> {
+    use lakesoul_metadata::{
+        MetadataChangeSet, PgSchemaChange, PgViewChange, PgViewInfo,
+    };
+    use lakesoul_metadata_proto::entity::Namespace;
+    use std::time::Duration;
+
+    let client = MetaDataClient::from_env().await?;
+    let pool = client.pooled_client().lock().await.clone();
+    let ns_mixed = unique_name("ns_mixed");
+    let ns_drop = unique_name("ns_mixed_drop");
+    let schema_mixed = unique_name("schema_mixed");
+    let schema_drop = unique_name("schema_drop");
+    let view_name = unique_name("view_mixed");
+
+    let ns_row = |name: &str| Namespace {
+        namespace: name.to_string(),
+        properties: "{}".to_string(),
+        comment: String::new(),
+        domain: "public".to_string(),
+        creator: "test".to_string(),
+    };
+    client.create_namespace(ns_row(&ns_mixed)).await?;
+    client.create_namespace(ns_row(&ns_drop)).await?;
+    client
+        .commit_metadata_transaction(MetadataChangeSet {
+            schemas: vec![PgSchemaChange::Create {
+                namespace: ns_drop.clone(),
+                schema: schema_drop.clone(),
+                creator: "test".to_string(),
+                domain: "public".to_string(),
+                comment: None,
+                if_not_exists: false,
+            }],
+            ..Default::default()
+        })
+        .await?;
+
+    // Hold ShareRowExclusiveLock on pg.views (matching the first lock taken by
+    // DROP SCHEMA / RENAME SCHEMA).
+    let mut ddl_blocker = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let observer = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let blocker_pid: i32 = ddl_blocker
+        .query_one("select pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let tx = ddl_blocker.transaction().await?;
+    tx.batch_execute("lock table pg.views in share row exclusive mode")
+        .await?;
+
+    let mixed_client = client.clone();
+    let mixed_ns = ns_mixed.clone();
+    let mixed_schema = schema_mixed.clone();
+    let mixed_task = tokio::spawn(async move {
+        mixed_client
+            .commit_metadata_transaction(MetadataChangeSet {
+                schemas: vec![PgSchemaChange::Create {
+                    namespace: mixed_ns.clone(),
+                    schema: mixed_schema.clone(),
+                    creator: "test".to_string(),
+                    domain: "public".to_string(),
+                    comment: None,
+                    if_not_exists: false,
+                }],
+                views: vec![PgViewChange::Create(PgViewInfo {
+                    view_id: format!("view_{}", uuid::Uuid::new_v4()),
+                    view_namespace: mixed_ns,
+                    view_schema: mixed_schema,
+                    view_name,
+                    definition: "SELECT 1".to_string(),
+                    table_schema: "{}".to_string(),
+                    table_schema_arrow_ipc: Vec::new(),
+                    table_schema_arrow_ipc_json_hash: String::new(),
+                    domain: "public".to_string(),
+                    creator: "test".to_string(),
+                })],
+                ..Default::default()
+            })
+            .await
+    });
+
+    // Wait until the mixed changeset is blocked on our pg.views lock.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "select exists (
+                        select 1 from pg_stat_activity
+                        where $1 = any(pg_blocking_pids(pid))
+                    )",
+                    &[&blocker_pid],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                break Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("mixed changeset never waited on pg.views lock")?;
+
+    // Now acquire pg.schemas and pg.views in schema-DDL order inside the
+    // blocker transaction. Before the fix, the mixed changeset already held
+    // RowExclusiveLock on pg.schemas and this deadlocked with 40P01.
+    tx.batch_execute("lock table pg.schemas, table_info in share row exclusive mode")
+        .await?;
+    tx.execute(
+        "delete from pg.schemas where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+        &[&ns_drop, &schema_drop],
+    )
+    .await?;
+    tx.commit().await?;
+
+    mixed_task.await.expect("mixed task join")?;
+
+    client.delete_namespace_by_namespace(&ns_mixed).await?;
+    client.delete_namespace_by_namespace(&ns_drop).await?;
+    Ok(())
+}
+
+/// Regression test for mixed data + view changesets racing with schema DDL:
+/// the changeset must lock `pg.views` before taking `table_info` row locks so
+/// it cannot hold `table_info` while waiting on `pg.views`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_data_and_view_changeset_locks_views_before_table_info() -> Result<()> {
+    use lakesoul_metadata::{MetadataChangeSet, PgViewChange, PgViewInfo};
+    use std::time::Duration;
+
+    let client = MetaDataClient::from_env().await?;
+    let pool = client.pooled_client().lock().await.clone();
+    let table_name = unique_name("mixed_data_view_tbl");
+    let table_id = create_test_table(&client, &table_name).await?;
+    let tbl = table_info(&client, &table_id).await?;
+    let view_name = unique_name("mixed_data_view_v");
+
+    let mut ddl_blocker = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let observer = pool.get(lakesoul_metadata::QueryType::RW).await?;
+    let blocker_pid: i32 = ddl_blocker
+        .query_one("select pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let tx = ddl_blocker.transaction().await?;
+    tx.batch_execute("lock table pg.views in share row exclusive mode")
+        .await?;
+
+    let view_id = format!("view_{}", uuid::Uuid::new_v4());
+    let mixed_view_id = view_id.clone();
+    let mixed_client = client.clone();
+    let mixed_tbl = tbl.clone();
+    let mixed_task = tokio::spawn(async move {
+        mixed_client
+            .commit_metadata_transaction(MetadataChangeSet {
+                data: vec![TransactionTableCommit {
+                    table_info: mixed_tbl,
+                    data_commits: vec![staged(&table_id, "p1", 1)],
+                    expected: None,
+                }],
+                views: vec![PgViewChange::Create(PgViewInfo {
+                    view_id: mixed_view_id,
+                    view_namespace: NAMESPACE.to_string(),
+                    view_schema: "public".to_string(),
+                    view_name,
+                    definition: "SELECT 1".to_string(),
+                    table_schema: "{}".to_string(),
+                    table_schema_arrow_ipc: Vec::new(),
+                    table_schema_arrow_ipc_json_hash: String::new(),
+                    domain: "public".to_string(),
+                    creator: "test".to_string(),
+                })],
+                ..Default::default()
+            })
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "select exists (
+                        select 1 from pg_stat_activity
+                        where $1 = any(pg_blocking_pids(pid))
+                    )",
+                    &[&blocker_pid],
+                )
+                .await?
+                .get(0);
+            if waiting {
+                break Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("mixed data+view changeset never waited on pg.views lock")?;
+
+    // Must not deadlock with a concurrent schema DDL lock on table_info.
+    tx.batch_execute("lock table pg.schemas, table_info in share row exclusive mode")
+        .await?;
+    tx.commit().await?;
+
+    mixed_task.await.expect("mixed data+view task join")?;
+
+    observer
+        .execute("delete from pg.views where view_id = $1::TEXT", &[&view_id])
+        .await?;
+    client.drop_table(&table_name, NAMESPACE).await?;
+    Ok(())
+}
