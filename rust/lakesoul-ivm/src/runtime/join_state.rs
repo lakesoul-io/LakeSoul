@@ -468,7 +468,8 @@ impl super::IvmRuntime {
         let primary_keys = join_side_state_primary_keys(source, join_keys, layout);
         if let Some(existing) = self.metadata().get_state(view_id, role).await? {
             let table = self.open_table_by_id(&existing.table_id).await?;
-            if table.schema == schema && table.primary_keys == primary_keys {
+            if table.matches_state_layout(&schema, &primary_keys, &source.hash_bucket_num)
+            {
                 return Ok(Some(table));
             }
             // A projected state (or a changed source shape) replaces the old
@@ -499,6 +500,10 @@ impl super::IvmRuntime {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
+        // Side states are bucketed by the join key, so their row count follows
+        // this source, not the output view. Keep the source bucket layout so a
+        // large source keeps bucket pruning and a small dimension is not split
+        // into the target's (possibly 64) bucket files.
         options.hash_bucket_num = source.hash_bucket_num.clone();
         if let Some(cdc) = join_side_state_cdc_column(source) {
             options = options.with_cdc_column(cdc);

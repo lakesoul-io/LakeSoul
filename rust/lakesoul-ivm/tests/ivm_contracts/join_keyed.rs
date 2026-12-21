@@ -253,58 +253,53 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_buckets("4", "4").await
+}
+
+async fn fixture_with_buckets(source_buckets: &str, output_buckets: &str) -> Fixture {
     let runtime = IvmRuntime::from_env().await.unwrap();
     runtime.init_schema().await.unwrap();
     let dir = tempdir().unwrap();
     let suffix = uuid::Uuid::new_v4().simple();
-    let left = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_keyed_join_l_{suffix}"),
-                table_path(&dir, "left"),
-                left_schema(),
-            )
-            .with_primary_keys(vec!["id".to_string()])
-            .with_cdc_column(CHANGE_COLUMN),
-        )
-        .await
-        .unwrap();
-    let right = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_keyed_join_r_{suffix}"),
-                table_path(&dir, "right"),
-                right_schema(),
-            )
-            .with_primary_keys(vec!["rid".to_string()])
-            .with_cdc_column(CHANGE_COLUMN),
-        )
-        .await
-        .unwrap();
+    let mut left_options = IvmTableOptions::new(
+        format!("ivm_keyed_join_l_{suffix}"),
+        table_path(&dir, "left"),
+        left_schema(),
+    )
+    .with_primary_keys(vec!["id".to_string()])
+    .with_cdc_column(CHANGE_COLUMN);
+    left_options.hash_bucket_num = source_buckets.to_string();
+    let left = runtime.create_table(left_options).await.unwrap();
+    let mut right_options = IvmTableOptions::new(
+        format!("ivm_keyed_join_r_{suffix}"),
+        table_path(&dir, "right"),
+        right_schema(),
+    )
+    .with_primary_keys(vec!["rid".to_string()])
+    .with_cdc_column(CHANGE_COLUMN);
+    right_options.hash_bucket_num = source_buckets.to_string();
+    let right = runtime.create_table(right_options).await.unwrap();
     let join_keys = vec!["jk".to_string()];
-    let output = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_keyed_join_out_{suffix}"),
-                table_path(&dir, "out"),
-                keyed_join_view_schema_for(
-                    &left.schema,
-                    &right.schema,
-                    &["id".to_string()],
-                    &["rid".to_string()],
-                    &join_keys,
-                    "lv",
-                    "rv",
-                )
-                .unwrap(),
-            )
-            .with_primary_keys(keyed_join_output_primary_keys(
-                &["id".to_string()],
-                &["rid".to_string()],
-            )),
+    let mut output_options = IvmTableOptions::new(
+        format!("ivm_keyed_join_out_{suffix}"),
+        table_path(&dir, "out"),
+        keyed_join_view_schema_for(
+            &left.schema,
+            &right.schema,
+            &["id".to_string()],
+            &["rid".to_string()],
+            &join_keys,
+            "lv",
+            "rv",
         )
-        .await
-        .unwrap();
+        .unwrap(),
+    )
+    .with_primary_keys(keyed_join_output_primary_keys(
+        &["id".to_string()],
+        &["rid".to_string()],
+    ));
+    output_options.hash_bucket_num = output_buckets.to_string();
+    let output = runtime.create_table(output_options).await.unwrap();
     let view = JoinView::new_with_join_keys(
         format!("keyed_join_{suffix}"),
         left.clone(),
@@ -331,9 +326,53 @@ async fn assert_matches_oracle(fixture: &Fixture) {
     );
 }
 
+async fn assert_join_layout(
+    fixture: &Fixture,
+    source_buckets: &str,
+    output_buckets: &str,
+) {
+    let states = fixture
+        .runtime
+        .list_states(&fixture.view.view_id)
+        .await
+        .unwrap();
+    for state in states {
+        let table = fixture
+            .runtime
+            .open_table_by_id(&state.table_id)
+            .await
+            .unwrap();
+        let expected = match state.role {
+            StateRole::JoinLeft | StateRole::JoinRight => source_buckets,
+            StateRole::Mv | StateRole::JoinPairIndex => output_buckets,
+            other => panic!("unexpected keyed join state role {}", other.role_name()),
+        };
+        assert_eq!(
+            table.hash_bucket_num,
+            expected,
+            "state {} bucket layout",
+            state.role.role_name()
+        );
+    }
+}
+
 #[test_log::test(tokio::test)]
 async fn keyed_join_tracks_both_sides() {
     let fixture = fixture().await;
+    exercise_keyed_join_tracks_both_sides(&fixture).await;
+    assert_join_layout(&fixture, "4", "4").await;
+}
+
+#[test_log::test(tokio::test)]
+async fn keyed_join_tracks_mixed_output_buckets() {
+    for (source_buckets, output_buckets) in [("4", "8"), ("4", "3"), ("4", "1")] {
+        let fixture = fixture_with_buckets(source_buckets, output_buckets).await;
+        exercise_keyed_join_tracks_both_sides(&fixture).await;
+        assert_join_layout(&fixture, source_buckets, output_buckets).await;
+    }
+}
+
+async fn exercise_keyed_join_tracks_both_sides(fixture: &Fixture) {
     let runtime = &fixture.runtime;
     let _keep_dir = &fixture.dir;
 
@@ -363,7 +402,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert_eq!(
         read_join_rows(runtime, &fixture.output).await,
         vec![
@@ -394,7 +433,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert_eq!(
         read_join_rows(runtime, &fixture.output).await,
         vec![
@@ -425,7 +464,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert_eq!(
         read_join_rows(runtime, &fixture.output).await,
         vec![
@@ -460,7 +499,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert_eq!(
         read_join_rows(runtime, &fixture.output).await,
         vec![
@@ -491,7 +530,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert_eq!(
         read_join_rows(runtime, &fixture.output).await,
         vec![(
@@ -513,7 +552,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert!(read_join_rows(runtime, &fixture.output).await.is_empty());
 
     // Deleting a right row and re-adding a different one keeps the left row
@@ -538,7 +577,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert_eq!(
         read_join_rows(runtime, &fixture.output).await,
         vec![(
@@ -569,7 +608,7 @@ async fn keyed_join_tracks_both_sides() {
         .await
         .unwrap();
     runtime.refresh_join(&fixture.view).await.unwrap().unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
     assert_eq!(
         read_join_rows(runtime, &fixture.output).await,
         vec![(
@@ -586,7 +625,7 @@ async fn keyed_join_tracks_both_sides() {
 
     // A rebuild over the full states gives the same result.
     runtime.rebuild_join(&fixture.view).await.unwrap();
-    assert_matches_oracle(&fixture).await;
+    assert_matches_oracle(fixture).await;
 }
 
 // ---------------------------------------------------------------------------

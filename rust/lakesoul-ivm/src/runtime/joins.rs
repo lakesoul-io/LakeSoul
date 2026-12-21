@@ -5563,7 +5563,8 @@ impl IvmRuntime {
             .await?
         {
             let table = self.open_table_by_id(&existing.table_id).await?;
-            if table.schema == schema && table.primary_keys == primary_keys {
+            if table.matches_state_layout(&schema, &primary_keys, &output.hash_bucket_num)
+            {
                 let output_files = output.current_files(&self.client).await?;
                 let index_files = table.current_files(&self.client).await?;
                 let mut stale = index_files.is_empty() && !output_files.is_empty();
