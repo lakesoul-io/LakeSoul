@@ -27,7 +27,12 @@ LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索�
 - **流式 bundle 上传**：索引打包使用 `LSTX v1` 格式，按文件流式计算 CRC，并通过通用 `object_store` API 分块上传；不依赖 Parquet、Vortex 或其他湖仓数据文件格式，也不依赖特定对象存储实现。
 - **精确校验**：查询先由各 split 返回 BM25 top-k 候选，再结合当前行文本做精确校验，因此历史版本或已删除行不会作为结果返回；跨 split 的陈旧候选仍可能占用候选预算，使用大量更新后应适时执行 compaction。
 
-在 8.84M 文档全量 MS MARCO 上（真实 MinIO），上述优化使查询 p50 从 55.0 ms 降到 5.12 ms、构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB、构建时间从 130.0 s 降到 98.1 s；完整对比见 [Benchmark](benchmarks.md) 的 T8 一节。
+在 8.84M 文档全量 MS MARCO（真实 MinIO）上，需要区分两层口径：
+
+- **引擎级**（Rust `lakesoul-text` 直接查询 prepared split，旧口径）：p50 从 55.0 ms 降到 5.12 ms，构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB，索引构建从 130.0 s 降到 98.1 s。该数字只衡量索引引擎本身，**不是** Python scan / DataFusion SQL 的端到端延迟。
+- **端到端**（Python SDK 流式写入 + `build_text_index`，同一张表用 Python 有序 scan 或 DataFusion SQL 查 top-100，单 shard）：数据写入 109.7 s、索引构建 94.2 s，构建峰值 RSS 6.29 GiB；100 条均匀采样查询中，Python scan p50 为 1,762 ms（0.57 QPS），DataFusion SQL p50 为 1,599 ms（0.62 QPS）；两种入口 top-100 结果完全一致。端到端主要成本是 `LIMIT 100` 对应的 10× 候选过取、精确校验回表、SQL 规划与 Python scan 结果物化。
+
+完整对比、查询采样口径和 4-bucket 对照见 [Benchmark](benchmarks.md) 的 T8 一节。Python 排序扫描的接口说明见 [API 参考](api.md) 与[配置](configuration.md)。
 
 ## 示例
 

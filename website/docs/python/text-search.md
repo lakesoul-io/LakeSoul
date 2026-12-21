@@ -150,10 +150,35 @@ table.build_text_index(rebuild=True)
 
 ## Text search through the scan API
 
-Text search is triggered through the scan API by setting `reader_options`:
+Text search is triggered through the scan API by setting `reader_options`.
+
+For a global BM25 top-k consistent with DataFusion SQL, set
+`text_search_order_by="true"` and `text_search_limit="k"`:
 
 ```python
 matches = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",   # ORDER BY text_score DESC
+            "text_search_limit": "10",        # LIMIT 10
+        }
+    )
+    .to_arrow_table()
+)
+print(matches.column("id").to_pylist())
+```
+
+This uses the same per-bucket candidate budget as SQL `LIMIT 10`
+(`max(10 × 10, 100)`), sorts by BM25 descending (ties by primary key ascending),
+and truncates to `text_search_limit`; the internal score column is hidden unless
+`text_search_scores=true` is requested.
+
+The lower-level candidate mode remains available (unsorted, for custom merges):
+
+```python
+candidates = (
     table.scan()
     .options(
         reader_options={
@@ -163,7 +188,6 @@ matches = (
     )
     .to_arrow_table()
 )
-print(matches.column("id").to_pylist())
 ```
 
 Supported `reader_options`:
@@ -172,11 +196,13 @@ Supported `reader_options`:
 |-----|-------------|---------|
 | `text_search_query` | Query string (required) | - |
 | `text_search_column` | Text column to search | auto-detected when the table has one text column |
+| `text_search_order_by` | `"true"` enables global BM25 ordering (ties by primary key ascending); requires `text_search_limit` | `false` |
+| `text_search_limit` | Global row limit, equivalent to SQL `LIMIT`; enables the `max(10 × limit, 100)` per-bucket candidate budget | - |
 | `text_search_top_k` | Candidate count per shard (bucket) | 10 |
 | `text_search_scores` | Expose the BM25 score of each verified row in the reserved `__lakesoul_text_score` column; requesting scores also enables the verification pass | `false` |
 | `text_search_verify` | Run the exact verification pass over the current rows | `true` |
 
-Each per-bucket reader searches its own index and keeps its top-`top_k` candidates; the native reader then verifies every candidate against the current row text after merge-on-read, so updated or deleted rows never leak into the result. The result is the set of exact matches among the candidates, bounded by `top_k × number_of_shards`; the scan itself does not order them. Set `text_search_scores=true` to also read each row's BM25 score (as computed by the bucket's index) in the reserved `__lakesoul_text_score` column — `lakesoul.daft.text_search` uses it to rank results globally.
+Each per-bucket reader searches its own index and keeps its top-`top_k` candidates; the native reader then verifies every candidate against the current row text after merge-on-read, so updated or deleted rows never leak into the result. In low-level mode the result is the set of exact matches among the candidates, bounded by `top_k × number_of_shards`, and is not globally ordered. Ordered mode collects candidates with the SQL-equivalent budget and returns the global top-k; the documented ordering applies to `to_arrow_table()`, `to_batches()`, `to_reader()`, and `to_daft()`. Set `text_search_scores=true` to also read each row's BM25 score in the reserved `__lakesoul_text_score` column — `lakesoul.daft.text_search` uses it to rank results globally.
 
 The text column is read from the table properties, so for a single text column you only need to provide the query. When the table has multiple text columns, set `text_search_column` explicitly.
 

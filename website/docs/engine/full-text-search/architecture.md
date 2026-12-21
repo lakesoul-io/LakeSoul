@@ -163,10 +163,13 @@ SQL / scan / Daft
 
 ### 4.1 Entry points
 
-- **Scan API**: each bucket's reader takes `text_search_top_k` candidates from its
-  index (roughly `top_k × shards` rows maximum). The scan returns rows after
-  exact verification but does not guarantee global ordering; with
-  `text_search_scores=true` it returns `__lakesoul_text_score`.
+- **Scan API**: by default a low-level candidate interface: each bucket's reader
+  takes `text_search_top_k` candidates (roughly `top_k × shards` rows maximum),
+  with no global order. With `text_search_order_by=true` + `text_search_limit=k`,
+  the Python layer collects candidates with the `max(10 × k, 100)` per-bucket
+  budget and sorts/truncates by BM25 descending (ties by primary key ascending),
+  producing the same global top-k as DataFusion SQL `LIMIT k`; with
+  `text_search_scores=true` it also returns `__lakesoul_text_score`.
 - **Daft `text_search`**: over-fetches `max(top_k × 3, 16)` per bucket, sorts
   globally by score in Daft, and truncates to `top_k`.
 - **SQL**: `text_match` + finite `LIMIT` pushes down to
@@ -296,8 +299,21 @@ or reopens an existing local directory and must prepare its reader again.
 
 ## 8. Performance re-measurement
 
-The 2026-12 optimization re-test over five full BEIR datasets on real MinIO is
-documented in [Benchmarks T8](benchmarks.md#t8--2026-12-full-corpus-optimization-retest-minio): reusing prepared primary-key columns
-cuts MS MARCO p50 from 55.0 ms to 5.12 ms, while streaming build/upload cuts peak
-build RSS from 15.8 GiB to 5.3 GiB. A delete-path ablation shows per-document
-`delete_term` was the main source of the old build time and memory.
+The 2026-12 re-test on full BEIR corpora and real MinIO is documented in
+[Benchmarks T8](benchmarks.md#t8--2026-12-end-to-end-retest-python-scan--datafusion-sql-minio-one-shard).
+It separates two measurement levels:
+
+- **Engine level** (Rust `lakesoul-text` querying a prepared split directly):
+  prepared primary-key column reuse cuts MS MARCO p50 from 55.0 ms to 5.12 ms;
+  streaming build/upload cuts peak build RSS from 15.8 GiB to 5.3 GiB; a
+  delete-path ablation shows per-document `delete_term` was the main source of
+  the old build time and memory.
+- **End to end** (Python SDK write + `build_text_index`, then Python ordered
+  scan or DataFusion SQL over the same table): MS MARCO data write 109.7 s,
+  index build 94.2 s, peak build RSS 6.29 GiB; top-100 query p50 is 1,762 ms for
+  Python scan and 1,599 ms for DataFusion SQL (100-query sample). End-to-end
+  cost is dominated by the 10× candidate over-fetch, exact verification row
+  reads, SQL planning, and Python scan materialization rather than BM25 scoring
+  inside the engine.
+
+See T8 for the complete tables, sampling, and known limitations.

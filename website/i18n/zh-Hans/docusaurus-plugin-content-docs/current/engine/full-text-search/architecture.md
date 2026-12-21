@@ -127,7 +127,7 @@ SQL / scan / Daft
 
 ### 4.1 入口差异
 
-- **Scan API**：每个 bucket 的 reader 在自己的索引上取 `text_search_top_k` 个候选；候选数量上限约为 `top_k × shard 数`。扫描返回经过精确校验的行，但不保证全局排序；请求 `text_search_scores=true` 时返回 `__lakesoul_text_score`。
+- **Scan API**：默认是低层候选接口：每个 bucket 的 reader 取 `text_search_top_k` 个候选，结果上限约为 `top_k × shard 数`，不保证全局顺序。设置 `text_search_order_by=true` + `text_search_limit=k` 后，Python 层在候选上按 `max(10 × k, 100)` 每 bucket 预算收集、按 BM25 分数降序（同分按主键升序）排序并截断到 `k`，返回与 DataFusion SQL `LIMIT k` 一致的全局 top-k；请求 `text_search_scores=true` 时额外返回 `__lakesoul_text_score`。
 - **Daft `text_search`**：如上取每 bucket 候选（默认按 `max(top_k × 3, 16)` 过取），在 Daft 中按分数全局排序并截断到 `top_k`。
 - **SQL**：`text_match` + 有限 `LIMIT` 下推为 `LakeSoulTextSearchExec`；它按 bucket 读取索引，默认候选数为 `max(10 × LIMIT, 100)`，再由扫描上的精确谓词/校验过滤。`ORDER BY text_score(...) DESC` 启用按分数返回；`text_score` 可以投影。
 - **ES 兼容网关**：使用同一套底层索引和精确校验，对外提供 Elasticsearch 风格 `_search`；细节见[网关文档](../../connectors/elasticsearch-gateway.md)。
@@ -206,4 +206,9 @@ SQL / scan / Daft
 
 ## 8. 性能复测
 
-2026-12 在 5 个完整 BEIR 数据集、真实 MinIO 上的优化复测见 [Benchmark 的 T8 一节](benchmarks.md)：查询主键列复用使 MS MARCO p50 从 55.0 ms 降到 5.12 ms，流式构建和上传使构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB；删除路径消融证明逐文档 `delete_term` 是此前构建时间和内存的主要来源。完整数据、消融和被否决方案见该节。
+2026-12 在完整 BEIR 数据集、真实 MinIO 上的复测见 [Benchmark 的 T8 一节](benchmarks.md)。该节区分两层口径：
+
+- **引擎级**（Rust `lakesoul-text` 直接查询 prepared split）：查询主键列复用使 MS MARCO p50 从 55.0 ms 降到 5.12 ms；流式构建和上传使构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB；删除路径消融证明逐文档 `delete_term` 是此前构建时间和内存的主要来源。
+- **端到端**（Python SDK 写入 + `build_text_index`，Python 有序 scan / DataFusion SQL 查同一张表）：MS MARCO 数据写入 109.7 s、索引构建 94.2 s、构建峰值 RSS 6.29 GiB；top-100 查询 p50 为 Python scan 1,762 ms / DataFusion SQL 1,599 ms（100 条采样）。端到端主要成本来自 10× 候选过取、精确校验回表、SQL 规划与 Python scan 物化，而不是引擎内 BM25 打分本身。
+
+完整数据、消融、采样口径与已知问题见 T8。

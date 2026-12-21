@@ -150,10 +150,29 @@ table.build_text_index(rebuild=True)
 
 ## 通过 scan API 进行文本检索
 
-通过 `reader_options` 触发文本检索：
+通过 `reader_options` 触发文本检索。需要与 DataFusion SQL 一致的全局 BM25 top-k 时，设置 `text_search_order_by="true"` 和 `text_search_limit="k"`：
 
 ```python
 matches = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",   # 等价于 ORDER BY text_score DESC
+            "text_search_limit": "10",        # 等价于 LIMIT 10
+        }
+    )
+    .to_arrow_table()
+)
+print(matches.column("id").to_pylist())
+```
+
+该模式使用与 SQL `LIMIT 10` 相同的每 bucket 候选预算 `max(10 × 10, 100)`，按 BM25 降序（同分按主键升序）排序并截断到 `text_search_limit`；未显式设置 `text_search_scores=true` 时不输出内部分数列。
+
+低层候选模式仍然可用（不排序，适合自定义合并）：
+
+```python
+candidates = (
     table.scan()
     .options(
         reader_options={
@@ -163,7 +182,6 @@ matches = (
     )
     .to_arrow_table()
 )
-print(matches.column("id").to_pylist())
 ```
 
 支持的 `reader_options`：
@@ -172,11 +190,13 @@ print(matches.column("id").to_pylist())
 |----|------|--------|
 | `text_search_query` | 查询字符串（必填） | - |
 | `text_search_column` | 要检索的文本列 | 表中只有一个文本列时自动推断 |
-| `text_search_top_k` | 每个 shard（bucket）的候选数量 | 10 |
+| `text_search_order_by` | `"true"` 时做全局 BM25 排序（同分按主键升序）；需要同时设置 `text_search_limit` | `false` |
+| `text_search_limit` | 全局返回行数，语义同 SQL `LIMIT`；启用 `max(10 × limit, 100)` 的每 bucket 候选预算 | - |
+| `text_search_top_k` | 每个 shard（bucket）的候选数量（低层候选模式） | 10 |
 | `text_search_scores` | 在保留列 `__lakesoul_text_score` 中返回每一行的 BM25 分数；请求分数会同时启用精确校验 | `false` |
 | `text_search_verify` | 对当前行执行精确校验 | `true` |
 
-每个 bucket 的 reader 在各自的索引上检索并保留 top-`top_k` 候选；随后原生 reader 会在 merge-on-read 之后对所有候选按当前行文本做精确校验，因此被更新或删除的行不会漏出。返回结果是候选中真实命中的行，数量上限为 `top_k × shard 数`；scan 本身不负责排序。设置 `text_search_scores=true` 可以在保留列 `__lakesoul_text_score` 中读出每行的 BM25 分数（由所属 bucket 的索引计算），`lakesoul.daft.text_search` 正是用它做全局排序。
+每个 bucket 的 reader 在各自的索引上检索并保留 top-`top_k` 候选；随后原生 reader 会在 merge-on-read 之后对所有候选按当前行文本做精确校验，因此被更新或删除的行不会漏出。低层模式下返回结果是候选中真实命中的行，数量上限为 `top_k × shard 数`，不保证全局顺序；排序模式则返回全局 top-k，支持 `to_arrow_table()`、`to_batches()`、`to_reader()` 和 `to_daft()`。设置 `text_search_scores=true` 可以在保留列 `__lakesoul_text_score` 中读出每行的 BM25 分数（由所属 bucket 的索引计算），`lakesoul.daft.text_search` 正是用它做全局排序。
 
 文本列取自表属性，因此只有一个文本列时只需提供查询字符串；表中有多个文本列时需显式设置 `text_search_column`。
 

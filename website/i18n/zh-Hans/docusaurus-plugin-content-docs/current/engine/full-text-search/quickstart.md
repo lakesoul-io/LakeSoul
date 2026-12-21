@@ -111,10 +111,27 @@ LIMIT 5;
 
 ### 通过 scan API
 
-需要逐行或自定义排序时，可以用 `table.scan()` 和 `reader_options`：
+需要纯 Python/Arrow 的全局 BM25 top-k 时，可以使用与 DataFusion SQL 相同语义的排序选项：
 
 ```python
 rows = (
+    docs.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",   # 等价于 ORDER BY text_score DESC
+            "text_search_limit": "20",        # 等价于 LIMIT 20
+        }
+    )
+    .to_arrow_table()
+)
+```
+
+排序模式会自动使用与 SQL `LIMIT` 相同的每 bucket 候选预算 `max(10 × limit, 100)`，返回按 BM25 降序（同分按主键升序）的全局 top-k；不显式请求 `text_search_scores=true` 时不会输出内部分数列。
+
+```python
+# 低层候选模式：不排序，适合自定义合并
+candidates = (
     docs.scan()
     .options(
         reader_options={
@@ -127,7 +144,7 @@ rows = (
 )
 ```
 
-scan 返回每个 bucket 的候选行经当前文本精确校验后的结果，**不负责全局排序**；需要排序时按 `__lakesoul_text_score` 自行处理，或使用 Daft/SQL 的 top-k 路径。更多选项见 [API 参考](api.md)。
+更多选项见 [API 参考](api.md)。
 
 ## 4. 更新、删除与校验
 

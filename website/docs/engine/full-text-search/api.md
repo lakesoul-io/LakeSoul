@@ -22,7 +22,7 @@ see [Text SQL reference](sql-reference.md).
 | Layer | Entry point | Purpose |
 |---|---|---|
 | Table declaration/maintenance | `create_table(text_index=...)`, `build_text_index()`, `build_table_text_index` / `build_partition_text_index` | Declare and build/rebuild the text index |
-| Scan API | `table.scan().options(reader_options={...})` | Return verified candidate rows; no global BM25 ordering |
+| Scan API | `table.scan().options(reader_options={...})` | Verified candidates by default; with `text_search_order_by=true` + `text_search_limit=k`, returns the same global BM25 top-k as DataFusion SQL |
 | Daft | `lakesoul.daft.text_search(table_or_scan, query, ...)` | Lazy DataFrame returning globally sorted top-k |
 | SQL | `text_match(column, query)`, `text_score(column, query)` | DataFusion / PostgreSQL endpoint queries |
 | ES-compatible gateway | `POST/GET /{index}/_search` | Elasticsearch-compatible HTTP entry; see [gateway docs](../../connectors/elasticsearch-gateway.md) |
@@ -108,8 +108,44 @@ or use `table.build_text_index()`, which reads the table's object-store config.
 
 ### 2.3 Scan `reader_options`
 
+**Global top-k consistent with DataFusion SQL (recommended):** set
+`text_search_order_by="true"` and `text_search_limit=k`. The scan uses the same
+per-bucket candidate budget as SQL `LIMIT k` (`max(10 × k, 100)`), sorts by BM25
+score descending (ties by primary key ascending), and truncates to `k`:
+
 ```python
 rows = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_column": "body",
+            "text_search_order_by": "true",   # equivalent to ORDER BY text_score DESC
+            "text_search_limit": "100",       # equivalent to LIMIT 100
+        }
+    )
+    .to_arrow_table()
+)
+```
+
+This matches SQL:
+
+```sql
+SELECT id FROM documents
+WHERE text_match(body, 'quick fox')
+ORDER BY text_score(body, 'quick fox') DESC
+LIMIT 100;
+```
+
+Scores are requested internally for sorting and exact verification is enabled; if
+`text_search_scores=true` was not requested, `__lakesoul_text_score` is removed
+from the output, so the projected columns match SQL. Without
+`text_search_order_by`, the scan remains a low-level candidate interface: each
+bucket takes `text_search_top_k` candidates and global order is not guaranteed.
+
+```python
+# Low-level candidate scan: unsorted, for custom merging
+candidates = (
     table.scan()
     .options(
         reader_options={
@@ -128,20 +164,26 @@ rows = (
 |---|---|---|---|
 | `text_search_query` | String | required | Query string |
 | `text_search_column` | String | inferred | Optional with one text column; required with multiple |
-| `text_search_top_k` | String integer | `10` | Candidates **per shard/bucket** |
+| `text_search_order_by` | `"true"`/`"false"` | `false` | When `true`, global BM25 descending sort with primary-key ascending tie-break; requires `text_search_limit` |
+| `text_search_limit` | String integer | - | Global row limit, same as SQL `LIMIT k`; enables the `max(10 × k, 100)` per-bucket candidate budget |
+| `text_search_top_k` | String integer | `10` | Low-level candidate mode: candidates **per shard/bucket**; ordering mode overrides it with the SQL-equivalent budget |
 | `text_search_scores` | `"true"`/`"false"` | `false` | Return BM25 score in reserved column `__lakesoul_text_score`; also enables exact verification |
-| `text_search_verify` | `"true"`/`"false"` | `true` | Verify candidates against current rows; SQL pushdown leaves exact checking to the residual predicate |
+| `text_search_verify` | `"true"`/`"false"` | `true` | Verify candidates against current rows; always enabled for scores/ordering; SQL pushdown leaves exact checking to the residual predicate |
 
 Behavior:
 
-- Each shard/bucket takes its own top-k; total rows are bounded by roughly
-  `top_k × number of shards`.
-- Scan does not globally sort; use Daft/SQL top-k, or read
-  `__lakesoul_text_score` and sort yourself.
+- Ordering mode (`text_search_order_by=true`): globally sorted by BM25 and
+  truncated to `text_search_limit`; the result set and order match DataFusion SQL
+  with the same parameters (ties by primary key ascending).
+- Low-level mode: each shard/bucket takes its own top-k; total rows are bounded
+  by roughly `top_k × number of shards`; no global order is guaranteed.
 - With scores requested, `__lakesoul_text_score` is appended to the output
-  schema; without it the column is absent.
+  schema; without it the column is absent (including internal ordering scores).
 - Exact verification drops stale index entries from updated or deleted rows,
   but stale candidates can still consume the candidate budget.
+- Ordering mode supports `to_arrow_table()`, `to_batches()`, `to_reader()`, and
+  `to_daft()`; `to_ray()`/`to_torch()`/`to_huggingface()` reject global ordering
+  explicitly. Calling `to_arrow_dataset()` directly bypasses the Python sort.
 
 ## 3. Daft API
 

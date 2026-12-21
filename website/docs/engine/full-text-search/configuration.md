@@ -148,9 +148,29 @@ table.build_text_index(
 |---|---|---|
 | `text_search_query` | required | Query string |
 | `text_search_column` | inferred | Filled when exactly one text column is declared; required with multiple columns |
-| `text_search_top_k` | `10` | Candidates **per shard/bucket**, not a global row cap |
-| `text_search_scores` | `false` | Expose `__lakesoul_text_score` (BM25) and enable exact verification |
-| `text_search_verify` | `true` | Verify candidates against current rows; always enabled when scores are requested |
+| `text_search_order_by` | `false` | When `true`, global BM25 descending sort with primary-key ascending tie-break; requires `text_search_limit` |
+| `text_search_limit` | - | Global row limit, same as SQL `LIMIT k`; ordering mode uses the `max(10 × k, 100)` per-bucket candidate budget |
+| `text_search_top_k` | `10` | Low-level candidate mode: candidates **per shard/bucket**, not a global row cap; overridden in ordering mode |
+| `text_search_scores` | `false` | Expose `__lakesoul_text_score` (BM25) and enable exact verification; ordering mode requests scores internally |
+| `text_search_verify` | `true` | Verify candidates against current rows; always enabled when scores or ordering are requested |
+
+SQL-equivalent ordered scan:
+
+```python
+rows = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",
+            "text_search_limit": "100",
+        }
+    )
+    .to_arrow_table()
+)
+```
+
+Low-level candidate scan (unsorted, for custom merging):
 
 ```python
 rows = (

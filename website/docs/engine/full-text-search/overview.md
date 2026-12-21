@@ -42,10 +42,25 @@ the index instead of a full scan.
   checked exactly, so superseded or deleted rows are not returned. Stale
   candidates can still consume candidate budget; compact after heavy updates.
 
-On full MS MARCO (8.84M documents, real MinIO), these optimizations reduce query
-p50 from 55.0 ms to 5.12 ms, build peak RSS from 15.8 GiB to 5.3 GiB, and build
-time from 130.0 s to 98.1 s. See the T8 section in [Benchmarks](benchmarks.md)
-for the full comparison.
+On full MS MARCO (8.84M documents, real MinIO), two measurement levels must be
+kept separate:
+
+- **Engine level** (Rust `lakesoul-text` querying a prepared split, previous
+  scope): query p50 55.0 ms → 5.12 ms, build peak RSS 15.8 GiB → 5.3 GiB, index
+  build 130.0 s → 98.1 s. This measures the index engine only, **not** Python
+  scan or DataFusion SQL end-to-end latency.
+- **End to end** (Python SDK streaming write + `build_text_index`; the same table
+  queried through Python ordered scan or DataFusion SQL top-100, one shard):
+  data write 109.7 s + index build 94.2 s, build peak RSS 6.29 GiB; over 100
+  evenly spaced queries, Python scan p50 was 1,762 ms (0.57 QPS) and DataFusion
+  SQL p50 was 1,599 ms (0.62 QPS); both entries returned identical top-100
+  results. End-to-end cost is dominated by the 10× candidate over-fetch for
+  `LIMIT 100`, exact verification row reads, SQL planning, and Python scan
+  materialization.
+
+See the T8 section in [Benchmarks](benchmarks.md) for the full comparison,
+query sampling, and 4-bucket sensitivity check. Python ordered scan options are
+documented in [API reference](api.md) and [Configuration](configuration.md).
 
 ## Example
 

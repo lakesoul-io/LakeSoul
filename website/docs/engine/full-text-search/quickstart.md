@@ -123,11 +123,31 @@ LIMIT 5;
 
 ### Scan API
 
-Use `table.scan()` with `reader_options` for row-level access or custom
-ordering:
+For a pure Python/Arrow global BM25 top-k with the same semantics as DataFusion
+SQL, use the ordering options:
 
 ```python
 rows = (
+    docs.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",   # equivalent to ORDER BY text_score DESC
+            "text_search_limit": "20",        # equivalent to LIMIT 20
+        }
+    )
+    .to_arrow_table()
+)
+```
+
+Ordering mode uses the same per-bucket candidate budget as SQL `LIMIT`
+(`max(10 × limit, 100)`) and returns global top-k by BM25 descending (ties by
+primary key ascending); the internal score column is omitted unless
+`text_search_scores=true` is requested.
+
+```python
+# Low-level candidate mode: unsorted, for custom merging
+candidates = (
     docs.scan()
     .options(
         reader_options={
@@ -140,9 +160,7 @@ rows = (
 )
 ```
 
-The scan returns candidates verified against the current row text for each
-bucket. It does **not** globally sort results; use Daft/SQL for top-k, or sort
-by `__lakesoul_text_score`. See [API reference](api.md) for options.
+See [API reference](api.md) for all options.
 
 ## 4. Updates, deletes, and verification
 

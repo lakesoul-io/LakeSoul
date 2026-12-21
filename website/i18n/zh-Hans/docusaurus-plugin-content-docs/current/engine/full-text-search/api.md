@@ -18,7 +18,7 @@ SPDX-License-Identifier: Apache-2.0
 | 层次 | 入口 | 说明 |
 |---|---|---|
 | 表声明/维护 | `create_table(text_index=...)`、`build_text_index()`、`build_table_text_index`/`build_partition_text_index` | 声明并构建/重建文本索引 |
-| Scan API | `table.scan().options(reader_options={...})` | 返回候选行，不做全局 BM25 排序 |
+| Scan API | `table.scan().options(reader_options={...})` | 默认返回候选行；设置 `text_search_order_by=true` + `text_search_limit=k` 后返回与 DataFusion SQL 一致的全局 BM25 top-k |
 | Daft | `lakesoul.daft.text_search(table_or_scan, query, ...)` | 惰性 DataFrame，返回全局 top-k 并按分数排序 |
 | SQL | `text_match(column, query)`、`text_score(column, query)` | DataFusion / PostgreSQL 端点查询 |
 | ES 兼容网关 | `POST/GET /{index}/_search` | Elasticsearch 兼容 HTTP 入口，见[网关文档](../../connectors/elasticsearch-gateway.md) |
@@ -93,8 +93,37 @@ build_partition_text_index(
 
 ### 2.3 Scan API 的 `reader_options`
 
+**与 DataFusion SQL 一致的全局 top-k（推荐）**：设置 `text_search_order_by="true"` 和 `text_search_limit=k`。scan 会自动采用与 SQL `LIMIT k` 相同的每 bucket 候选预算 `max(10 × k, 100)`，按 BM25 分数降序（同分按主键升序）排序并截断到 `k`：
+
 ```python
 rows = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_column": "body",
+            "text_search_order_by": "true",   # 等价于 SQL ORDER BY text_score DESC
+            "text_search_limit": "100",       # 等价于 SQL LIMIT 100
+        }
+    )
+    .to_arrow_table()
+)
+```
+
+它对应 SQL：
+
+```sql
+SELECT id FROM documents
+WHERE text_match(body, 'quick fox')
+ORDER BY text_score(body, 'quick fox') DESC
+LIMIT 100;
+```
+
+内部为了排序会请求分数并启用精确校验；如果未显式设置 `text_search_scores=true`，`__lakesoul_text_score` 会从输出中移除，因此结果列与 SQL 的 `SELECT` 一致。默认情况下（未设置 `text_search_order_by`）scan 仍是低层候选接口：每个 bucket 取 `text_search_top_k` 个候选，不保证全局顺序。
+
+```python
+# 低层候选扫描：不排序，适合自己合并/自定义排序
+candidates = (
     table.scan()
     .options(
         reader_options={
@@ -113,16 +142,19 @@ rows = (
 |---|---|---|---|
 | `text_search_query` | String | 必填 | 查询字符串 |
 | `text_search_column` | String | 自动推断 | 只声明一个文本列时可省略；多列必须显式指定 |
-| `text_search_top_k` | String 整数 | `10` | **每个 shard/bucket** 的候选数量 |
+| `text_search_order_by` | `"true"`/`"false"` | `false` | 为 `true` 时按 BM25 降序、同分按主键升序做全局排序；需要同时设置 `text_search_limit` |
+| `text_search_limit` | String 整数 | - | 全局返回行数，语义同 SQL `LIMIT k`；设置后自动使用 `max(10 × k, 100)` 的每 bucket 候选预算 |
+| `text_search_top_k` | String 整数 | `10` | 低层候选模式：**每个 shard/bucket** 的候选数量；排序模式会被 SQL 等价预算覆盖 |
 | `text_search_scores` | `"true"`/`"false"` | `false` | 在保留列 `__lakesoul_text_score` 返回 BM25 分数；请求分数会启用精确校验 |
-| `text_search_verify` | `"true"`/`"false"` | `true` | 对当前行做精确校验；SQL 下推时由上层谓词复核，可关闭 I/O 重复校验 |
+| `text_search_verify` | `"true"`/`"false"` | `true` | 对当前行做精确校验；排序模式强制开启，SQL 下推时由上层谓词复核 |
 
 返回行为：
 
-- 每个 shard/bucket 独立取 top-k 候选；最终结果数量上限约为 `top_k × shard 数`。
-- scan 本身不做全局排序；需要排序时用 Daft/SQL 的 top-k 入口，或读取 `__lakesoul_text_score` 后自行排序。
-- 请求分数时，保留列 `__lakesoul_text_score` 会被追加到输出 schema；未请求分数时不会出现。
+- 排序模式（`text_search_order_by=true`）：全局按 BM25 排序并截断到 `text_search_limit`，结果集合和顺序与同参数的 DataFusion SQL 一致（同分按主键升序）。
+- 低层模式：每个 shard/bucket 独立取 `text_search_top_k` 个候选；最终结果数量上限约为 `top_k × shard 数`，不保证全局顺序。
+- 请求分数时，保留列 `__lakesoul_text_score` 会被追加到输出 schema；未请求分数时不会出现（排序模式内部使用的分数也不会暴露）。
 - 对当前行做精确校验后，已更新或已删除行的陈旧索引项不会返回；但陈旧候选仍会占用候选预算。
+- 排序模式支持 `to_arrow_table()`、`to_batches()`、`to_reader()`、`to_daft()`；`to_ray()`/`to_torch()`/`to_huggingface()` 不支持全局排序，会明确报错。直接调用 `to_arrow_dataset()` 会绕过 Python 层排序。
 
 ## 3. Daft API
 

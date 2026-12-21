@@ -117,11 +117,29 @@ table.build_text_index(
 |---|---|---|
 | `text_search_query` | 必填 | 查询字符串 |
 | `text_search_column` | 自动推断 | 只能索引一个文本列时自动填充；多列必须显式设置 |
-| `text_search_top_k` | `10` | 每个 shard/bucket 的候选数量，不是全局返回上限 |
-| `text_search_scores` | `false` | 暴露 `__lakesoul_text_score`（BM25 分数）并启用精确校验 |
-| `text_search_verify` | `true` | 对当前行执行精确校验；请求分数时始终启用 |
+| `text_search_order_by` | `false` | 为 `true` 时按 BM25 分数降序、同分按主键升序做全局排序；需要同时设置 `text_search_limit` |
+| `text_search_limit` | - | 全局返回行数，语义同 SQL `LIMIT k`；排序模式自动使用 `max(10 × k, 100)` 的每 bucket 候选预算 |
+| `text_search_top_k` | `10` | 低层候选模式：每个 shard/bucket 的候选数量，不是全局返回上限；排序模式会被 SQL 等价预算覆盖 |
+| `text_search_scores` | `false` | 暴露 `__lakesoul_text_score`（BM25 分数）并启用精确校验；排序模式内部总是请求分数 |
+| `text_search_verify` | `true` | 对当前行执行精确校验；请求分数或排序时始终启用 |
 
-查询示例：
+与 DataFusion SQL 一致的排序扫描示例：
+
+```python
+rows = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",
+            "text_search_limit": "100",
+        }
+    )
+    .to_arrow_table()
+)
+```
+
+低层候选扫描示例（不排序，适合自己合并）：
 
 ```python
 rows = (
