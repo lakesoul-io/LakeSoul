@@ -22,7 +22,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
 ]
 dependencies = [
-  "pyarrow>=16,<21",
+  "pyarrow>=16,<25",
   "numpy",
   "protobuf>=5.29,<6",
   "typing-extensions>=4.8",
@@ -33,19 +33,19 @@ dependencies = [
 exclude = ["script/lakesoul-e2e"]
 
 [project.optional-dependencies]
-torch = ["torch>=1.11.0,<2.5"]
+torch = ["torch>=1.11.0"]
 pandas = ["pandas>=1.4"]
 datasets = ["datasets>=2.20"]
-ray = ["ray>=2.55,<2.56"]
+ray = ["ray[data]>=2.55"]
 daft = ["daft>=0.7.15"]
 pyspark = ["pyspark==3.5.8"]
 duckdb = ["duckdb>=1.4.0"]
 embodied = ["av>=12", "pillow>=13.0.0", "mcap>=1.0"]
 all = [
-  "torch>=1.11,<2.5",
+  "torch>=1.11",
   "pandas>=1.4",
   "datasets>=2.20",
-  "ray>=2.55,<2.56",
+  "ray[data]>=2.55",
   "daft>=0.7.15",
   "pyspark==3.5.8",
   "duckdb>=1.4.0",
@@ -65,10 +65,10 @@ explicit = true
 
 [dependency-groups]
 all = [
-  "torch>=1.11,<2.5",
+  "torch>=1.11",
   "pandas>=1.4",
   "datasets>=2.14",
-  "ray>=2.55,<2.56",
+  "ray[data]>=2.55",
   "daft>=0.7.15",
   "pyspark==3.5.8",
   "grpcio-tools == 1.70",
