@@ -6,8 +6,8 @@
 //! publication contracts.
 //!
 //! - [`MetadataProxy`] sits on one coordinator's metadata connections: it can
-//!   withhold a real `COMMIT`'s reply, or hold one statement's `Parse`.
-//!   [`ProxiedPeer`] starts a peer coordinator behind one.
+//!   withhold the reply of a real `COMMIT` that published data, or hold one
+//!   statement's `Parse`. [`ProxiedPeer`] starts a peer coordinator behind one.
 //! - [`WriterGate`] installs a trigger on a shared metadata table that holds
 //!   the first matching row change on an advisory lock.
 //!
@@ -259,7 +259,8 @@ impl<'h> WriterGate<'h> {
 /// A TCP proxy in front of the metadata PostgreSQL for one coordinator.
 ///
 /// It forwards everything unchanged, except for two faults armed one at a
-/// time. [`MetadataProxy::drop_next_commit_reply`] forwards a real `COMMIT`
+/// time. [`MetadataProxy::drop_next_commit_reply`] forwards the real `COMMIT` of
+/// a transaction that inserted into `partition_info` or `data_commit_info`,
 /// but withholds its reply. [`MetadataProxy::hold_statement`] stops the first
 /// `Parse` whose SQL contains a given text until it is released.
 pub struct MetadataProxy {
@@ -332,7 +333,10 @@ impl MetadataProxy {
         Ok(Self { addr, faults, task })
     }
 
-    /// Forward the next `COMMIT` but withhold its reply.
+    /// Forward the next `COMMIT` of a transaction that inserted into
+    /// `partition_info` or `data_commit_info`, but withhold its reply. Other
+    /// commits, such as those of background maintenance or of a block with
+    /// only DDL, pass through and leave the fault armed.
     pub fn drop_next_commit_reply(&self) {
         self.faults.drop_reply.store(true, Ordering::SeqCst);
     }
@@ -446,6 +450,15 @@ fn is_publication_sql(sql: &[u8]) -> bool {
         || contains_ascii_case_insensitive(sql, b"insert into data_commit_info")
 }
 
+/// Whether a simple `Query` starts with `command`, ignoring leading whitespace
+/// and case.
+fn is_simple_command(query: &[u8], command: &[u8]) -> bool {
+    query
+        .trim_ascii_start()
+        .get(..command.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(command))
+}
+
 /// First two null-terminated strings in a `Parse` (`stmt\0query\0...`) or
 /// `Bind` (`portal\0stmt\0...`) message body.
 fn first_two_cstrs(body: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -526,8 +539,8 @@ async fn forward(
                             in_publication_tx = false;
                         } else if body.eq_ignore_ascii_case(b"ROLLBACK\0")
                             || body.eq_ignore_ascii_case(b"ABORT\0")
-                            || contains_ascii_case_insensitive(&body, b"BEGIN")
-                            || contains_ascii_case_insensitive(&body, b"START TRANSACTION")
+                            || is_simple_command(&body, b"BEGIN")
+                            || is_simple_command(&body, b"START TRANSACTION")
                         {
                             in_publication_tx = false;
                         }
