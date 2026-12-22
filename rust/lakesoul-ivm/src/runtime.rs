@@ -3059,6 +3059,23 @@ fn sum_result_type(value_type: &DataType) -> Result<DataType> {
     })
 }
 
+/// The intermediate sum type DataFusion's AVG uses for `value_type`: decimals
+/// budget 13 extra digits (4 for the final averaging scale-up and 9 for the
+/// row count) and widen from Decimal128 to Decimal256 when needed.
+pub(crate) fn avg_sum_data_type(value_type: &DataType) -> Result<DataType> {
+    Ok(match value_type {
+        DataType::Decimal128(precision, scale) => {
+            if precision.saturating_add(13) <= 38 {
+                DataType::Decimal128(38, *scale)
+            } else {
+                DataType::Decimal256(76, *scale)
+            }
+        }
+        DataType::Decimal256(_, scale) => DataType::Decimal256(76, *scale),
+        other => sum_result_type(other)?,
+    })
+}
+
 /// The result type of `AVG(value_column)`, matching DataFusion: numeric
 /// inputs return Float64, decimals add four digits of precision and scale
 /// (widening Decimal128 to Decimal256 when the precision would exceed 38).

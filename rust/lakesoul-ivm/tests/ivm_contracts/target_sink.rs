@@ -1216,7 +1216,7 @@ async fn read_partitioned_target(
 async fn read_sum_avg_cnt(
     runtime: &IvmRuntime,
     target: &IvmTable,
-) -> Vec<(String, i64, f64, i64, i64)> {
+) -> Vec<(String, i64, i128, i64, i64)> {
     let context = SessionContext::new();
     context
         .register_table("mv", Arc::new(runtime.table_provider(target)))
@@ -1243,7 +1243,7 @@ async fn read_sum_avg_cnt(
         let avgs = batch
             .column(2)
             .as_any()
-            .downcast_ref::<Float64Array>()
+            .downcast_ref::<Decimal128Array>()
             .unwrap();
         let counts = batch
             .column(3)
@@ -1268,9 +1268,10 @@ async fn read_sum_avg_cnt(
     rows
 }
 
-/// A mixed SUM/COUNT/AVG statement is maintained by the per-group accumulator
-/// state inside the step MV: the refresh folds only the delta into the
-/// group's sum/count columns instead of re-reading the group's source rows.
+/// A mixed SUM/COUNT/AVG statement over decimal AVG is maintained by the
+/// per-group accumulator state inside the step MV: the refresh folds only the
+/// delta into the group's sum/count columns instead of re-reading the group's
+/// source rows.
 #[test_log::test(tokio::test)]
 async fn count_and_avg_use_the_mv_as_state() {
     let runtime = IvmRuntime::from_env().await.unwrap();
@@ -1281,7 +1282,7 @@ async fn count_and_avg_use_the_mv_as_state() {
     let target_schema = Arc::new(Schema::new(vec![
         Field::new("g", DataType::Utf8, false),
         Field::new("sum_v", DataType::Int64, true),
-        Field::new("avg_v", DataType::Float64, true),
+        Field::new("avg_v", DataType::Decimal128(22, 6), true),
         Field::new("cnt", DataType::Int64, false),
         Field::new("cnt_v", DataType::Int64, false),
         Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
@@ -1300,7 +1301,8 @@ async fn count_and_avg_use_the_mv_as_state() {
         .unwrap();
     let executor = IvmSqlExecutor::new(runtime);
     let statement = format!(
-        "INSERT INTO {} SELECT g, SUM(v) AS sum_v, AVG(v) AS avg_v, \
+        "INSERT INTO {} SELECT g, SUM(v) AS sum_v, \
+         AVG(CAST(v AS DECIMAL(18,2))) AS avg_v, \
          COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {} GROUP BY g",
         target.table_name, source.table_name
     );
@@ -1321,8 +1323,8 @@ async fn count_and_avg_use_the_mv_as_state() {
     assert_eq!(
         read_sum_avg_cnt(runtime, &target).await,
         vec![
-            ("a".to_string(), 30, 15.0, 2, 2),
-            ("b".to_string(), 5, 5.0, 1, 1),
+            ("a".to_string(), 30, 15_000_000, 2, 2),
+            ("b".to_string(), 5, 5_000_000, 1, 1),
         ]
     );
 
@@ -1383,8 +1385,8 @@ async fn count_and_avg_use_the_mv_as_state() {
     assert_eq!(
         read_sum_avg_cnt(runtime, &target).await,
         vec![
-            ("a".to_string(), 60, 20.0, 3, 3),
-            ("b".to_string(), 5, 5.0, 1, 1),
+            ("a".to_string(), 60, 20_000_000, 3, 3),
+            ("b".to_string(), 5, 5_000_000, 1, 1),
         ]
     );
 
@@ -1398,8 +1400,8 @@ async fn count_and_avg_use_the_mv_as_state() {
     assert_eq!(
         read_sum_avg_cnt(runtime, &target).await,
         vec![
-            ("a".to_string(), 40, 20.0, 2, 2),
-            ("b".to_string(), 5, 5.0, 1, 1),
+            ("a".to_string(), 40, 20_000_000, 2, 2),
+            ("b".to_string(), 5, 5_000_000, 1, 1),
         ]
     );
 
@@ -1415,7 +1417,7 @@ async fn count_and_avg_use_the_mv_as_state() {
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(
         read_sum_avg_cnt(runtime, &target).await,
-        vec![("b".to_string(), 5, 5.0, 1, 1)]
+        vec![("b".to_string(), 5, 5_000_000, 1, 1)]
     );
 
     // Moving a row to another group subtracts it from the old group and adds
@@ -1431,7 +1433,7 @@ async fn count_and_avg_use_the_mv_as_state() {
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(
         read_sum_avg_cnt(runtime, &target).await,
-        vec![("a".to_string(), 7, 7.0, 1, 1)]
+        vec![("a".to_string(), 7, 7_000_000, 1, 1)]
     );
 }
 
@@ -1547,6 +1549,55 @@ async fn read_global_full_summary(
     rows
 }
 
+async fn read_global_decimal_summary(
+    runtime: &IvmRuntime,
+    target: &IvmTable,
+) -> Vec<(i64, Option<i64>, Option<i128>, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(target)))
+        .unwrap();
+    let batches = context
+        .sql("select id, sum_v, avg_v, cnt from mv order by id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let avgs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let counts = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                ids.value(row),
+                (!sums.is_null(row)).then(|| sums.value(row)),
+                (!avgs.is_null(row)).then(|| avgs.value(row)),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
 /// A global (no `GROUP BY`) computed aggregate is maintained by the
 /// MV-as-state layout under a synthesized constant group key: the refresh
 /// folds the delta into the single accumulator row, and an empty source
@@ -1561,7 +1612,7 @@ async fn global_aggregate_uses_the_mv_as_state() {
     let target_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("sum_v", DataType::Int64, true),
-        Field::new("avg_v", DataType::Float64, true),
+        Field::new("avg_v", DataType::Decimal128(22, 6), true),
         Field::new("cnt", DataType::Int64, false),
         Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
         Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
@@ -1579,8 +1630,8 @@ async fn global_aggregate_uses_the_mv_as_state() {
         .unwrap();
     let executor = IvmSqlExecutor::new(runtime);
     let statement = format!(
-        "INSERT INTO {} SELECT 1 AS id, SUM(v) AS sum_v, AVG(v) AS avg_v, \
-         COUNT(*) AS cnt FROM {}",
+        "INSERT INTO {} SELECT 1 AS id, SUM(v) AS sum_v, \
+         AVG(CAST(v AS DECIMAL(18,2))) AS avg_v, COUNT(*) AS cnt FROM {}",
         target.table_name, source.table_name
     );
     let runtime = executor.runtime();
@@ -1589,7 +1640,7 @@ async fn global_aggregate_uses_the_mv_as_state() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "bootstrap");
     assert_eq!(
-        read_global_summary(runtime, &target).await,
+        read_global_decimal_summary(runtime, &target).await,
         vec![(1, None, None, 0)]
     );
 
@@ -1643,8 +1694,8 @@ async fn global_aggregate_uses_the_mv_as_state() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(
-        read_global_summary(runtime, &target).await,
-        vec![(1, Some(30), Some(15.0), 2)]
+        read_global_decimal_summary(runtime, &target).await,
+        vec![(1, Some(30), Some(15_000_000), 2)]
     );
 
     source
@@ -1654,8 +1705,8 @@ async fn global_aggregate_uses_the_mv_as_state() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(
-        read_global_summary(runtime, &target).await,
-        vec![(1, Some(10), Some(10.0), 1)]
+        read_global_decimal_summary(runtime, &target).await,
+        vec![(1, Some(10), Some(10_000_000), 1)]
     );
 
     // Deleting the last row returns to the empty summary row, not to zero
@@ -1667,7 +1718,7 @@ async fn global_aggregate_uses_the_mv_as_state() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(
-        read_global_summary(runtime, &target).await,
+        read_global_decimal_summary(runtime, &target).await,
         vec![(1, None, None, 0)]
     );
 
@@ -1679,8 +1730,8 @@ async fn global_aggregate_uses_the_mv_as_state() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(
-        read_global_summary(runtime, &target).await,
-        vec![(1, Some(7), Some(7.0), 1)]
+        read_global_decimal_summary(runtime, &target).await,
+        vec![(1, Some(7), Some(7_000_000), 1)]
     );
 }
 
@@ -2333,4 +2384,296 @@ async fn global_aggregate_with_source_column_named_w_bootstraps() {
         read_global_full_summary(runtime, &target).await,
         vec![(1, Some(30), Some(15.0), 2, 2)]
     );
+}
+
+/// New F1: integer AVG must not overflow an Int64 hidden sum (2^62 + 2^62).
+#[test_log::test(tokio::test)]
+async fn integer_avg_does_not_wrap_at_two_pow_62() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = source(&runtime, &dir, &format!("mvintavg_src_{suffix}")).await;
+    let group_target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("mvintavg_group_{suffix}"),
+                table_path(&dir, "group_target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("g", DataType::Utf8, false),
+                    Field::new("avg_v", DataType::Float64, true),
+                    Field::new("cnt", DataType::Int64, false),
+                    Field::new("cnt_v", DataType::Int64, false),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let global_target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("mvintavg_global_{suffix}"),
+                table_path(&dir, "global_target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("avg_v", DataType::Float64, true),
+                    Field::new("cnt", DataType::Int64, false),
+                    Field::new("cnt_v", DataType::Int64, false),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["id".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let group_statement = format!(
+        "INSERT INTO {} SELECT g, AVG(v) AS avg_v, COUNT(*) AS cnt, \
+         COUNT(v) AS cnt_v FROM {} GROUP BY g",
+        group_target.table_name, source.table_name
+    );
+    let global_statement = format!(
+        "INSERT INTO {} SELECT 1 AS id, AVG(v) AS avg_v, COUNT(*) AS cnt, \
+         COUNT(v) AS cnt_v FROM {}",
+        global_target.table_name, source.table_name
+    );
+    let runtime = executor.runtime();
+    let big = 1i64 << 62;
+    source
+        .append_batch(runtime.client(), source_batch(&[(1, "a", big, "insert")]))
+        .await
+        .unwrap();
+    executor.execute(&group_statement).await.unwrap();
+    executor.execute(&global_statement).await.unwrap();
+    let read_avg = |runtime: &IvmRuntime, target: &IvmTable| {
+        let context = SessionContext::new();
+        context
+            .register_table("mv", Arc::new(runtime.table_provider(target)))
+            .unwrap();
+        async move {
+            let batches = context
+                .sql("select avg_v, cnt, cnt_v from mv")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let avgs = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap();
+            let counts = batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let value_counts = batches[0]
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            (avgs.value(0), counts.value(0), value_counts.value(0))
+        }
+    };
+    assert_eq!(read_avg(runtime, &group_target).await, (big as f64, 1, 1));
+    assert_eq!(read_avg(runtime, &global_target).await, (big as f64, 1, 1));
+    source
+        .append_batch(runtime.client(), source_batch(&[(2, "a", big, "insert")]))
+        .await
+        .unwrap();
+    executor.execute(&group_statement).await.unwrap();
+    executor.execute(&global_statement).await.unwrap();
+    assert_eq!(read_avg(runtime, &group_target).await, (big as f64, 2, 2));
+    assert_eq!(read_avg(runtime, &global_target).await, (big as f64, 2, 2));
+}
+
+/// New F2: an explicit DOUBLE cast rounds each row before AVG.  The rendered
+/// call looks like the implicit integer AVG coercion, so this stays on the
+/// row/recompute path.
+#[test_log::test(tokio::test)]
+async fn explicit_double_cast_avg_preserves_per_row_rounding() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = source(&runtime, &dir, &format!("mvdblavg_src_{suffix}")).await;
+    let target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("mvdblavg_target_{suffix}"),
+                table_path(&dir, "target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("g", DataType::Utf8, false),
+                    Field::new("avg_v", DataType::Float64, true),
+                    Field::new("cnt", DataType::Int64, false),
+                    Field::new("cnt_v", DataType::Int64, false),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let statement = format!(
+        "INSERT INTO {} SELECT g, AVG(CAST(v AS DOUBLE)) AS avg_v, \
+         COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {} GROUP BY g",
+        target.table_name, source.table_name
+    );
+    let runtime = executor.runtime();
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[
+                (1, "a", 9_007_199_254_740_993, "insert"),
+                (2, "a", -9_007_199_254_740_992, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+    executor.execute(&statement).await.unwrap();
+    let read_avg = |runtime: &IvmRuntime| {
+        let context = SessionContext::new();
+        context
+            .register_table("mv", Arc::new(runtime.table_provider(&target)))
+            .unwrap();
+        async move {
+            let batches = context
+                .sql("select avg_v from mv")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0)
+        }
+    };
+    assert_eq!(read_avg(runtime).await, 0.0);
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(2, "a", -9_007_199_254_740_992, "delete")]),
+        )
+        .await
+        .unwrap();
+    executor.execute(&statement).await.unwrap();
+    assert_eq!(read_avg(runtime).await, 9_007_199_254_740_992.0);
+}
+
+/// New F3: decimal AVG widens before summation where DataFusion does, for both
+/// the simple SumCount path and the mixed MultiAgg path.
+#[test_log::test(tokio::test)]
+async fn wide_decimal_avg_uses_a_wider_accumulator() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let sum_source = source(&runtime, &dir, &format!("mvwide_src_{suffix}")).await;
+    let sum_count_target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("mvwide_sc_target_{suffix}"),
+                table_path(&dir, "sc_target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("g", DataType::Utf8, false),
+                    Field::new("avg_v", DataType::Decimal128(38, 24), true),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let sc_statement = format!(
+        "INSERT INTO {} SELECT g, AVG(CAST(v AS DECIMAL(34,20))) AS avg_v \
+         FROM {} GROUP BY g",
+        sum_count_target.table_name, sum_source.table_name
+    );
+    let runtime = executor.runtime();
+    const ROWS: i64 = 40_000;
+    const VALUE: i64 = 90_000_000_000_000;
+    let rows = (0..ROWS)
+        .map(|key| (key, "a", VALUE, "insert"))
+        .collect::<Vec<_>>();
+    sum_source
+        .append_batch(runtime.client(), source_batch(&rows))
+        .await
+        .unwrap();
+    executor.execute(&sc_statement).await.unwrap();
+    let expected_sc = i128::from(VALUE) * 10i128.pow(24);
+    let read_decimal = |runtime: &IvmRuntime, target: &IvmTable| {
+        let context = SessionContext::new();
+        context
+            .register_table("mv", Arc::new(runtime.table_provider(target)))
+            .unwrap();
+        async move {
+            let batches = context
+                .sql("select avg_v from mv")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(0)
+        }
+    };
+    assert_eq!(read_decimal(runtime, &sum_count_target).await, expected_sc);
+
+    // MultiAgg: AVG(DECIMAL(34,16)) needs Decimal256 for the hidden sum.
+    let source2 = source(&runtime, &dir, &format!("mvwide_src2_{suffix}")).await;
+    let multi_target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("mvwide_ma_target_{suffix}"),
+                table_path(&dir, "ma_target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("g", DataType::Utf8, false),
+                    Field::new("avg_v", DataType::Decimal128(38, 20), true),
+                    Field::new("cnt", DataType::Int64, false),
+                    Field::new("cnt_v", DataType::Int64, false),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let ma_statement = format!(
+        "INSERT INTO {} SELECT g, AVG(CAST(v AS DECIMAL(34,16))) AS avg_v, \
+         COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {} GROUP BY g",
+        multi_target.table_name, source2.table_name
+    );
+    let value = 900_000_000_000_000_000i64;
+    source2
+        .append_batch(runtime.client(), source_batch(&[(1, "a", value, "insert")]))
+        .await
+        .unwrap();
+    executor.execute(&ma_statement).await.unwrap();
+    let expected_ma = i128::from(value) * 10i128.pow(20);
+    assert_eq!(read_decimal(runtime, &multi_target).await, expected_ma);
+    source2
+        .append_batch(runtime.client(), source_batch(&[(2, "a", value, "insert")]))
+        .await
+        .unwrap();
+    executor.execute(&ma_statement).await.unwrap();
+    assert_eq!(read_decimal(runtime, &multi_target).await, expected_ma);
 }

@@ -11,7 +11,6 @@ use super::*;
 use arrow::array::{ArrayRef, Int64Array, StringArray};
 use datafusion::common::ScalarValue;
 use datafusion::prelude::{col, lit};
-use datafusion::sql::unparser::Unparser;
 
 use crate::metadata::{PartitionVersion, StateRole};
 use crate::table::{
@@ -219,44 +218,6 @@ fn unique_weight_alias(schema: &Schema) -> String {
     alias
 }
 
-/// The argument to accumulate for an AVG.  DataFusion coerces `avg(v)` on an
-/// integer column to `avg(CAST(v AS Float64))`; accumulating that sum in a
-/// Float64 loses integer values above 2^53 on retraction.  Strip a Float64
-/// coercion over an integer expression so the hidden sum stays exact Int64;
-/// casts over already-floating or decimal inputs are preserved (float plans
-/// stay on the row/recompute path).
-fn exact_average_argument(inner: &str, source_schema: &Schema) -> String {
-    let Ok(df_schema) = DFSchema::try_from(source_schema.clone()) else {
-        return inner.to_string();
-    };
-    let context = refresh_session_local();
-    let Ok(expr) = context.state().create_logical_expr(inner, &df_schema) else {
-        return inner.to_string();
-    };
-    if let datafusion::prelude::Expr::Cast(cast) = &expr
-        && matches!(
-            cast.field.data_type(),
-            DataType::Float64 | DataType::Float32
-        )
-        && let Ok(input_type) = cast.expr.as_ref().get_type(&df_schema)
-        && matches!(
-            input_type,
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-        )
-        && let Ok(ast) = Unparser::default().expr_to_sql(cast.expr.as_ref())
-    {
-        return ast.to_string();
-    }
-    inner.to_string()
-}
-
 /// The rendered argument of the SUM measure with this output column.
 fn sum_measure_inner<'a>(
     measures: &'a [(String, String, DataType)],
@@ -270,8 +231,11 @@ fn sum_measure_inner<'a>(
 
 /// The signed non-NULL count contribution of one SUM measure.
 fn sum_count_contribution(inner: &str, weight: &str, count_column: &str) -> String {
+    // Inverted CASE keeps this structurally distinct from the AVG hidden
+    // count over the same argument, which DataFusion would otherwise
+    // canonicalize to one aggregate output.
     format!(
-        "cast(coalesce(sum(case when {inner} is not null then cast({weight} as bigint) else cast(0 as bigint) end), 0) as bigint) as d_{count_column}"
+        "cast(coalesce(sum(case when {inner} is null then cast(0 as bigint) else cast({weight} as bigint) end), 0) as bigint) as d_{count_column}"
     )
 }
 
@@ -852,20 +816,22 @@ pub(crate) fn multi_agg_mv_state_plan(
         let Some(inner) = aggregate_argument_inner(call) else {
             return Ok(None);
         };
-        let inner = exact_average_argument(inner, source_schema);
-        let Ok((sum_type, _)) = expression_type(source_schema, &format!("sum({inner})"))
-        else {
+        // Preserve per-row conversion (DataFusion coerces integer/float AVG
+        // arguments to Float64); floating accumulators cannot retract exactly
+        // and wide decimal sums stay on the row/recompute path.
+        let Ok((input_type, _)) = expression_type(source_schema, inner) else {
             return Ok(None);
         };
-        // The merge kernel accumulates Int64 and Decimal128 sums; other
-        // numeric averages keep the row/partial path.
+        let Ok(sum_type) = avg_sum_data_type(&input_type) else {
+            return Ok(None);
+        };
         if !mv_state_measure_supported(&sum_type)
             || !matches!(result, DataType::Float64 | DataType::Decimal128(..))
         {
             return Ok(None);
         }
         averages.push(MvStateAverage {
-            inner,
+            inner: inner.to_string(),
             output: output.clone(),
             sum_column: format!("__ivm_avgsum_{output}"),
             sum_type,
@@ -5246,11 +5212,11 @@ impl IvmRuntime {
             ));
         }
         for average in &averages {
+            let sum_type_sql = Self::data_type_sql(&average.sum_type)?;
             contributions.push(format!(
-                "cast(coalesce(sum(case when {} is not null then {} * {weight} end), 0) as {}) as d_{}",
+                "cast(coalesce(sum(cast(case when {} is not null then {} * {weight} end as {sum_type_sql})), cast(0 as {sum_type_sql})) as {sum_type_sql}) as d_{}",
                 average.inner,
                 average.inner,
-                Self::data_type_sql(&average.sum_type)?,
                 average.sum_column
             ));
             // Written as a single CASE (not `(case ... then 1 end) * w`) so
