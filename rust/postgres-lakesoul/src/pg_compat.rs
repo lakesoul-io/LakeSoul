@@ -74,6 +74,10 @@ use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
 
 use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER};
 use crate::session_settings::canonical_time_travel;
+use crate::setting_values::{canonical_value, invalid_value_message};
+use crate::transaction_settings::{
+    SettingKey, note_local_set_config, note_session_set_config, setting_key_for_name,
+};
 
 /// The PostgreSQL-compatible identity reported by `version()`.
 ///
@@ -567,6 +571,7 @@ impl ScalarUDFImpl for PgSetConfig {
             let name = names.value(index);
             let value = values.value(index);
             let local = !is_local.is_null(index) && is_local.value(index);
+            let key = PgParameters::canonical(name).and_then(setting_key_for_name);
             // `set_config` is a second entry point for the time-travel GUC;
             // validate it here so a bad value fails at the call, not at the
             // next scan.
@@ -601,21 +606,29 @@ impl ScalarUDFImpl for PgSetConfig {
                     })?;
                 canonical = crate::transaction::format_timeout_millis(millis);
                 canonical.as_str()
+            } else if let Some(SettingKey::Metadata(key)) = &key {
+                // Drivers are told these values, so they must be the ones
+                // `SET` would store.
+                let current = self.parameters.get(name).unwrap_or_default();
+                canonical = canonical_value(key, value, &current).map_err(|_| {
+                    DataFusionError::External(Box::new(
+                        crate::pg_error::InvalidParameterValue(invalid_value_message(
+                            name, value,
+                        )),
+                    ))
+                })?;
+                canonical.as_str()
             } else {
                 value
             };
-            if PgParameters::canonical(name).is_some()
-                && let Some(key) = crate::transaction_settings::setting_key_for_name(name)
-            {
-                let context = self.context.upgrade();
-                crate::transaction_settings::note_set_config_assignment(
+            if local && let Some(key) = &key {
+                note_local_set_config(
                     &self.transaction,
-                    &key,
-                    local,
+                    key,
                     &self.parameters,
                     &self.search_path.settings,
                     self.policy.as_ref(),
-                    context.as_deref(),
+                    self.context.upgrade().as_deref(),
                 );
             }
             if name.eq_ignore_ascii_case("row_security")
@@ -632,6 +645,15 @@ impl ScalarUDFImpl for PgSetConfig {
             match self.parameters.set(name, value) {
                 Some(_) => result.append_value(value),
                 None => result.append_null(),
+            }
+            if !local && let Some(key) = &key {
+                note_session_set_config(
+                    &self.transaction,
+                    key,
+                    &self.parameters,
+                    &self.search_path.settings,
+                    self.policy.as_deref(),
+                );
             }
         }
         Ok(ColumnarValue::Array(Arc::new(result.finish())))

@@ -65,6 +65,7 @@ use crate::cancel::{
     QueryCancellation, guard_response, statement_timeout, with_cancellation,
 };
 use crate::limits::{ConnectionPermit, ServerLimits, StatementOutcome};
+use crate::parameter_status::{ReportedParameters, report_changes};
 use crate::pg_error::{classify_error, metadata_sqlstate, sqlstate_error};
 use crate::read_only::{rejected_startup_isolation, statement_hooks_with};
 use crate::session::{PgSession, PgSessionFactory, SessionIdentity, SessionSettings};
@@ -694,7 +695,12 @@ impl LakeSoulQueryRouter {
             state.cancellation.finish_execution(&execution);
         }
         client.set_transaction_status(transaction_status);
+        // A failed statement can change settings too: a `COMMIT` that fails
+        // restores the block's. The statement's own error comes first if the
+        // connection is gone.
+        let reported = report_changes(client).await;
         outcome?;
+        reported?;
         if copy_started {
             // `send_response` already sent `CopyInResponse`; the protocol
             // continues with CopyData frames, not another query.
@@ -999,6 +1005,9 @@ impl LakeSoulStartupHandler {
             .feed(PgWireBackendMessage::Authentication(Authentication::Ok))
             .await?;
         if let Some(parameters) = server_parameter_provider().server_parameters(client) {
+            client
+                .session_extensions()
+                .insert(ReportedParameters::new(&parameters));
             for (name, value) in parameters {
                 client
                     .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
@@ -1014,6 +1023,9 @@ impl LakeSoulStartupHandler {
             .await?;
 
         self.establish_session(client, access).await?;
+        // The startup values above are fixed; correct those the session
+        // started with differently (the time zone, a startup `search_path`).
+        report_changes(client).await?;
 
         client
             .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
@@ -1138,15 +1150,8 @@ impl LakeSoulStartupHandler {
             client.metadata(),
         )?;
         // Seed the metadata the `SHOW`/`SET` paths read from the settings the
-        // session was actually created with, and report the real time zone:
-        // pgwire's own startup `ParameterStatus` is a fixed `Etc/UTC`.
-        let time_zone = initialize_client_metadata(&session, client.metadata_mut());
-        client
-            .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-                "TimeZone".to_string(),
-                time_zone,
-            )))
-            .await?;
+        // session was actually created with.
+        initialize_client_metadata(&session, client.metadata_mut());
         let defaults = SessionDefaults::capture(
             &session.context,
             client.metadata(),
@@ -2118,6 +2123,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
     {
         let state = connection_session(client)?;
         state.cancellation.forget_portal(DEFAULT_NAME);
+        report_changes(client).await?;
         <DfSessionService as ExtendedQueryHandler>::on_sync(
             state.service.as_ref(),
             client,

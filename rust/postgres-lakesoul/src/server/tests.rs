@@ -123,10 +123,7 @@ async fn attach_session_with_limits(
     let server = crate::limits::ServerLimits::new(limits);
     // Mirror production setup: the metadata `SHOW`/`RESET` read starts from
     // the settings the session was created with.
-    let _ = crate::session_settings::initialize_client_metadata(
-        &session,
-        client.metadata_mut(),
-    );
+    crate::session_settings::initialize_client_metadata(&session, client.metadata_mut());
     let defaults = crate::session_settings::SessionDefaults::capture(
         &session.context,
         client.metadata(),

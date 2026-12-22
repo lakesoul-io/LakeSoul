@@ -737,6 +737,104 @@ fn setting_scenarios(protocol: Protocol) -> Vec<(&'static str, Vec<SettingStep>)
                 Check("search_path", Want::Baseline),
             ],
         ),
+        (
+            "set-local-after-set-config-expires",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SELECT set_config('application_name', 'a', true)"),
+                RunSetting("SET LOCAL application_name = 'b'"),
+                Check("application_name", Want::Value("b")),
+                RunSetting("SELECT set_config('DateStyle', 'ISO, DMY', true)"),
+                RunSetting("SET LOCAL DateStyle = 'ISO, YMD'"),
+                Check("DateStyle", Want::Value("ISO, YMD")),
+                RunSetting(
+                    "SELECT set_config('default_transaction_read_only', 'off', true)",
+                ),
+                RunSetting("SET LOCAL default_transaction_read_only = on"),
+                Check("default_transaction_read_only", Want::Value("on")),
+                RunSetting("COMMIT"),
+                Check("application_name", Want::Baseline),
+                Check("DateStyle", Want::Baseline),
+                Check("default_transaction_read_only", Want::Baseline),
+            ],
+        ),
+        (
+            "set-config-after-set-local-survives",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET LOCAL application_name = 'b'"),
+                RunSetting("SELECT set_config('application_name', 'c', false)"),
+                RunSetting("SET LOCAL application_name = 'd'"),
+                Check("application_name", Want::Value("d")),
+                RunSetting("COMMIT"),
+                Check("application_name", Want::Value("c")),
+                RunSetting("SET application_name = 'a3-baseline'"),
+                Check("application_name", Want::Baseline),
+            ],
+        ),
+        (
+            "date-style-lists",
+            vec![
+                RunSetting("SET datestyle = ISO, DMY"),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("SET datestyle TO iso"),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("SET datestyle = 'ymd'"),
+                Check("DateStyle", Want::Value("ISO, YMD")),
+                RunSetting("SET datestyle = SQL, european"),
+                Check("DateStyle", Want::Value("SQL, DMY")),
+                RunSetting("SET datestyle = postgres, us"),
+                Check("DateStyle", Want::Value("Postgres, MDY")),
+                RunSetting("SET datestyle = german"),
+                Check("DateStyle", Want::Value("German, DMY")),
+                RunSetting("SET datestyle = ''"),
+                Check("DateStyle", Want::Value("German, DMY")),
+                RunSetting("SELECT set_config('DateStyle', 'iso, mdy', false)"),
+                Check("DateStyle", Want::Baseline),
+                RunSetting("BEGIN"),
+                RunSetting("SET LOCAL datestyle = ISO, YMD"),
+                Check("DateStyle", Want::Value("ISO, YMD")),
+                RunSetting("COMMIT"),
+                Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            "the-string-default-is-a-value",
+            vec![
+                RunSetting("SET application_name = 'default'"),
+                Check("application_name", Want::Value("default")),
+                RunSetting("SET application_name = 'a3-baseline'"),
+                Check("application_name", Want::Baseline),
+            ],
+        ),
+        (
+            "invalid-values-are-rejected",
+            vec![
+                FailSetting("SET datestyle = 'bogus'"),
+                FailSetting("SET datestyle = ISO, SQL"),
+                FailSetting("SELECT set_config('DateStyle', 'bogus', false)"),
+                FailSetting("SET intervalstyle = 'bogus'"),
+                FailSetting("SET bytea_output = 'bogus'"),
+                FailSetting("SET extra_float_digits = 99"),
+                FailSetting("SET LOCAL datestyle = 'bogus'"),
+                FailSetting("SET LOCAL lock_timeout = 'bogus'"),
+                FailSetting("SET LOCAL transaction_isolation = 'bogus'"),
+                FailSetting("SET LOCAL client_min_messages = 'bogus'"),
+                FailSetting("SET LOCAL server_version = '1'"),
+                Check("DateStyle", Want::Baseline),
+                Check("IntervalStyle", Want::Baseline),
+                Check("bytea_output", Want::Baseline),
+                Check("extra_float_digits", Want::Baseline),
+                RunSetting("BEGIN"),
+                FailSetting("SET LOCAL lock_timeout = 'bogus'"),
+                RunSetting("ROLLBACK"),
+                RunSetting("BEGIN"),
+                RunSetting("SET LOCAL lock_timeout = 5000"),
+                Check("lock_timeout", Want::Value("5s")),
+                RunSetting("COMMIT"),
+                Check("lock_timeout", Want::Value("0")),
+            ],
+        ),
     ];
     if protocol == Protocol::Simple {
         scenarios.push((
@@ -804,8 +902,18 @@ async fn baseline_settings(client: &Client) -> Result<Vec<(&'static str, String)
     Ok(baseline)
 }
 
+/// Settings whose changes PostgreSQL reports to the client. `search_path` joined
+/// them in PostgreSQL 18, so an older reference may not report it.
+const REPORTED_FIELDS: [&str; 4] = [
+    "application_name",
+    "DateStyle",
+    "IntervalStyle",
+    "default_transaction_read_only",
+];
+
 async fn run_setting_script(
     client: &Client,
+    probe: &ParameterProbe,
     protocol: Protocol,
     baseline: &[(&'static str, String)],
 ) -> Result<Vec<String>> {
@@ -831,23 +939,39 @@ async fn run_setting_script(
                 }
                 FailSetting(sql) => match client.batch_execute(sql).await {
                     Ok(()) => bail!("{context}: expected failure, actual success"),
-                    Err(error) => ensure!(
-                        error.as_db_error().is_some(),
-                        "{context}: expected server error, actual {error}"
-                    ),
+                    Err(error) => {
+                        let code = error
+                            .code()
+                            .with_context(|| {
+                                format!(
+                                    "{context}: expected server error, actual {error}"
+                                )
+                            })?
+                            .code();
+                        transcript.push(format!("{scenario}#{index}: {sql}: {code}"));
+                    }
                 },
                 Check(field, want) => {
                     let actual = show_setting(client, field).await?;
-                    let baseline_value = baseline
-                        .iter()
-                        .find(|(name, _)| *name == field)
-                        .map(|(_, value)| value)
-                        .expect("every checked field has a baseline");
+                    // The client must have been told the value `SHOW` displays.
+                    let reported = probe.parameter(client, field).await?;
+                    ensure!(
+                        reported.as_ref().is_none_or(|value| *value == actual)
+                            && (reported.is_some() || !REPORTED_FIELDS.contains(&field)),
+                        "{context}: {field}: SHOW {actual:?}, last ParameterStatus {reported:?}"
+                    );
                     match want {
-                        Want::Baseline => ensure!(
-                            actual == *baseline_value,
-                            "{context}: {field}: expected baseline {baseline_value:?}, actual {actual:?}"
-                        ),
+                        Want::Baseline => {
+                            let baseline_value = baseline
+                                .iter()
+                                .find(|(name, _)| *name == field)
+                                .map(|(_, value)| value)
+                                .with_context(|| format!("{field} has no baseline"))?;
+                            ensure!(
+                                actual == *baseline_value,
+                                "{context}: {field}: expected baseline {baseline_value:?}, actual {actual:?}"
+                            )
+                        }
                         Want::Value(expected) => ensure!(
                             actual == expected,
                             "{context}: {field}: expected {expected:?}, actual {actual:?}"
@@ -869,15 +993,21 @@ async fn run_setting_script(
 /// exactly as PostgreSQL does.
 pub async fn settings_follow_transaction_blocks(h: &Harness) -> Result<()> {
     for protocol in [Protocol::Simple, Protocol::Extended] {
-        let lake = h.connect_lake().await?;
-        let reference = h.connect_reference().await?;
+        let (lake, lake_probe) = h.connect_lake_observed().await?;
+        let (reference, reference_probe) = h.connect_reference_observed().await?;
         prepare_setting_baseline(&lake).await?;
         prepare_setting_baseline(&reference).await?;
         let lake_baseline = baseline_settings(&lake).await?;
         let reference_baseline = baseline_settings(&reference).await?;
-        let lake_transcript = run_setting_script(&lake, protocol, &lake_baseline).await?;
-        let reference_transcript =
-            run_setting_script(&reference, protocol, &reference_baseline).await?;
+        let lake_transcript =
+            run_setting_script(&lake, &lake_probe, protocol, &lake_baseline).await?;
+        let reference_transcript = run_setting_script(
+            &reference,
+            &reference_probe,
+            protocol,
+            &reference_baseline,
+        )
+        .await?;
         ensure!(
             lake_transcript == reference_transcript,
             "case=settings-transaction protocol={protocol:?}: LakeSoul differs from PostgreSQL\nLakeSoul:   {lake_transcript:#?}\nPostgreSQL: {reference_transcript:#?}"
@@ -895,7 +1025,7 @@ async fn show_lakesoul(client: &Client, sql: &str) -> Result<String> {
     client
         .query_one(sql, &[])
         .await
-        .with_context(|| format!("{sql}"))?
+        .with_context(|| sql.to_string())?
         .try_get(0)
         .with_context(|| format!("{sql}: decode"))
 }
@@ -955,6 +1085,42 @@ pub async fn lakesoul_settings_follow_transaction_blocks(h: &Harness) -> Result<
     ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == "1");
     batch(&client, "ROLLBACK").await?;
     ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == probes_baseline);
+
+    // Extension options by their own names: accepted like `SET`, dropped at
+    // COMMIT, and validated.
+    let rerank = "SELECT value FROM information_schema.df_settings WHERE name = 'rerank'";
+    let rerank_baseline = show_lakesoul(&client, rerank).await?;
+    ensure!(rerank_baseline != "exact" && ivm_baseline == "off");
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET LOCAL lakesoul_vector_search.nprobe = 5").await?;
+    batch(&client, "SET LOCAL lakesoul_vector_search.rerank = 'exact'").await?;
+    batch(&client, "SET LOCAL lakesoul_ivm.enabled = true").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == "5");
+    ensure!(show_lakesoul(&client, rerank).await? == "exact");
+    ensure!(show_lakesoul(&client, "SHOW lakesoul.ivm.enabled").await? == "on");
+    batch(&client, "SET LOCAL lakesoul_vector_search.nprobe = DEFAULT").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == probes_baseline);
+    batch(&client, "SET LOCAL lakesoul_vector_search.nprobe = 6").await?;
+    batch(&client, "COMMIT").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == probes_baseline);
+    ensure!(show_lakesoul(&client, rerank).await? == rerank_baseline);
+    ensure!(show_lakesoul(&client, "SHOW lakesoul.ivm.enabled").await? == ivm_baseline);
+    for (sql, sqlstate) in [
+        ("SET LOCAL lakesoul_vector_search.nprobe = 'x'", "22023"),
+        ("SET LOCAL lakesoul_vector_search.bogus = 1", "42704"),
+        // Values this server cannot honor are refused, not stored.
+        ("SET LOCAL transaction_isolation = 'serializable'", "0A000"),
+        ("SET LOCAL client_encoding = 'LATIN1'", "0A000"),
+        ("SET LOCAL standard_conforming_strings = off", "0A000"),
+        ("SET LOCAL lakesoul.current_domain = 'other'", "55P02"),
+    ] {
+        let error = client
+            .batch_execute(sql)
+            .await
+            .err()
+            .with_context(|| format!("{sql}: expected {sqlstate}, actual success"))?;
+        common::ensure_sqlstate(&error, sqlstate, sql)?;
+    }
 
     // DataFusion config options.
     batch(&client, "BEGIN").await?;
@@ -1043,7 +1209,34 @@ pub async fn lakesoul_settings_follow_transaction_blocks(h: &Harness) -> Result<
     ensure!(show_lakesoul(&client, "SHOW statement_timeout").await? != timeout_baseline);
     batch(&client, "COMMIT").await?;
     ensure!(show_lakesoul(&client, "SHOW statement_timeout").await? == timeout_baseline);
+    // A `set_config` before the `SET LOCAL` must not make it outlive the block.
+    batch(&client, "BEGIN").await?;
+    batch(
+        &client,
+        "SELECT set_config('statement_timeout', '50s', true)",
+    )
+    .await?;
+    batch(&client, "SET LOCAL statement_timeout = '7s'").await?;
+    batch(&client, "COMMIT").await?;
+    ensure!(show_lakesoul(&client, "SHOW statement_timeout").await? == timeout_baseline);
     batch(&client, "RESET statement_timeout").await?;
+
+    // The same for the access mode: the next block must accept a write.
+    batch(&client, "BEGIN").await?;
+    batch(
+        &client,
+        "SELECT set_config('default_transaction_read_only', 'off', true)",
+    )
+    .await?;
+    batch(&client, "SET LOCAL default_transaction_read_only = on").await?;
+    batch(&client, "COMMIT").await?;
+    batch(&client, "BEGIN").await?;
+    batch(
+        &client,
+        "CREATE TABLE a3_still_writable (id BIGINT NOT NULL PRIMARY KEY)",
+    )
+    .await?;
+    batch(&client, "ROLLBACK").await?;
 
     // row_security.
     batch(&client, "BEGIN").await?;
