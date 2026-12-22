@@ -365,6 +365,16 @@ impl PgParameters {
         self.overrides.lock().clear();
     }
 
+    /// A snapshot of the connection-local overrides for transaction rollback.
+    pub(crate) fn overrides_snapshot(&self) -> BTreeMap<&'static str, String> {
+        self.overrides.lock().clone()
+    }
+
+    /// Replace the connection-local overrides with a previous snapshot.
+    pub(crate) fn restore_overrides(&self, overrides: BTreeMap<&'static str, String>) {
+        *self.overrides.lock() = overrides;
+    }
+
     /// Every parameter with its current value, sorted by name.
     pub(crate) fn entries(&self) -> Vec<(&'static str, String)> {
         let overrides = self.overrides.lock();
@@ -410,10 +420,11 @@ impl PgParameters {
                 .session_extensions()
                 .get::<crate::server::ConnectionSession>()
         {
-            return session
-                .session
-                .context
-                .state()
+            // Read in place: this runs before every `ReadyForQuery`, and
+            // `SessionContext::state` clones the whole state.
+            let state = session.session.context.state_ref();
+            return state
+                .read()
                 .config()
                 .options()
                 .execution
@@ -442,11 +453,20 @@ pub(crate) fn description(name: &str) -> &'static str {
         .map_or("", |spec| spec.description)
 }
 
-fn is_settable(name: &str) -> bool {
+pub(crate) fn is_settable(name: &str) -> bool {
     PARAMETERS
         .iter()
         .find(|spec| spec.name.eq_ignore_ascii_case(name))
         .is_some_and(|spec| spec.settable)
+}
+
+/// The settable parameters and their defaults.
+#[cfg(test)]
+pub(crate) fn settable_defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
+    PARAMETERS
+        .iter()
+        .filter(|spec| spec.settable)
+        .map(|spec| (spec.name, spec.default))
 }
 
 /// Rewrites queries over `pg_settings` to the connection's parameter rows.

@@ -109,9 +109,9 @@ RESET lakesoul.read.time_travel;   -- or SET … = DEFAULT
 - Only local LakeSoul tables are pinned; federated foreign tables have no time
   travel and keep reading their current state.
 - The value must be an RFC3339 string with an explicit offset; `SHOW` reports
-  it normalized to UTC. `SET LOCAL` is refused (the setting is
-  connection-local and not reverted by `COMMIT`/`ROLLBACK`). `RESET ALL` and
-  `DISCARD ALL` clear it.
+  it normalized to UTC. `RESET ALL` and `DISCARD ALL` clear it.
+- `SET LOCAL lakesoul.read.time_travel` pins reads until the transaction block
+  ends. `ROLLBACK` undoes a plain `SET` made in the block.
 - The setting is per connection, so a pool must set it on the connections that
   need it.
 

@@ -1122,6 +1122,8 @@ impl PgSessionFactory {
             Arc::clone(&index_catalog),
             Arc::clone(&schema_catalog),
             search_path.clone(),
+            Arc::clone(&transaction),
+            Arc::downgrade(&context),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The
         // install rebuilds the state from the existing one, so the LakeSoul

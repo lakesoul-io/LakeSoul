@@ -107,8 +107,9 @@ relation. `current_schema()`, `current_schemas()`, `set_config('search_path',
 ...)` and one-part `regclass` casts follow the same path. The default path stays
 `public, pg_catalog`. Names are folded to lower case.
 
-`SET LOCAL search_path` returns `0A000`: non-time-zone session settings are not
-transactional, and a plain `SET search_path` survives `ROLLBACK`.
+Session settings follow transaction blocks, `search_path` included: `COMMIT`
+keeps a plain `SET`, `ROLLBACK` undoes it, and `SET LOCAL` lasts until the block
+ends. See [Session settings](transactions-and-catalog.md#session-settings).
 `pg_table_is_visible` still reports every relation it can see as visible, so
 psql's `\dt`/`\d` listings are not filtered by the path; qualify the name when
 a listing contains the same name in several schemas.
@@ -156,8 +157,7 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - `GRANT`/`REVOKE ... ON DATABASE` for another database, a public-domain
   database, a cross-domain grantee or `WITH GRANT OPTION`; privileges other
   than `CONNECT`, `TEMPORARY`, `CREATE` and `ALL`
-- `SET LOCAL search_path` / `SET LOCAL SCHEMA`; use `SET search_path`, which
-  applies to the rest of the connection
+- `SET LOCAL SCHEMA`; use `SET LOCAL search_path`
 - `STORED AS` / `LOCATION` in DDL (use `WITH (file_format = ...)`)
 - PostgreSQL extensions, PL/pgSQL and `LISTEN`/`NOTIFY`
 

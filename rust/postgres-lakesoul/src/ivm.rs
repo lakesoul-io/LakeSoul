@@ -48,6 +48,10 @@ use crate::session_settings::{
     SessionSettingsHook, settings_generation, show_response, text_column_plan,
     write_config,
 };
+use crate::transaction_settings::{
+    note_local_assignment, note_session_assignment, setting_key_for_name,
+    warn_set_local_outside_block,
+};
 
 const IVM_ENABLED: &str = "lakesoul.ivm.enabled";
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
@@ -280,16 +284,10 @@ impl QueryHook for IvmSettingsHook {
                     variable,
                     values,
                 }) if !*hivevar && normalized_name(variable) == IVM_ENABLED => {
-                    let result = (|| {
+                    let result = async {
                         match scope {
                             None | Some(ContextModifier::Session) => {}
-                            Some(ContextModifier::Local) => {
-                                return Err(feature_not_supported(
-                                    "SET LOCAL lakesoul.ivm.enabled is not supported: \
-                                     use SET or SET SESSION"
-                                        .to_string(),
-                                ));
-                            }
+                            Some(ContextModifier::Local) => {}
                             Some(ContextModifier::Global) => {
                                 return Err(feature_not_supported(
                                     "SET GLOBAL is not supported: use SET or SET SESSION"
@@ -304,10 +302,24 @@ impl QueryHook for IvmSettingsHook {
                             ));
                         }
                         let enabled = parse_bool(&values[0])?;
+                        let key = setting_key_for_name(IVM_ENABLED).ok_or_else(|| {
+                            feature_not_supported(
+                                "lakesoul.ivm.enabled is not a known setting".to_string(),
+                            )
+                        })?;
+                        if matches!(scope, Some(ContextModifier::Local)) {
+                            if !note_local_assignment(client, key) {
+                                warn_set_local_outside_block(client).await?;
+                                return Ok(Response::Execution(Tag::new("SET")));
+                            }
+                        } else {
+                            note_session_assignment(client, key);
+                        }
                         settings_generation(client)?.bump();
                         set_enabled(session_context, enabled)?;
                         Ok(Response::Execution(Tag::new("SET")))
-                    })();
+                    }
+                    .await;
                     Some(result)
                 }
                 Statement::ShowVariable { variable }
@@ -326,6 +338,9 @@ impl QueryHook for IvmSettingsHook {
                     reset: Reset::ConfigurationParameter(variable),
                 }) if normalized_name(variable) == IVM_ENABLED => {
                     let result = (|| {
+                        if let Some(key) = setting_key_for_name(IVM_ENABLED) {
+                            note_session_assignment(client, key);
+                        }
                         settings_generation(client)?.bump();
                         set_enabled(session_context, false)?;
                         Ok(Response::Execution(Tag::new("RESET")))

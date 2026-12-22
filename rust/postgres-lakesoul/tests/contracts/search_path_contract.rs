@@ -305,8 +305,9 @@ async fn search_path_contract() -> Result<()> {
             command(h, "DISCARD ALL").await?;
             ensure!(text(h, "SHOW search_path").await? == "public, pg_catalog");
 
-            // SET LOCAL is refused rather than claimed.
-            ensure!(error_code(h, "SET LOCAL search_path = sp_marts").await? == "0A000");
+            // Outside a block, SET LOCAL warns 25P01 and changes nothing.
+            command(h, "SET LOCAL search_path = sp_marts").await?;
+            ensure!(text(h, "SHOW search_path").await? == "public, pg_catalog");
 
             // TRUNCATE resolves its target through the same path.
             command(h, "SET search_path = public, sp_marts").await?;

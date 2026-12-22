@@ -148,7 +148,7 @@ SELECT set_config('search_path', 'marts, public', false);
 ```
 
 - path 是**连接级**状态，不写入 LakeSoul metadata，也不会共享给其他连接、Spark 或 Flink。
-- `SET search_path` 不参与事务：`ROLLBACK` 不会恢复它。`SET LOCAL search_path` 返回 `0A000`，请使用普通 `SET`。
+- `SET search_path` 遵循事务块：`COMMIT` 保留它，`ROLLBACK` 恢复之前的 path。`SET LOCAL search_path` 在事务块结束时失效。
 - path 中的 `$user` 表示当前用户；如果对应 schema 不存在则跳过。名称统一折叠为小写，查询路径只接受小写 schema 名。
 - extended protocol 的 prepared statement 在 `Parse` 阶段解析 relation 名；修改 path 后需要重新 Parse。
 - `pg_table_is_visible` 仍然把所有可见 relation 报告为 visible，因此 psql 的 `\dt`/`\d` 列表不会按 path 过滤；多个 schema 有同名对象时请写限定名。
@@ -250,7 +250,7 @@ CREATE INDEX daily_sales_idx ON marts.daily_sales USING hnsw (embedding);
 - 一个连接一个 database。三段式名称必须是当前 database；跨 database 读写会被拒绝。
 - 未实现 `DROP DATABASE`。
 - `GRANT`/`REVOKE ON SCHEMA public` 不支持；`public` 沿用 namespace 权限。schema 授权与表授权一样在事务块外执行。
-- 拒绝 `SET LOCAL search_path`；`SET search_path` 不随 `ROLLBACK` 恢复。
+- 不支持 `SET LOCAL SCHEMA`；请使用 `SET LOCAL search_path`。
 - prepared statement 在 `Parse` 阶段绑定 relation 名；修改 path 后需要重新 Parse。
 - `pg_table_is_visible` 始终把可见 relation 报告为 visible，因此 psql 列表不按 path 过滤。
 - type、function、operator 目前不通过 `search_path` 解析。

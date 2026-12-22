@@ -59,7 +59,15 @@ database/schema DDL 见[目录与 Schema](catalog.md)。
 | `SET ivfflat.probes` | 向量扫描的 ANN probe 数 |
 | `RESET ALL` / `DISCARD ALL` | 恢复连接默认值 |
 
-不支持的设置返回 `42704`。时区的 `SET LOCAL` 和 `SET GLOBAL` 返回 `0A000`。
+会话设置与 PostgreSQL 一样遵循事务块：
+
+- `COMMIT` 保留块内的 `SET`；`ROLLBACK` 或失败的 `COMMIT` 恢复 `BEGIN` 时的值。
+- `SET LOCAL` 在事务块结束时失效。在事务块外，它只给出 `25P01` 警告，不改变任何值。
+- `ROLLBACK TO SAVEPOINT` 恢复 savepoint 时的值。
+
+未知设置返回 `42704`，`SET GLOBAL` 返回 `0A000`。在事务块外的多语句消息中，
+`SET LOCAL TIME ZONE` 也返回 `0A000`。无效值返回 `22023`；但对在此端点不起作用的
+设置（如 `lock_timeout`、`client_min_messages`），普通 `SET` 会被接受并忽略。
 
 ## 下一步
 

@@ -187,8 +187,9 @@ SELECT set_config('search_path', 'marts, public', false);
 
 - The path is **connection-local**. It is not written to LakeSoul metadata and
   is not shared with other connections, Spark or Flink.
-- `SET search_path` is not transactional: it is not restored by `ROLLBACK`.
-  `SET LOCAL search_path` is refused with `0A000`; use a plain `SET`.
+- `SET search_path` follows the transaction block: `COMMIT` keeps it and
+  `ROLLBACK` restores the previous path. `SET LOCAL search_path` lasts until the
+  block ends.
 - `$user` in the path means the current user. If no schema with that name
   exists it is skipped. Names are folded to lower case and the query path
   accepts only lower-case schema names.
@@ -344,7 +345,7 @@ including `public`, custom schemas and the virtual schemas.
 - `GRANT`/`REVOKE ON SCHEMA public` is not supported; `public` follows the
   namespace privilege. Schema grants run outside transaction blocks, like
   table grants.
-- `SET LOCAL search_path` is refused; `SET search_path` is not rolled back.
+- `SET LOCAL SCHEMA` is not supported; use `SET LOCAL search_path`.
 - Prepared statements bind relation names at `Parse`; parse again after
   changing the path.
 - `pg_table_is_visible` always reports visible relations as visible, so psql

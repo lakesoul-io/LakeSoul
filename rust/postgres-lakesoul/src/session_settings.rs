@@ -37,11 +37,17 @@
 //!
 //! Boundaries kept deliberately:
 //!
-//! * The time zone is transactional ([`crate::transaction_settings`]): inside
-//!   a block, `SET LOCAL TIME ZONE` lasts until the block ends, and `ROLLBACK`
-//!   or `ROLLBACK TO SAVEPOINT` undoes an ordinary `SET TIME ZONE`. Outside a
-//!   block, `SET LOCAL TIME ZONE` validates its value, warns with `25P01` and
-//!   changes nothing, as PostgreSQL does. `SET GLOBAL` stays refused.
+//! * Session settings follow transaction blocks
+//!   ([`crate::transaction_settings`]): ordinary `SET`/`RESET` survives
+//!   `COMMIT`, `ROLLBACK`/failed-`COMMIT`/savepoint restore the snapshot,
+//!   and `SET LOCAL` expires with the block (per setting, so an ordinary
+//!   `SET` of another setting is not reverted). This covers `TimeZone`,
+//!   `search_path`, `statement_timeout`, the tracked metadata styles,
+//!   `datafusion.*`, `ivfflat.probes`, `lakesoul.*`, `row_security` and
+//!   `set_config` values. Outside a block, `SET LOCAL` validates its value,
+//!   warns with `25P01` and changes nothing, as PostgreSQL does. `SET GLOBAL`
+//!   stays refused, and `SET LOCAL datafusion.runtime.*` is `0A000` because
+//!   the `RuntimeEnv` is not part of the connection snapshot.
 //! * Time zones are IANA names (and the aliases the time-zone database
 //!   resolves, including `UTC`). Numeric offsets and `INTERVAL` forms are
 //!   refused with `22023` instead of being stored as strings the query engine
@@ -51,9 +57,6 @@
 //!   after `TIME`). A single-statement `RESET TIME ZONE` is rewritten to
 //!   `RESET timezone` before parsing ([`rewrite_reset_time_zone`]); in a
 //!   multi-statement batch the unrewritten form remains a syntax error.
-//! * Every other `SET` (including the upstream `datafusion.*` ones) is
-//!   applied immediately and is not transactional: PostgreSQL would roll it
-//!   back on `ROLLBACK`, this server keeps it.
 //! * `DISCARD ALL` restores every setting the server tracks and closes
 //!   server-side cursors, matching PostgreSQL's `CLOSE ALL` component. SQL
 //!   `PREPARE` is still refused and this server has no `DEALLOCATE`.
@@ -64,7 +67,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::config::ConfigField;
+use datafusion::common::config::{ConfigEntry, ConfigField, ConfigOptions};
 use datafusion::common::{DFSchema, ParamValues, ToDFSchema};
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
@@ -84,17 +87,17 @@ use pgwire::api::results::{
     DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag,
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
-use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::data::DataRow;
-use pgwire::messages::response::NoticeResponse;
-use pgwire::messages::startup::ParameterStatus;
 
 use crate::cancel::STATEMENT_TIMEOUT_KEY;
 use crate::pg_error::user_error;
 use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER, description, show_name};
 use crate::server::{ConnectionSession, session_not_initialized};
 use crate::session::PgSession;
-use crate::transaction_settings::{note_local_time_zone, note_session_time_zone};
+use crate::transaction_settings::{
+    SettingKey, note_local_assignment, note_session_assignment,
+    note_session_assignment_all, setting_key_for_name, warn_set_local_outside_block,
+};
 
 /// SQLSTATE of a rejected statement.
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
@@ -102,21 +105,19 @@ const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const INVALID_PARAMETER_VALUE: &str = "22023";
 /// SQLSTATE of an unrecognized configuration parameter.
 const UNDEFINED_OBJECT: &str = "42704";
-/// SQLSTATE of PostgreSQL's warning for `SET LOCAL` outside a block.
-const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
 
 /// Client metadata key the upstream `SET TIME ZONE` path and `SHOW TimeZone`
 /// use. Mirrors `datafusion_postgres::client`'s private constant: the hook
 /// must write the same key, or the two paths disagree.
 pub(crate) const TIMEZONE_METADATA_KEY: &str = "timezone";
 /// Client metadata key for `search_path`, seeded from the session settings.
-const SEARCH_PATH_METADATA_KEY: &str = "search_path";
+pub(crate) const SEARCH_PATH_METADATA_KEY: &str = "search_path";
 /// The value PostgreSQL reports for an unset session time zone.
 const DEFAULT_TIME_ZONE: &str = "UTC";
 
 /// Connection metadata the `SET` hooks can change. [`SessionDefaults`] records
 /// the startup value of each key; `RESET ALL` restores exactly these.
-const TRACKED_METADATA: &[&str] = &[
+pub(crate) const TRACKED_METADATA: &[&str] = &[
     TIMEZONE_METADATA_KEY,
     STATEMENT_TIMEOUT_KEY,
     SEARCH_PATH_METADATA_KEY,
@@ -125,6 +126,7 @@ const TRACKED_METADATA: &[&str] = &[
     "bytea_output",
     "extra_float_digits",
     "application_name",
+    DEFAULT_READ_ONLY_PARAMETER,
 ];
 
 /// Counts the session-setting changes of one connection and remembers the
@@ -221,16 +223,12 @@ impl SessionDefaults {
         }
     }
 
-    /// The time zone the connection starts with, or PostgreSQL's `UTC` when
-    /// the execution time zone is unset.
-    fn time_zone_value(&self) -> &str {
-        self.config
-            .options()
-            .execution
-            .time_zone
-            .as_ref()
-            .map(|time_zone| time_zone.as_str())
-            .unwrap_or(DEFAULT_TIME_ZONE)
+    /// The captured startup metadata value of a tracked key, if any.
+    pub(crate) fn metadata_default(&self, key: &str) -> Option<Option<String>> {
+        self.metadata
+            .iter()
+            .find(|(tracked, _)| *tracked == key)
+            .map(|(_, value)| value.clone())
     }
 
     /// Restore every tracked setting.
@@ -260,7 +258,7 @@ impl SessionDefaults {
         context: &SessionContext,
         settings: &std::sync::Arc<parking_lot::RwLock<crate::session::SessionSettings>>,
         metadata: &mut HashMap<String, String>,
-    ) -> PgWireResult<bool> {
+    ) -> PgWireResult<()> {
         let name = name.to_lowercase();
         match name.as_str() {
             // `timezone`, `time.zone` and DataFusion's canonical key are the
@@ -273,16 +271,17 @@ impl SessionDefaults {
                     Ok(())
                 })?;
                 self.restore_metadata_key(metadata, TIMEZONE_METADATA_KEY);
-                return Ok(true);
+                return Ok(());
             }
             "statement_timeout" => {
                 self.restore_metadata_key(metadata, STATEMENT_TIMEOUT_KEY);
-                return Ok(false);
+                return Ok(());
             }
+            "row_security" => return Ok(()),
             "search_path" => {
                 settings.write().search_path = self.search_path.clone();
                 self.restore_metadata_key(metadata, &name);
-                return Ok(false);
+                return Ok(());
             }
             // `default_transaction_read_only` is kept in the metadata by both
             // `SET` and `SET SESSION CHARACTERISTICS`; the next `BEGIN`
@@ -294,18 +293,18 @@ impl SessionDefaults {
             | "application_name"
             | "default_transaction_read_only" => {
                 self.restore_metadata_key(metadata, &name);
-                return Ok(false);
+                return Ok(());
             }
             // Stored in `PgParameters`, not in the session config; the
             // caller already reset the override.
-            TIME_TRAVEL_PARAMETER => return Ok(false),
+            TIME_TRAVEL_PARAMETER => return Ok(()),
             // Also stored in `PgParameters`; the caller already reset it.
-            crate::transaction::IDLE_TIMEOUT_PARAMETER => return Ok(false),
+            crate::transaction::IDLE_TIMEOUT_PARAMETER => return Ok(()),
             // pgvector spells the vector-search probe count as
             // `ivfflat.probes`; both names address the same option.
             "ivfflat.probes" => {
                 self.restore_config_key("lakesoul_vector_search.nprobe", context)?;
-                return Ok(false);
+                return Ok(());
             }
             _ if name.starts_with("datafusion.runtime.") => {
                 // Runtime options live in the `RuntimeEnv`, which the session
@@ -317,8 +316,7 @@ impl SessionDefaults {
             }
             _ => {}
         }
-        self.restore_config_key(&name, context)?;
-        Ok(false)
+        self.restore_config_key(&name, context)
     }
 
     fn restore_metadata_key(&self, metadata: &mut HashMap<String, String>, key: &str) {
@@ -333,27 +331,16 @@ impl SessionDefaults {
     /// Restore one DataFusion/extension configuration option from the startup
     /// snapshot.
     ///
-    /// `ConfigOptions::entries` reports extension fields without their
-    /// namespace (`nprobe`, not `lakesoul_vector_search.nprobe`), so a
-    /// namespaced name is matched against the field name and set back through
-    /// the namespaced spelling. Options whose startup value was `None` fall
-    /// back to DataFusion's default, the only representation of an unset value
+    /// The value is set back through the namespaced spelling (see
+    /// [`config_entry`]). Options whose startup value was `None` fall back to
+    /// DataFusion's default, the only representation of an unset value
     /// available through `ConfigOptions::reset`.
     fn restore_config_key(
         &self,
         key: &str,
         context: &SessionContext,
     ) -> PgWireResult<()> {
-        let entries = self.config.options().entries();
-        let field = key.strip_prefix("lakesoul_vector_search.").unwrap_or(key);
-        let entry = entries
-            .iter()
-            .find(|entry| entry.key.eq_ignore_ascii_case(key))
-            .or_else(|| {
-                entries
-                    .iter()
-                    .find(|entry| entry.key.eq_ignore_ascii_case(field))
-            })
+        let entry = config_entry(self.config.options(), key)
             .ok_or_else(|| unrecognized_parameter(key))?;
         let config_key = key.to_string();
         match &entry.value {
@@ -372,13 +359,10 @@ impl SessionDefaults {
 
 /// Write the connection's startup metadata into the client metadata before the
 /// first statement, so `SHOW` and `RESET` agree with the execution settings.
-///
-/// Returns the time zone to report in a startup `ParameterStatus` (the value
-/// pgwire derives independently is a fixed `Etc/UTC`).
 pub(crate) fn initialize_client_metadata(
     session: &PgSession,
     metadata: &mut HashMap<String, String>,
-) -> String {
+) {
     let time_zone = session
         .context
         .state()
@@ -389,7 +373,7 @@ pub(crate) fn initialize_client_metadata(
         .as_ref()
         .map(|time_zone| time_zone.as_str().to_string())
         .unwrap_or_else(|| DEFAULT_TIME_ZONE.to_string());
-    metadata.insert(TIMEZONE_METADATA_KEY.to_string(), time_zone.clone());
+    metadata.insert(TIMEZONE_METADATA_KEY.to_string(), time_zone);
     let settings = session.settings.read();
     metadata.insert(
         SEARCH_PATH_METADATA_KEY.to_string(),
@@ -406,11 +390,29 @@ pub(crate) fn initialize_client_metadata(
             metadata.remove(STATEMENT_TIMEOUT_KEY);
         }
     }
-    time_zone
+}
+
+/// The entry of one DataFusion or extension option.
+///
+/// `ConfigOptions::entries` reports extension fields without their namespace
+/// (`nprobe`, not `lakesoul_vector_search.nprobe`), so a namespaced name also
+/// matches an entry that has only its last segment.
+pub(crate) fn config_entry(options: &ConfigOptions, key: &str) -> Option<ConfigEntry> {
+    let field = key.rsplit_once('.').map_or(key, |(_, field)| field);
+    let mut entries = options.entries();
+    let index = entries
+        .iter()
+        .position(|entry| entry.key.eq_ignore_ascii_case(key))
+        .or_else(|| {
+            entries
+                .iter()
+                .position(|entry| entry.key.eq_ignore_ascii_case(field))
+        })?;
+    Some(entries.swap_remove(index))
 }
 
 /// Restore a tracked metadata key from its startup value.
-fn restore_metadata_key(
+pub(crate) fn restore_metadata_key(
     metadata: &mut HashMap<String, String>,
     key: &str,
     value: Option<&str>,
@@ -483,24 +485,7 @@ impl SessionSettingsHook {
                 && normalized_parameter(variable)
                     .eq_ignore_ascii_case("row_security") =>
             {
-                match scope {
-                    None | Some(ContextModifier::Session) => {}
-                    Some(ContextModifier::Local) => {
-                        return Some(Err(feature_not_supported(
-                            "SET LOCAL row_security is not supported: row \
-                             security is a connection-local setting; use SET \
-                             row_security"
-                                .to_string(),
-                        )));
-                    }
-                    Some(ContextModifier::Global) => {
-                        return Some(Err(feature_not_supported(
-                            "SET GLOBAL is not supported: use SET or SET SESSION"
-                                .to_string(),
-                        )));
-                    }
-                }
-                Some(assign_row_security(values, client))
+                Some(assign_row_security(*scope, values, client).await)
             }
             Set::SingleAssignment {
                 scope,
@@ -510,7 +495,7 @@ impl SessionSettingsHook {
             } if normalized_parameter(variable)
                 .eq_ignore_ascii_case(crate::transaction::IDLE_TIMEOUT_PARAMETER) =>
             {
-                Some(assign_idle_timeout(scope, values, client))
+                Some(assign_idle_timeout(scope, values, client).await)
             }
             Set::SingleAssignment {
                 scope,
@@ -520,7 +505,7 @@ impl SessionSettingsHook {
             } if normalized_parameter(variable)
                 .eq_ignore_ascii_case(DEFAULT_READ_ONLY_PARAMETER) =>
             {
-                Some(assign_default_read_only(scope, values, client))
+                Some(assign_default_read_only(scope, values, client).await)
             }
             Set::SetTimeZone { local, value } => {
                 if *local {
@@ -529,7 +514,7 @@ impl SessionSettingsHook {
                 // sqlparser collapses `SET SESSION TIME ZONE` (and `SET
                 // GLOBAL TIME ZONE`) onto this variant with `local: false`;
                 // only `LOCAL` is distinguishable.
-                note_session_time_zone(client);
+                note_session_assignment(client, SettingKey::TimeZone);
                 Some(assign_time_zone(value, context, client).await)
             }
             Set::SingleAssignment {
@@ -541,7 +526,7 @@ impl SessionSettingsHook {
                 && normalized_parameter(variable)
                     .eq_ignore_ascii_case(TIME_TRAVEL_PARAMETER) =>
             {
-                Some(assign_time_travel(scope, values, client))
+                Some(assign_time_travel(scope, values, client).await)
             }
             Set::SingleAssignment {
                 scope,
@@ -554,7 +539,7 @@ impl SessionSettingsHook {
                     || name.eq_ignore_ascii_case("schema")
             } =>
             {
-                Some(assign_search_path(*scope, values, client))
+                Some(assign_search_path(*scope, values, client).await)
             }
             Set::SingleAssignment {
                 scope,
@@ -588,21 +573,84 @@ impl SessionSettingsHook {
                         assign_local_time_zone(&values[0], context, client).await,
                     );
                 }
-                note_session_time_zone(client);
+                note_session_assignment(client, SettingKey::TimeZone);
                 Some(assign_time_zone(&values[0], context, client).await)
             }
             Set::SingleAssignment {
-                scope,
+                scope: Some(ContextModifier::Local),
+                hivevar: false,
+                variable,
+                values,
+            } => {
+                let name = normalized_parameter(variable);
+                match setting_key_for_name(&name) {
+                    Some(SettingKey::TimeZone) => {
+                        if values.len() != 1 {
+                            let joined = values
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Some(Err(invalid_time_zone_value(
+                                &joined,
+                                Some("expected a single time zone name"),
+                            )));
+                        }
+                        Some(assign_local_time_zone(&values[0], context, client).await)
+                    }
+                    Some(SettingKey::Config(key)) => {
+                        Some(assign_local_config(&key, values, context, client).await)
+                    }
+                    Some(SettingKey::Metadata(name)) => {
+                        Some(assign_metadata(&name, values, true, client).await)
+                    }
+                    Some(SettingKey::StatementTimeout) => {
+                        Some(assign_local_statement_timeout(values, client).await)
+                    }
+                    Some(SettingKey::Parameter(name)) => {
+                        Some(assign_local_parameter(&name, values, client).await)
+                    }
+                    // Handled by their dedicated arms above or by another
+                    // hook; a local scope for an unknown parameter stays an
+                    // upstream planner error.
+                    _ => None,
+                }
+            }
+            Set::SingleAssignment {
+                scope: Some(ContextModifier::Global),
                 hivevar: false,
                 variable,
                 ..
-            } if !matches!(scope, Some(ContextModifier::Local))
-                && normalized_parameter(variable) == "datafusion.execution.time_zone" =>
-            {
-                // The upstream hook applies DataFusion's own spelling; for the
-                // block it is an ordinary assignment of the session time zone.
-                note_session_time_zone(client);
-                None
+            } => {
+                let name = normalized_parameter(variable);
+                setting_key_for_name(&name).map(|_| {
+                    Err(feature_not_supported(
+                        "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
+                    ))
+                })
+            }
+            Set::SingleAssignment {
+                scope: None | Some(ContextModifier::Session),
+                hivevar: false,
+                variable,
+                values,
+            } => {
+                let name = normalized_parameter(variable);
+                match setting_key_for_name(&name) {
+                    Some(SettingKey::Metadata(name)) => {
+                        Some(assign_metadata(&name, values, false, client).await)
+                    }
+                    Some(SettingKey::StatementTimeout) => {
+                        Some(assign_statement_timeout(values, client))
+                    }
+                    Some(key) => {
+                        note_session_assignment(client, key);
+                        // The upstream `SetShowHook`/DataFusion applies the
+                        // assignment.
+                        None
+                    }
+                    None => None,
+                }
             }
             _ => None,
         }
@@ -640,28 +688,16 @@ impl SessionSettingsHook {
 ///
 /// The path is connection-local state; the outer `SessionSettingsHook` bumps
 /// the settings generation for every `SET`, so prepared statements are
-/// replanned against the new path. `SET LOCAL` is refused instead of claiming
-/// transaction-scoped behaviour this setting does not have yet.
-fn assign_search_path(
+/// replanned against the new path.
+async fn assign_search_path(
     scope: Option<ContextModifier>,
     values: &[Expr],
     client: &mut dyn HookClient,
 ) -> PgWireResult<Response> {
-    match scope {
-        Some(ContextModifier::Local) => {
-            return Err(feature_not_supported(
-                "SET LOCAL search_path is not supported yet: use SET search_path, \
-                 which applies to the rest of the connection"
-                    .to_string(),
-            ));
-        }
-        Some(ContextModifier::Global) => {
-            return Err(feature_not_supported(
-                "SET GLOBAL search_path is not supported: use SET or SET SESSION"
-                    .to_string(),
-            ));
-        }
-        None | Some(ContextModifier::Session) => {}
+    if matches!(scope, Some(ContextModifier::Global)) {
+        return Err(feature_not_supported(
+            "SET GLOBAL search_path is not supported: use SET or SET SESSION".to_string(),
+        ));
     }
     let session = client
         .session_extensions()
@@ -671,6 +707,15 @@ fn assign_search_path(
         Some(path) => path,
         None => session.defaults.search_path.clone(),
     };
+    match scope {
+        Some(ContextModifier::Local) => {
+            if !note_local_assignment(client, SettingKey::SearchPath) {
+                warn_set_local_outside_block(client).await?;
+                return Ok(Response::Execution(Tag::new("SET")));
+            }
+        }
+        _ => note_session_assignment(client, SettingKey::SearchPath),
+    }
     let display = crate::search_path::format_search_path(&path);
     session.session.settings.write().search_path = path;
     session
@@ -724,9 +769,9 @@ impl SessionSettingsHook {
         }
         match reset {
             Reset::ALL => {
-                note_session_time_zone(client);
                 let defaults = session_defaults(client)?;
                 defaults.restore_all(context, &settings, client.metadata_mut())?;
+                note_session_assignment_all(client);
                 Ok(Response::Execution(Tag::new("RESET")))
             }
             Reset::SessionAuthorization => Err(crate::ddl::feature_not_supported(
@@ -734,19 +779,15 @@ impl SessionSettingsHook {
             )),
             Reset::ConfigurationParameter(variable) => {
                 let name = normalized_parameter(variable);
-                if is_time_zone_parameter(&name) {
-                    note_session_time_zone(client);
-                }
                 let defaults = session_defaults(client)?;
-                let time_zone_changed = defaults.restore_parameter(
+                defaults.restore_parameter(
                     &name,
                     context,
                     &settings,
                     client.metadata_mut(),
                 )?;
-                if time_zone_changed {
-                    send_time_zone_status(client, defaults.time_zone_value().to_string())
-                        .await?;
+                if let Some(key) = setting_key_for_name(&name) {
+                    note_session_assignment(client, key);
                 }
                 Ok(Response::Execution(Tag::new("RESET")))
             }
@@ -781,8 +822,6 @@ impl SessionSettingsHook {
                 let defaults = session_defaults(client)?;
                 defaults.restore_all(context, &settings, client.metadata_mut())?;
                 crate::cursor::clear_with_portals(client);
-                send_time_zone_status(client, defaults.time_zone_value().to_string())
-                    .await?;
                 Ok(Response::Execution(Tag::new("DISCARD ALL")))
             }
             other => Err(feature_not_supported(format!(
@@ -1044,7 +1083,6 @@ async fn assign_time_zone(
             })?;
             defaults.restore_metadata_key(client.metadata_mut(), TIMEZONE_METADATA_KEY);
             reset_session_parameter(client, "TimeZone");
-            send_time_zone_status(client, defaults.time_zone_value().to_string()).await?;
             Ok(Response::Execution(Tag::new("SET")))
         }
         ZoneValue::Name(raw) => {
@@ -1062,7 +1100,6 @@ async fn assign_time_zone(
                 .metadata_mut()
                 .insert(TIMEZONE_METADATA_KEY.to_string(), zone.clone());
             set_session_parameter(client, "TimeZone", &zone);
-            send_time_zone_status(client, zone).await?;
             Ok(Response::Execution(Tag::new("SET")))
         }
         ZoneValue::Unsupported(raw) => Err(invalid_time_zone_value(
@@ -1076,16 +1113,12 @@ async fn assign_time_zone(
 ///
 /// Inside a block the override is applied like `SET`, after the block noted
 /// the session value it hides; the block's end restores that value. Outside a
-/// block PostgreSQL validates the value, warns and changes nothing: the local
-/// value would expire with the statement's own transaction.
+/// block PostgreSQL validates the value, warns and changes nothing.
 async fn assign_local_time_zone(
     value: &Expr,
     context: &SessionContext,
     client: &mut dyn HookClient,
 ) -> PgWireResult<Response> {
-    if note_local_time_zone(client) {
-        return assign_time_zone(value, context, client).await;
-    }
     match zone_value(value) {
         ZoneValue::Default => {}
         ZoneValue::Name(raw) => {
@@ -1100,38 +1133,23 @@ async fn assign_local_time_zone(
             ));
         }
     }
-    client
-        .send_message(PgWireBackendMessage::NoticeResponse(NoticeResponse::from(
-            ErrorInfo::new(
-                "WARNING".to_string(),
-                NO_ACTIVE_SQL_TRANSACTION.to_string(),
-                "SET LOCAL can only be used in transaction blocks".to_string(),
-            ),
-        )))
-        .await?;
-    Ok(Response::Execution(Tag::new("SET")))
+    if !note_local_assignment(client, SettingKey::TimeZone) {
+        warn_set_local_outside_block(client).await?;
+        return Ok(Response::Execution(Tag::new("SET")));
+    }
+    assign_time_zone(value, context, client).await
 }
 
 /// `SET lakesoul.read.time_travel = '<RFC3339>' | DEFAULT`.
-fn assign_time_travel(
+async fn assign_time_travel(
     scope: &Option<ContextModifier>,
     values: &[Expr],
     client: &mut dyn HookClient,
 ) -> PgWireResult<Response> {
-    match scope {
-        None | Some(ContextModifier::Session) => {}
-        Some(ContextModifier::Local) => {
-            return Err(feature_not_supported(format!(
-                "SET LOCAL {TIME_TRAVEL_PARAMETER} is not supported: a \
-                 transaction-scoped value would have to revert on \
-                 COMMIT/ROLLBACK; use SET"
-            )));
-        }
-        Some(ContextModifier::Global) => {
-            return Err(feature_not_supported(
-                "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
-            ));
-        }
+    if matches!(scope, Some(ContextModifier::Global)) {
+        return Err(feature_not_supported(
+            "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
+        ));
     }
     if values.len() != 1 {
         return Err(invalid_time_travel_value(
@@ -1162,6 +1180,16 @@ fn assign_time_travel(
             ));
         }
     };
+    let key = SettingKey::Parameter(TIME_TRAVEL_PARAMETER.to_string());
+    match scope {
+        Some(ContextModifier::Local) => {
+            if !note_local_assignment(client, key) {
+                warn_set_local_outside_block(client).await?;
+                return Ok(Response::Execution(Tag::new("SET")));
+            }
+        }
+        _ => note_session_assignment(client, key),
+    }
     let session = client
         .session_extensions()
         .get::<ConnectionSession>()
@@ -1175,6 +1203,264 @@ fn assign_time_travel(
         }
         None => {
             session.session.parameters.reset(TIME_TRAVEL_PARAMETER);
+        }
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+/// The textual value of a `SET` right-hand side for the simple generic
+/// settings handled locally by this hook.
+fn assignment_value_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        Expr::Value(value) => value
+            .clone()
+            .into_string()
+            .or_else(|| Some(value.to_string())),
+        Expr::UnaryOp { .. } => Some(expr.to_string()),
+        _ => None,
+    }
+}
+
+/// `DEFAULT` the keyword; the string `'default'` is an ordinary value.
+fn is_default_value(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Identifier(ident)
+            if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("default")
+    )
+}
+
+fn single_set_value(values: &[Expr], name: &str) -> PgWireResult<Option<String>> {
+    if values.len() != 1 {
+        return Err(invalid_generic_setting_value(
+            name,
+            &values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    if is_default_value(&values[0]) {
+        return Ok(None);
+    }
+    assignment_value_text(&values[0])
+        .map(Some)
+        .ok_or_else(|| invalid_generic_setting_value(name, &values[0].to_string()))
+}
+
+fn invalid_generic_setting_value(name: &str, value: &str) -> PgWireError {
+    user_error(
+        INVALID_PARAMETER_VALUE,
+        crate::setting_values::invalid_value_message(name, value),
+    )
+}
+
+/// The value a `SET` assigns to a PostgreSQL parameter, validated and in the
+/// form `SHOW` displays; `None` for `DEFAULT`.
+fn validated_set_value(
+    name: &str,
+    values: &[Expr],
+    client: &dyn HookClient,
+) -> PgWireResult<Option<String>> {
+    let raw = if name == "datestyle" {
+        // The only list-valued parameter here: `SET datestyle = ISO, MDY`.
+        // Its value may also be the word `default`, which means `DEFAULT`.
+        let items = values
+            .iter()
+            .map(|value| {
+                assignment_value_text(value).ok_or_else(|| {
+                    invalid_generic_setting_value(name, &value.to_string())
+                })
+            })
+            .collect::<PgWireResult<Vec<_>>>()?;
+        Some(items.join(", ")).filter(|raw| !raw.eq_ignore_ascii_case("default"))
+    } else {
+        single_set_value(values, name)?
+    };
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let session = client
+        .session_extensions()
+        .get::<ConnectionSession>()
+        .ok_or_else(session_not_initialized)?;
+    let current = PgParameters::canonical(name)
+        .map(|name| session.session.parameters.display_value(client, name))
+        .unwrap_or_default();
+    crate::setting_values::canonical_value(name, &raw, &current)
+        .map(Some)
+        .map_err(|error| error.into_pg_error(name, &raw))
+}
+
+/// `SET LOCAL datafusion.*` / extension config key. The key must exist in the
+/// connection's config entries; runtime options are refused because the
+/// runtime environment is not part of the transaction snapshot.
+async fn assign_local_config(
+    key: &str,
+    values: &[Expr],
+    context: &SessionContext,
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    if key.starts_with("datafusion.runtime.") {
+        return Err(feature_not_supported(format!(
+            "SET LOCAL {key} is not supported: runtime options are not part of \
+             the connection's transactional session settings"
+        )));
+    }
+    let value = single_set_value(values, key)?;
+    if config_entry(context.state().config().options(), key).is_none() {
+        return Err(unrecognized_parameter(key));
+    }
+    // Validate against a clone so an invalid value is rejected before it can
+    // change a setting or an aborted statement leaves a hidden local value.
+    if let Some(value) = &value {
+        let mut probe = context.state().config().clone();
+        if let Err(error) = probe.options_mut().set(key, value) {
+            return Err(invalid_generic_setting_value(key, &error.to_string()));
+        }
+    }
+    if !note_local_assignment(client, SettingKey::Config(key.to_string())) {
+        warn_set_local_outside_block(client).await?;
+        return Ok(Response::Execution(Tag::new("SET")));
+    }
+    match value {
+        Some(value) => {
+            write_config(context, |config| config.options_mut().set(key, &value))?;
+        }
+        None => session_defaults(client)?.restore_config_key(key, context)?,
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+/// `SET [SESSION]` or `SET LOCAL` of one of the metadata-backed PostgreSQL
+/// settings.
+async fn assign_metadata(
+    name: &str,
+    values: &[Expr],
+    local: bool,
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    let value = validated_set_value(name, values, client)?;
+    let key = SettingKey::Metadata(name.to_string());
+    if !local {
+        note_session_assignment(client, key);
+    } else if !note_local_assignment(client, key) {
+        warn_set_local_outside_block(client).await?;
+        return Ok(Response::Execution(Tag::new("SET")));
+    }
+    let value = match value {
+        Some(value) => Some(value),
+        None => session_defaults(client)?.metadata_default(name).flatten(),
+    };
+    match &value {
+        Some(value) => set_session_parameter(client, name, value),
+        None => reset_session_parameter(client, name),
+    }
+    restore_metadata_key(client.metadata_mut(), name, value.as_deref());
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+/// `SET [SESSION] statement_timeout`.
+fn assign_statement_timeout(
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    let raw = single_set_value(values, "statement_timeout")?;
+    let millis = match raw.as_deref() {
+        Some(raw) => Some(
+            crate::transaction::parse_timeout_millis(raw)
+                .ok_or_else(|| invalid_generic_setting_value("statement_timeout", raw))?,
+        ),
+        None => None,
+    };
+    note_session_assignment(client, SettingKey::StatementTimeout);
+    let value = match millis {
+        Some(0) => None,
+        Some(millis) => Some(millis.to_string()),
+        None => session_defaults(client)?
+            .metadata_default(STATEMENT_TIMEOUT_KEY)
+            .flatten(),
+    };
+    match value {
+        Some(value) => {
+            client
+                .metadata_mut()
+                .insert(STATEMENT_TIMEOUT_KEY.to_string(), value);
+        }
+        None => {
+            client.metadata_mut().remove(STATEMENT_TIMEOUT_KEY);
+        }
+    }
+    if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+        session.session.parameters.reset("statement_timeout");
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+/// `SET LOCAL statement_timeout`.
+async fn assign_local_statement_timeout(
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    let raw = single_set_value(values, "statement_timeout")?;
+    let millis = match raw.as_deref() {
+        Some(raw) => Some(
+            crate::transaction::parse_timeout_millis(raw)
+                .ok_or_else(|| invalid_generic_setting_value("statement_timeout", raw))?,
+        ),
+        None => None,
+    };
+    if !note_local_assignment(client, SettingKey::StatementTimeout) {
+        warn_set_local_outside_block(client).await?;
+        return Ok(Response::Execution(Tag::new("SET")));
+    }
+    let value = match millis {
+        Some(0) => None,
+        Some(millis) => Some(millis.to_string()),
+        None => session_defaults(client)?
+            .metadata_default(STATEMENT_TIMEOUT_KEY)
+            .flatten(),
+    };
+    match value {
+        Some(value) => {
+            client
+                .metadata_mut()
+                .insert(STATEMENT_TIMEOUT_KEY.to_string(), value);
+        }
+        None => {
+            client.metadata_mut().remove(STATEMENT_TIMEOUT_KEY);
+        }
+    }
+    if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+        session.session.parameters.reset("statement_timeout");
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+/// `SET LOCAL` of a generic `PgParameters` setting not covered by a dedicated
+/// hook.
+async fn assign_local_parameter(
+    name: &str,
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    let value = validated_set_value(name, values, client)?;
+    if !note_local_assignment(client, SettingKey::Parameter(name.to_string())) {
+        warn_set_local_outside_block(client).await?;
+        return Ok(Response::Execution(Tag::new("SET")));
+    }
+    let session = client
+        .session_extensions()
+        .get::<ConnectionSession>()
+        .ok_or_else(session_not_initialized)?;
+    match &value {
+        Some(value) => {
+            session.session.parameters.set(name, value);
+        }
+        None => {
+            session.session.parameters.reset(name);
         }
     }
     Ok(Response::Execution(Tag::new("SET")))
@@ -1210,10 +1496,16 @@ fn expr_text(expr: &Expr) -> String {
 ///
 /// The value is stored both in the PostgreSQL parameter map (`SHOW`) and in
 /// the connection's [`PolicySession`], which the planner rules read.
-fn assign_row_security(
+async fn assign_row_security(
+    scope: Option<ContextModifier>,
     values: &[Expr],
     client: &mut dyn HookClient,
 ) -> PgWireResult<Response> {
+    if matches!(scope, Some(ContextModifier::Global)) {
+        return Err(feature_not_supported(
+            "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
+        ));
+    }
     if values.len() != 1 {
         return Err(invalid_row_security_value(
             &values
@@ -1227,6 +1519,15 @@ fn assign_row_security(
     let raw = raw.trim_matches('\'');
     let enabled =
         parse_row_security(raw).ok_or_else(|| invalid_row_security_value(raw))?;
+    match scope {
+        Some(ContextModifier::Local) => {
+            if !note_local_assignment(client, SettingKey::RowSecurity) {
+                warn_set_local_outside_block(client).await?;
+                return Ok(Response::Execution(Tag::new("SET")));
+            }
+        }
+        _ => note_session_assignment(client, SettingKey::RowSecurity),
+    }
     if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
         session
             .session
@@ -1269,9 +1570,8 @@ fn invalid_row_security_value(value: &str) -> PgWireError {
 /// disable) in `PgParameters`, the same map `set_config` writes: `SHOW` and
 /// the statement-boundary check in [`crate::transaction::expire_idle_block`]
 /// then read the same spelling. `SET ... TO DEFAULT` returns to the startup
-/// value. `SET LOCAL` is accepted but, like every setting
-/// except the time zone, is not rolled back with the block yet.
-fn assign_idle_timeout(
+/// value.
+async fn assign_idle_timeout(
     scope: &Option<ContextModifier>,
     values: &[Expr],
     client: &mut dyn HookClient,
@@ -1307,6 +1607,17 @@ fn assign_idle_timeout(
                 .ok_or_else(|| invalid_idle_timeout_value(raw))?,
         ),
     };
+    let key =
+        SettingKey::Parameter(crate::transaction::IDLE_TIMEOUT_PARAMETER.to_string());
+    match scope {
+        Some(ContextModifier::Local) => {
+            if !note_local_assignment(client, key) {
+                warn_set_local_outside_block(client).await?;
+                return Ok(Response::Execution(Tag::new("SET")));
+            }
+        }
+        _ => note_session_assignment(client, key),
+    }
     if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
         let parameters = &session.session.parameters;
         match millis {
@@ -1334,8 +1645,9 @@ const DEFAULT_READ_ONLY_PARAMETER: &str = "default_transaction_read_only";
 /// Stored in the connection metadata, where `SET SESSION CHARACTERISTICS AS
 /// TRANSACTION READ ONLY` also stores it and `RESET` clears it; the next
 /// `BEGIN` without an access mode reads it from there. `DEFAULT` clears it
-/// too, so blocks are read-write again.
-fn assign_default_read_only(
+/// too, so blocks are read-write again. Like other settings it follows the
+/// block: `ROLLBACK` undoes it and `SET LOCAL` lasts until the block ends.
+async fn assign_default_read_only(
     scope: &Option<ContextModifier>,
     values: &[Expr],
     client: &mut dyn HookClient,
@@ -1362,10 +1674,8 @@ fn assign_default_read_only(
                 .join(", "),
         ),
     };
-    match raw {
-        None => {
-            client.metadata_mut().remove(DEFAULT_READ_ONLY_PARAMETER);
-        }
+    let value = match raw {
+        None => None,
         Some(raw) => {
             let read_only = crate::transaction::parse_bool_setting(&raw).ok_or_else(|| {
                 PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -1376,12 +1686,22 @@ fn assign_default_read_only(
                     ),
                 )))
             })?;
-            client.metadata_mut().insert(
-                DEFAULT_READ_ONLY_PARAMETER.to_string(),
-                if read_only { "on" } else { "off" }.to_string(),
-            );
+            Some(if read_only { "on" } else { "off" })
         }
+    };
+    let key = SettingKey::Metadata(DEFAULT_READ_ONLY_PARAMETER.to_string());
+    match scope {
+        Some(ContextModifier::Local) => {
+            if !note_local_assignment(client, key) {
+                warn_set_local_outside_block(client).await?;
+                return Ok(Response::Execution(Tag::new("SET")));
+            }
+        }
+        _ => note_session_assignment(client, key),
     }
+    // An earlier `set_config` override would hide the new value.
+    reset_session_parameter(client, DEFAULT_READ_ONLY_PARAMETER);
+    restore_metadata_key(client.metadata_mut(), DEFAULT_READ_ONLY_PARAMETER, value);
     Ok(Response::Execution(Tag::new("SET")))
 }
 
@@ -1419,22 +1739,10 @@ fn set_session_parameter(client: &dyn HookClient, name: &str, value: &str) {
     }
 }
 
-fn reset_session_parameter(client: &dyn HookClient, name: &str) {
+pub(crate) fn reset_session_parameter(client: &dyn HookClient, name: &str) {
     if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
         session.session.parameters.reset(name);
     }
-}
-
-pub(crate) async fn send_time_zone_status(
-    client: &mut dyn HookClient,
-    zone: String,
-) -> PgWireResult<()> {
-    client
-        .send_message(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-            "TimeZone".to_string(),
-            zone,
-        )))
-        .await
 }
 
 fn session_defaults(client: &dyn HookClient) -> PgWireResult<SessionDefaults> {
@@ -1863,10 +2171,9 @@ mod tests {
         .expect("mutate the session config");
         metadata.insert("timezone".to_string(), "Asia/Tokyo".to_string());
 
-        let time_zone_changed = defaults
+        defaults
             .restore_parameter("timezone", &context, &settings, &mut metadata)
             .unwrap();
-        assert!(time_zone_changed);
         assert_eq!(
             context.state().config().options().execution.time_zone,
             startup_time_zone
@@ -1887,7 +2194,7 @@ mod tests {
             7
         );
 
-        let time_zone_changed = defaults
+        defaults
             .restore_parameter(
                 "datafusion.execution.batch_size",
                 &context,
@@ -1895,16 +2202,14 @@ mod tests {
                 &mut metadata,
             )
             .unwrap();
-        assert!(!time_zone_changed);
         assert_eq!(
             context.state().config().options().execution.batch_size,
             startup_batch_size
         );
 
-        let time_zone_changed = defaults
+        defaults
             .restore_parameter("statement_timeout", &context, &settings, &mut metadata)
             .unwrap();
-        assert!(!time_zone_changed);
         assert_eq!(
             metadata.get("statement_timeout_ms").map(String::as_str),
             Some("60000")

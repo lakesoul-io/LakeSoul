@@ -76,8 +76,19 @@ The endpoint accepts and applies:
 | `SET ivfflat.probes` | ANN probe count for vector scans |
 | `RESET ALL` / `DISCARD ALL` | Restore the connection defaults |
 
-Unsupported settings return `42704`. `SET LOCAL` and `SET GLOBAL` for the time
-zone return `0A000`.
+Settings follow transaction blocks as in PostgreSQL:
+
+- `COMMIT` keeps a `SET` made in the block; `ROLLBACK`, or a `COMMIT` that fails,
+  restores the values from `BEGIN`.
+- `SET LOCAL` lasts until the block ends. Outside a block it warns `25P01` and
+  changes nothing.
+- `ROLLBACK TO SAVEPOINT` restores the values at the savepoint.
+
+Unknown settings return `42704`, and `SET GLOBAL` returns `0A000`.
+`SET LOCAL TIME ZONE` also returns `0A000` in a multi-statement message outside a
+transaction block. Invalid values return `22023`, except that a plain `SET` of a
+setting with no effect here, such as `lock_timeout` or `client_min_messages`, is
+accepted and ignored.
 
 ## Next
 
