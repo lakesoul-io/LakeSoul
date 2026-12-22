@@ -10999,4 +10999,3 @@ async fn row_scalar_direction_re_evaluates_only_shrinking_rows() {
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(read_q22r_mv(runtime, &mv).await, vec![(3, 30), (4, 100)]);
 }
-

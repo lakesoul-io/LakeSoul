@@ -4636,7 +4636,7 @@ impl IvmRuntime {
                     if precomputed_lookup {
                         let mv_now = self.current_table_frame(&context, parts.mv)?;
                         let mut narrowed = false;
-                        if parts.having.is_some() {
+                        if let Some(having) = parts.having {
                             context.register_table(
                                 "__ivm_mv_scan",
                                 mv_now.clone().into_view(),
@@ -4645,9 +4645,8 @@ impl IvmRuntime {
                                 "__ivm_affected_keys",
                                 affected.clone().into_view(),
                             )?;
-                            let having = parts.having.expect("checked above");
                             let key_condition =
-                                key_join_condition_null_safe("m", "a", &parts.group_keys);
+                                key_join_condition_null_safe("m", "a", parts.group_keys);
                             let sql = format!(
                                 "SELECT m.*, CASE WHEN NOT COALESCE(({having}), false) THEN true ELSE false END AS \"__ivm_having_fails\" \
                                  FROM __ivm_mv_scan m CROSS JOIN lookup l \

@@ -3257,9 +3257,7 @@ fn lookup_value_direction(expr: &Expr, lookup_column: &str) -> Option<(i8, bool)
                 Operator::Multiply => {
                     if left.1 && right.1 {
                         Some((0, true))
-                    } else if left.1 {
-                        Some((left.0 * right.0, false))
-                    } else if right.1 {
+                    } else if left.1 || right.1 {
                         Some((left.0 * right.0, false))
                     } else {
                         None
