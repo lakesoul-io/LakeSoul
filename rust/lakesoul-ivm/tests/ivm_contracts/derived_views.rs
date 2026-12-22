@@ -6825,6 +6825,124 @@ async fn aggregate_over_join_with_cross_source_or_filter_is_materialized() {
     );
 }
 
+/// A two-source inner join with a disjunctive cross-side residual (the Q19
+/// shape): the pair filter materializes the referenced side columns and
+/// maintains the join incrementally.
+#[test_log::test(tokio::test)]
+async fn two_source_join_with_disjunctive_residual_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = create_source(&runtime, &dir, &format!("ivm_or2_a_{suffix}")).await;
+    let b_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("bg", DataType::Utf8, false),
+        Field::new("w", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let b = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_or2_b_{suffix}"),
+                table_path(&dir, "or2_b"),
+                b_schema.clone(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let b_batch = |rows: &[(i64, &str, i64, &str)]| {
+        RecordBatch::try_new(
+            b_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.3))),
+            ],
+        )
+        .unwrap()
+    };
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Utf8, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_or2_mv_{suffix}"),
+                table_path(&dir, "or2_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["g".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT a.g, SUM(a.v + b.w) AS sum_v \
+         FROM {} a JOIN {} b ON a.k = b.k \
+         WHERE (a.g = 'x' AND b.bg = 'y') OR (a.g = 'z' AND b.w > 3) \
+         GROUP BY a.g",
+        mv.table_name, a.table_name, b.table_name
+    );
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[
+            (1, "x", 10, "insert"),
+            (2, "z", 20, "insert"),
+            (3, "z", 30, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    b.append_batch(
+        runtime.client(),
+        b_batch(&[
+            (1, "y", 5, "insert"),
+            (2, "y", 7, "insert"),
+            (3, "q", 9, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_sum_mv(runtime, &mv).await,
+        vec![("x".to_string(), 15), ("z".to_string(), 66)]
+    );
+
+    a.append_batch(runtime.client(), source_batch(&[(4, "x", 100, "insert")]))
+        .await
+        .unwrap();
+    b.append_batch(runtime.client(), b_batch(&[(4, "y", 2, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_sum_mv(runtime, &mv).await,
+        vec![("x".to_string(), 117), ("z".to_string(), 66)]
+    );
+
+    b.append_batch(runtime.client(), b_batch(&[(1, "y", 5, "delete")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_sum_mv(runtime, &mv).await,
+        vec![("x".to_string(), 102), ("z".to_string(), 66)]
+    );
+}
+
 async fn read_promo_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, Option<f64>)> {
     let context = SessionContext::new();
     context
