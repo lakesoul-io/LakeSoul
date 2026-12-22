@@ -23,13 +23,14 @@
 //! [`user_codecs`]: crate::distributed::codec::user_codecs
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::common::Result as DFResult;
 use datafusion::execution::FunctionRegistry;
 use datafusion::execution::SessionState;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion_distributed::{
-    DistributedExt, Worker, WorkerQueryContext, WorkerSessionBuilder,
+    DistributedExt, MemoryStatusMonitor, Worker, WorkerQueryContext, WorkerSessionBuilder,
 };
 
 use crate::cli::CoreArgs;
@@ -124,6 +125,11 @@ pub struct LakeSoulWorkerOptions {
     /// One execution memory budget shared by all tasks in this worker; see
     /// [`ExecutionMemoryArgs::create_pool`](crate::session::ExecutionMemoryArgs::create_pool).
     pub memory_pool: Arc<dyn MemoryPool>,
+    /// Worker memory status monitor, created by the standalone worker startup.
+    /// When set, it is attached to the worker for `WatchWorkerStatus`.
+    pub memory_monitor: Option<Arc<MemoryStatusMonitor>>,
+    /// Heartbeat interval for `WatchWorkerStatus`.
+    pub status_heartbeat_interval: Duration,
 }
 
 /// Builds a LakeSoul [`Worker`]: RuntimeEnv with warehouse object stores, the
@@ -143,9 +149,14 @@ pub fn lakesoul_worker(options: &LakeSoulWorkerOptions) -> crate::Result<Worker>
             )
             .build(),
     };
-    Ok(Worker::from_session_builder(builder)
+    let mut worker = Worker::from_session_builder(builder)
         .with_runtime_env(runtime)
-        .with_version(DISTRIBUTED_PROTOCOL_VERSION))
+        .with_version(DISTRIBUTED_PROTOCOL_VERSION)
+        .with_status_heartbeat_interval(options.status_heartbeat_interval);
+    if let Some(monitor) = &options.memory_monitor {
+        worker = worker.with_memory_monitor(Arc::clone(monitor));
+    }
+    Ok(worker)
 }
 
 /// IVM behaviour options configured for this worker process.

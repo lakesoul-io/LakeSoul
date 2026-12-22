@@ -543,7 +543,11 @@ impl QueryPlanner for LakeSoulDistributedQueryPlanner {
             Ok(plan) => plan,
             Err(e) => {
                 error!("use distributed planner: {}", e);
-                if !self.fallback_to_local {
+                // A configured query cap is a hard policy, even in development
+                // mode. Replanning locally would move all work to the coordinator.
+                if !self.fallback_to_local
+                    || matches!(&e, DataFusionError::Plan(msg) if msg.starts_with("max_tasks_per_query "))
+                {
                     return Err(e);
                 }
                 let plan = self

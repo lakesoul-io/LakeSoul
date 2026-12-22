@@ -1552,11 +1552,11 @@ pub(crate) async fn execute_distributed_runs_inner(
     session: &SessionContext,
     descriptor: CompactionDescriptor,
 ) -> Result<Vec<RunOutput>> {
-    if datafusion_distributed::DistributedConfig::from_config_options(
-        session.state().config().options(),
-    )?
-    .dynamic_task_count
-    {
+    let state = session.state();
+    let d_cfg = datafusion_distributed::DistributedConfig::from_config_options(
+        state.config().options(),
+    )?;
+    if d_cfg.dynamic_task_count {
         return Err(error("compaction requires static task assignment"));
     }
     let resolver = get_distributed_worker_resolver(session.state().config())?;
@@ -1564,6 +1564,7 @@ pub(crate) async fn execute_distributed_runs_inner(
         return Err(error("compaction requires at least one remote worker"));
     }
     let plan = distributed_compaction_plan_inner(descriptor.clone())?;
+    d_cfg.validate_query_tasks(&plan)?;
     let context = session.task_ctx();
     let mut stream = datafusion::physical_plan::execute_stream(plan, context.clone())?;
     let outputs_to_cleanup = AttemptOutputs::new(context, descriptor.has_blob_columns());

@@ -186,6 +186,11 @@ pub(crate) async fn maybe_search_distributed_window(
         Err(error) => return Err(error),
     };
 
+    // Direct plan construction bypasses the distributed planner, so enforce
+    // the query-wide task budget before committing to remote execution.
+    DistributedConfig::from_session_config(context.session_config())?
+        .validate_query_tasks(&plan)?;
+
     // Crossing this line commits to remote execution: errors never rerun the
     // query locally. Retain the coordinator snapshot's parent lease until all
     // remote probes and the global merge have completed.

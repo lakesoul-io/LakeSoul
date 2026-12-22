@@ -146,6 +146,7 @@ fn test_target_partitions_is_parameterized() {
             target_partitions: 1,
             bytes_per_partition: None,
             max_tasks_per_stage: 0,
+            max_tasks_per_query: 0,
             locality: None,
         });
         let ctx = factory
@@ -173,6 +174,7 @@ fn test_single_worker_raises_stage_task_cap() {
             target_partitions: 4,
             bytes_per_partition: None,
             max_tasks_per_stage: 0,
+            max_tasks_per_query: 0,
             locality: None,
         });
         let ctx = factory

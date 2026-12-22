@@ -1025,6 +1025,9 @@ impl LakeSoulSessionFactory {
                 builder = builder.with_distributed_max_tasks_per_stage(stage_tasks)?;
             }
 
+            builder =
+                builder.with_distributed_max_tasks_per_query(dist.max_tasks_per_query)?;
+
             // Availability policy gate in front of the distributed planner:
             // fast-fail in production, optional single-node fallback in
             // development.
