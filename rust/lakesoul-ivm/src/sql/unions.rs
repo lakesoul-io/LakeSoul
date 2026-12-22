@@ -297,8 +297,15 @@ fn union_branch(
     tables: &HashMap<String, IvmTable>,
 ) -> Result<UnionBranch> {
     let mut scalars = Vec::new();
-    let (source, output_columns, output_exprs, filter) =
-        collect_row(plan, tables, &mut scalars)?;
+    let mut scalar_values = Vec::new();
+    let mut direction_poisoned = false;
+    let (source, output_columns, output_exprs, filter) = collect_row(
+        plan,
+        tables,
+        &mut scalars,
+        &mut scalar_values,
+        &mut direction_poisoned,
+    )?;
     if !scalars.is_empty() {
         return Err(unsupported("a scalar subquery inside a UNION branch"));
     }
@@ -508,8 +515,15 @@ fn union_distinct_branch(
     tables: &HashMap<String, IvmTable>,
 ) -> Result<UnionBranch> {
     let mut scalars = Vec::new();
-    let (source, output_columns, output_exprs, filter) =
-        collect_row(plan, tables, &mut scalars)?;
+    let mut scalar_values = Vec::new();
+    let mut direction_poisoned = false;
+    let (source, output_columns, output_exprs, filter) = collect_row(
+        plan,
+        tables,
+        &mut scalars,
+        &mut scalar_values,
+        &mut direction_poisoned,
+    )?;
     if !scalars.is_empty() {
         return Err(unsupported("a scalar subquery inside a UNION branch"));
     }

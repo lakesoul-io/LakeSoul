@@ -52,8 +52,15 @@ pub(super) fn analyze_row(
     request: &AnalyzeRequest,
 ) -> Result<ViewSpec> {
     let mut scalars = Vec::new();
-    let (source, output_columns, output_exprs, filter) =
-        collect_row(plan, tables, &mut scalars)?;
+    let mut scalar_values = Vec::new();
+    let mut direction_poisoned = false;
+    let (source, output_columns, output_exprs, filter) = collect_row(
+        plan,
+        tables,
+        &mut scalars,
+        &mut scalar_values,
+        &mut direction_poisoned,
+    )?;
     if !scalars.is_empty() && source.primary_keys.is_empty() {
         return Err(unsupported(
             "a scalar subquery in a filter needs a keyed source",
@@ -103,7 +110,14 @@ pub(super) fn analyze_row(
         scalar: if scalars.is_empty() {
             None
         } else {
-            Some(RowScalarSpec { tables: scalars })
+            Some(RowScalarSpec {
+                tables: scalars,
+                values: if direction_poisoned {
+                    Vec::new()
+                } else {
+                    scalar_values
+                },
+            })
         },
     })
 }
@@ -112,10 +126,18 @@ pub(super) fn collect_row(
     plan: &LogicalPlan,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<RowParts> {
     match peel(plan) {
         LogicalPlan::Projection(projection) => {
-            let (source, _, _, filter) = collect_row(&projection.input, tables, scalars)?;
+            let (source, _, _, filter) = collect_row(
+                &projection.input,
+                tables,
+                scalars,
+                scalar_values,
+                direction_poisoned,
+            )?;
             let mut names = Vec::with_capacity(projection.expr.len());
             let mut exprs = Vec::with_capacity(projection.expr.len());
             for expr in &projection.expr {
@@ -166,11 +188,22 @@ pub(super) fn collect_row(
             Ok((source, Some(names), exprs, filter))
         }
         LogicalPlan::Filter(filter) => {
-            let (source, output_columns, output_exprs, previous) =
-                collect_row(&filter.input, tables, scalars)?;
+            let (source, output_columns, output_exprs, previous) = collect_row(
+                &filter.input,
+                tables,
+                scalars,
+                scalar_values,
+                direction_poisoned,
+            )?;
             let filter = Some(combine_filter(
                 previous,
-                render_scalar_filter(&filter.predicate, tables, scalars)?,
+                render_scalar_filter(
+                    &filter.predicate,
+                    tables,
+                    scalars,
+                    scalar_values,
+                    direction_poisoned,
+                )?,
             ));
             Ok((source, output_columns, output_exprs, filter))
         }
@@ -189,7 +222,13 @@ pub(super) fn collect_row(
                 source,
                 output_columns,
                 Vec::new(),
-                scalar_scan_filter(&scan.filters, tables, scalars)?,
+                scalar_scan_filter(
+                    &scan.filters,
+                    tables,
+                    scalars,
+                    scalar_values,
+                    direction_poisoned,
+                )?,
             ))
         }
         other if derived_sourceable(other) => {
@@ -224,12 +263,20 @@ fn scalar_scan_filter(
     filters: &[Expr],
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<Option<String>> {
     let mut filter: Option<String> = None;
     for predicate in filters {
         filter = Some(combine_filter(
             filter,
-            render_scalar_filter(predicate, tables, scalars)?,
+            render_scalar_filter(
+                predicate,
+                tables,
+                scalars,
+                scalar_values,
+                direction_poisoned,
+            )?,
         ));
     }
     Ok(filter)
@@ -241,10 +288,18 @@ fn render_scalar_filter(
     expr: &Expr,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<String> {
     let mut terms = Vec::new();
     for conjunct in split_conjunction(expr) {
-        terms.push(render_scalar_term(conjunct, tables, scalars)?);
+        terms.push(render_scalar_term(
+            conjunct,
+            tables,
+            scalars,
+            scalar_values,
+            direction_poisoned,
+        )?);
     }
     Ok(terms.join(" AND "))
 }
@@ -255,6 +310,8 @@ fn render_scalar_term(
     expr: &Expr,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<String> {
     if !contains_scalar_subquery(expr) {
         return render_filter(expr);
@@ -277,25 +334,54 @@ fn render_scalar_term(
             ));
         }
     };
-    match (binary.left.as_ref(), binary.right.as_ref()) {
+    // The passing set's direction as the scalar grows: `other > subq`
+    // shrinks it, `subq > other` grows it; equality is not monotonic and
+    // poisons the direction for the whole filter.
+    let (decreasing, rendered, sql) = match (binary.left.as_ref(), binary.right.as_ref())
+    {
         (Expr::ScalarSubquery(subquery), other) if !contains_scalar_subquery(other) => {
-            Ok(format!(
-                "({}) {operator} {}",
-                render_scalar_subquery(subquery, tables, scalars)?,
-                render_filter(other)?
-            ))
+            let sql = render_scalar_subquery(subquery, tables, scalars)?;
+            let decreasing = match binary.op {
+                Operator::Gt | Operator::GtEq => Some(false),
+                Operator::Lt | Operator::LtEq => Some(true),
+                _ => None,
+            };
+            (
+                decreasing,
+                format!("({sql}) {operator} {}", render_filter(other)?),
+                sql,
+            )
         }
         (other, Expr::ScalarSubquery(subquery)) if !contains_scalar_subquery(other) => {
-            Ok(format!(
-                "{} {operator} ({})",
-                render_filter(other)?,
-                render_scalar_subquery(subquery, tables, scalars)?
-            ))
+            let sql = render_scalar_subquery(subquery, tables, scalars)?;
+            let decreasing = match binary.op {
+                Operator::Gt | Operator::GtEq => Some(true),
+                Operator::Lt | Operator::LtEq => Some(false),
+                _ => None,
+            };
+            (
+                decreasing,
+                format!("{} {operator} ({sql})", render_filter(other)?),
+                sql,
+            )
         }
-        _ => Err(unsupported(
-            "a scalar subquery is only maintained standalone in a comparison",
-        )),
+        _ => {
+            return Err(unsupported(
+                "a scalar subquery is only maintained standalone in a comparison",
+            ));
+        }
+    };
+    match decreasing {
+        None => *direction_poisoned = true,
+        Some(decreasing) => match scalar_values.iter().find(|value| value.sql == sql) {
+            Some(existing) if existing.decreasing != decreasing => {
+                *direction_poisoned = true;
+            }
+            Some(_) => {}
+            None => scalar_values.push(RowScalarValueSpec { sql, decreasing }),
+        },
     }
+    Ok(rendered)
 }
 
 /// Render one scalar subquery to self-contained SQL over its tables, which the

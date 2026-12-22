@@ -2024,6 +2024,12 @@ pub struct HavingLookupSpec {
     /// The name the joined lookup value carries in the recompute SQL; the
     /// rendered `having` references it.
     pub column: String,
+    /// Whether the HAVING predicate's passing set shrinks as the lookup
+    /// value grows (every comparison against the lookup column is
+    /// monotonic in the same direction).  Lets a global lookup change that
+    /// only raises the bar skip the full source re-evaluation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decreasing: bool,
     /// An optional filter the lookup rows must satisfy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -5287,6 +5293,7 @@ impl IvmRuntime {
                         right_keys: lookup.right_keys.clone(),
                         column: lookup.column.clone(),
                         filter: lookup.filter.clone(),
+                        decreasing: lookup.decreasing,
                     }),
                     None => None,
                 },
@@ -5897,7 +5904,10 @@ impl IvmRuntime {
                                 self.open_table_by_id(&table.table_id).await?,
                             ));
                         }
-                        Some(RowScalarView { tables })
+                        Some(RowScalarView {
+                            tables,
+                            values: spec.values.clone(),
+                        })
                     }
                     None => None,
                 };

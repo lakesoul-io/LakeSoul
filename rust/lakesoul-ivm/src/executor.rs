@@ -335,6 +335,79 @@ fn rewrite_filter_columns(filter: &str, mapping: &HashMap<String, String>) -> St
     out
 }
 
+/// Structural identity of a derived join step ignoring which of its output
+/// columns this consumer needs.  The same join analyzed for an outer query
+/// and for a subquery over it (Q11's aggregate source and HAVING lookup)
+/// prunes different payload columns, so their specs differ only in the
+/// output column set; the wider step's table then serves both consumers
+/// (reuse re-checks that the cached schema exposes the mapped columns).
+/// Returns `None` for shapes whose output set is part of their identity.
+fn spec_dedup_key(spec: &ViewSpec) -> Option<String> {
+    let mut normalized = spec.clone();
+    let supported = match &mut normalized {
+        ViewSpec::Join {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::LookupJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::CrossJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::LeftJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::FullJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        } => {
+            output_columns.clear();
+            left_value.clear();
+            right_value.clear();
+            payload_names.clear();
+            true
+        }
+        ViewSpec::MultiJoin { columns, .. } => {
+            columns.clear();
+            true
+        }
+        ViewSpec::MultiLookupJoin { output_columns, .. } => {
+            output_columns.clear();
+            true
+        }
+        ViewSpec::SemiAnti { output_columns, .. } => {
+            output_columns.clear();
+            true
+        }
+        _ => false,
+    };
+    if !supported {
+        return None;
+    }
+    definition_hash(&normalized)
+        .ok()
+        .map(|hash| format!("specdup:{hash}"))
+}
+
 fn plan_key(plan: &LogicalPlan) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in format!("{plan:?}").bytes() {
@@ -3738,11 +3811,28 @@ impl IvmSqlExecutor {
         }
         // Two occurrences of the same CTE may differ only in relation aliases;
         // their normalized specs are identical, so reuse the step table (and
-        // skip creating a new one).
+        // skip creating a new one).  The structural key additionally ignores
+        // the output column set: the same join analyzed for the outer query
+        // and for a HAVING/IN subquery over it (Q11) prunes different payload
+        // columns, but the wider step's table serves both — reuse is gated
+        // on the cached schema exposing every column this context maps to.
         let spec_key = format!("spec:{}", definition_hash(&spec)?);
-        if let Some(step) = caches.derived.get(&spec_key).cloned() {
+        let dedup_key = spec_dedup_key(&spec);
+        let cached = caches.derived.get(&spec_key).cloned().or_else(|| {
+            dedup_key
+                .as_ref()
+                .and_then(|key| caches.derived.get(key).cloned())
+        });
+        if let Some(step) = cached {
             let mapping = derived_output_mapping(&spec, subplan, tables)?.rename;
-            return Ok((step.table, step.view_id, mapping));
+            if mapping
+                .iter()
+                .all(|(_, column)| step.table.schema.field_with_name(column).is_ok())
+            {
+                return Ok((step.table, step.view_id, mapping));
+            }
+            // The cached step does not expose this context's columns;
+            // fall through and materialize a dedicated one.
         }
         // The materialized columns must cover every subplan output field
         // (the replacement projection renames them back).
@@ -3904,6 +3994,13 @@ impl IvmSqlExecutor {
                 mapping: mapping.clone(),
             },
         );
+        if let Some(key) = &dedup_key {
+            caches.derived.entry(key.clone()).or_insert(CachedDerived {
+                table: table.clone(),
+                view_id: view_id.clone(),
+                mapping: mapping.clone(),
+            });
+        }
         Ok((table, view_id, mapping))
     }
 
