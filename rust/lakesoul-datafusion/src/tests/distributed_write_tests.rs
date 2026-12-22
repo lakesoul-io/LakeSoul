@@ -1239,6 +1239,8 @@ pub(crate) async fn spawn_fail_partition_workers(
         let options = LakeSoulWorkerOptions {
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
+            memory_monitor: None,
+            status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker =
             crate::distributed::lakesoul_worker(&options)?.with_runtime_env(runtime);
@@ -1481,6 +1483,8 @@ pub(crate) async fn spawn_gated_workers(
         let options = LakeSoulWorkerOptions {
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
+            memory_monitor: None,
+            status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker =
             crate::distributed::lakesoul_worker(&options)?.with_runtime_env(runtime);

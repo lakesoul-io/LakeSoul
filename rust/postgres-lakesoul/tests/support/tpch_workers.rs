@@ -67,6 +67,8 @@ impl Workers {
                     ..CoreArgs::default()
                 },
                 memory_pool: ExecutionMemoryArgs::default().create_pool(),
+                memory_monitor: None,
+                status_heartbeat_interval: std::time::Duration::from_secs(1),
             };
             self.tasks.spawn(async move {
                 spawn_lakesoul_worker(&options, listener)

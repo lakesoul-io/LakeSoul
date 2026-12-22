@@ -212,6 +212,8 @@ pub(crate) async fn spawn_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
         let options = LakeSoulWorkerOptions {
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
+            memory_monitor: None,
+            status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         join_set.spawn(async move {
             crate::distributed::spawn_lakesoul_worker(&options, listener)
@@ -263,6 +265,7 @@ pub(super) fn distributed_factory_sized(
                 target_partitions,
                 bytes_per_partition,
                 max_tasks_per_stage: 0,
+                max_tasks_per_query: 0,
                 locality: None,
             },
         ),
@@ -584,6 +587,7 @@ async fn test_merge_work_units_pinned_to_one_task_inner() -> Result<()> {
             target_partitions: 5,
             bytes_per_partition: Some(1),
             max_tasks_per_stage: 0,
+            max_tasks_per_query: 0,
             locality: None,
         });
     let single_node = single_node_factory(client.clone())?;
@@ -1317,6 +1321,8 @@ pub(crate) async fn spawn_gated_workers(
         let options = LakeSoulWorkerOptions {
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
+            memory_monitor: None,
+            status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker = crate::distributed::lakesoul_worker(&options)
             .unwrap()
@@ -1799,6 +1805,7 @@ async fn test_append_only_scan_fans_out_over_tasks_inner(
             target_partitions: FILES,
             bytes_per_partition: Some(1),
             max_tasks_per_stage: 0,
+            max_tasks_per_query: 0,
             locality,
         });
     let single_node = single_node_factory(client.clone())?;
@@ -3601,6 +3608,8 @@ async fn spawn_observable_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
         let options = LakeSoulWorkerOptions {
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
+            memory_monitor: None,
+            status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker = crate::distributed::lakesoul_worker(&options).unwrap();
         let observability = worker.with_observability_service(Arc::new(
@@ -3958,6 +3967,8 @@ fn test_a_read_failing_after_progress_fails_distributed_query() {
                 &crate::distributed::LakeSoulWorkerOptions {
                     core_args: CoreArgs::default(),
                     memory_pool: ExecutionMemoryArgs::default().create_pool(),
+                    memory_monitor: None,
+                    status_heartbeat_interval: std::time::Duration::from_secs(1),
                 },
             )?
             .with_runtime_env(runtime);
@@ -4962,6 +4973,7 @@ async fn test_merge_on_read_locality_keeps_buckets_on_their_workers_inner() -> R
             target_partitions: 2,
             bytes_per_partition: Some(1),
             max_tasks_per_stage: 0,
+            max_tasks_per_query: 0,
             locality: Some(LocalityOptions::default()),
         });
     let rows_sql = format!("SELECT part, id, v FROM {table} ORDER BY id");
@@ -5467,6 +5479,8 @@ fn test_a_failing_read_cleans_up_tasks_and_recovers() {
                 &crate::distributed::LakeSoulWorkerOptions {
                     core_args: CoreArgs::default(),
                     memory_pool: ExecutionMemoryArgs::default().create_pool(),
+                    memory_monitor: None,
+                    status_heartbeat_interval: std::time::Duration::from_secs(1),
                 },
             )?
             .with_runtime_env(runtime);

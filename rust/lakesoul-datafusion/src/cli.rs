@@ -258,6 +258,14 @@ pub struct DistributedArgs {
     )]
     pub distributed_max_tasks_per_stage: usize,
 
+    /// Maximum total planned worker tasks per query. Zero disables the limit.
+    #[clap(
+        long,
+        env = "LAKESOUL_DISTRIBUTED_MAX_TASKS_PER_QUERY",
+        default_value_t = 0
+    )]
+    pub distributed_max_tasks_per_query: usize,
+
     /// Place append-only scan pieces on stable workers by rendezvous hashing,
     /// so repeated scans of a file hit the worker cache that already holds
     /// it. Off by default.
@@ -464,6 +472,7 @@ impl DistributedArgs {
             fallback_to_local: self.distributed_fallback_local,
             target_partitions,
             max_tasks_per_stage: self.distributed_max_tasks_per_stage,
+            max_tasks_per_query: self.distributed_max_tasks_per_query,
             locality,
             ..DistributedOptions::default()
         };

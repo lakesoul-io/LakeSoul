@@ -11,18 +11,19 @@
 //! resolve their object stores.
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{ErrorKind, IsTerminal};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 use lakesoul_common::misc::JiffTime;
 use lakesoul_datafusion::cli::{CoreArgs, IvmArgs};
 use lakesoul_datafusion::distributed::{
-    DISTRIBUTED_PROTOCOL_VERSION, LakeSoulWorkerOptions, set_ivm_worker_options,
-    spawn_lakesoul_worker,
+    DISTRIBUTED_PROTOCOL_VERSION, LakeSoulWorkerOptions, MemoryMonitorConfig,
+    MemoryStatusMonitor, set_ivm_worker_options, spawn_lakesoul_worker,
 };
-use lakesoul_datafusion::session::ExecutionMemoryArgs;
+use lakesoul_datafusion::session::{ExecutionMemoryArgs, parse_memory_limit};
 use lakesoul_observability::{
     LogFormat, MemorySamplingArgs, PrometheusMetricsConfig, TracingConfig, allocator,
     init_tracing, install_prometheus_metrics, spawn_reload_on_sighup,
@@ -64,6 +65,35 @@ struct Args {
 
     #[command(flatten)]
     memory_sampling: MemorySamplingArgs,
+
+    /// Memory pressure threshold; any pool or RSS ratio at or above this enters Overloaded.
+    #[arg(long, env = "LAKESOUL_WORKER_MEMORY_THRESHOLD", default_value_t = 0.85)]
+    memory_threshold: f64,
+
+    /// Cooldown in seconds before returning to Normal after ratios drop below the threshold.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_MEMORY_COOLDOWN_SECS",
+        default_value_t = 30
+    )]
+    memory_cooldown_secs: u64,
+
+    /// Pod memory limit override in bytes (K/M/G/Ki/Mi/Gi accepted); unset reads cgroup.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_POD_MEMORY_LIMIT",
+        value_parser = parse_memory_limit
+    )]
+    pod_memory_limit: Option<usize>,
+
+    /// WatchWorkerStatus heartbeat interval in milliseconds.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_STATUS_HEARTBEAT_MS",
+        default_value_t = 1000,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    status_heartbeat_ms: u64,
 }
 
 /// Parse and run the standalone `lakesoul-worker` command line.
@@ -98,7 +128,18 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
         ivm_runtime,
         memory,
         memory_sampling,
+        memory_threshold,
+        memory_cooldown_secs,
+        pod_memory_limit,
+        status_heartbeat_ms,
     } = args;
+    if !(memory_threshold > 0.0 && memory_threshold <= 1.0) {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("worker memory threshold must be in (0, 1], got {memory_threshold}"),
+        )
+        .into());
+    }
 
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(core.worker_threads.max(2))
@@ -143,6 +184,26 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
             // bind their gauges to it.
             memory.install_vortex_decode_budget()?;
             let memory_pool = memory.create_pool();
+            let memory_monitor = MemoryStatusMonitor::new(
+                Arc::clone(&memory_pool),
+                memory.memory_limit as u64,
+                Duration::from_millis(memory_sampling.memory_sample_interval_ms),
+                MemoryMonitorConfig {
+                    threshold: memory_threshold,
+                    cooldown: Duration::from_secs(memory_cooldown_secs),
+                    pod_memory_limit_bytes: pod_memory_limit
+                        .filter(|bytes| *bytes > 0)
+                        .map(|bytes| bytes as u64),
+                },
+            );
+            memory_monitor.start()?;
+            info!(
+                pool_limit_bytes = memory.memory_limit,
+                pod_limit_bytes = ?memory_monitor.pod_limit_bytes(),
+                threshold = memory_threshold,
+                cooldown_secs = memory_cooldown_secs,
+                "worker memory monitor started"
+            );
             {
                 let pool = Arc::clone(&memory_pool);
                 memory_sampling.spawn(allocator::stats_reader(), move || pool.reserved())?;
@@ -177,6 +238,8 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
             let options = LakeSoulWorkerOptions {
                 core_args: core,
                 memory_pool,
+                memory_monitor: Some(memory_monitor),
+                status_heartbeat_interval: Duration::from_millis(status_heartbeat_ms),
             };
             let addr: SocketAddr = format!("{bind}:{port}").parse()?;
             let listener = tokio::net::TcpListener::bind(addr).await?;

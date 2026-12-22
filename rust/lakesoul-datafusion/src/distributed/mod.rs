@@ -85,6 +85,9 @@ mod trace_context;
 pub(crate) mod vector_batch_codec;
 pub mod worker;
 
+pub use datafusion_distributed::{
+    MemoryMonitorConfig, MemoryPressureState, MemorySnapshot, MemoryStatusMonitor,
+};
 pub use planner::LakeSoulDistributedQueryPlanner;
 pub use resolver::{
     KubernetesDiscovery, StaticWorkerResolver, WorkerDiscovery, WorkerSnapshot,
@@ -181,6 +184,9 @@ pub struct DistributedOptions {
     /// count leaves all but one of them idle. Raising it lets a stage fan a
     /// scan or keyed merge out over several tasks per worker.
     pub max_tasks_per_stage: usize,
+    /// Cap the sum of all planned worker tasks, excluding the coordinator head.
+    /// Zero disables the cap. Requires static task planning.
+    pub max_tasks_per_query: usize,
     /// Cache-locality placement of append-only scan tasks (see
     /// [`locality`]). `None` keeps the default split and random routing.
     pub locality: Option<locality::LocalityOptions>,
@@ -194,6 +200,7 @@ impl Default for DistributedOptions {
             target_partitions: 4,
             bytes_per_partition: None,
             max_tasks_per_stage: 0,
+            max_tasks_per_query: 0,
             locality: None,
         }
     }
