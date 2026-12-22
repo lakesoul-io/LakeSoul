@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul provides full-text search built on a **Tantivy** index. The index is stored on the same object store as the table data, is built incrementally as data is written, and is queried through the scan API, through Daft, or through the DataFusion SQL engine.
 
-Because a row may be updated after it was indexed, the index can contain stale versions of it. Every search therefore runs an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches.
+Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score queries on tables without CDC, where one split fully covers a bucket's only active file and the analyzer configuration matches, the exact-cover fast path returns candidates and scores directly from the index; updates, appends, compaction, CDC, payload projections and extra filters still use verification.
 
 The Python SDK supports:
 
@@ -150,10 +150,35 @@ table.build_text_index(rebuild=True)
 
 ## Text search through the scan API
 
-Text search is triggered through the scan API by setting `reader_options`:
+Text search is triggered through the scan API by setting `reader_options`.
+
+For a global BM25 top-k consistent with DataFusion SQL, set
+`text_search_order_by="true"` and `text_search_limit="k"`:
 
 ```python
 matches = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",   # ORDER BY text_score DESC
+            "text_search_limit": "10",        # LIMIT 10
+        }
+    )
+    .to_arrow_table()
+)
+print(matches.column("id").to_pylist())
+```
+
+This uses the same per-bucket candidate budget as SQL `LIMIT 10`
+(`max(10 × 10, 100)`), sorts by BM25 descending (ties by primary key ascending),
+and truncates to `text_search_limit`; the internal score column is hidden unless
+`text_search_scores=true` is requested.
+
+The lower-level candidate mode remains available (unsorted, for custom merges):
+
+```python
+candidates = (
     table.scan()
     .options(
         reader_options={
@@ -163,7 +188,6 @@ matches = (
     )
     .to_arrow_table()
 )
-print(matches.column("id").to_pylist())
 ```
 
 Supported `reader_options`:
@@ -172,11 +196,13 @@ Supported `reader_options`:
 |-----|-------------|---------|
 | `text_search_query` | Query string (required) | - |
 | `text_search_column` | Text column to search | auto-detected when the table has one text column |
+| `text_search_order_by` | `"true"` enables global BM25 ordering (ties by primary key ascending); requires `text_search_limit` | `false` |
+| `text_search_limit` | Global row limit, equivalent to SQL `LIMIT`; enables the `max(10 × limit, 100)` per-bucket candidate budget | - |
 | `text_search_top_k` | Candidate count per shard (bucket) | 10 |
 | `text_search_scores` | Expose the BM25 score of each verified row in the reserved `__lakesoul_text_score` column; requesting scores also enables the verification pass | `false` |
 | `text_search_verify` | Run the exact verification pass over the current rows | `true` |
 
-Each per-bucket reader searches its own index and keeps its top-`top_k` candidates; the native reader then verifies every candidate against the current row text after merge-on-read, so updated or deleted rows never leak into the result. The result is the set of exact matches among the candidates, bounded by `top_k × number_of_shards`; the scan itself does not order them. Set `text_search_scores=true` to also read each row's BM25 score (as computed by the bucket's index) in the reserved `__lakesoul_text_score` column — `lakesoul.daft.text_search` uses it to rank results globally.
+Each per-bucket reader searches its own index and keeps its top-`top_k` candidates; the native reader then verifies every candidate against the current row text after merge-on-read, so updated or deleted rows never leak into the result. In low-level mode the result is the set of exact matches among the candidates, bounded by `top_k × number_of_shards`, and is not globally ordered. Ordered mode collects candidates with the SQL-equivalent budget and returns the global top-k; the documented ordering applies to `to_arrow_table()`, `to_batches()`, `to_reader()`, and `to_daft()`. Set `text_search_scores=true` to also read each row's BM25 score in the reserved `__lakesoul_text_score` column — `lakesoul.daft.text_search` uses it to rank results globally.
 
 The text column is read from the table properties, so for a single text column you only need to provide the query. When the table has multiple text columns, set `text_search_column` explicitly.
 
@@ -243,14 +269,16 @@ LIMIT 10;
 
 `text_match` works on tables without a text index too, again as an exact full-scan predicate. When several `text_match` terms are combined with `AND`, only the first one is pushed down as an index search; all of them are still evaluated exactly.
 
-Plain query text is analyzed into terms that are OR-combined (each term contributes to the BM25 score), so a Chinese sentence matches documents that share its words instead of being parsed as an exact phrase. Explicit Tantivy syntax is also supported: quoted phrases (`"quick fox"`) require `with_positions=true`, and boolean operators (`AND`, `OR`, `NOT`, parentheses) refine the query.
+Plain query text is analyzed into terms that are OR-combined (each term contributes to the BM25 score), so a Chinese sentence matches documents that share its words instead of being parsed as an exact phrase. Punctuation such as hyphens, plus signs, parentheses and colons is treated as ordinary text by default, for example `COVID-19`, `0-dimensional`, `Ca2+`, `(SIDS)`, `c++` and `8*13`. Only explicit syntax forms use Tantivy's query parser: quoted phrases (`"quick fox"`, requiring `with_positions=true`), standalone `AND`/`OR`/`NOT`/`TO`, a leading unary `+`/`-` (`+apple`, `-banana`), the `text:` field prefix, prefix/suffix wildcards (`appl*`, `*.xaml`), fuzzy terms (`apple~1`) and boosts (`apple^2`).
 
 ## Query syntax and analyzers
 
-- Plain text (no quotes, parentheses or boolean operators) is analyzed into terms with the index analyzer and OR-combined, so Chinese sentences match by words rather than as one phrase.
-- Query strings with explicit syntax are parsed with Tantivy's query parser on the indexed text field; `AND`/`OR`/`NOT` and parentheses refine the query.
+- Natural-language queries are analyzed into terms with the index analyzer and OR-combined, so Chinese sentences match by words rather than as one phrase; embedded `-`, `+`, parentheses, colons and mid-token `*` (for example `8*13`, `16:9`) are not treated as query syntax.
+- Only explicit syntax uses Tantivy's query parser: quoted phrases, standalone uppercase `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, the `text:` field prefix, prefix/suffix wildcards, `~` fuzzy and `^` boost terms.
+- Parentheses alone no longer trigger the parser; grouping such as `(apple OR pie)` still does through its `OR`, while `(SIDS)` is ordinary punctuation.
 - Quoted phrases match consecutive positions; they need `with_positions=true` (the default). With positions disabled, phrase syntax cannot match.
-- The analyzer is fixed at index time by `tokenizer`. The `jieba` analyzer segments Chinese words and lowercases the tokens; `default`/`en_stem` are Tantivy's word-boundary analyzers. The SQL/Daft surface has no query-time analyzer override — searching a jieba index with the query string is always consistent with how the text was indexed (the ES-compatible gateway's `match` query does accept an `analyzer`).
+- The analyzer is fixed at index time by `tokenizer`. The `jieba` analyzer segments Chinese words, drops pure punctuation/whitespace tokens and lowercases the rest; `default`/`en_stem` are Tantivy's word-boundary analyzers. The SQL/Daft surface has no query-time analyzer override — searching a jieba index with the query string is always consistent with how the text was indexed (the ES-compatible gateway's `match` query does accept an `analyzer`).
+- The `jieba` analyzer now keeps only tokens containing a letter, digit or CJK character and renumbers positions contiguously; punctuation therefore no longer enters BM25 document lengths or matching, and quoted Chinese phrases match only contiguous token sequences. Existing jieba indexes remain searchable; rebuild them to obtain the corrected document lengths and phrase behavior.
 
 ## How it works
 

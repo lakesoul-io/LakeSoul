@@ -30,6 +30,10 @@ pub enum TextError {
     /// Invalid configuration or corrupted index data.
     #[error("{0}")]
     Invalid(String),
+
+    /// A strictly increasing split writer received a non-increasing key.
+    #[error("text split keys must be strictly increasing: {current} follows {previous}")]
+    NonIncreasingKey { current: u64, previous: u64 },
 }
 
 /// Result alias of the text index crate.

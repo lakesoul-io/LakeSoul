@@ -17,12 +17,16 @@
 //! {table dir}/_text_index/{column}/{partition_desc}/{bucket_id}/{split_id}.split
 //! ```
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use lakesoul_common::CatalogSegment;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
+use object_store::WriteMultipart;
 use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
 use tantivy::merge_policy::NoMergePolicy;
@@ -48,6 +52,17 @@ const BUNDLE_FOOTER_LEN_BYTES: usize = 4;
 
 /// Default writer memory budget while building a split.
 pub const DEFAULT_WRITER_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
+
+/// Chunk size of the streaming split upload.
+///
+/// The bundle is produced from local Tantivy files and written to the object
+/// store in bounded chunks; it never needs to exist as one in-memory buffer.
+/// One chunk is buffered and at most one upload is in flight, which keeps
+/// multipart behaviour correct for sequential backends as well as S3-like
+/// ones.
+const BUNDLE_UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Size of one local read while streaming a Tantivy file into the bundle.
+const BUNDLE_READ_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Environment variable overriding the local split cache directory.
 pub const ENV_SPLIT_CACHE_DIR: &str = "LAKESOUL_TEXT_SPLIT_CACHE_DIR";
@@ -124,11 +139,225 @@ struct BundleFooter {
     files: Vec<BundleFile>,
 }
 
+/// How a streaming split writer treats primary keys it receives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextSplitMode {
+    /// Arbitrary order and repeated keys: the last occurrence of a key wins.
+    Upsert,
+    /// Keys must be strictly increasing (and therefore unique). A violation
+    /// is rejected before the split is published.
+    StrictlyIncreasing,
+}
+
+/// A split being built incrementally from `(primary key, text)` rows.
+///
+/// Unlike [`write_split`], this writer never needs the whole input in memory.
+/// The Tantivy index is built in a local temporary directory; [`finish`]
+/// commits, force-merges it into one segment, and streams the bundle to the
+/// object store. Dropping the writer before `finish` discards the temporary
+/// index without publishing anything.
+pub struct TextSplitWriter {
+    // Drop order matters: stop the writer (and release its lock) before the
+    // index directory, and remove the directory last.
+    writer: IndexWriter,
+    index: Index,
+    temp_dir: tempfile::TempDir,
+    text_schema: TextSchema,
+    mode: TextSplitMode,
+    force_single_segment: bool,
+    last_id: Option<u64>,
+    added_docs: u64,
+    split_id: String,
+    filename: String,
+}
+
+impl TextSplitWriter {
+    /// Create a local staging index for a new split.
+    ///
+    /// By default the finished split has one segment: background merging is
+    /// disabled and `finish` merges explicitly. Use
+    /// [`TextSplitWriter::with_force_single_segment`] to keep Tantivy's normal
+    /// merge policy and allow multiple segments instead.
+    pub fn new(
+        config: &TextIndexConfig,
+        memory_budget: usize,
+        mode: TextSplitMode,
+    ) -> Result<Self> {
+        Self::with_force_single_segment(config, memory_budget, mode, true)
+    }
+
+    /// Create a writer and choose whether the split must end in one segment.
+    ///
+    /// Multi-segment splits remain one bundle object and can still be opened
+    /// and searched normally; an opened split only needs its immutable
+    /// segments. Building without the final rewrite of every posting list can
+    /// be cheaper, at the cost of segment-level query overhead.
+    pub fn with_force_single_segment(
+        config: &TextIndexConfig,
+        memory_budget: usize,
+        mode: TextSplitMode,
+        force_single_segment: bool,
+    ) -> Result<Self> {
+        let split_id = uuid::Uuid::new_v4().simple().to_string();
+        let filename = format!("{split_id}.split");
+        let temp_dir = tempfile::tempdir()?;
+        let text_schema = TextSchema::build(config);
+        let index = Index::create_in_dir(temp_dir.path(), text_schema.schema.clone())?;
+        register_tokenizers(&index);
+        let budget = memory_budget.max(15_000_000);
+        // A single indexing thread produces a single segment per commit for
+        // batches that fit the memory budget.
+        let writer: IndexWriter = index.writer_with_num_threads(1, budget)?;
+        if force_single_segment {
+            // Large batches flush several segments while indexing; merging is
+            // done explicitly in `finish`. Background merges are disabled so
+            // they cannot retire segments between the id lookup and the
+            // forced merge.
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+        }
+        Ok(Self {
+            writer,
+            index,
+            temp_dir,
+            text_schema,
+            mode,
+            force_single_segment,
+            last_id: None,
+            added_docs: 0,
+            split_id,
+            filename,
+        })
+    }
+
+    /// Number of documents added so far.
+    pub fn num_documents(&self) -> u64 {
+        self.added_docs
+    }
+
+    /// Add one document.
+    ///
+    /// In [`TextSplitMode::Upsert`] this deletes the primary key before adding
+    /// the document, so the last occurrence wins. In
+    /// [`TextSplitMode::StrictlyIncreasing`] the key must be greater than the
+    /// previous one; an error leaves the caller free to discard the writer.
+    pub fn add_document(&mut self, id: u64, text: &str) -> Result<()> {
+        if self.mode == TextSplitMode::StrictlyIncreasing {
+            if let Some(last) = self.last_id
+                && id <= last
+            {
+                return Err(TextError::NonIncreasingKey {
+                    current: id,
+                    previous: last,
+                });
+            }
+        } else {
+            // Upsert semantics: the last document of a primary key wins. A
+            // rebuilt shard reads every active data file, so an updated row
+            // appears once per version; without this the split would index all
+            // of them and only the exact verification pass would drop the
+            // stale copies.
+            self.writer
+                .delete_term(Term::from_field_u64(self.text_schema.pk_field, id));
+        }
+        let mut document = TantivyDocument::new();
+        document.add_u64(self.text_schema.pk_field, id);
+        document.add_text(self.text_schema.text_field, text);
+        self.writer.add_document(document)?;
+        self.last_id = Some(id);
+        self.added_docs += 1;
+        Ok(())
+    }
+
+    /// Commit the staged index, merge it to one segment, and upload the
+    /// bundle. Returns the catalog entry of the new split.
+    pub async fn finish(
+        self,
+        store: &Arc<dyn ObjectStore>,
+        index_prefix: &str,
+    ) -> Result<TextSplitEntry> {
+        let TextSplitWriter {
+            mut writer,
+            index,
+            temp_dir,
+            split_id,
+            filename,
+            added_docs,
+            mode,
+            force_single_segment,
+            ..
+        } = self;
+        info!(
+            index_prefix,
+            split_id,
+            docs = added_docs,
+            mode = ?mode,
+            "building text index split"
+        );
+        // Opt-in stage timing for benchmark/field diagnostics; silent unless
+        // LAKESOUL_TEXT_PROFILE is set, so it does not affect normal builds.
+        let profile = std::env::var_os("LAKESOUL_TEXT_PROFILE").is_some();
+        let t0 = Instant::now();
+        writer.commit()?;
+        let commit_s = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        if force_single_segment {
+            // Large batches may flush more than one segment; merge them into
+            // one so an opened split has a single segment and no per-segment
+            // query overhead.
+            let segment_ids = index.searchable_segment_ids()?;
+            if segment_ids.len() > 1 {
+                writer.merge(&segment_ids).wait()?;
+                writer.commit()?;
+            }
+        }
+        writer.wait_merging_threads()?;
+        let merge_s = t1.elapsed().as_secs_f64();
+        // Live documents only: `delete_term` tombstones the superseded copies.
+        let num_docs = index.reader()?.searcher().num_docs();
+        drop(index);
+
+        let object_path = ObjectPath::from(format!(
+            "{}/{}",
+            index_prefix.trim_end_matches('/'),
+            filename
+        ));
+        let t2 = Instant::now();
+        let (file_size, file_count) =
+            upload_bundle_streaming(store, &object_path, temp_dir.path(), num_docs)
+                .await?;
+        let upload_s = t2.elapsed().as_secs_f64();
+        if profile {
+            eprintln!(
+                "lakesoul-text split profile: docs={added_docs} commit_s={commit_s:.3} \
+                 merge_s={merge_s:.3} upload_s={upload_s:.3} \
+                 force_single_segment={force_single_segment}"
+            );
+        }
+        debug!(
+            index_prefix,
+            filename,
+            bytes = file_size,
+            files = file_count,
+            "uploaded text index split"
+        );
+        Ok(TextSplitEntry {
+            split_id,
+            filename,
+            num_docs,
+            file_size,
+            format_version: SPLIT_FORMAT_VERSION,
+            // The caller records which data files the split covers; a bare
+            // writer call has no input file list.
+            data_files: Vec::new(),
+        })
+    }
+}
+
 /// Build one split from `(primary key, text)` rows and upload its bundle.
 ///
 /// The Tantivy index is built in a local temporary directory, force-merged
 /// into a single segment (so opening a split only touches one segment), then
-/// bundled and uploaded.  Returns the catalog entry of the new split.
+/// bundled and uploaded. Returns the catalog entry of the new split.
 pub async fn write_split(
     store: &Arc<dyn ObjectStore>,
     index_prefix: &str,
@@ -136,93 +365,33 @@ pub async fn write_split(
     docs: &[(u64, String)],
     memory_budget: usize,
 ) -> Result<TextSplitEntry> {
-    let split_id = uuid::Uuid::new_v4().simple().to_string();
-    let filename = format!("{split_id}.split");
-    info!(
-        index_prefix,
-        split_id,
-        docs = docs.len(),
-        "building text index split"
-    );
-
-    let temp_dir = tempfile::tempdir()?;
-    let text_schema = TextSchema::build(config);
-    let index = Index::create_in_dir(temp_dir.path(), text_schema.schema.clone())?;
-    register_tokenizers(&index);
-
-    let budget = memory_budget.max(15_000_000);
-    // A single indexing thread produces a single segment per commit for
-    // batches that fit the memory budget.
-    let mut writer: IndexWriter = index.writer_with_num_threads(1, budget)?;
-    // Large batches flush several segments while indexing; merging is done
-    // explicitly below.  Background merges are disabled so they cannot
-    // retire segments between the id lookup and the forced merge.
-    writer.set_merge_policy(Box::new(NoMergePolicy));
+    // A strictly increasing input already has unique primary keys, so no
+    // earlier document in this fresh index can be superseded. This check is
+    // about the actual input, not the caller's storage format or provenance.
+    let mode = if docs.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        TextSplitMode::StrictlyIncreasing
+    } else {
+        TextSplitMode::Upsert
+    };
+    let mut writer = TextSplitWriter::new(config, memory_budget, mode)?;
     for (id, text) in docs {
-        // Upsert semantics: the last document of a primary key wins.  A
-        // rebuilt shard reads every active data file, so an updated row
-        // appears once per version; without this the split would index all
-        // of them and only the exact verification pass would drop the stale
-        // copies.
-        writer.delete_term(Term::from_field_u64(text_schema.pk_field, *id));
-        let mut document = TantivyDocument::new();
-        document.add_u64(text_schema.pk_field, *id);
-        document.add_text(text_schema.text_field, text.as_str());
-        writer.add_document(document)?;
+        writer.add_document(*id, text)?;
     }
-    writer.commit()?;
-    // Large batches may flush more than one segment; merge them into one so
-    // an opened split has a single segment and no merge-time overhead.
-    let segment_ids = index.searchable_segment_ids()?;
-    if segment_ids.len() > 1 {
-        writer.merge(&segment_ids).wait()?;
-        writer.commit()?;
-    }
-    writer.wait_merging_threads()?;
-    // Live documents only: `delete_term` tombstones the superseded copies.
-    let num_docs = index.reader()?.searcher().num_docs();
-    drop(index);
-
-    let files = collect_index_files(temp_dir.path())?;
-    if files.is_empty() {
-        return Err(TextError::Invalid(
-            "text index split produced no files".to_string(),
-        ));
-    }
-    let bundle = build_bundle(&files, num_docs)?;
-    let file_size = bundle.len() as u64;
-    let object_path = ObjectPath::from(format!(
-        "{}/{}",
-        index_prefix.trim_end_matches('/'),
-        filename
-    ));
-    store.put(&object_path, bundle.into()).await?;
-    debug!(
-        index_prefix,
-        filename,
-        bytes = file_size,
-        files = files.len(),
-        "uploaded text index split"
-    );
-
-    Ok(TextSplitEntry {
-        split_id,
-        filename,
-        num_docs,
-        file_size,
-        format_version: SPLIT_FORMAT_VERSION,
-        // The caller records which data files the split covers; a bare
-        // `write_split` call has no input file list.
-        data_files: Vec::new(),
-    })
+    writer.finish(store, index_prefix).await
 }
 
-/// Collect the data files of a Tantivy index directory.
+/// One local Tantivy file to stream into a bundle.
+struct BundleSource {
+    name: String,
+    path: PathBuf,
+}
+
+/// List the files a split bundle must contain, without reading them.
 ///
-/// Lock/managed files (`*.lock`, dot files) are skipped; `meta.json` and
-/// every segment file are kept.
-fn collect_index_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut files = Vec::new();
+/// Lock/managed files and non-files are skipped, and names are sorted for
+/// deterministic bundles.
+fn collect_bundle_sources(dir: &Path) -> Result<Vec<BundleSource>> {
+    let mut sources = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
@@ -232,13 +401,110 @@ fn collect_index_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         if name.starts_with('.') || name.ends_with(".lock") {
             continue;
         }
-        files.push((name, std::fs::read(entry.path())?));
+        sources.push(BundleSource {
+            name,
+            path: entry.path(),
+        });
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
+    sources.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(sources)
+}
+
+/// Stream the Tantivy files into one `LSTX` bundle and upload it in fixed-size
+/// chunks.
+///
+/// The local index files remain the source of truth; the bundle is written
+/// sequentially with per-file CRCs, then finished with the same footer layout
+/// as [`build_bundle`]. Only one read chunk and one upload chunk are held in
+/// memory at a time. If reading or uploading fails before completion, the
+/// multipart upload is aborted best-effort.
+async fn upload_bundle_streaming(
+    store: &Arc<dyn ObjectStore>,
+    object_path: &ObjectPath,
+    dir: &Path,
+    num_docs: u64,
+) -> Result<(u64, usize)> {
+    let sources = collect_bundle_sources(dir)?;
+    if sources.is_empty() {
+        return Err(TextError::Invalid(
+            "text index split produced no files".to_string(),
+        ));
+    }
+    let upload = store.put_multipart(object_path).await?;
+    let mut writer =
+        WriteMultipart::new_with_chunk_size(upload, BUNDLE_UPLOAD_CHUNK_BYTES);
+    let result = write_bundle_to_upload(&mut writer, &sources, num_docs).await;
+    match result {
+        Ok(file_size) => {
+            writer.finish().await?;
+            Ok((file_size, sources.len()))
+        }
+        Err(error) => {
+            // Best effort: keep the original read/encode error and leave no
+            // unreferenced multipart upload when the backend allows abort.
+            let _ = writer.abort().await;
+            Err(error)
+        }
+    }
+}
+
+async fn write_bundle_to_upload(
+    writer: &mut WriteMultipart,
+    sources: &[BundleSource],
+    num_docs: u64,
+) -> Result<u64> {
+    let mut written = 0u64;
+    writer.write(BUNDLE_MAGIC);
+    writer.write(&SPLIT_FORMAT_VERSION.to_le_bytes());
+    written += BUNDLE_HEADER_LEN as u64;
+
+    let mut files = Vec::with_capacity(sources.len());
+    let mut buffer = vec![0u8; BUNDLE_READ_CHUNK_BYTES];
+    for source in sources {
+        let offset = written;
+        let mut file = File::open(&source.path)?;
+        let mut hasher = crc32fast::Hasher::new();
+        let mut len = 0u64;
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            hasher.update(chunk);
+            writer.write(chunk);
+            written += read as u64;
+            len += read as u64;
+            // Serial backpressure is the portable choice: sequential-only
+            // object-store backends cannot reorder parts, while S3-like
+            // backends still stream instead of requiring the whole bundle.
+            writer.wait_for_capacity(1).await?;
+        }
+        files.push(BundleFile {
+            name: source.name.clone(),
+            offset,
+            len,
+            crc32: hasher.finalize(),
+        });
+    }
+
+    let footer = BundleFooter {
+        format_version: SPLIT_FORMAT_VERSION,
+        num_docs,
+        files,
+    };
+    let footer_bytes = serde_json::to_vec(&footer)?;
+    writer.write(&footer_bytes);
+    writer.write(&(footer_bytes.len() as u32).to_le_bytes());
+    written += footer_bytes.len() as u64 + BUNDLE_FOOTER_LEN_BYTES as u64;
+    Ok(written)
 }
 
 /// Bundle Tantivy files into one payload with a JSON footer.
+///
+/// Kept as the in-memory reference implementation for the bundle format;
+/// production writes go through [`upload_bundle_streaming`].
+#[cfg(test)]
 fn build_bundle(files: &[(String, Vec<u8>)], num_docs: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(BUNDLE_MAGIC);

@@ -1,5 +1,5 @@
 ---
-sidebar_position: 3
+sidebar_position: 7
 ---
 
 # Text index management
@@ -68,18 +68,44 @@ build_partition_text_index(
 )
 ```
 
-`rebuild=True` rebuilds every shard from its active data files. `store_config`
-takes object store credentials; when omitted, the SDK reads
-`LAKESOUL_OBJECT_STORE_*`.
+`rebuild=True` rebuilds every shard from its active data files. Module-level
+entry points take `store_config` for object-store credentials; when omitted they
+default to local storage, so pass object-store options for object-store tables or
+use `table.build_text_index()`, which reads the table's object-store config.
 
 ## Shards and maintenance
 
-- The index is built per (partition, hash bucket) shard.
-- New rows are appended as delta segments; searches merge base and delta results.
-- When the delta-to-base ratio exceeds `max_delta_ratio`, the shard is compacted.
-  Set `rebuild_mode="none"` to disable automatic compaction and run it yourself.
+- The index is built per (partition, hash bucket) shard. Each split is an
+  immutable `.split` bundle; new rows append delta splits and existing splits are
+  never modified in place.
+- A query reads all splits of the resolved catalog commit, merges candidates by
+  primary key, and verifies them against current row text. `SplitCache`
+  materializes splits into local cache; the in-process cache reuses prepared
+  reader snapshots and primary-key fast-field columns rather than reopening the
+  column per hit.
+- A new index commit switches queries to the new split set; in-flight queries
+  keep their resolved snapshot. The first open after a process restart pays
+  download/unpack and reader preparation once if the local cache is absent.
+- The builder streams merge-on-read rows into Tantivy. Strictly increasing unique
+  primary keys skip per-document `delete_term`; when order is not proven or keys
+  repeat, it falls back to the upsert path where the last occurrence wins.
+- Old versions of a key may remain in older delta splits; exact verification
+  filters stale candidates, but they can consume candidate budget, so compact
+  after heavy updates.
+- When the delta-to-base ratio exceeds `max_delta_ratio`, `auto` mode rebuilds
+  from all active files of the shard. Old generation splits are removed only
+  after the GC grace period and reader leases expire. Set `rebuild_mode="none"`
+  to disable automatic compaction and run it yourself.
+- A bundle is a self-contained `LSTX v1` object using the generic `object_store`
+  API. Upload computes CRCs while streaming and writes in chunks without keeping
+  a full bundle in memory. It does not depend on Parquet or Vortex data files or
+  on a specific object-store implementation.
 
 ## Next
 
+- [Quickstart](quickstart.md)
+- [API reference](api.md)
+- [Configuration](configuration.md)
+- [Architecture and cache](architecture.md)
 - [Text SQL reference](sql-reference.md)
 - [Benchmarks](benchmarks.md)

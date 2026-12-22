@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul 提供基于 **Tantivy** 的全文检索能力。索引与表数据存放在同一对象存储上，随数据写入增量构建，可通过 scan API、Daft 或 DataFusion SQL 引擎进行检索。
 
-由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此每次检索都会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。
+由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于无 CDC、单活动文件、单 split 完整覆盖且 analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数；更新、追加、compaction、CDC、payload 投影与额外过滤仍走精确校验。
 
 Python SDK 支持：
 
@@ -150,10 +150,29 @@ table.build_text_index(rebuild=True)
 
 ## 通过 scan API 进行文本检索
 
-通过 `reader_options` 触发文本检索：
+通过 `reader_options` 触发文本检索。需要与 DataFusion SQL 一致的全局 BM25 top-k 时，设置 `text_search_order_by="true"` 和 `text_search_limit="k"`：
 
 ```python
 matches = (
+    table.scan(columns=("id",))
+    .options(
+        reader_options={
+            "text_search_query": "quick fox",
+            "text_search_order_by": "true",   # 等价于 ORDER BY text_score DESC
+            "text_search_limit": "10",        # 等价于 LIMIT 10
+        }
+    )
+    .to_arrow_table()
+)
+print(matches.column("id").to_pylist())
+```
+
+该模式使用与 SQL `LIMIT 10` 相同的每 bucket 候选预算 `max(10 × 10, 100)`，按 BM25 降序（同分按主键升序）排序并截断到 `text_search_limit`；未显式设置 `text_search_scores=true` 时不输出内部分数列。
+
+低层候选模式仍然可用（不排序，适合自定义合并）：
+
+```python
+candidates = (
     table.scan()
     .options(
         reader_options={
@@ -163,7 +182,6 @@ matches = (
     )
     .to_arrow_table()
 )
-print(matches.column("id").to_pylist())
 ```
 
 支持的 `reader_options`：
@@ -172,11 +190,13 @@ print(matches.column("id").to_pylist())
 |----|------|--------|
 | `text_search_query` | 查询字符串（必填） | - |
 | `text_search_column` | 要检索的文本列 | 表中只有一个文本列时自动推断 |
-| `text_search_top_k` | 每个 shard（bucket）的候选数量 | 10 |
+| `text_search_order_by` | `"true"` 时做全局 BM25 排序（同分按主键升序）；需要同时设置 `text_search_limit` | `false` |
+| `text_search_limit` | 全局返回行数，语义同 SQL `LIMIT`；启用 `max(10 × limit, 100)` 的每 bucket 候选预算 | - |
+| `text_search_top_k` | 每个 shard（bucket）的候选数量（低层候选模式） | 10 |
 | `text_search_scores` | 在保留列 `__lakesoul_text_score` 中返回每一行的 BM25 分数；请求分数会同时启用精确校验 | `false` |
 | `text_search_verify` | 对当前行执行精确校验 | `true` |
 
-每个 bucket 的 reader 在各自的索引上检索并保留 top-`top_k` 候选；随后原生 reader 会在 merge-on-read 之后对所有候选按当前行文本做精确校验，因此被更新或删除的行不会漏出。返回结果是候选中真实命中的行，数量上限为 `top_k × shard 数`；scan 本身不负责排序。设置 `text_search_scores=true` 可以在保留列 `__lakesoul_text_score` 中读出每行的 BM25 分数（由所属 bucket 的索引计算），`lakesoul.daft.text_search` 正是用它做全局排序。
+每个 bucket 的 reader 在各自的索引上检索并保留 top-`top_k` 候选；随后原生 reader 会在 merge-on-read 之后对所有候选按当前行文本做精确校验，因此被更新或删除的行不会漏出。低层模式下返回结果是候选中真实命中的行，数量上限为 `top_k × shard 数`，不保证全局顺序；排序模式则返回全局 top-k，支持 `to_arrow_table()`、`to_batches()`、`to_reader()` 和 `to_daft()`。设置 `text_search_scores=true` 可以在保留列 `__lakesoul_text_score` 中读出每行的 BM25 分数（由所属 bucket 的索引计算），`lakesoul.daft.text_search` 正是用它做全局排序。
 
 文本列取自表属性，因此只有一个文本列时只需提供查询字符串；表中有多个文本列时需显式设置 `text_search_column`。
 
@@ -243,14 +263,16 @@ LIMIT 10;
 
 `text_match` 也可以用于没有文本索引的表，同样是全表扫描的精确谓词。多个 `text_match` 通过 `AND` 组合时，只有第一个会被下推为索引检索；其余仍会被精确求值。
 
-普通查询文本会按索引分词器切分为词项并做 OR 组合（每个词项参与 BM25 打分），因此中文整句会按词匹配共享词项的文档，而不会被解析为一个精确短语。同时支持显式 Tantivy 语法：带引号的短语（`"quick fox"`）需要 `with_positions=true`，并可用布尔运算符（`AND`、`OR`、`NOT`、括号）收窄查询。
+普通查询文本会按索引分词器切分为词项并做 OR 组合（每个词项参与 BM25 打分），因此中文整句会按词匹配共享词项的文档，而不会被解析为一个精确短语。查询中的连字符、加号、括号、冒号等标点默认按普通文本处理，例如 `COVID-19`、`0-dimensional`、`Ca2+`、`(SIDS)`、`c++`、`8*13`。只有显式语法形式才使用 Tantivy 查询解析器：带引号的短语（`"quick fox"`，需要 `with_positions=true`）、独立的 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`（如 `+apple`、`-banana`）、字段前缀 `text:`、前缀/后缀通配符（`appl*`、`*.xaml`）、模糊（`apple~1`）与权重（`apple^2`）。
 
 ## 查询语法与分词器
 
-- 不含引号、括号或布尔运算符的普通文本会用索引分词器切分为词项并做 OR 组合，因此中文整句按词匹配而非按短语匹配。
-- 含显式语法的查询字符串在索引的文本字段上使用 Tantivy 查询解析器解析；`AND`/`OR`/`NOT` 与括号可进一步约束。
+- 自然语言查询会用索引分词器切分为词项并做 OR 组合，因此中文整句按词匹配而非按短语匹配；嵌入词内或普通文本中的 `-`、`+`、括号、冒号、中间 `*`（如 `8*13`、`16:9`）不会被当成查询语法。
+- 显式语法才使用 Tantivy 查询解析器：引号短语、独立大写 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~` 模糊和 `^` 权重。
+- 括号本身不再自动触发语法解析；`(apple OR pie)` 这类分组会因内部的 `OR` 走查询解析器，`(SIDS)` 这类普通括号按文本标点处理。
 - 带引号的短语按连续位置匹配，需要 `with_positions=true`（默认）。关闭位置后短语语法无法命中。
-- 分词器由建表时的 `tokenizer` 决定：`jieba` 对中文分词并转小写，`default`/`en_stem` 为 Tantivy 的词边界分词器。SQL/Daft 接口查询期不支持切换分词器——查询串始终与文本入库时的切分方式一致（ES 兼容网关的 `match` 查询可以传 `analyzer`）。
+- 分词器由建表时的 `tokenizer` 决定：`jieba` 对中文分词、丢弃纯标点/空白 token 后转小写；`default`/`en_stem` 为 Tantivy 的词边界分词器。SQL/Daft 接口查询期不支持切换分词器——查询串始终与文本入库时的切分方式一致（ES 兼容网关的 `match` 查询可以传 `analyzer`）。
+- `jieba` 现在只保留包含字母/数字/CJK 的 token，并把位置重排为连续词序；这样标点不会进入 BM25 文档长度或匹配，中文引号短语也只匹配连续词序列。旧版本构建的 jieba 索引仍可查询；重建索引后可获得更准确的文档长度与短语行为。
 
 ## 实现原理
 

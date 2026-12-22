@@ -38,7 +38,8 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch, RecordBatchReader,
+    Array, ArrayRef, BinaryArray, Float32Array, Int64Array, LargeBinaryArray,
+    RecordBatch, RecordBatchReader, UInt64Array,
 };
 use arrow_schema::{ArrowError, DataType, SchemaRef};
 use datafusion_common::DataFusionError;
@@ -65,6 +66,7 @@ use crate::{
     },
     index::options::{SearchRequest, parse_search_requests},
     session::LakeSoulIOSession,
+    text::verify::{TEXT_SCORE_FIELD, TextVerifyRequest},
 };
 
 /// A reader for LakeSoul tables that supports efficient reading of data with various optimizations.
@@ -318,7 +320,8 @@ impl LakeSoulReader {
     /// A Result indicating success or failure of the initialization
     #[instrument(level = "debug", skip(self))]
     pub async fn start(&mut self) -> Result<()> {
-        let profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
+        let profile = std::env::var_os("LAKESOUL_VECTOR_SEARCH_PROFILE").is_some()
+            || std::env::var_os("LAKESOUL_TEXT_SEARCH_PROFILE").is_some();
         let t_total = std::time::Instant::now();
         let options = self.io_session.config().options().clone();
         self.io_session
@@ -335,9 +338,12 @@ impl LakeSoulReader {
                 .await?
         };
         let filters_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
+        let user_filters_present = !filters.is_empty();
         let t_phase = std::time::Instant::now();
         let io_config = self.io_session.io_config();
         let requests = parse_search_requests(io_config);
+        let text_only_request = requests.len() == 1
+            && matches!(requests[0].kind, lakesoul_common::IndexKind::Text);
         let vector_pins = checked_vector_pins(io_config, &requests);
         let (filters, text_candidate_scores, key_candidates, vector_distances) = self
             .inject_index_search_filters(filters, &table_schema, requests, &vector_pins)
@@ -352,6 +358,7 @@ impl LakeSoulReader {
             .io_config()
             .explicit_pk_keys_slice()
             .to_vec();
+        let explicit_keys_present = !explicit_keys.is_empty();
         let key_candidates = if explicit_keys.is_empty() {
             key_candidates
         } else {
@@ -367,6 +374,30 @@ impl LakeSoulReader {
         // The caller-visible schema: may already declare the reserved score
         // field so a lazy engine can plan against it.
         let original_schema = io_config.target_schema.0.clone();
+        // Exact-cover index-only path: a single immutable split built from
+        // this bucket's only active file with the same analyzer can answer a
+        // PK/score ordered query without reading or re-verifying rows.
+        if let Some(request) = verify_request.as_ref()
+            && let Some(stream) = text_index_only_stream(
+                io_config,
+                &original_schema,
+                request,
+                &text_candidate_scores,
+                user_filters_present,
+                text_only_request,
+                explicit_keys_present,
+                key_candidates.is_some(),
+                !vector_pins.is_empty(),
+                vector_distances.is_some(),
+            )?
+        {
+            if profile {
+                eprintln!("text_index_only candidates={}", text_candidate_scores.len());
+            }
+            self.schema = Some(original_schema);
+            self.stream = Some(stream);
+            return Ok(());
+        }
         // Physical plan schema: the score field is computed by the
         // verification stream, not read from the files.
         let mut plan_schema = if verify_request
@@ -518,6 +549,11 @@ impl LakeSoulReader {
             exec_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
             stream
         };
+        let verify_requested = verify_request.is_some();
+        let verify_scores = verify_request
+            .as_ref()
+            .is_some_and(|request| request.with_scores);
+        let indexed_candidates = text_candidate_scores.len();
         let stream: SendableRecordBatchStream = match verify_request {
             Some(request) => {
                 let pk_column = self
@@ -575,6 +611,15 @@ impl LakeSoulReader {
                 index_ms,
                 plan_ms,
                 exec_ms,
+                resolved_shards = self
+                    .io_session
+                    .io_config()
+                    .resolved_index_shards_slice()
+                    .len(),
+                leases = self.io_session.io_config().index_leases().len(),
+                indexed_candidates,
+                verify_requested,
+                verify_scores,
                 total_ms = t_total.elapsed().as_secs_f64() * 1000.0,
                 "reader start profile"
             );
@@ -1197,6 +1242,134 @@ impl Iterator for SyncSendableMutableLakeSoulReader {
         self.next_rb_blocked()
             .map(|res| res.map_err(|e| ArrowError::ExternalError(e.into_boxed_error())))
     }
+}
+
+/// Return PK/score candidates directly from the index when a bucket has one
+/// immutable split built from its only active data file, the index header
+/// matches the caller's analyzer, and the query is an ordered, unfiltered
+/// PK/score projection. Any deviation falls back to verified row reading.
+#[allow(clippy::too_many_arguments)]
+fn text_index_only_stream(
+    io_config: &LakeSoulIOConfig,
+    original_schema: &SchemaRef,
+    request: &TextVerifyRequest,
+    candidate_scores: &std::collections::HashMap<u64, f32>,
+    user_filters_present: bool,
+    text_only_request: bool,
+    explicit_keys_present: bool,
+    key_candidates_present: bool,
+    vector_pins_present: bool,
+    vector_distances_present: bool,
+) -> Result<Option<SendableRecordBatchStream>> {
+    let enabled = io_config
+        .option(crate::config::OPTION_KEY_TEXT_SEARCH_INDEX_ONLY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if !enabled
+        || user_filters_present
+        || !text_only_request
+        || explicit_keys_present
+        || key_candidates_present
+        || vector_pins_present
+        || vector_distances_present
+        || !request.with_scores
+        || !io_config.cdc_column().is_empty()
+    {
+        return Ok(None);
+    }
+    let primary_keys = io_config.primary_keys_slice();
+    if primary_keys.len() != 1 || io_config.files_slice().len() != 1 {
+        return Ok(None);
+    }
+    let pk_name = &primary_keys[0];
+    let (Some(expected_tokenizer), Some(expected_positions), Some(expected_stored)) = (
+        io_config.option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_TOKENIZER),
+        io_config
+            .option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_POSITIONS)
+            .and_then(|value| value.parse::<bool>().ok()),
+        io_config
+            .option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_STORED)
+            .and_then(|value| value.parse::<bool>().ok()),
+    ) else {
+        return Ok(None);
+    };
+    if expected_tokenizer != request.config.tokenizer
+        || expected_positions != request.config.with_positions
+        || expected_stored != request.config.stored
+    {
+        return Ok(None);
+    }
+    let shards = io_config.resolved_index_shards_slice();
+    if shards.len() != 1 || !shards[0].is_kind(lakesoul_common::IndexKind::Text) {
+        return Ok(None);
+    }
+    // Mutation/delete chains require merge-on-read verification. Text commits
+    // are split-based today; keep this guard explicit so the fast path cannot
+    // silently outgrow its exact-cover assumptions.
+    if shards[0].mutation_head.is_some() || shards[0].mutation_records != 0 {
+        return Ok(None);
+    }
+    let Ok(splits) = shards[0].segments_as::<lakesoul_text::TextSplitEntry>() else {
+        return Ok(None);
+    };
+    if splits.len() != 1
+        || splits[0].data_files.len() != 1
+        || splits[0].data_files[0] != io_config.files_slice()[0]
+    {
+        return Ok(None);
+    }
+    let mut pk_type = None;
+    for field in original_schema.fields() {
+        if field.name() == pk_name {
+            pk_type = Some(field.data_type().clone());
+        } else if field.name() == TEXT_SCORE_FIELD {
+            if field.data_type() != &DataType::Float32 {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+    }
+    let Some(pk_type) = pk_type else {
+        return Ok(None);
+    };
+    if !matches!(pk_type, DataType::UInt64 | DataType::Int64) {
+        return Ok(None);
+    }
+    if pk_type == DataType::Int64
+        && candidate_scores.keys().any(|id| *id > i64::MAX as u64)
+    {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = candidate_scores.keys().copied().collect();
+    ids.sort_unstable();
+    let pk_array: ArrayRef = match pk_type {
+        DataType::UInt64 => Arc::new(UInt64Array::from(ids.clone())),
+        DataType::Int64 => Arc::new(Int64Array::from(
+            ids.iter().map(|id| *id as i64).collect::<Vec<_>>(),
+        )),
+        _ => unreachable!(),
+    };
+    let score_array: ArrayRef = Arc::new(Float32Array::from(
+        ids.iter()
+            .map(|id| candidate_scores.get(id).copied().unwrap_or(0.0))
+            .collect::<Vec<_>>(),
+    ));
+    let mut columns = Vec::with_capacity(original_schema.fields().len());
+    for field in original_schema.fields() {
+        if field.name() == pk_name {
+            columns.push(Arc::clone(&pk_array));
+        } else {
+            columns.push(Arc::clone(&score_array));
+        }
+    }
+    let batch = RecordBatch::try_new(Arc::clone(original_schema), columns)
+        .map_err(|error| report!("failed to build index-only text batch: {error}"))?;
+    let schema = Arc::clone(original_schema);
+    let stream = RecordBatchStreamAdapter::new(
+        schema,
+        futures::stream::once(async move { Ok(batch) }),
+    );
+    Ok(Some(Box::pin(stream) as SendableRecordBatchStream))
 }
 
 #[cfg(test)]

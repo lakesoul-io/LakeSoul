@@ -175,6 +175,8 @@ impl TextVerifyStream {
         &self,
         batch: &RecordBatch,
     ) -> Result<Option<RecordBatch>, DataFusionError> {
+        let profile = std::env::var_os("LAKESOUL_TEXT_SEARCH_PROFILE").is_some();
+        let verify_started = std::time::Instant::now();
         let rows = collect_text_values(batch, &self.pk_column, &self.request.column)
             .map_err(|error| {
                 DataFusionError::Execution(format!("text verify: {error}"))
@@ -230,6 +232,14 @@ impl TextVerifyStream {
         let filtered =
             arrow::compute::filter_record_batch(batch, &BooleanArray::from(mask))
                 .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+        if profile {
+            eprintln!(
+                "text_verify rows={} matched={} ms={:.3}",
+                value_of_row.len(),
+                filtered.num_rows(),
+                verify_started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         if filtered.num_rows() == 0 {
             return Ok(None);
         }

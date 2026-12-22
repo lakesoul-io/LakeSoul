@@ -265,7 +265,7 @@ fn table_ref_of(input: &LogicalPlan) -> Option<TableReference> {
     }
 }
 
-fn rewrite_with_configs(
+pub(crate) fn rewrite_with_configs(
     expr: &Expr,
     configs: &[crate::text_index::TextIndexTableConfig],
 ) -> Expr {

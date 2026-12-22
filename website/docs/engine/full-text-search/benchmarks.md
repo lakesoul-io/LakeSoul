@@ -1,5 +1,5 @@
 ---
-sidebar_position: 4
+sidebar_position: 8
 ---
 
 # Text Index Benchmark
@@ -21,6 +21,15 @@ The benchmark is a self-contained Rust scenario runner
 `script/benchmark/text/plot.py` and the gateway scenario in
 `script/benchmark/text/gateway_bench.py`.
 
+> **Version note:** T1–T7 were run earlier on a local NVMe machine using
+> 100K/2M-document subsets (32 cores). In 2026-12 we optimized primary-key
+> column handling, the build delete path, and bundle upload, and re-measured the
+> real end-to-end Python scan / DataFusion SQL path on MinIO (one shard in the
+> main table plus a 4-bucket sensitivity check); see
+> [T8](#t8--2026-12-end-to-end-retest-python-scan--datafusion-sql-minio).
+> Because machine, corpus size, and access path differ, T1–T7 absolute latencies
+> should not be compared directly with T8.
+
 ## What the benchmark answers
 
 | # | Experiment | Question it answers |
@@ -32,6 +41,7 @@ The benchmark is a self-contained Rust scenario runner
 | **T5** | Shard count | What does fanning the index out over more shards cost in build time and query latency? |
 | **T6** | End-to-end DataFusion SQL | What do insert throughput and `text_match` + `text_score` query latency look like through the SQL path? |
 | **T7** | End-to-end ES gateway | What do bulk write and `_search` look like over the Elasticsearch-compatible HTTP API? |
+| **T8** | End-to-end retest (Python scan / DataFusion SQL) | After writing through the Python SDK and building indexes, what are the real end-to-end latency, QPS, build/RSS and consistency of Python ordered scan and DataFusion SQL? Old engine-level numbers are kept as an appendix. |
 
 ## Test environment
 
@@ -352,6 +362,108 @@ latency-optimized endpoint.
 
 ![T7 gateway](/img/text-benchmark/t7_gateway.png)
 
+### T8 — 2026-12 end-to-end retest: Python scan / DataFusion SQL (MinIO)
+
+> **Scope:** the previous T8 called `lakesoul-text` `PreparedTextIndex` / `write_split` directly (crate-level harness), measuring only the index engine rather than production end-to-end latency. This version re-measures the real table path: the Python SDK streams data files to MinIO and calls `build_text_index()`; queries use Python ordered scan and DataFusion SQL over the same table and index. Query execution was then fixed and an exact-cover index-only fast path was enabled; engine-level numbers are kept in the appendix.
+
+**Method:**
+
+- Table data and `.split` objects are stored in real MinIO (bucket `lakesoul-text-bm25-bench`, prefix `rootcause-20261221/`).
+- `hash_bucket_num=1`, matching the old single-index scope; SDK default is 4, covered by the 4-bucket check below.
+- Build: Python `write_arrow` streams the corpus (`auto_build_index=False`), then `build_text_index()` runs; write and index-build times are reported separately and peak RSS is `VmHWM`.
+- Query: top-100; Python ordered scan uses `text_search_order_by=true`, `text_search_limit=100`, `columns=("id",)`; DataFusion SQL uses `WHERE text_match(body, q) ORDER BY text_score(body, q) DESC LIMIT 100`. Both use candidate budget `max(10 × 100, 100) = 1000` per bucket; sequential single-thread queries; warmup 20; a fresh process per API; cgroup `CPUQuota=1600%` / `MemoryMax=48G` and jemalloc.
+- Query sets: SciFact (300/300) and TREC-COVID (50/50) use all judged queries; T2Retrieval, MS MARCO and mMARCO use 100 evenly spaced queries (`stride:100/22812`, `stride:100/6980`, `stride:100/6980`), so their quality values describe the sample only.
+- Exact-cover index-only fast path: when an ordered query projects only PK/score, the table has no CDC column, the bucket has a single active data file covered by exactly one split, the index header matches the table analyzer configuration, and there is no extra filter, candidate PKs and BM25 scores are returned directly from the index. All other cases fall back to merge-on-read plus exact verification. CDC, updates, appends, compaction, payload projections and extra predicates do not use the fast path.
+
+**Build (Python SDK, one shard, real MinIO):**
+
+| Dataset | Docs | Data write (s) | Index build (s) | Total (s) | Peak build RSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| SciFact | 5,183 | 0.32 | 0.23 | 0.55 | 226.6 |
+| TREC-COVID | 171,332 | 6.98 | 3.24 | 10.22 | 705.7 |
+| T2Retrieval | 118,605 | 8.35 | 20.43 | 28.79 | 913.9 |
+| MS MARCO | 8,841,823 | 92.18 | 94.14 | 186.32 | 6,204.5 |
+| mMARCO | 8,841,823 | 96.77 | 239.99 | 336.76 | 5,536.4 |
+
+**Query latency (top-100, one shard, fast path; after the query-syntax fix):**
+
+| Dataset | Latency queries | Before scan p50 / QPS | Before SQL p50 / QPS | Final scan p50 / QPS | Final SQL p50 / QPS | Set/order match |
+|---|---:|---|---|---|---|---:|
+| SciFact | 300 all | 58.13 / 16.96 | 69.48 / 14.28 | **6.93 / 142.7** | **7.35 / 135.6** | 300/300 all |
+| TREC-COVID | 50 all | 250.80 / 3.97 | 248.84 / 3.79 | **12.70 / 75.8** | **13.15 / 74.0** | 50/50 all |
+| T2Retrieval | 100 sample | 536.08 / 1.84 | 531.11 / 1.86 | **7.94 / 120.4** | **8.10 / 120.7** | 100/100 all |
+| MS MARCO | 100 sample | 1,761.83 / 0.57 | 1,598.55 / 0.62 | **19.69 / 42.3** | **20.30 / 41.5** | 100/100 all |
+| mMARCO | 100 sample | 1,771.34 / 0.56 | 1,581.02 / 0.62 | **13.66 / 62.9** | **14.38 / 61.6** | 100/100 all |
+
+T2Retrieval/MS MARCO/mMARCO latency uses the 100-query sample; the quality scores below use the full query sets.
+
+**Quality (full query sets, after the query-syntax fix):**
+
+| Dataset | Queries | nDCG@10 | MRR@10 | Recall@10 | Recall@100 | Best other method nDCG |
+|---|---:|---:|---:|---:|---:|---|
+| SciFact (1b) | 300 | **0.661084** | 0.627037 | 0.790944 | **0.889222** | bm25s 0.662213 (-0.0011); Recall@100 above all three baselines |
+| SciFact (4b) | 300 | **0.660019** | 0.627249 | 0.785111 | 0.889222 | differs from 1b through per-shard BM25 statistics |
+| TREC-COVID | 50 | **0.570176** | 0.810833 | 0.015966 | 0.097368 | Lucene 0.573483 (-0.0033); Tantivy 0.568486 (+0.0017) |
+| T2Retrieval | 22,812 | **0.626140** | 0.777706 | 0.611616 | 0.790229 | bm25s 0.629801 (-0.0037); Tantivy 0.624300 (+0.0018) |
+| MS MARCO | 6,980 | **0.220687** | 0.177003 | 0.368350 | 0.625251 | bm25s 0.222503 (-0.0018); Tantivy 0.221119 (-0.0004) |
+| mMARCO | 6,980 | **0.146956** | 0.118067 | 0.246347 | 0.469210 | Lucene 0.153082 (-0.0061); Tantivy 0.142494 (+0.0045) |
+
+**4-bucket check (SDK default):**
+
+| Dataset | Before scan p50 | Before SQL p50 | Final scan p50 / QPS | Final SQL p50 / QPS | Set/order match |
+|---|---:|---:|---|---|---:|
+| SciFact 4b | 177.50 ms | 90.32 ms | **22.75 ms / 43.5** | **12.91 ms / 76.4** | 300/300 all |
+| TREC-COVID 4b | 274.87 ms | 138.75 ms | not included in the fast-path retest | not included | - |
+
+SciFact 4b quality is nDCG@10 0.660019 and Recall@100 0.889222.
+
+**Intermediate check (after verification/SQL fixes, before index-only):** SciFact 1b was 27.79 / 31.23 ms, SciFact 4b 58.62 / 33.18 ms, TREC-COVID 295.06 / 286.13 ms and T2Retrieval 479.07 / 472.16 ms. Direct verification and SQL fixes removed part of the cost, but row reads still dominated; index-only reduced latency to the 8–20 ms range.
+
+**Root causes and fixes:**
+
+1. **Per-batch verification rebuilt a Tantivy index.** `matching_ids` called `matching_scores_with`, creating an in-memory writer, committing, and querying for each candidate batch. Natural-language queries are analyzer term ORs; plain queries now match tokens directly, while explicit Tantivy syntax keeps the parser path and reuses the analyzer. Ablation (1000 rows): SciFact 7.51 ms vs 30.49 ms, T2Retrieval 71.93 ms vs 192.72 ms, with identical IDs.
+2. **Row reads and candidate budget dominated.** Before the fast path, a TREC-COVID stage profile showed `read_ms` around 270–295 ms, verification 0.8–29 ms and sorting < 0.5 ms. Faster verification alone cannot approach engine-level latency; row reads must be removed.
+3. **SQL residual `text_match` used the wrong analyzer.** The residual `FilterExec` called 2-argument `text_match` with the default `jieba` tokenizer while the table used `default`. Nine SciFact queries containing `-`/`+` returned fewer rows (the same query matched 1046 rows with the 2-argument UDF and 1174 with the table analyzer). The logical pushdown rule now rewrites the residual predicate to the table analyzer and drops the duplicate `FilterExec` when it is the only exact `text_match`.
+4. **SQL projection was ignored.** The text scan returned `id, body` for `SELECT id`; projection is now honoured and covered by a regression test.
+5. **Python metadata pool and lease lifetime.** The process-wide catalog previously initialised its bb8 pool on each query's temporary Tokio runtime; after an empty result the runtime could be destroyed, timing out later queries. The catalog now uses `GLOBAL_RUNTIME`. `OneReader`/sync readers enter `GLOBAL_RUNTIME` before dropping leases on normal reads, construction failures, `start()` failures, and stream teardown; the SQL text executor also drops readers under `GLOBAL_RUNTIME` after reading. Regression tests query the `index_lease` table to assert lease rows are removed.
+6. **Missing trusted coverage proof.** The current fast path is gated by the conservative conditions in Method; CDC, incremental updates, payload projections and extra filters still use verified row reads.
+7. **Natural-language queries misclassified as explicit syntax (quality root cause).** The old `has_query_syntax` sent any query containing `-`, `+`, parentheses, a colon, `*`, etc. to QueryParser; the fix routes only explicit syntax forms through the parser. Evidence and full-query scores are below.
+
+**Quality fix (2026-12-21):**
+
+The old trigger rates were SciFact 131/300, TREC-COVID 40/50, T2Retrieval 144/22,812, MS MARCO 74/6,980 and mMARCO 24/6,980. Natural-language punctuation such as `COVID-19`, `0-dimensional`, `G-CSF`, `Ca2+`, `(SIDS)` and `16:9` was interpreted by QueryParser as negation, phrases or grouping, while bm25s/Tantivy/Lucene all analyze queries as term ORs. Plain-query diagnostics on the same index:
+
+| Dataset | raw nDCG@10 | plain nDCG@10 | raw Recall@100 | plain Recall@100 |
+|---|---:|---:|---:|---:|
+| SciFact | 0.626916 | 0.661084 | 0.849222 | 0.889222 |
+| TREC-COVID | 0.439940 | 0.568882 | 0.078649 | 0.097368 |
+| T2Retrieval | 0.620504 | 0.624595 | 0.784722 | 0.789645 |
+
+After the fix, natural-language punctuation is ordinary text; only quoted phrases, standalone `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, the `text:` field prefix, prefix/suffix wildcards, `~` fuzzy and `^` boost terms use QueryParser. The `jieba` analyzer was then fixed as well: `tantivy-jieba` emitted punctuation (`；`, `：`) and whitespace as tokens that inflated document lengths, while bm25s/Lucene keep only word characters. It now drops pure punctuation/whitespace tokens and renumbers positions contiguously (quoted Chinese phrases still require contiguous words). After rebuilding indexes, T2Retrieval nDCG@10 rose from 0.624185 to **0.626140** (above Tantivy 0.624300) and mMARCO from 0.142536 to **0.146956** (above Tantivy 0.142494). The remaining ~0.003/0.006 gap to bm25s/Lucene on T2/mMARCO comes from jieba dictionary/segmentation differences (Python jieba, huaban jieba-analysis vs tantivy-jieba), not BM25 ranking. Explicit boolean syntax (`apple AND pie`, `(apple OR banana) AND pie`) keeps its QueryParser semantics and is covered by regression tests.
+
+**Correctness and boundaries:**
+
+- The query-syntax and `jieba` punctuation-filter fixes intentionally change rankings/document lengths for queries with natural-language punctuation, so SciFact/TREC/T2/mMARCO scores improve and per-query results differ from pre-fix; scan and SQL agree on sets and order 100% for all datasets (full queries for SciFact/TREC; samples for T2/MS/mMARCO; filtered T2/mMARCO 100/100).
+- Fast-path performance was originally validated against pre-fast IDs query by query; fast and fallback paths now share the same index search and scoring, and fallback paths are covered by update, CDC, payload and mixed-bucket regressions.
+- `pytest tests/text -q`: 25 passed (covering ordered scans with arbitrary projections, explicit score projection, PK tie-break, explicit `text_search_order_by=false`, `to_arrow_dataset()`/`to_scan_config()` rejection, and `index_lease` row cleanup); Rust `text_search_tests`: 8 passed; `lakesoul-text`: 27 + 9 passed; `lakesoul-io`: 302 passed, 1 ignored.
+- CDC tables, updates/appends/compaction, large 4-bucket runs, payload projections and extra predicates remain follow-up work; extra predicates are still evaluated after `LIMIT` and need pushdown before top-k.
+- With four buckets, SQL (12.91 ms) is faster than Python scan (22.75 ms) because SQL reads buckets in parallel while Python merges and sorts them after serial native reads.
+- Quality scope: all query sets are full-query; latency scope: SciFact/TREC-COVID full-query, T2Retrieval/MS MARCO/mMARCO 100-query sample.
+
+### T8 appendix — engine-level reference (old scope, not end-to-end)
+
+Kept only to compare `lakesoul-text` engine-level optimizations; these numbers are **not** Python scan or DataFusion SQL end-to-end latency.
+
+| Dataset | Old engine p50 (ms) | New engine p50 (ms) | Best p50 | Old QPS | New QPS | Best QPS | Old build (s) | New build (s) | New peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SciFact | 0.370 | 0.208 | 0.208 (bm25s) | 2,480 | 4,228 | 4,589 (bm25s) | 0.175 | 0.176 | 45.5 |
+| TREC-COVID | 3.308 | 2.360 | 1.535 (bm25s) | 297 | 422 | 647 (bm25s) | 3.423 | 3.338 | 341.0 |
+| T2Retrieval | 1.086 | 0.431 | 0.552 (Lucene) | 832 | 1,833 | 1,631 (Lucene) | 21.429 | 20.504 | 536.2 |
+| MS MARCO | 55.024 | 5.122 | 5.149 (Lucene) | 17.1 | 117.0 | 137.6 (Lucene) | 130.016 | 98.097 | 5,317.7 |
+| mMARCO | 43.903 | 3.847 | 3.669 (Lucene) | 21.6 | 163.1 | 197.3 (Lucene) | 292.685 | 244.726 | 5,203.7 |
+
+The engine-level implementation and ablation (per-document `delete_term` made MS MARCO build 98.10 → 123.56 s and peak RSS 5,318 → 15,475 MiB; multi-segment was rejected, etc.) remain in `/home/zhibin/text_benchmarks/OPTIMIZED_RESULTS.md`; every latency and build number there is crate-level, not the end-to-end scope above.
+
 ## What the benchmark found
 
 Two engine bugs surfaced while running the full matrix; both are fixed in
@@ -368,6 +480,14 @@ the same series as this page:
    sentence.  T2Retrieval nDCG was 0.038 with almost no candidates;
    analyzing plain query text into OR-combined terms raised it to 0.642
    (recall@100 80.5%), matching an independent jieba BM25 baseline.
+3. **Natural-language queries were misclassified as explicit syntax.** The old
+   `has_query_syntax` sent any query containing `-`, `+`, parentheses, a colon
+   or `*` to QueryParser, so `COVID-19`, `0-dimensional`, `G-CSF` and `(SIDS)`
+   in SciFact/TREC-COVID were treated as negation/phrases/grouping and scored
+   well below the other implementations. Since 2026-12-21 only explicit syntax
+   forms use QueryParser and natural-language punctuation stays on the term-OR
+   path; SciFact/TREC-COVID nDCG recovered from 0.6269/0.4399 to
+   0.6611/0.5702 (see T8).
 
 ## Conclusions
 
@@ -387,9 +507,19 @@ the same series as this page:
   1 shard per partition and shard only as write parallelism requires.
 - **Candidate count 100 is the sweet spot.** Recall@100 saturates there;
   more candidates cost latency and buy nothing on these corpora.
-- **Use the scan API for latency.** SQL adds ~100 ms of planning and batch
-  verification overhead per query; the HTTP gateway is a compatibility
-  layer, not the fastest path.
+- **Choose the end-to-end entry point from measurements.** The old claim that
+  scan is always faster / SQL adds ~100 ms does not hold: with one shard,
+  Python ordered scan and DataFusion SQL are in the same range; with four
+  buckets SQL is faster (see T8). The HTTP gateway is a compatibility layer,
+  not the lowest-latency path.
+- **Query syntax determines small-set quality.** Natural-language punctuation
+  (`-`, `+`, parentheses, colons, mid-token `*`) must stay on the term-OR path;
+  only quoted phrases, standalone `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`,
+  the `text:` field prefix, prefix/suffix wildcards and `~`/`^` should use the
+  parser. After the fix, SciFact/TREC-COVID nDCG@10 recovered from
+  0.6269/0.4399 to **0.6611/0.5702**, matching bm25s/Tantivy/Lucene; the
+  remaining ~0.005/0.011 gap to bm25s/Lucene on T2Retrieval/mMARCO comes from
+  jieba implementation differences.
 
 ## Reproducing
 
@@ -417,6 +547,9 @@ Useful scenario switches: `--scenario build|search|stream|trigger|sql`,
 
 ## See also
 
+- [Quickstart](quickstart.md), [API reference](api.md),
+  [Configuration](configuration.md), and [Architecture and cache](architecture.md)
+  for the interfaces and implementation behind T8.
 - [Text search in Python/Daft](/docs/python/text-search) for
   the API, the SQL surface and the ranking functions.
 - [ES-compatible gateway](/docs/connectors/elasticsearch-gateway) for the HTTP

@@ -242,7 +242,7 @@ pub fn bm25_scores_with_terms(
 
 /// Analyzer registry: building one (especially jieba) is not free, and the
 /// analyzer only depends on the tokenizer name.
-fn analyzer_for(config: &TextIndexConfig) -> Result<TextAnalyzer> {
+pub(crate) fn analyzer_for(config: &TextIndexConfig) -> Result<TextAnalyzer> {
     static ANALYZERS: OnceLock<Mutex<HashMap<String, TextAnalyzer>>> = OnceLock::new();
     let cache = ANALYZERS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(analyzer) = cache

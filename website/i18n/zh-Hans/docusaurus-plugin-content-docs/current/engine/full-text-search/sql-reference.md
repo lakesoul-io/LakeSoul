@@ -1,5 +1,5 @@
 ---
-sidebar_position: 2
+sidebar_position: 6
 sidebar_label: SQL 参考
 ---
 
@@ -16,21 +16,32 @@ SPDX-License-Identifier: Apache-2.0
 | 函数 | 返回 | 用途 |
 | --- | --- | --- |
 | `text_match(column, query)` | Boolean | 过滤谓词 |
-| `text_score(column, query)` | BM25 分数 | 只能放在 `ORDER BY` |
+| `text_score(column, query)` | BM25 分数 | 投影到结果集，或用于 `ORDER BY` |
 
-`text_match` 对列求值查询。`text_score` 提供排序分数；目前不能投影到结果集里。
+`text_match` 对列求值查询。`text_score` 提供 BM25 分数，可以投影到结果集（也支持别名），并可用在 `ORDER BY ... DESC` 中参与排序。
 
 ## Top-k 查询
 
 ```sql
-SELECT id, title
+SELECT id, title, text_score(body, 'lakehouse') AS score
 FROM documents
 WHERE text_match(body, 'lakehouse')
 ORDER BY text_score(body, 'lakehouse') DESC
 LIMIT 10;
 ```
 
-规划器识别这个模式，向文本索引请求全局 top-k。索引路径需要 `LIMIT`。
+规划器识别这个模式，向文本索引请求全局 top-k。索引路径需要有限的 `LIMIT`；`text_score` 可以直接出现在 `SELECT`/`ORDER BY` 中，也可以用别名排序。
+
+只过滤、不排序时也可以使用 `text_score`：
+
+```sql
+SELECT id, text_score(body, 'lakehouse') AS score
+FROM documents
+WHERE text_match(body, 'lakehouse')
+LIMIT 10;
+```
+
+`SELECT *` 不会暴露内部使用的分数列。
 
 ## 只过滤、不排序
 
@@ -40,15 +51,19 @@ FROM documents
 WHERE text_match(body, 'lakehouse');
 ```
 
-没有 `ORDER BY text_score(...)` 时，谓词在扫描上精确求值。结果正确，但不走 top-k 路径。
+有有限 `LIMIT` 时，`text_match` 仍可走索引候选路径；如果没有 `ORDER BY text_score(...) DESC`，SQL 不保证结果顺序，但索引仍可能用于生成候选并减少扫描量。没有有限 `LIMIT` 时，规划器回退到精确扫描；结果仍然正确，但不使用 top-k 索引路径。
 
 ## 规则
 
-- `text_score` 必须出现在 `ORDER BY ... DESC` 里；不支持投影它。
+- `text_score` 可以投影到结果集，也可出现在 `ORDER BY ... DESC` 中；别名排序受支持。
 - 没有有限 `LIMIT` 时，规划器回退到精确扫描。
 - 列必须通过 Python SDK 声明了文本索引。
 - 查询串是标量表达式；支持参数。
 - 多个 `text_match` 谓词按普通布尔过滤求值。
+- 索引路径返回的候选会再由 `text_match`（或 I/O 层的精确校验）对当前行复核，陈旧索引项不会作为结果返回。
+- 残余 `text_match` 会改写为表配置的分词器；当查询只有该精确 `text_match` 且有 `ORDER BY text_score DESC LIMIT k` 时，上层重复过滤会被去掉，由索引精确校验负责。
+- 自然语言查询中的 `-`、`+`、括号、冒号等按普通标点处理，只有显式语法（引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^`）才使用查询解析器。
+- 满足精确覆盖条件（无 CDC、单活动文件、单 split、配置一致、仅投影 PK/score）时走 index-only 快路径；带额外谓词（如 `AND id > 0`）或 payload 投影的查询仍走回表校验，额外谓词在 `LIMIT` 之后求值。
 
 ## 分词器
 
@@ -66,6 +81,10 @@ WHERE text_match(body, 'lakehouse');
 
 ## 下一步
 
+- [快速开始](quickstart.md)
+- [API 参考](api.md)
+- [配置](configuration.md)
+- [架构与缓存](architecture.md)
 - [索引管理](index-management.md)
 - [Benchmark](benchmarks.md)
 - [向量检索](../vector-search/quickstart.md)
