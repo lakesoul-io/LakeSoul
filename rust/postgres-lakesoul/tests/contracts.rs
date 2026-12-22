@@ -80,6 +80,9 @@ mod insert_contract;
 #[path = "contracts/insert_race_contract.rs"]
 mod insert_race_contract;
 
+#[path = "contracts/native_flush_commit_contract.rs"]
+mod native_flush_commit_contract;
+
 #[path = "contracts/ivm_contract.rs"]
 mod ivm_contract;
 
