@@ -2928,6 +2928,21 @@ fn validate_multi_agg_view(view: &MultiAggView) -> Result<()> {
 /// non-NULL tuples of a deduplicated subquery instead.
 /// Project the lookup delta onto the joined group key names, so it can take
 /// part in the affected-group union.
+/// Materialize `batches` while preserving `schema` when the result has no
+/// rows.  DataFusion's `read_batches` derives the schema from the first batch
+/// and otherwise produces a zero-field frame.
+fn materialize_batches(
+    context: &SessionContext,
+    batches: Vec<RecordBatch>,
+    schema: &SchemaRef,
+) -> Result<DataFrame> {
+    if batches.is_empty() {
+        dataframe(context, Vec::new(), schema)
+    } else {
+        Ok(context.read_batches(batches)?)
+    }
+}
+
 fn project_lookup_keys(
     frame: DataFrame,
     lookup: &RecomputeLookup<'_>,
@@ -4653,28 +4668,33 @@ impl IvmRuntime {
                                  WHERE NOT COALESCE(({having}), false) OR EXISTS ( \
                                      SELECT 1 FROM __ivm_affected_keys a WHERE {key_condition})"
                             );
-                            if let Ok(candidates) = context.sql(&sql).await
-                                && let Ok(batches) = candidates.collect().await
-                                && let Ok(materialized) = context.read_batches(batches)
-                            {
-                                let failing = materialized
-                                    .clone()
-                                    .filter(
-                                        column_expr("__ivm_having_fails").eq(lit(true)),
-                                    )?
-                                    .select(key_exprs.clone())?
-                                    .distinct()?;
-                                affected = affected.union(failing)?.distinct()?;
-                                let mv_columns = parts
-                                    .mv
-                                    .schema
-                                    .fields()
-                                    .iter()
-                                    .map(|field| column_expr(field.name()))
-                                    .collect::<Vec<_>>();
-                                restricted_mv_frame =
-                                    Some(materialized.select(mv_columns)?);
-                                narrowed = true;
+                            if let Ok(candidates) = context.sql(&sql).await {
+                                let schema =
+                                    Arc::new(candidates.schema().as_arrow().clone());
+                                if let Ok(batches) = candidates.collect().await
+                                    && let Ok(materialized) =
+                                        materialize_batches(&context, batches, &schema)
+                                {
+                                    let failing = materialized
+                                        .clone()
+                                        .filter(
+                                            column_expr("__ivm_having_fails")
+                                                .eq(lit(true)),
+                                        )?
+                                        .select(key_exprs.clone())?
+                                        .distinct()?;
+                                    affected = affected.union(failing)?.distinct()?;
+                                    let mv_columns = parts
+                                        .mv
+                                        .schema
+                                        .fields()
+                                        .iter()
+                                        .map(|field| column_expr(field.name()))
+                                        .collect::<Vec<_>>();
+                                    restricted_mv_frame =
+                                        Some(materialized.select(mv_columns)?);
+                                    narrowed = true;
+                                }
                             }
                         }
                         if !narrowed {
