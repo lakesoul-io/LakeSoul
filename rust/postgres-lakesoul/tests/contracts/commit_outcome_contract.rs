@@ -23,7 +23,7 @@ use crate::support::{self, Harness, Outcome, TableIdentity, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_outcome_contract() -> Result<()> {
-    support::run_suite(|h| {
+    support::run_exclusive_suite(|h| {
         Box::pin(async move {
             deadlock_at_commit_is_a_definite_abort(h).await?;
             lost_commit_reply_is_an_unknown_outcome(h).await?;
@@ -38,7 +38,7 @@ async fn commit_outcome_contract() -> Result<()> {
 /// outcome the README defines for it, not as `failure`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_commit_reply_counts_as_unknown_outcome() -> Result<()> {
-    support::run_suite(|h| {
+    support::run_exclusive_suite(|h| {
         Box::pin(async move {
             create(h, "commit_metric_unknown", false).await?;
             // Fault windows on the shared metadata database are serialized.

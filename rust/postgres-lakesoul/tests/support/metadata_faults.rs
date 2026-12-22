@@ -131,6 +131,7 @@ impl<'h> WriterGate<'h> {
         condition: &str,
         then: &str,
     ) -> Result<Self> {
+        crate::support::assert_exclusive_suite("WriterGate");
         // Trigger DDL on the shared table must not queue behind another
         // suite's held insert.
         let faults = METADATA_FAULTS.lock().await;
@@ -291,7 +292,12 @@ impl Faults {
 }
 
 impl MetadataProxy {
+    /// Start the proxy. Every fault it arms
+    /// ([`MetadataProxy::drop_next_commit_reply`],
+    /// [`MetadataProxy::hold_statement`]) disturbs the shared metadata
+    /// database, so a proxy exists only inside an exclusive suite.
     pub async fn start(config: &Config) -> Result<Self> {
+        crate::support::assert_exclusive_suite("MetadataProxy");
         let [Host::Tcp(host)] = config.get_hosts() else {
             anyhow::bail!("metadata fault test needs one TCP host");
         };

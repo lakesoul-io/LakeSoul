@@ -254,5 +254,8 @@ fn cases() -> Vec<Case> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cdc_rebase_same_key_races() -> Result<()> {
-    support::run_suite(|h| Box::pin(async move { run_cases(h, &cases()).await })).await
+    support::run_exclusive_suite(|h| {
+        Box::pin(async move { run_cases(h, &cases()).await })
+    })
+    .await
 }

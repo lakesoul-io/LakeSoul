@@ -84,9 +84,48 @@ static STARTUP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// after its share lock on `table_info`) while the test waits on a peer would
 /// then never see that peer finish: the peer is queued behind another suite's
 /// trigger DDL, which waits for the held writer. PostgreSQL cannot detect that
-/// cycle through the test process, so it ends only in timeouts. Holding this
-/// lock keeps such windows apart within one test binary.
+/// cycle through the test process, so it ends only in timeouts.
+///
+/// [`SUITE_EXCLUSION`] prevents exclusive fault-injection suites from
+/// overlapping with ordinary suites or each other on the shared metadata
+/// tables; this mutex remains as defense-in-depth inside fault windows.
 pub static METADATA_FAULTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Read-write gate across the suite runners in the `contracts` binary.
+///
+/// Ordinary suites hold a shared read lock and continue running in parallel
+/// under `--test-threads=4`. Suites that install fault triggers or hold
+/// metadata statements on shared tables run via [`run_exclusive_suite`] /
+/// [`run_exclusive_distributed_insert_suite`] and hold the exclusive write
+/// lock for their entire lifetime (startup through teardown).
+///
+/// Only the `run_*_suite` runners take this lock. A test's own metadata
+/// connections outside its runner (the post-suite checks in
+/// `harness_cleanup_contract`) and servers a test starts itself
+/// (`tls_contract`) hold none. They only read and change rows in short
+/// transactions, so they can wait behind trigger DDL but never hold a lock a
+/// fault window waits on.
+static SUITE_EXCLUSION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+tokio::task_local! {
+    static IN_EXCLUSIVE_SUITE: bool;
+}
+
+/// Panic unless the current task runs inside an exclusive suite
+/// ([`run_exclusive_suite`] or [`run_exclusive_distributed_insert_suite`]).
+///
+/// The flag is task-local: a task started with `tokio::spawn` does not
+/// inherit it, so fault injection must be set up in the suite's own task.
+#[track_caller]
+pub fn assert_exclusive_suite(what: &str) {
+    assert!(
+        IN_EXCLUSIVE_SUITE.try_with(|flag| *flag).unwrap_or(false),
+        "{what} must run inside support::run_exclusive_suite or \
+         support::run_exclusive_distributed_insert_suite, in the suite's own \
+         task: a task started with tokio::spawn does not inherit the \
+         exclusive-suite flag"
+    );
+}
 
 /// Upper bound for one connect or fixture-management operation.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -146,7 +185,21 @@ pub async fn run_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Base, suite).await
+    run_fixture_suite(Fixtures::Base, false, suite).await
+}
+
+/// Like [`run_suite`], but holds an exclusive lock across all contract suites
+/// for the whole run (startup through teardown).
+///
+/// Required for suites that install `WriterGate` triggers or hold metadata
+/// statements on shared tables such as `public.table_info` /
+/// `public.partition_info`, so trigger DDL cannot block concurrent ordinary
+/// suites into a 60s statement timeout.
+pub async fn run_exclusive_suite<F>(suite: F) -> Result<()>
+where
+    F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
+{
+    run_fixture_suite(Fixtures::Base, true, suite).await
 }
 
 /// Run one suite against the [`run_suite`] fixtures with two real Flight
@@ -161,7 +214,16 @@ pub async fn run_distributed_insert_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Distributed, suite).await
+    run_fixture_suite(Fixtures::Distributed, false, suite).await
+}
+
+/// Like [`run_distributed_insert_suite`], but holds the exclusive suite lock
+/// required for `WriterGate` / `MetadataProxy` fault injection.
+pub async fn run_exclusive_distributed_insert_suite<F>(suite: F) -> Result<()>
+where
+    F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
+{
+    run_fixture_suite(Fixtures::Distributed, true, suite).await
 }
 
 /// Prepare physical storage fixtures before the server's catalog is loaded.
@@ -169,7 +231,7 @@ pub async fn run_storage_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Storage, suite).await
+    run_fixture_suite(Fixtures::Storage, false, suite).await
 }
 
 /// Prepare both namespace/database fixtures before starting the real server.
@@ -177,7 +239,7 @@ pub async fn run_catalog_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Catalog, suite).await
+    run_fixture_suite(Fixtures::Catalog, false, suite).await
 }
 
 /// Build committed vector indexes before the server discovers the catalog.
@@ -185,7 +247,7 @@ pub async fn run_vector_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Vector, suite).await
+    run_fixture_suite(Fixtures::Vector, false, suite).await
 }
 
 /// Base fixtures with the server's IVM entry enabled.
@@ -193,7 +255,7 @@ pub async fn run_ivm_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Ivm, suite).await
+    run_fixture_suite(Fixtures::Ivm, false, suite).await
 }
 
 /// Run one suite with `--max-staged-files-per-transaction` /
@@ -207,7 +269,7 @@ pub async fn run_staged_limit_suite<F>(
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::StagedLimit { files, bytes }, suite).await
+    run_fixture_suite(Fixtures::StagedLimit { files, bytes }, false, suite).await
 }
 
 /// Prepare the pinned TPC-H dataset before the real PG server loads its catalog.
@@ -215,7 +277,7 @@ pub async fn run_tpch_suite<F>(config: tpch::TpchConfig, suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Tpch(config), suite).await
+    run_fixture_suite(Fixtures::Tpch(config), false, suite).await
 }
 
 /// Base fixtures with the server started with `--jwt-auth`.
@@ -227,7 +289,7 @@ pub async fn run_jwt_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::JwtAuth, suite).await
+    run_fixture_suite(Fixtures::JwtAuth, false, suite).await
 }
 
 /// Base fixtures with the server started with `--jwt-auth --rbac`. The base
@@ -237,7 +299,7 @@ pub async fn run_rbac_suite<F>(suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
-    run_fixture_suite(Fixtures::Rbac, suite).await
+    run_fixture_suite(Fixtures::Rbac, false, suite).await
 }
 
 enum Fixtures {
@@ -261,10 +323,17 @@ enum Fixtures {
     Tpch(tpch::TpchConfig),
 }
 
-async fn run_fixture_suite<F>(fixtures: Fixtures, suite: F) -> Result<()>
+async fn run_fixture_suite<F>(fixtures: Fixtures, exclusive: bool, suite: F) -> Result<()>
 where
     F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
 {
+    // Acquire before `SUITE_TIMEOUT` so waiting for an exclusive fault
+    // window does not count against this suite's execution budget.
+    let (_read_guard, _write_guard) = if exclusive {
+        (None, Some(SUITE_EXCLUSION.write().await))
+    } else {
+        (Some(SUITE_EXCLUSION.read().await), None)
+    };
     let fault = std::env::var(FAULT_ENV).ok();
     let suite_timeout = match &fixtures {
         Fixtures::Tpch(_) => Duration::from_secs(3600),
@@ -300,11 +369,13 @@ where
         harness.metrics_addr,
         harness.warehouse_dir.display()
     );
-    let suite_result = tokio::time::timeout(
-        suite_timeout,
-        AssertUnwindSafe(suite(&harness)).catch_unwind(),
-    )
-    .await;
+    let suite_future = AssertUnwindSafe(suite(&harness)).catch_unwind();
+    let suite_result = if exclusive {
+        tokio::time::timeout(suite_timeout, IN_EXCLUSIVE_SUITE.scope(true, suite_future))
+            .await
+    } else {
+        tokio::time::timeout(suite_timeout, suite_future).await
+    };
 
     let primary = match suite_result {
         Err(_) => Some(format!("suite timed out after {suite_timeout:?}")),
