@@ -851,24 +851,18 @@ pub fn sum_count_groups_mv_schema_for(
     average: bool,
 ) -> Result<SchemaRef> {
     let key_fields = group_key_fields(source_schema, group_keys, group_exprs)?;
-    let sum_type = match (value_expr, value_column) {
-        (Some(value_expr), _) => {
-            let (data_type, _) = expression_type(source_schema, value_expr)?;
-            if average {
-                avg_result_type(&data_type)?;
-            }
-            sum_result_type(&data_type)?
-        }
-        (None, Some(column)) => {
-            let value_type = field_type(source_schema, column)?;
-            if average {
-                avg_result_type(&value_type)?;
-            }
-            sum_result_type(&value_type)?
-        }
+    let value_type = match (value_expr, value_column) {
+        (Some(value_expr), _) => expression_type(source_schema, value_expr)?.0,
+        (None, Some(column)) => field_type(source_schema, column)?,
         (None, None) => DataType::Int64,
     };
-    sum_count_schema_for(key_fields, sum_type, average)
+    let average_type = average.then(|| avg_result_type(&value_type)).transpose()?;
+    let sum_type = match (value_expr, value_column) {
+        (None, None) => DataType::Int64,
+        _ if average => avg_sum_data_type(&value_type)?,
+        _ => sum_result_type(&value_type)?,
+    };
+    sum_count_schema_for(key_fields, sum_type, average_type)
 }
 
 /// The schema of a [`GroupingSetsView`] materialized view: the grouping index,
@@ -954,24 +948,18 @@ pub fn grouping_sets_mv_schema_for(
         )));
         return Ok(Arc::new(Schema::new(fields)));
     }
-    let sum_type = match (value_expr, value_column) {
-        (Some(value_expr), _) => {
-            let (data_type, _) = expression_type(source_schema, value_expr)?;
-            if average {
-                avg_result_type(&data_type)?;
-            }
-            sum_result_type(&data_type)?
-        }
-        (None, Some(column)) => {
-            let value_type = field_type(source_schema, column)?;
-            if average {
-                avg_result_type(&value_type)?;
-            }
-            sum_result_type(&value_type)?
-        }
+    let value_type = match (value_expr, value_column) {
+        (Some(value_expr), _) => expression_type(source_schema, value_expr)?.0,
+        (None, Some(column)) => field_type(source_schema, column)?,
         (None, None) => DataType::Int64,
     };
-    let schema = sum_count_schema_for(fields, sum_type, average)?;
+    let average_type = average.then(|| avg_result_type(&value_type)).transpose()?;
+    let sum_type = match (value_expr, value_column) {
+        (None, None) => DataType::Int64,
+        _ if average => avg_sum_data_type(&value_type)?,
+        _ => sum_result_type(&value_type)?,
+    };
+    let schema = sum_count_schema_for(fields, sum_type, average_type)?;
     if grouping_columns.is_empty() {
         return Ok(schema);
     }
@@ -998,7 +986,7 @@ pub fn sum_count_mv_schema_for(
         Some(column) => sum_result_type(&field_type(source_schema, column)?)?,
         None => DataType::Int64,
     };
-    sum_count_schema_for(key_fields(source_schema, group_keys)?, sum_type, false)
+    sum_count_schema_for(key_fields(source_schema, group_keys)?, sum_type, None)
 }
 
 /// The schema of a `SUM`/`COUNT` view whose value is a rendered expression
@@ -1010,11 +998,109 @@ pub fn sum_expr_mv_schema_for(
     average: bool,
 ) -> Result<SchemaRef> {
     let (data_type, _) = expression_type(source_schema, value_expr)?;
-    let sum_type = sum_result_type(&data_type)?;
-    if average {
-        avg_result_type(&data_type)?;
+    let average_type = average.then(|| avg_result_type(&data_type)).transpose()?;
+    let sum_type = if average {
+        avg_sum_data_type(&data_type)?
+    } else {
+        sum_result_type(&data_type)?
+    };
+    sum_count_schema_for(
+        key_fields(source_schema, group_keys)?,
+        sum_type,
+        average_type,
+    )
+}
+
+/// The SQL expression finalizing an AVG value from its running sum and
+/// non-NULL count.  Decimal results mimic DataFusion's decimal average:
+/// divide the accumulator at its own scale (decimal division adds four scale
+/// digits) and cast to the declared result type, preserving truncation toward
+/// zero.  Other numeric results keep the Float64 ratio.
+fn sum_count_avg_expression(
+    schema: &Schema,
+    sum_expr: &str,
+    nonnull_expr: &str,
+) -> String {
+    let value_type =
+        |name: &str| schema.field_with_name(name).map(|field| field.data_type());
+    let sum_type = value_type(IVM_SUM_COLUMN).ok();
+    let result_type = value_type(IVM_AVG_COLUMN).ok();
+    let division = match (sum_type, result_type) {
+        (
+            Some(DataType::Decimal128(_, sum_scale)),
+            Some(DataType::Decimal128(precision, scale)),
+        ) => format!(
+            "cast((cast({sum_expr} as decimal(38,{sum_scale})) / cast({nonnull_expr} as decimal(38,0))) as decimal({precision},{scale}))"
+        ),
+        (
+            Some(DataType::Decimal128(_, sum_scale)),
+            Some(DataType::Decimal256(precision, scale)),
+        ) => format!(
+            "cast((cast({sum_expr} as decimal(76,{sum_scale})) / cast({nonnull_expr} as decimal(76,0))) as decimal({precision},{scale}))"
+        ),
+        (
+            Some(DataType::Decimal256(_, sum_scale)),
+            Some(DataType::Decimal128(precision, scale)),
+        ) => format!(
+            "cast((cast({sum_expr} as decimal(76,{sum_scale})) / cast({nonnull_expr} as decimal(76,0))) as decimal({precision},{scale}))"
+        ),
+        (
+            Some(DataType::Decimal256(_, sum_scale)),
+            Some(DataType::Decimal256(precision, scale)),
+        ) => format!(
+            "cast((cast({sum_expr} as decimal(76,{sum_scale})) / cast({nonnull_expr} as decimal(76,0))) as decimal({precision},{scale}))"
+        ),
+        _ => format!("cast({sum_expr} as double) / cast({nonnull_expr} as double)"),
+    };
+    format!("case when {nonnull_expr} > 0 then {division} else null end")
+}
+
+/// The SQL type name of a decimal accumulator.
+fn decimal_sum_sql_type(data_type: &DataType) -> Option<String> {
+    match data_type {
+        DataType::Decimal128(precision, scale) => {
+            Some(format!("decimal({precision},{scale})"))
+        }
+        DataType::Decimal256(precision, scale) => {
+            Some(format!("decimal({precision},{scale})"))
+        }
+        _ => None,
     }
-    sum_count_schema_for(key_fields(source_schema, group_keys)?, sum_type, average)
+}
+
+/// The SUM expression of a SumCountView.  A decimal AVG accumulates in
+/// DataFusion's widened AVG sum type (up to Decimal256), so cast each row
+/// before summing and cast the final result to the materialized sum_v type.
+fn sum_count_sum_sql(
+    view: &SumCountView,
+    value: Option<&str>,
+    aggregate_filter: &str,
+) -> String {
+    let Some(value) = value else {
+        return "sum(0)".to_string();
+    };
+    if view.average
+        && let Ok(field) = view.mv.schema.field_with_name(IVM_SUM_COLUMN)
+        && let Some(sql_type) = decimal_sum_sql_type(field.data_type())
+    {
+        return format!(
+            "cast(sum(cast({value} as {sql_type})){aggregate_filter} as {sql_type})"
+        );
+    }
+    format!("sum({value}){aggregate_filter}")
+}
+
+/// The row value expression for signed delta sums; decimal AVG casts each
+/// row to the widened accumulator type first.
+fn sum_count_sum_value_sql(view: &SumCountView, value: Option<&str>) -> Option<String> {
+    let value = value?;
+    if view.average
+        && let Ok(field) = view.mv.schema.field_with_name(IVM_SUM_COLUMN)
+        && let Some(sql_type) = decimal_sum_sql_type(field.data_type())
+    {
+        return Some(format!("cast({value} as {sql_type})"));
+    }
+    Some(value.to_string())
 }
 
 /// The schema of a `SUM`/`COUNT` (`average` adds the AVG column) view given
@@ -1022,7 +1108,7 @@ pub fn sum_expr_mv_schema_for(
 fn sum_count_schema_for(
     mut fields: Vec<arrow_schema::FieldRef>,
     sum_type: DataType,
-    average: bool,
+    average_type: Option<DataType>,
 ) -> Result<SchemaRef> {
     // An all-NULL group sums to NULL.
     fields.push(Arc::new(Field::new(IVM_SUM_COLUMN, sum_type, true)));
@@ -1036,12 +1122,8 @@ fn sum_count_schema_for(
         DataType::Int64,
         false,
     )));
-    if average {
-        fields.push(Arc::new(Field::new(
-            IVM_AVG_COLUMN,
-            DataType::Float64,
-            true,
-        )));
+    if let Some(average_type) = average_type {
+        fields.push(Arc::new(Field::new(IVM_AVG_COLUMN, average_type, true)));
     }
     fields.push(Arc::new(Field::new(
         IVM_ROW_KINDS_COLUMN,
@@ -1065,9 +1147,13 @@ pub fn avg_mv_schema_for(
     value_column: &str,
 ) -> Result<SchemaRef> {
     let value_type = field_type(source_schema, value_column)?;
-    avg_result_type(&value_type)?;
-    let sum_type = sum_result_type(&value_type)?;
-    sum_count_schema_for(key_fields(source_schema, group_keys)?, sum_type, true)
+    let average_type = avg_result_type(&value_type)?;
+    let sum_type = avg_sum_data_type(&value_type)?;
+    sum_count_schema_for(
+        key_fields(source_schema, group_keys)?,
+        sum_type,
+        Some(average_type),
+    )
 }
 
 /// The schema of a value-count state table, deriving the key and value types
@@ -1428,10 +1514,8 @@ fn sum_count_refresh_sql(
         .map(|filter| format!(" filter (where {filter})"))
         .unwrap_or_default();
     let value = sum_count_value_sql(view);
-    let sum_expr = match &value {
-        Some(value) => format!("sum({value}){aggregate_filter}"),
-        None => "sum(0)".to_string(),
-    };
+    let sum_expr = sum_count_sum_sql(view, value.as_deref(), &aggregate_filter);
+    let sum_value = sum_count_sum_value_sql(view, value.as_deref());
     let nonnull_expr = match view
         .count_column
         .as_deref()
@@ -1454,7 +1538,7 @@ fn sum_count_refresh_sql(
         } else {
             let (signed_sum, signed_count, signed_nonnull) = signed_delta_exprs(
                 "src",
-                value.as_deref(),
+                sum_value.as_deref(),
                 view.count_column.as_deref(),
                 view.aggregate_filter.as_deref(),
                 change_column(&view.source),
@@ -1486,8 +1570,8 @@ fn sum_count_refresh_sql(
         let avg = quote_ident(IVM_AVG_COLUMN);
         let avg_group = if view.average {
             format!(
-                ", case when {group_nonnull} > 0 then cast({group_sum} as double) \
-                     / cast({group_nonnull} as double) else null end as {avg}"
+                ", {} as {avg}",
+                sum_count_avg_expression(&view.mv.schema, &group_sum, &group_nonnull)
             )
         } else {
             String::new()
@@ -1574,7 +1658,7 @@ fn sum_count_refresh_sql(
         // (`delete`) subtract their contribution.
         let (signed_sum, signed_count, signed_nonnull) = signed_delta_exprs(
             "delta",
-            value.as_deref(),
+            sum_value.as_deref(),
             view.count_column.as_deref(),
             view.aggregate_filter.as_deref(),
             change_column(&view.source),
@@ -1642,17 +1726,20 @@ fn sum_count_refresh_sql(
     let avg = quote_ident(IVM_AVG_COLUMN);
     let avg_new = if view.average {
         format!(
-            ", case when n_nonnull > 0 \
-                   then cast(coalesce(sum_v + dsum, sum_v, dsum) as double) \
-                        / cast(n_nonnull as double) else null end as {avg}"
+            ", {} as {avg}",
+            sum_count_avg_expression(
+                &view.mv.schema,
+                "coalesce(sum_v + dsum, sum_v, dsum)",
+                "n_nonnull",
+            )
         )
     } else {
         String::new()
     };
     let avg_delete = if view.average {
         format!(
-            ", case when s_nonnull > 0 then cast(sum_v as double) \
-                   / cast(s_nonnull as double) else null end as {avg}"
+            ", {} as {avg}",
+            sum_count_avg_expression(&view.mv.schema, "sum_v", "s_nonnull")
         )
     } else {
         String::new()
@@ -1701,9 +1788,10 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
         let key_select = key_select(&view.group_keys);
         let group_by = group_by_clause(&view.group_keys);
         let value = sum_count_value_sql(view);
+        let sum_value = sum_count_sum_value_sql(view, value.as_deref());
         let (signed_sum, signed_count, signed_nonnull) = signed_delta_exprs(
             "src",
-            value.as_deref(),
+            sum_value.as_deref(),
             view.count_column.as_deref(),
             view.aggregate_filter.as_deref(),
             change_column(&view.source),
@@ -1712,8 +1800,8 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
         let avg = quote_ident(IVM_AVG_COLUMN);
         let avg_rebuild = if view.average {
             format!(
-                ", case when nonnull > 0 then cast(dsum as double) \
-                       / cast(nonnull as double) else null end as {avg}"
+                ", {} as {avg}",
+                sum_count_avg_expression(&view.mv.schema, "dsum", "nonnull")
             )
         } else {
             String::new()
@@ -1742,10 +1830,7 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
     let key_select = key_select(&view.group_keys);
     let group_by = group_by_clause(&view.group_keys);
     let value = sum_count_value_sql(view);
-    let sum_expr = match &value {
-        Some(value) => format!("sum({value}){aggregate_filter}"),
-        None => "sum(0)".to_string(),
-    };
+    let sum_expr = sum_count_sum_sql(view, value.as_deref(), &aggregate_filter);
     let nonnull_expr = match view
         .count_column
         .as_deref()
@@ -1763,8 +1848,8 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
     let avg = quote_ident(IVM_AVG_COLUMN);
     let avg_rebuild = if view.average {
         format!(
-            ", case when {nonnull_expr} > 0 then cast({sum_expr} as double) \
-                   / cast({nonnull_expr} as double) else null end as {avg}"
+            ", {} as {avg}",
+            sum_count_avg_expression(&view.mv.schema, &sum_expr, &nonnull_expr)
         )
     } else {
         String::new()
@@ -1977,9 +2062,17 @@ fn grouping_sets_aggregates(view: &GroupingSetsView) -> (String, String, String)
         .as_deref()
         .map(|filter| format!(" filter (where {filter})"))
         .unwrap_or_default();
-    let sum_expr = match &value {
-        Some(value) => format!("sum({value}){aggregate_filter}"),
-        None => "sum(0)".to_string(),
+    let sum_expr = if view.average
+        && let Some(value) = value.as_deref()
+        && let Ok(field) = view.mv.schema.field_with_name(IVM_SUM_COLUMN)
+        && let Some(sql_type) = decimal_sum_sql_type(field.data_type())
+    {
+        format!("cast(sum(cast({value} as {sql_type})){aggregate_filter} as {sql_type})")
+    } else {
+        match &value {
+            Some(value) => format!("sum({value}){aggregate_filter}"),
+            None => "sum(0)".to_string(),
+        }
     };
     let nonnull_expr = match view
         .count_column
@@ -1990,10 +2083,7 @@ fn grouping_sets_aggregates(view: &GroupingSetsView) -> (String, String, String)
         Some(value) => format!("count({value}){aggregate_filter}"),
         None => "count(1)".to_string(),
     };
-    let avg_expr = format!(
-        "case when {nonnull_expr} > 0 then cast({sum_expr} as double) \
-               / cast({nonnull_expr} as double) else null end"
-    );
+    let avg_expr = sum_count_avg_expression(&view.mv.schema, &sum_expr, &nonnull_expr);
     (sum_expr, nonnull_expr, avg_expr)
 }
 

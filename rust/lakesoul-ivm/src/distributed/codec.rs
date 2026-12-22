@@ -68,6 +68,15 @@ struct IvmStateMergeExecProto {
     scalar_columns: Vec<String>,
     #[serde(default)]
     indicators: Vec<crate::runtime::MvStateIndicator>,
+    /// `(inner, output, sum column, encoded sum type, count column)` per
+    /// average accumulator.
+    #[serde(default)]
+    averages: Vec<(String, String, String, String, String)>,
+    #[serde(default)]
+    count_columns: Vec<String>,
+    /// `(output, hidden non-null count column)` per SUM accumulator.
+    #[serde(default)]
+    sum_counts: Vec<(String, String)>,
     epoch: i64,
 }
 
@@ -234,12 +243,39 @@ impl PhysicalExtensionCodec for IvmRefreshCodec {
             return Ok(());
         }
         if let Some(exec) = node.downcast_ref::<IvmStateMergeExec>() {
+            let layout = exec.layout();
             let proto = IvmStateMergeExecProto {
                 state_schema: Self::encode_schema(exec.state_schema())?,
                 group_keys: exec.group_keys().to_vec(),
-                measure_columns: exec.measure_columns().to_vec(),
-                scalar_columns: exec.scalar_columns().to_vec(),
-                indicators: exec.indicators().to_vec(),
+                measure_columns: layout.measures.clone(),
+                scalar_columns: layout.scalars.clone(),
+                indicators: layout.indicators.clone(),
+                averages: layout
+                    .averages
+                    .iter()
+                    .map(|average| {
+                        Ok((
+                            average.inner.clone(),
+                            average.output.clone(),
+                            average.sum_column.clone(),
+                            crate::runtime::encode_data_type(&average.sum_type)?,
+                            average.count_column.clone(),
+                        ))
+                    })
+                    .collect::<crate::error::Result<Vec<_>>>()
+                    .map_err(|error| {
+                        datafusion::error::DataFusionError::Internal(format!(
+                            "encode IvmStateMergeExec averages: {error}"
+                        ))
+                    })?,
+                count_columns: layout.count_columns.clone(),
+                sum_counts: layout
+                    .sum_counts
+                    .iter()
+                    .map(|sum_count| {
+                        (sum_count.output.clone(), sum_count.count_column.clone())
+                    })
+                    .collect(),
                 epoch: exec.epoch(),
             };
             let bytes = serde_json::to_vec(&IvmExecProto::StateMerge(proto)).map_err(
@@ -611,13 +647,46 @@ fn decode_state_merge(
         return internal_err!("IvmStateMergeExec expects exactly one child");
     }
     let schema = IvmRefreshCodec::decode_schema(&proto.state_schema)?;
+    let averages = proto
+        .averages
+        .into_iter()
+        .map(|(inner, output, sum_column, sum_type, count_column)| {
+            Ok(crate::runtime::MvStateAverage {
+                inner,
+                output,
+                sum_column,
+                sum_type: crate::runtime::decode_data_type(&sum_type).map_err(
+                    |error| {
+                        datafusion::error::DataFusionError::Internal(format!(
+                            "decode IvmStateMergeExec average type: {error}"
+                        ))
+                    },
+                )?,
+                count_column,
+            })
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+    let sum_counts = proto
+        .sum_counts
+        .into_iter()
+        .map(|(output, count_column)| crate::runtime::MvStateSumCount {
+            output,
+            count_column,
+        })
+        .collect();
+    let layout = crate::runtime::keyed_plan::StateMergeLayout::new(
+        proto.measure_columns,
+        proto.scalar_columns,
+        proto.indicators,
+        averages,
+        proto.count_columns,
+        sum_counts,
+    );
     Ok(Arc::new(IvmStateMergeExec::new(
         Arc::clone(&inputs[0]),
         schema,
         proto.group_keys,
-        proto.measure_columns,
-        proto.scalar_columns,
-        proto.indicators,
+        layout,
         proto.epoch,
     )?))
 }
@@ -803,5 +872,76 @@ mod tests {
         assert_eq!(decoded.group_count(), 1);
         assert_eq!(decoded.table().table_id, "table-id");
         assert_eq!(decoded.filters_per_group()[0].len(), 1);
+    }
+    #[tokio::test]
+    async fn a_state_merge_round_trips_through_the_codec() {
+        let state_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("sum_v", DataType::Int64, true),
+            Field::new("cnt", DataType::Int64, true),
+            Field::new("avg_v", DataType::Decimal128(19, 6), true),
+            Field::new("__ivm_avgsum_avg_v", DataType::Decimal128(38, 2), true),
+            Field::new("__ivm_avgcnt_avg_v", DataType::Int64, true),
+            Field::new("__ivm_sumcnt_sum_v", DataType::Int64, true),
+            Field::new(crate::runtime::IVM_ROW_COUNT_COLUMN, DataType::Int64, false),
+            Field::new(crate::runtime::IVM_EPOCH_COLUMN, DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::new_empty(state_schema.clone());
+        let context = SessionContext::new();
+        let input = context
+            .read_batch(batch)
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let layout = crate::runtime::keyed_plan::StateMergeLayout::new(
+            vec!["sum_v".to_string(), "cnt".to_string()],
+            Vec::new(),
+            Vec::new(),
+            vec![crate::runtime::MvStateAverage {
+                inner: "CAST(v AS DECIMAL(18,2))".to_string(),
+                output: "avg_v".to_string(),
+                sum_column: "__ivm_avgsum_avg_v".to_string(),
+                sum_type: DataType::Decimal128(38, 2),
+                count_column: "__ivm_avgcnt_avg_v".to_string(),
+            }],
+            vec!["cnt".to_string()],
+            vec![crate::runtime::MvStateSumCount {
+                output: "sum_v".to_string(),
+                count_column: "__ivm_sumcnt_sum_v".to_string(),
+            }],
+        );
+        let exec = IvmStateMergeExec::new(
+            Arc::clone(&input),
+            state_schema.clone(),
+            vec!["k".to_string()],
+            layout.clone(),
+            7,
+        )
+        .unwrap();
+        let codec = IvmRefreshCodec;
+        let converter = DefaultPhysicalProtoConverter {};
+        let mut bytes = Vec::new();
+        codec
+            .try_encode(Arc::new(exec), &mut bytes, &converter)
+            .unwrap();
+        let decoded = codec
+            .try_decode(&bytes, &[input], &context.task_ctx(), &converter)
+            .unwrap();
+        let decoded = decoded.downcast_ref::<IvmStateMergeExec>().unwrap();
+        assert_eq!(decoded.state_schema(), &state_schema);
+        assert_eq!(decoded.group_keys(), &["k".to_string()]);
+        assert_eq!(decoded.epoch(), 7);
+        let decoded_layout = decoded.layout();
+        assert_eq!(decoded_layout.measures, layout.measures);
+        assert_eq!(decoded_layout.count_columns, vec!["cnt".to_string()]);
+        assert_eq!(decoded_layout.sum_counts, layout.sum_counts);
+        assert_eq!(decoded_layout.averages.len(), 1);
+        let average = &decoded_layout.averages[0];
+        assert_eq!(average.inner, "CAST(v AS DECIMAL(18,2))");
+        assert_eq!(average.output, "avg_v");
+        assert_eq!(average.sum_column, "__ivm_avgsum_avg_v");
+        assert_eq!(average.sum_type, DataType::Decimal128(38, 2));
+        assert_eq!(average.count_column, "__ivm_avgcnt_avg_v");
     }
 }
