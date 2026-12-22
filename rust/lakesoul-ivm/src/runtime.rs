@@ -3505,7 +3505,15 @@ fn with_join_build_side_rule(context: SessionContext) -> SessionContext {
 
 /// A refresh session built from `config`'s template, for when no factory is
 /// installed or the factory fails.
-fn template_session(config: crate::config::IvmRuntimeConfig) -> SessionContext {
+fn template_session(mut config: crate::config::IvmRuntimeConfig) -> SessionContext {
+    // Refresh plans join wide state rows (for example the eight source row
+    // identities) on internal streams.  The host session disables hash joins
+    // for its range-scan writer, but refresh inputs are streaming providers:
+    // SortMergeJoin would force a multi-column sort on every branch and make
+    // physical optimization and execution scale with the key width.  The
+    // distributed refresh factory already forces hash joins for the same
+    // reason.
+    config.session.options_mut().optimizer.prefer_hash_join = true;
     let context = SessionContext::new_with_config_rt(config.session, config.runtime);
     // Stored expressions were planned in the embedder's session and may call
     // its functions.
