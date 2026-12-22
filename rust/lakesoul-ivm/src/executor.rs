@@ -728,15 +728,19 @@ fn derived_scan(table: &IvmTable, runtime: &IvmRuntime) -> Result<LogicalPlan> {
 /// aliases, subquery plans included).  Used to drop a replaced subplan's
 /// stale qualifiers from column references without touching unrelated
 /// sources that happen to share a column name.
+///
+/// A column's qualifier renders the full `TableReference`, including a
+/// schema prefix (`public.partsupp.ps_partkey`), so keep the schema and
+/// catalog parts of the scan/alias name instead of only the table name.
 fn plan_qualifiers(plan: &LogicalPlan) -> Vec<String> {
     let mut qualifiers: Vec<String> = Vec::new();
     let _ = plan.apply_with_subqueries(|node| {
         match node {
             LogicalPlan::TableScan(scan) => {
-                qualifiers.push(scan.table_name.table().to_string());
+                qualifiers.push(scan.table_name.to_string());
             }
             LogicalPlan::SubqueryAlias(alias) => {
-                qualifiers.push(alias.alias.table().to_string());
+                qualifiers.push(alias.alias.to_string());
             }
             _ => {}
         }
@@ -5663,6 +5667,91 @@ mod tests {
         let mut consumer = filtered_multi_agg("sum(extra2)");
         assert!(
             inline_filtered_multi_agg(&mut consumer, &rows, &uses, &tables).is_empty()
+        );
+    }
+
+    #[test]
+    fn derived_rename_keeps_schema_qualified_aggregate_columns() {
+        use datafusion::common::TableReference;
+        use datafusion::datasource::MemTable;
+        use datafusion::functions_aggregate::expr_fn::min;
+        use datafusion::logical_expr::col;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ps_partkey", DataType::Int64, false),
+            Field::new("ps_supplycost", DataType::Int64, false),
+        ]));
+        let source = LogicalPlanBuilder::scan(
+            TableReference::partial("public", "partsupp"),
+            provider_as_source(Arc::new(
+                MemTable::try_new(schema.clone(), vec![vec![]]).unwrap(),
+            )),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let aggregate_plan = LogicalPlanBuilder::from(source.clone())
+            .aggregate(
+                vec![col("public.partsupp.ps_partkey")],
+                vec![min(col("public.partsupp.ps_supplycost"))],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            plan_qualifiers(&source),
+            vec!["public.partsupp".to_string()]
+        );
+        let mut renames = HashMap::new();
+        for field in source.schema().fields() {
+            for qualifier in plan_qualifiers(&source) {
+                renames.insert(
+                    format!("{qualifier}.{}", field.name()),
+                    field.name().clone(),
+                );
+            }
+        }
+        let derived = LogicalPlanBuilder::scan(
+            "tpch_ivm_q02_inc__ivm_step2",
+            provider_as_source(Arc::new(
+                MemTable::try_new(schema, vec![vec![]]).unwrap(),
+            )),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let replaced = aggregate_plan
+            .transform_up(|node| match node {
+                LogicalPlan::TableScan(scan) if scan.table_name.table() == "partsupp" => {
+                    Ok(Transformed::yes(derived.clone()))
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            .unwrap()
+            .data;
+        let renamed = rename_derived_columns(replaced, &renames).unwrap();
+        let LogicalPlan::Aggregate(aggregate) = renamed else {
+            panic!("expected an aggregate");
+        };
+        assert_eq!(
+            aggregate.group_expr,
+            vec![Expr::Column(datafusion::common::Column::from_name(
+                "ps_partkey"
+            ))]
+        );
+        let Expr::Alias(alias) = &aggregate.aggr_expr[0] else {
+            panic!(
+                "expected the old aggregate output name to be kept: {:?}",
+                aggregate.aggr_expr
+            );
+        };
+        assert_eq!(alias.name, "min(public.partsupp.ps_supplycost)");
+        assert!(
+            !format!("{:?}", alias.expr).contains("public.partsupp"),
+            "{:?}",
+            alias.expr
         );
     }
 

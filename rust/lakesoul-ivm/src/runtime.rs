@@ -99,7 +99,7 @@ pub use self::sink::*;
 pub use self::unions::*;
 pub use self::windows::*;
 
-pub(crate) use self::joins::wide_pair_alias;
+pub(crate) use self::joins::{join_side_alias, wide_pair_alias};
 
 /// The `SUM` column of a [`sum_count_mv_schema`] materialized view.
 pub const IVM_SUM_COLUMN: &str = "sum_v";
@@ -3458,6 +3458,42 @@ fn ensure_memory_default_catalog(context: &SessionContext) {
             std::sync::Arc::new(MemorySchemaProvider::new()),
         );
     }
+}
+
+/// Register a temporary relation under the name rendered SQL uses.  A plan
+/// produced from a PostgreSQL session can carry a search_path qualifier
+/// (`public.customer`), so create the catalog and schema first when the
+/// refresh session does not have them yet.
+pub(crate) fn register_relation(
+    context: &SessionContext,
+    name: &str,
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Result<()> {
+    let reference = datafusion::common::TableReference::from(name);
+    let config = context.copied_config();
+    let catalog_name = &config.options().catalog.default_catalog;
+    let schema_name = reference
+        .schema()
+        .unwrap_or(config.options().catalog.default_schema.as_str());
+    let catalog = match context.catalog(catalog_name) {
+        Some(catalog) => catalog,
+        None => {
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            context.register_catalog(catalog_name, catalog.clone());
+            catalog
+        }
+    };
+    if catalog.schema(schema_name).is_none() {
+        catalog
+            .register_schema(schema_name, Arc::new(MemorySchemaProvider::new()))
+            .map_err(|error| {
+                report!("cannot register relation schema {schema_name}: {error}")
+            })?;
+    }
+    context
+        .register_table(reference, provider)
+        .map_err(|error| report!("cannot register relation table {name}: {error}"))?;
+    Ok(())
 }
 
 /// A refresh session without the distributed planner, for keyed lookup
