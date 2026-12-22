@@ -4415,3 +4415,50 @@ fn a_disabled_feature_refuses_only_its_own_ddl() {
     assert!(federation.refuse::<()>(&select).is_none());
     assert!(subscriptions.refuse::<()>(&select).is_none());
 }
+
+/// Statements that no block can stage keep a batch out of the implicit
+/// transaction, so all of them must be recognized.
+#[test]
+fn split_statements_names_the_first_unstaged_statement() {
+    for (sql, verb, has_write) in [
+        ("SET ROLE a; SELECT 1", Some("SET ROLE"), false),
+        ("SET ROLE NONE; SELECT 1", Some("SET ROLE"), false),
+        ("SELECT 1; RESET ROLE", Some("RESET ROLE"), false),
+        ("SELECT 1; GRANT SELECT ON t TO bob", Some("GRANT"), false),
+        (
+            "REVOKE SELECT ON t FROM bob; SELECT 1",
+            Some("REVOKE"),
+            false,
+        ),
+        ("ALTER ROLE bob LOGIN; SELECT 1", Some("ALTER ROLE"), false),
+        (
+            "CREATE POLICY p ON t USING (true); SELECT 1",
+            Some("CREATE POLICY"),
+            false,
+        ),
+        (
+            "ALTER POLICY p ON t USING (true); SELECT 1",
+            Some("ALTER POLICY"),
+            false,
+        ),
+        ("DROP POLICY p ON t; SELECT 1", Some("DROP POLICY"), false),
+        (
+            "DELETE FROM t; GRANT SELECT ON t TO bob",
+            Some("GRANT"),
+            true,
+        ),
+        ("TRUNCATE t; RESET ROLE", Some("RESET ROLE"), true),
+        ("UPDATE t SET a = 1; INSERT INTO t VALUES (1)", None, true),
+        (
+            "SET statement_timeout = 1; RESET statement_timeout",
+            None,
+            false,
+        ),
+        ("RESET ALL; SELECT 1", None, false),
+    ] {
+        let batch = super::split_statements(sql).unwrap_or_else(|| panic!("{sql}"));
+        assert_eq!(batch.statements.len(), 2, "{sql}");
+        assert_eq!(batch.unstaged_verb, verb, "{sql}");
+        assert_eq!(batch.has_write, has_write, "{sql}");
+    }
+}

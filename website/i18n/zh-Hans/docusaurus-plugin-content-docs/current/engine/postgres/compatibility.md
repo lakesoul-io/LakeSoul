@@ -109,7 +109,8 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 
 - `DELETE ... USING`、临时表上的 `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`、`CREATE MATERIALIZED VIEW`
 - `COPY ... TO` 文件或程序、`COPY ... FROM` 文件或程序、导入的多维 binary 数组/vector 值，以及 [COPY](copy.md) 中列出的选项
-- 多语句 simple-query batch 内的写入、`COPY` 和表 DDL；显式事务块内的
+- 多语句 simple-query batch 内的 `COPY` 和表 DDL，以及其中与角色、`GRANT`/`REVOKE`
+  或策略语句混用的写入；显式事务块内的
   `CREATE INDEX`、`REINDEX`、IVM 维护、订阅、非 CDC `DELETE` 重写和 `TRUNCATE`
 - 显式事务块内的 `CREATE POLICY`、RLS 变更、`GRANT` 和 `REVOKE`；以及没有
   `--rbac` 时的上述语句

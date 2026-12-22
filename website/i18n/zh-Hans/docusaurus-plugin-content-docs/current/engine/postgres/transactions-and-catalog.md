@@ -33,9 +33,13 @@ SPDX-License-Identifier: Apache-2.0
 - 失败事务之后的语句返回 `25P02`，直到 `ROLLBACK` 或成功的
   `ROLLBACK TO SAVEPOINT`。失败块里的 `COMMIT` 会以回滚结束事务，与 PostgreSQL 一致。
 - CDC `DELETE` 是 tombstone append，会在块内正常 staged；块内读取通过
-  read-your-writes 看到删除效果。多语句 simple-query batch 内的写入和表 DDL
-  仍被拒绝：这些语句还没有运行在同一个事务中。请把它们拆成多条消息，或使用
-  显式事务块。
+  read-your-writes 看到删除效果。
+- 事务块外的多语句 simple-query 消息在一个隐式事务中运行：其中的写入一起提交；
+  某条语句失败时，之前的写入和 `SET` 修改都会回滚。它遵循事务块的规则，但表 DDL
+  会被拒绝；请单独发送 DDL，或使用显式事务块。
+- `SET ROLE`、`RESET ROLE`、`GRANT`、`REVOKE`、`ALTER USER` 和策略语句立即生效。
+  包含这类语句且没有写入的消息会逐条执行，不使用隐式事务，因此后面的失败不会撤销
+  前面的语句。与写入混用时，整条消息会在执行前以 `0A000` 拒绝。
 - `statement_timeout` 会以 `57014` 取消正在运行的查询；连接仍可继续使用。
 - 未实现 `idle_in_transaction_session_timeout`。
 
@@ -62,12 +66,13 @@ database/schema DDL 见[目录与 Schema](catalog.md)。
 会话设置与 PostgreSQL 一样遵循事务块：
 
 - `COMMIT` 保留块内的 `SET`；`ROLLBACK` 或失败的 `COMMIT` 恢复 `BEGIN` 时的值。
-- `SET LOCAL` 在事务块结束时失效。在事务块外，它只给出 `25P01` 警告，不改变任何值。
+- `SET LOCAL` 在事务块结束时失效；在作为一个隐式事务运行的多语句消息中，它在消息
+  结束时失效。其他情况下，它只给出 `25P01` 警告，不改变任何值。
 - `ROLLBACK TO SAVEPOINT` 恢复 savepoint 时的值。
 
-未知设置返回 `42704`，`SET GLOBAL` 返回 `0A000`。在事务块外的多语句消息中，
-`SET LOCAL TIME ZONE` 也返回 `0A000`。无效值返回 `22023`；但对在此端点不起作用的
-设置（如 `lock_timeout`、`client_min_messages`），普通 `SET` 会被接受并忽略。
+未知设置返回 `42704`，`SET GLOBAL` 返回 `0A000`。在事务块外，如果多语句消息
+不作为一个事务运行（例如它出现在 `BEGIN` 之前），`SET LOCAL TIME ZONE` 也返回 `0A000`。
+无效值返回 `22023`；但对在此端点不起作用的设置（如 `lock_timeout`、`client_min_messages`），普通 `SET` 会被接受并忽略。
 
 ## 下一步
 

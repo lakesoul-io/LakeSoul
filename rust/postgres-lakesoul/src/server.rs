@@ -21,7 +21,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryCardinalityError;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast::Statement;
+use datafusion::sql::sqlparser::ast::{Reset, ResetStatement, Set, Statement};
 use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::pgwire;
 use datafusion_postgres::{DfSessionService, Parser};
@@ -461,7 +461,7 @@ impl LakeSoulQueryRouter {
                 // inputs are refused without scanning or parsing them.
                 if query_text.len() > 8192
                     || !split_statements(&query_text)
-                        .is_some_and(|(statements, _)| statements.is_empty())
+                        .is_some_and(|batch| batch.statements.is_empty())
                 {
                     return Err(refused);
                 }
@@ -483,7 +483,10 @@ impl LakeSoulQueryRouter {
         // sub-protocol; after its `CopyInResponse` the batch has no
         // `ReadyForQuery` and no further statement runs.
         let mut copy_started = false;
-        let outcome: PgWireResult<()> = async {
+        // A multi-statement message outside an explicit block runs in one
+        // implicit transaction (PostgreSQL's simple-query rule).
+        let mut implicit = false;
+        let mut outcome: PgWireResult<()> = async {
             // `RESET TIME ZONE` is a multi-word PostgreSQL parameter name that
             // sqlparser cannot parse; a single-statement form is rewritten
             // before the batch is split (batches containing it stay a syntax
@@ -505,8 +508,16 @@ impl LakeSoulQueryRouter {
             // parser reads everything after `COPY ... FROM STDIN;` as inline
             // copy data and would hide the statements that follow.
             crate::copy_in::refuse_copy_in_batch(&query_text)?;
-            let (statements, refused_write) =
-                split_statements(&query_text).unwrap_or_else(|| (vec![query_text], None));
+            let batch = split_statements(&query_text);
+            let SimpleBatch {
+                statements,
+                has_transaction_control,
+                has_write,
+                unstaged_verb,
+            } = batch.unwrap_or_else(|| SimpleBatch {
+                statements: vec![query_text],
+                ..SimpleBatch::default()
+            });
             if statements.is_empty() {
                 client
                     .feed(PgWireBackendMessage::EmptyQueryResponse(
@@ -515,30 +526,45 @@ impl LakeSoulQueryRouter {
                     .await?;
             }
             // A batch PostgreSQL would run in an implicit transaction cannot
-            // contain DDL: the metadata commit cannot be rolled back.
+            // contain DDL: the metadata commit cannot be rolled back by the
+            // implicit batch (DDL is staged only in explicit blocks).
             crate::ddl::refuse_ddl_in_batch(&statements)?;
             // PostgreSQL applies a `SET LOCAL` in such a batch to the rest of
-            // its implicit block; LakeSoul has none, so the statement is
-            // refused unless an explicit block is open when it runs.
+            // its implicit block; open that block before running statements.
+            // Messages with explicit transaction control keep their own
+            // `BEGIN`/`COMMIT` handling and are not wrapped twice.
+            if statements.len() > 1
+                && !has_transaction_control
+                && !crate::transaction::is_open(&state, client.transaction_status())
+            {
+                match unstaged_verb {
+                    // The write would have to roll back with the batch, and this
+                    // statement could not: refuse before running either.
+                    Some(verb) if has_write => {
+                        return Err(crate::ddl::feature_not_supported(format!(
+                            "{verb} cannot be combined with a write in one \
+                             simple-query message: it takes effect immediately and \
+                             cannot be rolled back; send the statements separately"
+                        )));
+                    }
+                    // Without a write the statements run one by one, as if sent
+                    // separately: this statement's hook refuses an open block.
+                    Some(_) => {}
+                    None => {
+                        crate::transaction::reconcile(
+                            &state,
+                            client.transaction_status(),
+                        )
+                        .await;
+                        crate::transaction::begin_implicit_block(&state, client)?;
+                        implicit = true;
+                        transaction_status = client.transaction_status();
+                    }
+                }
+            }
             let set_local_positions =
                 crate::transaction_settings::set_local_time_zone_positions(&statements);
             for (index, statement) in statements.into_iter().enumerate() {
-                // Refuse at the first write, after streaming any earlier reads.
-                // Inside an explicit block every write is staged, so the
-                // block's COMMIT/ROLLBACK keeps the batch atomic the way
-                // PostgreSQL's implicit transaction would; dbt's snapshot
-                // merge sends its UPDATE and INSERT as one message there.
-                if let Some((position, verb)) = refused_write
-                    && position == index
-                    && !crate::transaction::is_open(&state, client.transaction_status())
-                {
-                    transaction_status = transaction_status.to_error_state();
-                    return Err(crate::ddl::feature_not_supported(format!(
-                        "{verb} cannot be combined with other statements in one \
-                         simple-query message: LakeSoul cannot roll back an implicit \
-                         batch transaction"
-                    )));
-                }
                 if set_local_positions.contains(&index)
                     && !crate::transaction::is_open(&state, client.transaction_status())
                 {
@@ -694,6 +720,20 @@ impl LakeSoulQueryRouter {
             execution.discard();
             state.cancellation.finish_execution(&execution);
         }
+        if implicit {
+            if outcome.is_ok() && !failed {
+                if let Err(error) =
+                    crate::transaction::commit_implicit_block(client).await
+                {
+                    outcome = Err(error);
+                }
+            } else if let Err(error) =
+                crate::transaction::rollback_implicit_block(client).await
+            {
+                tracing::warn!(%error, "rolling back the implicit batch transaction failed");
+            }
+            transaction_status = client.transaction_status();
+        }
         client.set_transaction_status(transaction_status);
         // A failed statement can change settings too: a `COMMIT` that fails
         // restores the block's. The statement's own error comes first if the
@@ -800,7 +840,42 @@ fn is_empty_query(sql: &str) -> bool {
 static COMPATIBILITY_PARSER: std::sync::LazyLock<PostgresCompatibilityParser> =
     std::sync::LazyLock::new(PostgresCompatibilityParser::new);
 
-type SimpleBatch = (Vec<String>, Option<(usize, &'static str)>);
+#[derive(Debug, Default)]
+struct SimpleBatch {
+    statements: Vec<String>,
+    /// The message contains explicit transaction control (`BEGIN`, `COMMIT`,
+    /// `ROLLBACK`, savepoints). Such a message keeps the hook-managed explicit
+    /// block instead of being wrapped in an implicit one.
+    has_transaction_control: bool,
+    /// The message contains a statement that writes table data.
+    has_write: bool,
+    /// The message's first statement that [`unstaged_verb`] names.
+    unstaged_verb: Option<&'static str>,
+}
+
+/// The verb of a role, grant or policy statement. These take effect at once
+/// and their hooks refuse any open transaction block, so a message containing
+/// one is not wrapped in an implicit block. DDL and index statements are
+/// refused in every multi-statement message before this matters.
+fn unstaged_verb(statement: &Statement) -> Option<&'static str> {
+    match statement {
+        Statement::Set(Set::SetRole { .. }) => Some("SET ROLE"),
+        Statement::Reset(ResetStatement {
+            reset: Reset::ConfigurationParameter(name),
+        }) if crate::session_settings::normalized_parameter(name) == "role" => {
+            Some("RESET ROLE")
+        }
+        Statement::Grant(_) => Some("GRANT"),
+        Statement::Revoke(_) => Some("REVOKE"),
+        Statement::CreateRole(_) => Some("CREATE ROLE"),
+        Statement::AlterRole { .. } => Some("ALTER ROLE"),
+        Statement::AlterUser(_) => Some("ALTER USER"),
+        Statement::CreatePolicy(_) => Some("CREATE POLICY"),
+        Statement::AlterPolicy(_) => Some("ALTER POLICY"),
+        Statement::DropPolicy(_) => Some("DROP POLICY"),
+        _ => None,
+    }
+}
 
 /// Splits a SimpleQuery into its statements the way the upstream service
 /// parses them, so each one gets its own cancellation token and deadline.
@@ -813,32 +888,43 @@ fn split_statements(sql: &str) -> Option<SimpleBatch> {
     // An empty query carries no statement at all: report it as an empty batch
     // so the statement quota is not charged for it.
     if is_empty_query(sql) {
-        return Some((Vec::new(), None));
+        return Some(SimpleBatch::default());
     }
     if !sql.contains(';') {
         return None;
     }
     let statements = COMPATIBILITY_PARSER.parse(sql).ok()?;
     if statements.is_empty() {
-        return Some((Vec::new(), None));
+        return Some(SimpleBatch::default());
     }
     if statements.len() == 1 {
         return None;
     }
-    let refused_write = statements.iter().enumerate().find_map(|(index, stmt)| {
-        let verb = match stmt {
-            Statement::Insert(_) => "INSERT",
-            Statement::Update(_) => "UPDATE",
-            Statement::Delete(_) => "DELETE",
-            Statement::Truncate { .. } => "TRUNCATE",
-            _ => return None,
-        };
-        Some((index, verb))
+    let has_transaction_control = statements.iter().any(|stmt| {
+        matches!(
+            stmt,
+            Statement::StartTransaction { .. }
+                | Statement::Commit { .. }
+                | Statement::Rollback { .. }
+                | Statement::Savepoint { .. }
+                | Statement::ReleaseSavepoint { .. }
+        )
     });
-    Some((
-        statements.iter().map(ToString::to_string).collect(),
-        refused_write,
-    ))
+    let has_write = statements.iter().any(|stmt| {
+        matches!(
+            stmt,
+            Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Truncate { .. }
+        )
+    });
+    Some(SimpleBatch {
+        statements: statements.iter().map(ToString::to_string).collect(),
+        has_transaction_control,
+        has_write,
+        unstaged_verb: statements.iter().find_map(unstaged_verb),
+    })
 }
 
 /// PostgreSQL's extended protocol accepts at most one statement per Parse.

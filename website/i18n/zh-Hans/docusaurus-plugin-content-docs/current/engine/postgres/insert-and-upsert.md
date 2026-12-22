@@ -80,7 +80,7 @@ SET day = EXCLUDED.day,
 
 ## 事务
 
-显式事务块内的普通 `INSERT` 和 `ON CONFLICT DO NOTHING` 会先 staged，由 `COMMIT` 发布；`ROLLBACK` 会删除它们。通用 `ON CONFLICT ... DO UPDATE` 和 `ON CONFLICT DO NOTHING ... RETURNING` 仍使用自己的发布路径，在事务块内以 `0A000` 拒绝。多语句 simple-query batch 内的写入也会被拒绝。
+显式事务块内的普通 `INSERT` 和 `ON CONFLICT DO NOTHING` 会先 staged，由 `COMMIT` 发布；`ROLLBACK` 会删除它们。通用 `ON CONFLICT ... DO UPDATE` 和 `ON CONFLICT DO NOTHING ... RETURNING` 仍使用自己的发布路径，在事务块内以 `0A000` 拒绝。多语句 simple-query batch 遵循相同规则：整个 batch 成功后，其中的写入一起发布。
 
 `BEGIN` / `COMMIT` 可以用于只读操作；写入放在 autocommit 语句里。
 

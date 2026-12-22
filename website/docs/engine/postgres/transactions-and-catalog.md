@@ -48,9 +48,15 @@ transaction. `ROLLBACK` deletes the staged files.
   Check for its changes before retrying; do not treat this error as a rollback.
   If a block with DDL loses its commit reply, the coordinator starts a catalog
   reload, which may still be running when the error arrives.
-- A write or table DDL in a multi-statement simple-query batch is still
-  refused: those statements are not run in one transaction yet. Split them
-  into separate messages or use an explicit block.
+- A multi-statement simple-query message outside a block runs in one implicit
+  transaction: its writes commit together, and a failing statement rolls back
+  the earlier writes and `SET` changes. The rules for a block apply, except that
+  table DDL is refused; send it separately or use an explicit block.
+- `SET ROLE`, `RESET ROLE`, `GRANT`, `REVOKE`, `ALTER USER` and policy statements
+  take effect immediately. A message containing one, and no write, runs statement
+  by statement without the implicit transaction, so a later failure does not undo
+  the earlier statements. Combining one with a write is refused with `0A000`
+  before anything runs.
 - `statement_timeout` cancels a running query with `57014`; the connection
   remains usable.
 - `idle_in_transaction_session_timeout` is not implemented.
@@ -80,13 +86,15 @@ Settings follow transaction blocks as in PostgreSQL:
 
 - `COMMIT` keeps a `SET` made in the block; `ROLLBACK`, or a `COMMIT` that fails,
   restores the values from `BEGIN`.
-- `SET LOCAL` lasts until the block ends. Outside a block it warns `25P01` and
+- `SET LOCAL` lasts until the block ends, or until the end of a multi-statement
+  message that runs as one implicit transaction. Otherwise it warns `25P01` and
   changes nothing.
 - `ROLLBACK TO SAVEPOINT` restores the values at the savepoint.
 
 Unknown settings return `42704`, and `SET GLOBAL` returns `0A000`.
-`SET LOCAL TIME ZONE` also returns `0A000` in a multi-statement message outside a
-transaction block. Invalid values return `22023`, except that a plain `SET` of a
+`SET LOCAL TIME ZONE` also returns `0A000` outside a block in a multi-statement
+message that does not run as one transaction, such as one where it comes before
+`BEGIN`. Invalid values return `22023`, except that a plain `SET` of a
 setting with no effect here, such as `lock_timeout` or `client_min_messages`, is
 accepted and ignored.
 

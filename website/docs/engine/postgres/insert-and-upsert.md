@@ -106,7 +106,8 @@ Plain `INSERT` and `ON CONFLICT DO NOTHING` inside an explicit transaction
 block are staged and published by `COMMIT`; `ROLLBACK` removes them. The general
 `ON CONFLICT ... DO UPDATE` path and `ON CONFLICT DO NOTHING ... RETURNING`
 still use their own publication path and are refused inside a block with
-`0A000`. Writes inside a multi-statement simple-query batch are also refused.
+`0A000`. A multi-statement simple-query batch follows the same rules: its writes
+are published together when the whole batch succeeds.
 
 `BEGIN` / `COMMIT` are accepted for reads and for the staged insert paths; put
 general upserts in autocommit statements.

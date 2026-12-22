@@ -125,7 +125,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - `COPY ... TO` a file or program, `COPY ... FROM` a file or program,
   multidimensional binary arrays/vector values on import, and the COPY options
   listed in [COPY](copy.md)
-- Writes, `COPY` and table DDL inside a multi-statement simple-query batch;
+- `COPY` and table DDL inside a multi-statement simple-query batch, and a write
+  combined there with a role, `GRANT`/`REVOKE` or policy statement;
   `CREATE INDEX`, `REINDEX`, IVM maintenance, subscriptions, a non-CDC `DELETE`
   rewrite and `TRUNCATE` inside an explicit transaction block
 - `CREATE POLICY`, RLS changes, `GRANT` and `REVOKE` inside an explicit

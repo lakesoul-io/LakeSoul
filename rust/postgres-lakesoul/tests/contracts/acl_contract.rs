@@ -3778,3 +3778,167 @@ async fn schema_acl_contract() -> Result<()> {
     })
     .await
 }
+
+/// Role, grant and policy statements take effect at once and refuse any open
+/// block, so a multi-statement simple-query message containing one is not run
+/// in an implicit transaction. Without a write it runs statement by statement;
+/// with a write it is refused before the first statement, because the write
+/// could not be undone together with the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_control_statements_in_a_simple_query_batch() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let owner = unique("batch_owner");
+            let owner_token = h.token(&owner, RBAC_TEAM_A)?;
+            h.ensure_token_user(&owner_token).await?;
+            h.connect_reference()
+                .await?
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &owner],
+                )
+                .await
+                .context("batch-acl: make the owner a domain admin")?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let client =
+                connect_as(h, "batch-acl-owner", &namespace, &owner, &owner_token)
+                    .await?;
+            let member = unique("batch_member");
+            client
+                .batch_execute(&format!("CREATE USER {member} WITH PASSWORD 'batch-acl'"))
+                .await
+                .context("batch-acl: create the member")?;
+            let member_token = h.token(&member, RBAC_TEAM_A)?;
+            let table = unique("batch_acl");
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("batch-acl: create the table")?;
+
+            let as_member =
+                || connect_as(h, "batch-acl-member", &namespace, &member, &member_token);
+            let insert_as_member = async |id: i64| -> Result<Option<String>> {
+                let client = as_member().await?;
+                match client
+                    .simple_query(&format!("INSERT INTO {table} VALUES ({id}, 1)"))
+                    .await
+                {
+                    Ok(_) => Ok(None),
+                    Err(error) => Ok(Some(
+                        error
+                            .as_db_error()
+                            .context("batch-acl: expected a server error")?
+                            .code()
+                            .code()
+                            .to_string(),
+                    )),
+                }
+            };
+
+            // The role a batch selects applies to the rest of the batch and
+            // stays with the session.
+            let session = as_member().await?;
+            let users_role = format!("{RBAC_TEAM_A}_users");
+            let current_user = |messages: &[SimpleQueryMessage]| {
+                messages.iter().find_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+                    _ => None,
+                })
+            };
+            let rows = session
+                .simple_query(&format!("SET ROLE {users_role}; SELECT current_user"))
+                .await
+                .context("batch-acl: SET ROLE; SELECT")?;
+            ensure!(
+                current_user(&rows).as_deref() == Some(users_role.as_str()),
+                "SET ROLE must apply to the rest of its batch: {rows:?}"
+            );
+            let rows = session
+                .simple_query("RESET ROLE; SELECT current_user")
+                .await
+                .context("batch-acl: RESET ROLE; SELECT")?;
+            ensure!(
+                current_user(&rows).as_deref() == Some(member.as_str()),
+                "RESET ROLE must apply to the rest of its batch: {rows:?}"
+            );
+
+            ensure!(
+                insert_as_member(1).await?.as_deref() == Some("42501"),
+                "the member must not write before the grant"
+            );
+
+            // A write in the batch: refused as a whole, in either order.
+            let grant = format!("GRANT INSERT ON {table} TO {member}");
+            let insert = format!("INSERT INTO {table} VALUES (2, 2)");
+            for sql in [
+                format!("{insert}; {grant}"),
+                format!("{grant}; {insert}"),
+                format!("SELECT 1; {grant}; DELETE FROM {table} WHERE id = 2"),
+                format!("SET ROLE {users_role}; {insert}"),
+            ] {
+                let error = client
+                    .simple_query(&sql)
+                    .await
+                    .err()
+                    .with_context(|| format!("{sql}: expected a refusal"))?;
+                let error = error
+                    .as_db_error()
+                    .with_context(|| format!("{sql}: expected a server error"))?;
+                ensure!(
+                    error.code().code() == "0A000"
+                        && error.message().contains("cannot be combined with a write"),
+                    "{sql}: {} {}",
+                    error.code().code(),
+                    error.message()
+                );
+            }
+            let written: i64 = client
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure!(written == 0, "a refused batch wrote {written} rows");
+            ensure!(
+                insert_as_member(1).await?.as_deref() == Some("42501"),
+                "a refused batch must not apply its GRANT"
+            );
+
+            // Without a write each statement takes effect when it runs.
+            for sql in [
+                format!("SELECT 1; {grant}"),
+                format!("{grant}; GRANT SELECT ON {table} TO {member}"),
+                format!("ALTER USER {member} LOGIN; SELECT 1"),
+                format!(
+                    "CREATE POLICY batch_rows ON {table} FOR SELECT USING (val = 1); \
+                     SELECT 1"
+                ),
+                format!("DROP POLICY batch_rows ON {table}; SELECT 1"),
+            ] {
+                client
+                    .simple_query(&sql)
+                    .await
+                    .with_context(|| format!("batch-acl: {sql}"))?;
+            }
+            ensure!(
+                insert_as_member(1).await?.is_none(),
+                "the batched GRANT must let the member write"
+            );
+
+            // A later failure does not undo a statement that took effect.
+            let code = sqlstate(
+                &client,
+                &format!("REVOKE ALL ON {table} FROM {member}; SELECT 1 / 0"),
+            )
+            .await?;
+            ensure!(code != "0A000", "REVOKE; SELECT 1 / 0 was refused");
+            ensure!(
+                insert_as_member(3).await?.is_some(),
+                "REVOKE stays in effect when a later statement fails"
+            );
+            Ok(())
+        })
+    })
+    .await
+}

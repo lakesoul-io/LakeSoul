@@ -32,14 +32,17 @@
 //! * Outside an explicit block, `SET LOCAL` behaves as it does in PostgreSQL
 //!   for a single statement: it validates the value and returns a `25P01`
 //!   warning without changing the setting. PostgreSQL would also apply it to
-//!   the rest of a multi-statement simple-query message, which runs as an
-//!   implicit block; LakeSoul has no implicit blocks, so `SET LOCAL TIME ZONE`
-//!   in such a message is refused with `0A000` instead (see
+//!   the rest of a multi-statement simple-query message, which LakeSoul runs
+//!   as an implicit transaction block; a message with explicit transaction
+//!   control keeps its own block, and `SET LOCAL TIME ZONE` before the first
+//!   explicit control statement is still refused with `0A000` (see
 //!   [`set_local_time_zone_positions`]).
-//! * `set_config(..., true)` follows an explicit block. Outside one the server
-//!   has no statement-end callback to drop the local value, so the value is
-//!   applied immediately like the previous implementation; that boundary is
-//!   recorded with the other `set_config` limits.
+//! * `set_config(..., true)` follows an explicit block or a multi-statement
+//!   implicit block. Outside any block (a single-statement auto-commit
+//!   message) the server has no statement-end callback to drop the local
+//!   value, so the value is applied immediately like the previous
+//!   implementation; that boundary is recorded with the other `set_config`
+//!   limits.
 //! * A `COMMIT` answered `40003` follows the failed-`COMMIT` rule too, even
 //!   though its block may be published. The server cannot tell the two
 //!   outcomes apart, so no choice matches the data in both; restoring the
@@ -788,9 +791,10 @@ fn is_set_local_time_zone(statement: &Statement) -> bool {
 /// simple-query message.
 ///
 /// PostgreSQL runs such a message as an implicit transaction block, so a
-/// `SET LOCAL` there applies to the statements after it. LakeSoul has no
-/// implicit blocks: the server refuses the statement when no explicit block is
-/// open at that point (a `BEGIN` earlier in the message opens one).
+/// `SET LOCAL` there applies to the statements after it. LakeSoul opens that
+/// implicit block for ordinary multi-statement messages; this check remains
+/// for messages that contain explicit transaction control (where the implicit
+/// block is not opened) and for a `SET LOCAL` before any explicit block.
 pub(crate) fn set_local_time_zone_positions(statements: &[String]) -> Vec<usize> {
     if statements.len() < 2 {
         return Vec::new();
@@ -814,9 +818,8 @@ pub(crate) fn refuse_set_local_in_batch() -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_string(),
         "0A000".to_string(),
-        "SET LOCAL cannot be combined with other statements in one simple-query \
-         message outside a transaction block: implicit transaction support for \
-         multi-statement batches is not available yet; use an explicit BEGIN block"
+        "SET LOCAL cannot run before an explicit transaction block in a \
+         multi-statement simple-query message; start the block with BEGIN first"
             .to_string(),
     )))
 }
