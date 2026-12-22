@@ -4654,8 +4654,9 @@ impl IvmRuntime {
                 .as_ref()
                 .is_some_and(|lookup| lookup.join_keys.is_empty())
         {
+            let schema = Arc::new(old_frame.schema().as_arrow().clone());
             let batches = old_frame.collect().await?;
-            old_frame = context.read_batches(batches)?;
+            old_frame = materialize_batches(&context, batches, &schema)?;
         }
         if let Some(index) = &index {
             commit_ids.extend(
@@ -4902,8 +4903,9 @@ impl IvmRuntime {
         // Materialize the bounded affected source rows once; the SQL then
         // reuses the in-memory batches.
         let src = if restricted_source {
+            let schema = Arc::new(src.schema().as_arrow().clone());
             let batches = src.collect().await?;
-            context.read_batches(batches)?
+            materialize_batches(&context, batches, &schema)?
         } else {
             src
         };
