@@ -91,23 +91,40 @@ static STARTUP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// tables; this mutex remains as defense-in-depth inside fault windows.
 pub static METADATA_FAULTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Read-write gate across all suites in the `contracts` binary.
+/// Read-write gate across the suite runners in the `contracts` binary.
 ///
 /// Ordinary suites hold a shared read lock and continue running in parallel
 /// under `--test-threads=4`. Suites that install fault triggers or hold
 /// metadata statements on shared tables run via [`run_exclusive_suite`] /
 /// [`run_exclusive_distributed_insert_suite`] and hold the exclusive write
 /// lock for their entire lifetime (startup through teardown).
+///
+/// Only the `run_*_suite` runners take this lock. A test's own metadata
+/// connections outside its runner (the post-suite checks in
+/// `harness_cleanup_contract`) and servers a test starts itself
+/// (`tls_contract`) hold none. They only read and change rows in short
+/// transactions, so they can wait behind trigger DDL but never hold a lock a
+/// fault window waits on.
 static SUITE_EXCLUSION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 tokio::task_local! {
     static IN_EXCLUSIVE_SUITE: bool;
 }
 
-/// Whether the current task is executing inside an exclusive suite
+/// Panic unless the current task runs inside an exclusive suite
 /// ([`run_exclusive_suite`] or [`run_exclusive_distributed_insert_suite`]).
-pub fn in_exclusive_suite() -> bool {
-    IN_EXCLUSIVE_SUITE.try_with(|flag| *flag).unwrap_or(false)
+///
+/// The flag is task-local: a task started with `tokio::spawn` does not
+/// inherit it, so fault injection must be set up in the suite's own task.
+#[track_caller]
+pub fn assert_exclusive_suite(what: &str) {
+    assert!(
+        IN_EXCLUSIVE_SUITE.try_with(|flag| *flag).unwrap_or(false),
+        "{what} must run inside support::run_exclusive_suite or \
+         support::run_exclusive_distributed_insert_suite, in the suite's own \
+         task: a task started with tokio::spawn does not inherit the \
+         exclusive-suite flag"
+    );
 }
 
 /// Upper bound for one connect or fixture-management operation.
