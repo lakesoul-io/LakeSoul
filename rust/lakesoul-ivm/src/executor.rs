@@ -1514,18 +1514,27 @@ fn derived_output_mapping(
         // their aggregate output name.
         let mut node = peel(subplan);
         let mut projection: Option<&datafusion::logical_expr::Projection> = None;
-        while let LogicalPlan::Projection(inner) = node {
-            if !inner.expr.iter().all(|expr| {
-                let mut value = expr;
-                while let Expr::Alias(alias) = value {
-                    value = &alias.expr;
+        loop {
+            match node {
+                LogicalPlan::Projection(inner) => {
+                    if !inner.expr.iter().all(|expr| {
+                        let mut value = expr;
+                        while let Expr::Alias(alias) = value {
+                            value = &alias.expr;
+                        }
+                        matches!(value, Expr::Column(_))
+                    }) {
+                        break;
+                    }
+                    projection = Some(inner);
+                    node = peel(&inner.input);
                 }
-                matches!(value, Expr::Column(_))
-            }) {
-                break;
+                // A HAVING clause plans as a Filter over the aggregate.
+                LogicalPlan::Filter(filter) => {
+                    node = peel(&filter.input);
+                }
+                _ => break,
             }
-            projection = Some(inner);
-            node = peel(&inner.input);
         }
         let LogicalPlan::Aggregate(aggregate) = node else {
             return Err(rootcause::report!(
