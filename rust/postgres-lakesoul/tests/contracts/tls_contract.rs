@@ -253,6 +253,10 @@ fn server_command(
             "--vortex-decode-budget",
             "0",
         ])
+        // These tests SIGKILL the server. A local maintenance child can outlive
+        // it and race other suites' vector catch-up on the shared metadata
+        // database.
+        .args(["--index-maintenance-executor", "off"])
         .arg("--tls-cert")
         .arg(cert)
         .arg("--tls-key")
