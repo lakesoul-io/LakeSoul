@@ -68,6 +68,12 @@ struct IvmStateMergeExecProto {
     scalar_columns: Vec<String>,
     #[serde(default)]
     indicators: Vec<crate::runtime::MvStateIndicator>,
+    /// `(inner, output, sum column, encoded sum type, count column)` per
+    /// average accumulator.
+    #[serde(default)]
+    averages: Vec<(String, String, String, String, String)>,
+    #[serde(default)]
+    count_columns: Vec<String>,
     epoch: i64,
 }
 
@@ -240,6 +246,25 @@ impl PhysicalExtensionCodec for IvmRefreshCodec {
                 measure_columns: exec.measure_columns().to_vec(),
                 scalar_columns: exec.scalar_columns().to_vec(),
                 indicators: exec.indicators().to_vec(),
+                averages: exec
+                    .averages()
+                    .iter()
+                    .map(|average| {
+                        Ok((
+                            average.inner.clone(),
+                            average.output.clone(),
+                            average.sum_column.clone(),
+                            crate::runtime::encode_data_type(&average.sum_type)?,
+                            average.count_column.clone(),
+                        ))
+                    })
+                    .collect::<crate::error::Result<Vec<_>>>()
+                    .map_err(|error| {
+                        datafusion::error::DataFusionError::Internal(format!(
+                            "encode IvmStateMergeExec averages: {error}"
+                        ))
+                    })?,
+                count_columns: exec.count_columns().to_vec(),
                 epoch: exec.epoch(),
             };
             let bytes = serde_json::to_vec(&IvmExecProto::StateMerge(proto)).map_err(
@@ -611,6 +636,25 @@ fn decode_state_merge(
         return internal_err!("IvmStateMergeExec expects exactly one child");
     }
     let schema = IvmRefreshCodec::decode_schema(&proto.state_schema)?;
+    let averages = proto
+        .averages
+        .into_iter()
+        .map(|(inner, output, sum_column, sum_type, count_column)| {
+            Ok(crate::runtime::MvStateAverage {
+                inner,
+                output,
+                sum_column,
+                sum_type: crate::runtime::decode_data_type(&sum_type).map_err(
+                    |error| {
+                        datafusion::error::DataFusionError::Internal(format!(
+                            "decode IvmStateMergeExec average type: {error}"
+                        ))
+                    },
+                )?,
+                count_column,
+            })
+        })
+        .collect::<DFResult<Vec<_>>>()?;
     Ok(Arc::new(IvmStateMergeExec::new(
         Arc::clone(&inputs[0]),
         schema,
@@ -618,6 +662,8 @@ fn decode_state_merge(
         proto.measure_columns,
         proto.scalar_columns,
         proto.indicators,
+        averages,
+        proto.count_columns,
         proto.epoch,
     )?))
 }
