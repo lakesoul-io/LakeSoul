@@ -1819,15 +1819,16 @@ mod tests {
         };
         assert_eq!(source_table_id, "table_b");
 
-        // A non-unique matched side keeps the outer join rejected.
-        assert!(
-            analyze_multi(
-                "select a.k, a.v from a left join b on a.v = b.v",
-                tables.clone(),
-            )
-            .await
-            .is_err()
-        );
+        // A pair-keyed outer join keeps the hidden identities of both sides,
+        // so a single-sided payload stays maintainable even when the matched
+        // side is not unique.
+        let analyzed = analyze_multi(
+            "select a.k, a.v from a left join b on a.v = b.v",
+            tables.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(analyzed.spec, ViewSpec::LeftJoin { .. }));
         // Selecting the padded side of the outer join stays rejected.
         assert!(
             analyze_multi("select b.k, b.v from a left join b on a.k = b.k", tables,)

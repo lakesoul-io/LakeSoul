@@ -1170,6 +1170,83 @@ fn derived_output_mapping(
         }
         return Ok(mapping);
     }
+    if let ViewSpec::SemiAnti {
+        join_keys,
+        right_keys,
+        right_aggregate,
+        ..
+    } = spec
+    {
+        // A semi/anti join analyzed after its left side (or inner join) was
+        // rewritten as a derived step keeps the original subplan's field
+        // names.  Map the old left key spelling onto the rewritten key, and
+        // map a matched right key onto the materialized left key.
+        let mut key_aliases: HashMap<String, String> = HashMap::new();
+        if right_aggregate.is_some()
+            && let LogicalPlan::Join(join) = peel(subplan)
+        {
+            let simple_column = |expr: &Expr| -> Option<String> {
+                let mut value = expr;
+                while let Expr::Alias(alias) = value {
+                    value = &alias.expr;
+                }
+                match value {
+                    Expr::Column(column) => Some(column.name.clone()),
+                    _ => None,
+                }
+            };
+            let mut key_index = 0;
+            for (left_expr, right_expr) in &join.on {
+                let Some(right_name) = simple_column(right_expr) else {
+                    continue;
+                };
+                if !right_keys.contains(&right_name) {
+                    continue;
+                }
+                if let (Some(left_name), Some(new_left)) =
+                    (simple_column(left_expr), join_keys.get(key_index))
+                    && &left_name != new_left
+                {
+                    key_aliases.insert(left_name, new_left.clone());
+                }
+                key_index += 1;
+            }
+        }
+        return Ok(fields
+            .iter()
+            .map(|field| {
+                let name = field.name();
+                let column = if let Some(renamed) = key_aliases.get(name) {
+                    renamed.clone()
+                } else if right_aggregate.is_none() && !right_keys.is_empty() {
+                    right_keys
+                        .iter()
+                        .position(|right| right == name)
+                        .filter(|_| !join_keys.contains(name))
+                        .and_then(|index| join_keys.get(index).cloned())
+                        .unwrap_or_else(|| name.clone())
+                } else {
+                    name.clone()
+                };
+                (name.clone(), column)
+            })
+            .collect());
+    }
+    if let ViewSpec::LeftJoin { right_keys, .. }
+    | ViewSpec::FullJoin { right_keys, .. }
+    | ViewSpec::LookupJoin { right_keys, .. } = spec
+        && !right_keys.is_empty()
+    {
+        // An outer/lookup join output stores the join key once, under the
+        // left name.  A differently named right key is not materialized (it
+        // would be NULL on padded rows for an outer join), so a reference to
+        // it must stay unmapped and fail naturally if a consumer selects it.
+        return Ok(fields
+            .iter()
+            .filter(|field| !right_keys.contains(&field.name().clone()))
+            .map(|field| (field.name().clone(), field.name().clone()))
+            .collect());
+    }
     if let ViewSpec::Join {
         join_keys,
         right_keys,

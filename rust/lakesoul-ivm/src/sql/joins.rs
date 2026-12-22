@@ -1033,17 +1033,15 @@ fn analyze_correlated_scalar(
         (left_input.alias.as_deref(), right_input.alias.as_deref());
     let (value_call, value_reference) =
         scalar_value_forms(value_expression, aggregate, right_qualifier.as_ref())?;
-    let call = if several {
-        value_call
-    } else {
-        render_expression(&aggregate.aggr_expr[0])?
-    };
-    let value_form = if several { Some(value_reference) } else { None };
+    // Even a single aggregate can be wrapped by a computed expression in the
+    // subquery projection (Q17's `0.2 * avg(l_quantity)`); materialize the
+    // whole projection value, not just the raw aggregate call.
+    let call = value_call;
     let predicate = render_match_predicate(
         filter,
         &aggregate_columns,
         right_qualifier.as_ref(),
-        value_form.as_ref(),
+        Some(&value_reference),
     )?;
     let output_columns =
         semi_anti_output_columns(join, projection, left_alias, right_alias, left, right)?;
@@ -1805,21 +1803,48 @@ pub(super) fn semi_anti_output_columns(
                 return Err(unsupported("computed columns in a semi/anti join output"));
             }
             let mut columns = Vec::new();
+            // A matched right key equals its left join key, so a projection
+            // that carries the right key name (an inner join collapsed to a
+            // semi join) materializes the left key column instead.
+            let right_key_to_left = join
+                .on
+                .iter()
+                .filter_map(|(left_expr, right_expr)| {
+                    Some((
+                        column_of(right_expr)?.name.clone(),
+                        column_of(left_expr)?.name.clone(),
+                    ))
+                })
+                .collect::<Vec<_>>();
             for expr in &projection.expr {
                 let column = column_of(expr).ok_or_else(|| {
                     unsupported("semi/anti output must be plain columns")
                 })?;
-                let on_left = side_of(column, left_alias, right_alias, left, right)
-                    == Some(Side::Left)
+                let side = side_of(column, left_alias, right_alias, left, right);
+                let renamed_key = (side == Some(Side::Right))
+                    .then(|| {
+                        right_key_to_left
+                            .iter()
+                            .find(|(right_key, left_key)| {
+                                right_key == &column.name
+                                    && left.schema.field_with_name(left_key).is_ok()
+                            })
+                            .map(|(_, left_key)| left_key.clone())
+                    })
+                    .flatten();
+                let on_left = side == Some(Side::Left)
                     || (left.schema.field_with_name(&column.name).is_ok()
                         && right.schema.field_with_name(&column.name).is_err());
-                if !on_left {
+                if !on_left && renamed_key.is_none() {
                     return Err(unsupported(format!(
                         "semi/anti join output column {} is not a left column",
                         column.name
                     )));
                 }
-                columns.push(column.name.clone());
+                let name = renamed_key.unwrap_or_else(|| column.name.clone());
+                if !columns.contains(&name) {
+                    columns.push(name);
+                }
             }
             Ok(columns)
         }
@@ -2234,10 +2259,14 @@ fn analyze_outer_join(
             }
         }
     }
-    // A single-sided payload is only safe when the other side matches at
-    // most once (a lookup keyed by the join keys); otherwise the outer join
-    // would duplicate or drop rows.
-    if !lookup && (payloads.left_count == 0 || payloads.right_count == 0) {
+    // A single-sided payload is safe for a pair-keyed outer join: the wide
+    // output still carries both hidden row identities (and the join key), so
+    // unmatched or duplicate pairs remain distinguishable.  Only a layout
+    // with no payload at all is impossible.
+    if !lookup
+        && (payloads.left_count == 0 || payloads.right_count == 0)
+        && payloads.output_columns.is_empty()
+    {
         return Err(unsupported(format!(
             "a {kind} needs at least one column from each side"
         )));
@@ -4470,6 +4499,24 @@ mod tests {
             normalized(pair_filter.as_deref()).as_deref(),
             Some("__left_v < __right_bv")
         );
+    }
+
+    #[tokio::test]
+    async fn analyzes_a_left_join_with_only_a_right_payload() {
+        let analyzed = analyze_multi(
+            "select a.k, b.v from a left join b on a.k = b.k",
+            vec![source_table("a"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        // The right side is keyed by the join key, so the outer join uses the
+        // lookup layout and carries the left primary keys itself.
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(output_columns.len(), 1);
+        assert_eq!(output_columns[0].side, JoinSide::Right);
+        assert_eq!(output_columns[0].column, "v");
     }
 
     #[tokio::test]
