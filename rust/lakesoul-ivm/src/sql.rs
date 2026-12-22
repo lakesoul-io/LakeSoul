@@ -1271,6 +1271,43 @@ pub(crate) fn unnest_unsupported() -> rootcause::Report {
     )
 }
 
+/// DataFusion 56 refuses any plan whose schema exposes the `__common_expr_N`
+/// aliases its optimizer introduces (`check_plan`).  A derived step can
+/// materialize such a hoisted column, and the refresh SQL then references
+/// it, so rename both the aliases and their references to an internal
+/// prefix before analysis.
+pub(crate) fn rename_reserved_columns(plan: &LogicalPlan) -> Result<LogicalPlan> {
+    let renamed = plan
+        .clone()
+        .transform_up_with_subqueries(|node| {
+            node.map_expressions(|expr| {
+                let renamed = expr.transform_up(|node| match node {
+                    Expr::Alias(alias) if alias.name.starts_with("__common_expr") => {
+                        Ok(Transformed::yes(Expr::Alias(Alias {
+                            name: sanitized_common_expr(&alias.name),
+                            ..alias
+                        })))
+                    }
+                    Expr::Column(column) if column.name.starts_with("__common_expr") => {
+                        Ok(Transformed::yes(Expr::Column(Column::new(
+                            column.relation.clone(),
+                            sanitized_common_expr(&column.name),
+                        ))))
+                    }
+                    _ => Ok(Transformed::no(node)),
+                })?;
+                Ok(renamed)
+            })
+        })
+        .map_err(|error| report!("rename reserved columns: {error}"))?
+        .data;
+    Ok(renamed)
+}
+
+fn sanitized_common_expr(name: &str) -> String {
+    name.replacen("__common_expr", "__ivm_common_expr", 1)
+}
+
 pub(crate) fn unsupported(what: impl std::fmt::Display) -> rootcause::Report {
     rootcause::report!("unsupported incremental view shape: {what}")
         .attach(UnsupportedShape)

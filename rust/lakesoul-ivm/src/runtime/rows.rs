@@ -514,6 +514,46 @@ async fn validate_row_view(view: &RowView) -> Result<()> {
     Ok(())
 }
 
+/// Register a scalar-subquery relation under the name the rendered SQL uses.
+/// A plan produced from a PG session can carry a search_path qualifier
+/// (`public.customer`); create the catalog and schema first so the qualified
+/// name resolves against the refresh session's catalog list.
+fn register_scalar_relation(
+    context: &SessionContext,
+    name: &str,
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Result<()> {
+    let reference = datafusion::common::TableReference::from(name);
+    let config = context.copied_config();
+    let catalog_name = &config.options().catalog.default_catalog;
+    let schema_name = reference
+        .schema()
+        .unwrap_or(config.options().catalog.default_schema.as_str());
+    let catalog = match context.catalog(catalog_name) {
+        Some(catalog) => catalog,
+        None => {
+            let catalog =
+                Arc::new(datafusion::catalog::memory::MemoryCatalogProvider::new());
+            context.register_catalog(catalog_name, catalog.clone());
+            catalog
+        }
+    };
+    if catalog.schema(schema_name).is_none() {
+        catalog
+            .register_schema(
+                schema_name,
+                Arc::new(datafusion::catalog::memory::MemorySchemaProvider::new()),
+            )
+            .map_err(|error| {
+                report!("cannot register scalar schema {schema_name}: {error}")
+            })?;
+    }
+    context
+        .register_table(reference, provider)
+        .map_err(|error| report!("cannot register scalar table {name}: {error}"))?;
+    Ok(())
+}
+
 /// A session with the view's scalar subquery tables registered as empty
 /// relations (enough to parse and plan the filter).
 fn scalar_context(view: &RowView) -> Result<SessionContext> {
@@ -525,14 +565,8 @@ fn scalar_context(view: &RowView) -> Result<SessionContext> {
                     table.schema.clone(),
                     vec![vec![]],
                 )?);
-            context
-                .register_table(name.as_str(), provider)
-                .map_err(|error| {
-                    report!(
-                        "row view {}: cannot register scalar table {name}: {error}",
-                        view.view_id
-                    )
-                })?;
+            register_scalar_relation(&context, name, provider)
+                .map_err(|error| report!("row view {}: {error}", view.view_id))?;
         }
     }
     Ok(context)
@@ -559,14 +593,8 @@ impl IvmRuntime {
                 self.current_table_frame(&context, table)?,
                 change_column(table),
             )?;
-            context
-                .register_table(name.as_str(), frame.into_view())
-                .map_err(|error| {
-                    report!(
-                        "row view {}: cannot register scalar table {name}: {error}",
-                        view.view_id
-                    )
-                })?;
+            register_scalar_relation(&context, name, frame.into_view())
+                .map_err(|error| report!("row view {}: {error}", view.view_id))?;
         }
         Ok(context)
     }
