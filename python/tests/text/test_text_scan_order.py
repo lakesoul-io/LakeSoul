@@ -161,10 +161,7 @@ def test_ordered_scan_to_daft_matches_sql() -> None:
         assert "__lakesoul_text_score" not in result.column_names
 
         with_score = (
-            _ordered_scan(table, "apple", 3, scores=True)
-            .to_daft()
-            .collect()
-            .to_arrow()
+            _ordered_scan(table, "apple", 3, scores=True).to_daft().collect().to_arrow()
         )
         assert with_score.column("id").to_pylist() == _sql_ids(table, "apple", 3)
         assert "__lakesoul_text_score" in with_score.column_names
@@ -174,7 +171,9 @@ def test_ordered_scan_to_daft_matches_sql() -> None:
 
 
 def test_repeated_zero_result_scan_releases_multibucket_leases() -> None:
-    table, table_path = _create_table("text_scan_order_lease_release", hash_bucket_num=4)
+    table, table_path = _create_table(
+        "text_scan_order_lease_release", hash_bucket_num=4
+    )
     try:
         for _ in range(12):
             empty = _ordered_scan(table, "no_such_term_83d1", 5).to_arrow_table()
@@ -221,8 +220,6 @@ def test_ordered_scan_validates_limit() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-
-
 def test_natural_language_punctuation_stays_on_or_path() -> None:
     cat = _catalog()
     name = "text_scan_order_query_syntax"
@@ -254,13 +251,19 @@ def test_natural_language_punctuation_stays_on_or_path() -> None:
         )
         # Hyphenated natural-language queries are tokenized as ordinary terms,
         # so "COVID-19" behaves like "COVID 19" rather than QueryParser syntax.
-        assert _ordered_scan(table, "COVID-19", 10).to_arrow_table().column("id").to_pylist() == [1, 2]
-        assert _ordered_scan(table, "COVID 19", 10).to_arrow_table().column("id").to_pylist() == [1, 2]
-        # Explicit boolean syntax still uses the query parser.
-        assert _ordered_scan(table, "apple AND pie", 10).to_arrow_table().column("id").to_pylist() == [4]
-        assert _ordered_scan(table, "(apple OR banana) AND pie", 10).to_arrow_table().column(
+        assert _ordered_scan(table, "COVID-19", 10).to_arrow_table().column(
             "id"
-        ).to_pylist() == [4, 5]
+        ).to_pylist() == [1, 2]
+        assert _ordered_scan(table, "COVID 19", 10).to_arrow_table().column(
+            "id"
+        ).to_pylist() == [1, 2]
+        # Explicit boolean syntax still uses the query parser.
+        assert _ordered_scan(table, "apple AND pie", 10).to_arrow_table().column(
+            "id"
+        ).to_pylist() == [4]
+        assert _ordered_scan(
+            table, "(apple OR banana) AND pie", 10
+        ).to_arrow_table().column("id").to_pylist() == [4, 5]
     finally:
         table.drop()
         shutil.rmtree(table_path, ignore_errors=True)

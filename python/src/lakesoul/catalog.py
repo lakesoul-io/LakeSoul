@@ -2842,9 +2842,7 @@ class LakeSoulScan:
 
     def _text_order_requested_scores(self) -> bool:
         return (
-            str(self._reader_options.get("text_search_scores", ""))
-            .strip()
-            .lower()
+            str(self._reader_options.get("text_search_scores", "")).strip().lower()
             == "true"
         )
 
@@ -2853,13 +2851,8 @@ class LakeSoulScan:
         limit = self._text_order_limit()
         if limit is None:
             raise ValueError("ordered text scan was not requested")
-        read_columns = (
-            list(self._columns) if self._columns is not None else None
-        )
-        if (
-            read_columns is not None
-            and TEXT_SEARCH_SCORE_COLUMN not in read_columns
-        ):
+        read_columns = list(self._columns) if self._columns is not None else None
+        if read_columns is not None and TEXT_SEARCH_SCORE_COLUMN not in read_columns:
             read_columns.append(TEXT_SEARCH_SCORE_COLUMN)
         read_started = time.perf_counter()
         reader = (
@@ -2876,9 +2869,7 @@ class LakeSoulScan:
         read_ms = (time.perf_counter() - read_started) * 1000.0
         candidate_rows = table.num_rows
         sort_started = time.perf_counter()
-        sorting: list[tuple[str, str]] = [
-            (TEXT_SEARCH_SCORE_COLUMN, "descending")
-        ]
+        sorting: list[tuple[str, str]] = [(TEXT_SEARCH_SCORE_COLUMN, "descending")]
         primary_keys = tuple(self._table.primary_keys)
         if primary_keys and primary_keys[0] in table.column_names:
             sorting.append((primary_keys[0], "ascending"))
@@ -3069,9 +3060,7 @@ class LakeSoulScan:
                     f"text_search_limit must be a positive integer, got {limit_raw!r}"
                 ) from error
             if limit < 1:
-                raise ValueError(
-                    f"text_search_limit must be >= 1, got {limit_raw!r}"
-                )
+                raise ValueError(f"text_search_limit must be >= 1, got {limit_raw!r}")
             # Mirror LakeSoulTextSearchExec: every bucket takes
             # max(10 * LIMIT, 100) candidates, then the global top-k is selected
             # by BM25 score.  Scores are required to sort globally.
