@@ -6,8 +6,8 @@
 //! publication contracts.
 //!
 //! - [`MetadataProxy`] sits on one coordinator's metadata connections: it can
-//!   withhold a real `COMMIT`'s reply, or hold one statement's `Parse`.
-//!   [`ProxiedPeer`] starts a peer coordinator behind one.
+//!   withhold the reply of a real `COMMIT` that published data, or hold one
+//!   statement's `Parse`. [`ProxiedPeer`] starts a peer coordinator behind one.
 //! - [`WriterGate`] installs a trigger on a shared metadata table that holds
 //!   the first matching row change on an advisory lock.
 //!
@@ -259,7 +259,8 @@ impl<'h> WriterGate<'h> {
 /// A TCP proxy in front of the metadata PostgreSQL for one coordinator.
 ///
 /// It forwards everything unchanged, except for two faults armed one at a
-/// time. [`MetadataProxy::drop_next_commit_reply`] forwards a real `COMMIT`
+/// time. [`MetadataProxy::drop_next_commit_reply`] forwards the real `COMMIT` of
+/// a transaction that inserted into `partition_info` or `data_commit_info`,
 /// but withholds its reply. [`MetadataProxy::hold_statement`] stops the first
 /// `Parse` whose SQL contains a given text until it is released.
 pub struct MetadataProxy {
@@ -332,7 +333,10 @@ impl MetadataProxy {
         Ok(Self { addr, faults, task })
     }
 
-    /// Forward the next `COMMIT` but withhold its reply.
+    /// Forward the next `COMMIT` of a transaction that inserted into
+    /// `partition_info` or `data_commit_info`, but withhold its reply. Other
+    /// commits, such as those of background maintenance or of a block with
+    /// only DDL, pass through and leave the fault armed.
     pub fn drop_next_commit_reply(&self) {
         self.faults.drop_reply.store(true, Ordering::SeqCst);
     }
@@ -434,6 +438,36 @@ async fn frame_size(reader: &mut (impl AsyncReadExt + Unpin)) -> io::Result<usiz
     Ok(len - 4)
 }
 
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_publication_sql(sql: &[u8]) -> bool {
+    contains_ascii_case_insensitive(sql, b"insert into partition_info")
+        || contains_ascii_case_insensitive(sql, b"insert into data_commit_info")
+}
+
+/// Whether a simple `Query` starts with `command`, ignoring leading whitespace
+/// and case.
+fn is_simple_command(query: &[u8], command: &[u8]) -> bool {
+    query
+        .trim_ascii_start()
+        .get(..command.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(command))
+}
+
+/// First two null-terminated strings in a `Parse` (`stmt\0query\0...`) or
+/// `Bind` (`portal\0stmt\0...`) message body.
+fn first_two_cstrs(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let first_end = body.iter().position(|&b| b == 0)?;
+    let rest = &body[first_end + 1..];
+    let second_end = rest.iter().position(|&b| b == 0)?;
+    Some((&body[..first_end], &rest[..second_end]))
+}
+
 async fn forward(
     mut client: TcpStream,
     server_host: String,
@@ -455,19 +489,63 @@ async fn forward(
     let drop_reply = AtomicBool::new(false);
     tokio::select! {
         result = async {
+            // Only drop the reply of a transaction that actually published
+            // metadata rows, so background transactions on the same proxy
+            // (e.g. `index-maintenance` polling `public.maintenance_queue`)
+            // cannot steal `faults.drop_reply`.
+            let mut publication_stmts = std::collections::HashSet::<Vec<u8>>::new();
+            let mut in_publication_tx = false;
             loop {
                 let tag = cr.read_u8().await?;
                 let size = frame_size(&mut cr).await?;
                 let mut body = vec![0; size];
                 cr.read_exact(&mut body).await?;
-                if tag == b'Q' && body.eq_ignore_ascii_case(b"COMMIT\0")
-                    && faults.drop_reply.swap(false, Ordering::SeqCst) {
-                    drop_reply.store(true, Ordering::SeqCst);
-                }
-                if tag == b'P' && faults.take_hold(&body) {
-                    faults.held.send_replace(true);
-                    let mut release = faults.release.subscribe();
-                    let _ = release.wait_for(|released| *released).await;
+                match tag {
+                    b'P' => {
+                        if let Some((stmt, query)) = first_two_cstrs(&body) {
+                            if is_publication_sql(query) {
+                                publication_stmts.insert(stmt.to_vec());
+                            } else {
+                                publication_stmts.remove(stmt);
+                            }
+                        }
+                        if faults.take_hold(&body) {
+                            faults.held.send_replace(true);
+                            let mut release = faults.release.subscribe();
+                            let _ = release.wait_for(|released| *released).await;
+                        }
+                    }
+                    b'B' => {
+                        if let Some((_, stmt)) = first_two_cstrs(&body)
+                            && publication_stmts.contains(stmt)
+                        {
+                            in_publication_tx = true;
+                        }
+                    }
+                    b'C' => {
+                        if body.first() == Some(&b'S')
+                            && let Some(end) = body[1..].iter().position(|&b| b == 0)
+                        {
+                            publication_stmts.remove(&body[1..1 + end]);
+                        }
+                    }
+                    b'Q' => {
+                        if body.eq_ignore_ascii_case(b"COMMIT\0") {
+                            if in_publication_tx
+                                && faults.drop_reply.swap(false, Ordering::SeqCst)
+                            {
+                                drop_reply.store(true, Ordering::SeqCst);
+                            }
+                            in_publication_tx = false;
+                        } else if body.eq_ignore_ascii_case(b"ROLLBACK\0")
+                            || body.eq_ignore_ascii_case(b"ABORT\0")
+                            || is_simple_command(&body, b"BEGIN")
+                            || is_simple_command(&body, b"START TRANSACTION")
+                        {
+                            in_publication_tx = false;
+                        }
+                    }
+                    _ => {}
                 }
                 sw.write_u8(tag).await?;
                 sw.write_u32((size + 4) as u32).await?;
