@@ -1139,6 +1139,26 @@ impl IvmRuntime {
         let baseline = self
             .source_baseline_for_filter(&view.source, view.filter.as_deref())
             .await?;
+        // The scalar-input tables are watched sources too: their cursors must
+        // start at the rebuilt snapshot, otherwise the first incremental
+        // window would replay every historical file and double-count the
+        // additive scalar accumulator.
+        let scalar_baselines = match &view.scalar {
+            Some(scalar) => {
+                let mut baselines = Vec::with_capacity(scalar.tables.len());
+                for (_, table) in &scalar.tables {
+                    baselines.push(self.source_baseline(table).await?);
+                }
+                baselines
+            }
+            None => Vec::new(),
+        };
+        let mut to_versions = baseline.to_versions.clone();
+        let mut cursors = baseline.cursors.clone();
+        for scalar_baseline in &scalar_baselines {
+            to_versions.extend(scalar_baseline.to_versions.iter().cloned());
+            cursors.extend(scalar_baseline.cursors.iter().cloned());
+        }
         let mv_versions_before =
             output_partition_versions(&self.client, &view.mv).await?;
         let record = match self
@@ -1146,14 +1166,13 @@ impl IvmRuntime {
             .begin_epoch(
                 &view.view_id,
                 &format!("rebuild:{generation}"),
-                &baseline.to_versions,
+                &to_versions,
                 &mv_versions_before,
             )
             .await?
         {
             BeginEpoch::Committed(record) => {
-                self.advance_cursors(&view.view_id, baseline.cursors)
-                    .await?;
+                self.advance_cursors(&view.view_id, cursors).await?;
                 self.metadata
                     .set_view_status(&view.view_id, "active")
                     .await?;
@@ -1194,8 +1213,7 @@ impl IvmRuntime {
         let mv_versions = output_partition_versions(&self.client, &view.mv).await?;
         self.mark_epoch_committed(&record, &mv_versions, &commit_ids)
             .await?;
-        self.advance_cursors(&view.view_id, baseline.cursors)
-            .await?;
+        self.advance_cursors(&view.view_id, cursors).await?;
         self.metadata
             .set_view_status(&view.view_id, "active")
             .await?;
