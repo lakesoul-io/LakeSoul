@@ -242,6 +242,7 @@ fn text_supported_tokenizers() -> Vec<String> {
     tokenizer = String::from("jieba"),
     with_positions = true,
     stored = false,
+    cdc_column = None,
 ))]
 fn build_shard_text_index(
     store_config: HashMap<String, String>,
@@ -251,6 +252,7 @@ fn build_shard_text_index(
     tokenizer: String,
     with_positions: bool,
     stored: bool,
+    cdc_column: Option<String>,
 ) -> PyResult<String> {
     run_shard_text_index(
         store_config,
@@ -261,6 +263,7 @@ fn build_shard_text_index(
         with_positions,
         stored,
         false,
+        cdc_column,
     )
 }
 
@@ -278,6 +281,7 @@ fn build_shard_text_index(
     tokenizer = String::from("jieba"),
     with_positions = true,
     stored = false,
+    cdc_column = None,
 ))]
 fn rebuild_shard_text_index(
     store_config: HashMap<String, String>,
@@ -287,6 +291,7 @@ fn rebuild_shard_text_index(
     tokenizer: String,
     with_positions: bool,
     stored: bool,
+    cdc_column: Option<String>,
 ) -> PyResult<String> {
     run_shard_text_index(
         store_config,
@@ -297,6 +302,7 @@ fn rebuild_shard_text_index(
         with_positions,
         stored,
         true,
+        cdc_column,
     )
 }
 
@@ -310,6 +316,7 @@ fn run_shard_text_index(
     with_positions: bool,
     stored: bool,
     force_rebuild: bool,
+    cdc_column: Option<String>,
 ) -> PyResult<String> {
     if !lakesoul_text::is_supported(&tokenizer) {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
@@ -338,7 +345,14 @@ fn run_shard_text_index(
         IndexKind::Text,
         &config.column_name,
     );
-    let builder = TextShardIndexBuilder::new(
+    let cdc_column = cdc_column.filter(|column| !column.trim().is_empty());
+    if cdc_column.is_some() && !force_rebuild {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "CDC text index builds must be full shard rebuilds: pass all active \
+             shard files and rebuild=true",
+        ));
+    }
+    let mut builder = TextShardIndexBuilder::new(
         store,
         config,
         file_paths,
@@ -346,6 +360,9 @@ fn run_shard_text_index(
         SecretMap::from(object_store_options),
         default_fs,
     );
+    if let Some(cdc) = cdc_column {
+        builder = builder.with_cdc_column(cdc);
+    }
 
     let runtime = Runtime::new().map_err(|e| {
         PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(

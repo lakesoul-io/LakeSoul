@@ -163,12 +163,12 @@ impl LakeSoulTextSearchExec {
             } else {
                 None
             };
-        // Narrow, exact-cover fast path: only PK/score projections, no CDC
-        // column, and one split whose recorded data file is the only active
-        // file of this bucket may skip the row read and verification.
+        // Narrow, exact-cover fast path: only PK/score projections, one split
+        // covering every active file of this bucket, no pending mutations, and
+        // a CDC-visible build when the table has a CDC column. Then the index
+        // rows are exactly the visible rows at this file snapshot and the
+        // reader can skip row reads and verification.
         let mut index_only_eligible = self.text_search.order_by
-            && self.cdc_column.is_empty()
-            && file_uris.len() == 1
             && self.primary_keys.len() == 1
             && ordered_reader_schema.is_some();
         for (index_prefix, _bucket) in index_prefixes {
@@ -194,14 +194,14 @@ impl LakeSoulTextSearchExec {
                 let same_config = serde_json::from_slice::<TextIndexConfig>(&view.header)
                     .ok()
                     .is_some_and(|header| header == self.config);
-                let exact_single_file = view.segments.len() == 1
-                    && view.segments[0].data_files.len() == 1
-                    && view.segments[0].data_files[0] == file_uris[0];
+                let exact_cover = view.segments.len() == 1
+                    && view.segments[0]
+                        .covers_exactly(&file_uris, !self.cdc_column.is_empty());
                 // Text commits are split-based today, but keep the fast path
                 // conservative: mutation semantics require verification.
                 let no_mutations =
                     view.mutation_head.is_none() && view.mutation_records == 0;
-                index_only_eligible = same_config && exact_single_file && no_mutations;
+                index_only_eligible = same_config && exact_cover && no_mutations;
             }
             if !lakesoul_io::index::cache::is_loaded(
                 IndexKind::Text,

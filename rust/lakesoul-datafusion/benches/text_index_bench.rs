@@ -1202,6 +1202,7 @@ async fn update_index(
         &HashMap::new(),
         &partition_files,
         Some(all_files),
+        None,
         catalog,
     )
     .await
@@ -1282,6 +1283,7 @@ async fn run_build(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         &HashMap::new(),
         &partition_files,
         Some(files.as_slice()),
+        None,
         &catalog,
     )
     .await

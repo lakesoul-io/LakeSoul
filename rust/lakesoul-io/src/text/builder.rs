@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use crate::Result;
 use crate::index::commit::ResolvedIndex;
 use crate::index::prefix::shard_index_prefix;
-use crate::index::reader::{read_shard_batches, stream_shard_batches};
+use crate::index::reader::{read_shard_batches_with_cdc, stream_shard_batches_with_cdc};
 use crate::text::reader::collect_text_documents;
 
 /// Splits produced by a build, for the caller to commit.
@@ -69,6 +69,10 @@ pub struct TextShardIndexBuilder {
     object_store_options: SecretMap,
     default_fs: Option<String>,
     base: Option<ResolvedIndex>,
+    /// CDC change column. When present, rows are read through the CDC-aware
+    /// merge-on-read path with delete tombstones filtered, and the produced
+    /// split records `cdc_visibility_complete = true`.
+    cdc_column: Option<String>,
 }
 
 impl TextShardIndexBuilder {
@@ -88,12 +92,21 @@ impl TextShardIndexBuilder {
             object_store_options,
             default_fs,
             base: None,
+            cdc_column: None,
         }
     }
 
     /// Run an incremental build on top of the resolved base commit.
     pub fn with_base(mut self, base: ResolvedIndex) -> Self {
         self.base = Some(base);
+        self
+    }
+
+    /// Build from CDC-visible rows: filter delete tombstones after
+    /// merge-on-read and mark the split as CDC visibility complete.
+    pub fn with_cdc_column(mut self, cdc_column: impl Into<String>) -> Self {
+        let column = cdc_column.into();
+        self.cdc_column = (!column.is_empty()).then_some(column);
         self
     }
 
@@ -173,6 +186,7 @@ impl TextShardIndexBuilder {
         };
         // Coverage bookkeeping: the split indexes exactly these data files.
         split.data_files = self.file_paths.clone();
+        split.cdc_visibility_complete = self.cdc_column.is_some();
         info!(
             index_prefix,
             docs = split.num_docs,
@@ -205,12 +219,16 @@ impl TextShardIndexBuilder {
             TextSplitMode::StrictlyIncreasing,
         )
         .map_err(|error| report!("failed to create text split writer: {error}"))?;
-        let mut stream = Box::pin(stream_shard_batches(
+        let cdc_column = self.cdc_column.clone();
+        let filter_deletes = cdc_column.is_some();
+        let mut stream = Box::pin(stream_shard_batches_with_cdc(
             self.file_paths.clone(),
             vec![self.pk_column.clone()],
             vec![self.config.column_name.clone()],
             self.object_store_options.clone().into(),
             self.default_fs.clone(),
+            cdc_column,
+            filter_deletes,
         ));
         while let Some(batch) = stream.next().await {
             let batch = batch?;
@@ -252,12 +270,16 @@ impl TextShardIndexBuilder {
     }
 
     async fn read_documents_impl(&self) -> Result<Vec<(u64, String)>> {
-        let batches = read_shard_batches(
+        let cdc_column = self.cdc_column.clone();
+        let filter_deletes = cdc_column.is_some();
+        let batches = read_shard_batches_with_cdc(
             &self.file_paths,
             std::slice::from_ref(&self.pk_column),
             std::slice::from_ref(&self.config.column_name),
             &self.object_store_options,
             self.default_fs.as_deref(),
+            cdc_column,
+            filter_deletes,
         )
         .await?;
 

@@ -191,12 +191,18 @@ async fn build_pending_indices_for_table_impl(
         "deferred text index maintenance scan"
     );
 
+    let cdc_column =
+        crate::text_index::cdc_column_from_table_properties(&table_info.properties);
     let mut built = 0usize;
     for config in &text_configs {
         let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
-        let pending =
-            pending_for_column(&catalog, &all_files, IndexKind::Text, &config.column)
-                .await;
+        let pending = pending_for_text_column(
+            &catalog,
+            &all_files,
+            &config.column,
+            cdc_column.as_deref(),
+        )
+        .await;
         if pending.is_empty() {
             debug!(column = %config.column, "text index fully covered");
             continue;
@@ -213,6 +219,7 @@ async fn build_pending_indices_for_table_impl(
             &object_store_options,
             &pending,
             Some(&all_files),
+            cdc_column.as_deref(),
             &catalog,
         )
         .await
@@ -222,23 +229,35 @@ async fn build_pending_indices_for_table_impl(
     Ok(built)
 }
 
-/// Group the active files by shard and keep the shards with uncovered files.
-async fn pending_for_column<S: lakesoul_common::CatalogSegment>(
-    catalog: &lakesoul_metadata::index_catalog::IndexCatalog<S>,
+/// Pending text-index shards for deferred maintenance.
+///
+/// Non-CDC shards are pending when any active file is not covered. CDC
+/// shards additionally require the existing commit to be a single split that
+/// covers every active file and was built from CDC-visible rows; legacy or
+/// delta-split commits are rebuilt from the full active file set.
+async fn pending_for_text_column(
+    catalog: &lakesoul_metadata::index_catalog::IndexCatalog<TextSplitEntry>,
     all_files: &[String],
-    kind: IndexKind,
     column: &str,
+    cdc_column: Option<&str>,
 ) -> HashMap<String, (Vec<String>, u64)> {
     let mut pending: HashMap<String, (Vec<String>, u64)> = HashMap::new();
-    for (prefix, files) in group_files_by_shard(all_files, kind, column) {
+    for (prefix, files) in group_files_by_shard(all_files, IndexKind::Text, column) {
         let missing = match catalog.resolve(&prefix).await {
-            // A shard without a commit has no indexed files at all.
             Ok(None) => files.clone(),
-            // A commit without recorded coverage is "unknown": leave it
-            // alone instead of indexing the shard again.
-            Ok(Some(view)) => pending_shard_files(&files, &view.segments),
+            Ok(Some(view)) => {
+                if cdc_column.is_some() {
+                    let proven = view.mutation_head.is_none()
+                        && view.mutation_records == 0
+                        && view.segments.len() == 1
+                        && view.segments[0].covers_exactly(&files, true);
+                    if proven { Vec::new() } else { files.clone() }
+                } else {
+                    pending_shard_files(&files, &view.segments)
+                }
+            }
             Err(error) => {
-                warn!(index = %prefix, "failed to resolve {kind} index: {error}");
+                warn!(index = %prefix, "failed to resolve text index: {error}");
                 continue;
             }
         };

@@ -23,6 +23,7 @@ stay thin: they only map configs onto their native builder.
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -167,6 +168,37 @@ def extract_bucket_id(file_path: str) -> int:
     if not match:
         raise ValueError(f"Cannot determine bucket id from file name {file_path}")
     return int(match.group(1))
+
+
+def cdc_column_from_properties(properties: Any) -> str | None:
+    """CDC change column configured by table properties, if any.
+
+    Mirrors the native/vector visibility rules: either ``use_cdc=true`` or an
+    explicit ``lakesoul_cdc_change_column`` enables CDC, defaulting the column
+    to ``rowKinds`` when only ``use_cdc`` is set. Malformed properties yield
+    ``None`` here; the native metadata/proof layers reject them elsewhere.
+    """
+    if isinstance(properties, str):
+        try:
+            properties = json.loads(properties)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(properties, Mapping):
+        return None
+    use_cdc = properties.get("use_cdc")
+    if isinstance(use_cdc, str):
+        cdc_enabled = use_cdc.strip().lower() == "true"
+    else:
+        cdc_enabled = bool(use_cdc)
+    raw_column = properties.get("lakesoul_cdc_change_column")
+    change_column = (
+        raw_column.strip()
+        if isinstance(raw_column, str) and raw_column.strip()
+        else None
+    )
+    if not cdc_enabled and change_column is None:
+        return None
+    return change_column or "rowKinds"
 
 
 def group_files_by_shard(
@@ -327,6 +359,7 @@ def build_shard(
     *,
     rebuild: bool = False,
     table_id: str | None = None,
+    cdc_column: str | None = None,
 ) -> str:
     """Build one index shard with the kind's native builder."""
     spec = index_kind_spec(kind)
@@ -338,11 +371,22 @@ def build_shard(
             config,
             rebuild,
             table_id=table_id,
+            cdc_column=cdc_column,
         )
     except TypeError:
-        return spec.build_shard(
-            store_config, list(file_paths), list(pk_columns), config, rebuild
-        )
+        try:
+            return spec.build_shard(
+                store_config,
+                list(file_paths),
+                list(pk_columns),
+                config,
+                rebuild,
+                table_id=table_id,
+            )
+        except TypeError:
+            return spec.build_shard(
+                store_config, list(file_paths), list(pk_columns), config, rebuild
+            )
 
 
 def build_partition_index(
@@ -382,6 +426,11 @@ def build_partition_index(
         )
     pk_columns = list(pk_cols)
     table_path = _s3_clean_table_path(table_info.table_path)
+    cdc_column = cdc_column_from_properties(table_info.properties)
+    if kind == "text" and cdc_column:
+        # A CDC text index must be a single CDC-visible split over all active
+        # files; incremental delta builds cannot retract updated/deleted rows.
+        rebuild = True
 
     shards = group_files_by_shard(client, table_info.table_id, partition_desc, pk_cols)
     if not shards:
@@ -407,6 +456,7 @@ def build_partition_index(
                 config,
                 rebuild=rebuild,
                 table_id=table_info.table_id,
+                cdc_column=cdc_column,
             )
             if result == "ok":
                 succeeded += 1
@@ -563,6 +613,28 @@ def incremental_build_index(
         )
     pk_columns = list(primary_keys)
     store_config = default_object_store_config(catalog=table.catalog, table=table)
+    cdc_column = cdc_column_from_properties(getattr(table, "properties", {}) or {})
+    if kind == "text" and cdc_column:
+        # CDC writes mark any prior delta split stale (updates/deletes cannot
+        # be retracted from old splits). Rebuild every touched partition's
+        # shards from the complete active file set through the CDC-aware
+        # builder, which publishes the exact-cover CDC proof.
+        touched_partitions = sorted({file_info.partition for file_info in file_infos})
+        succeeded = 0
+        for config in configs:
+            for partition_desc in touched_partitions:
+                result = build_partition_index(
+                    kind,
+                    table_name=table.name,
+                    namespace=table.namespace,
+                    partition_desc=partition_desc,
+                    config=config,
+                    store_config=store_config,
+                    rebuild=True,
+                )
+                succeeded += int(result.get("shards_succeeded", 0))
+        return succeeded
+
     shards = group_file_infos_by_shard(file_infos)
 
     succeeded = 0
@@ -644,6 +716,7 @@ def compact_index(
         return 0
     pk_columns = list(pk_cols)
     store_config = default_object_store_config(catalog=table.catalog, table=table)
+    cdc_column = cdc_column_from_properties(table_info.properties)
 
     compacted = 0
     for partition_desc in sorted(set(partitions)):
@@ -664,6 +737,7 @@ def compact_index(
                         config,
                         rebuild=True,
                         table_id=table_info.table_id,
+                        cdc_column=cdc_column,
                     )
                 except Exception as error:  # noqa: BLE001 - best effort
                     print(

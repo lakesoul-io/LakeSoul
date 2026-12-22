@@ -15,12 +15,17 @@ use arrow::array::{Float32Array, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::context::SessionContext;
-use lakesoul_io::config::LakeSoulIOConfigBuilder;
+use lakesoul_io::config::{
+    LakeSoulIOConfigBuilder, OPTION_KEY_CDC_COLUMN, OPTION_KEY_STABLE_SORT,
+};
 use lakesoul_metadata::MetaDataClient;
 
 use crate::cli::CoreArgs;
 use crate::lakesoul_table::LakeSoulTable;
-use crate::tests::{create_table_with_text_index, create_table_with_text_index_mode};
+use crate::tests::{
+    create_cdc_table_with_text_index, create_table_with_text_index,
+    create_table_with_text_index_mode,
+};
 
 fn text_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -57,6 +62,29 @@ fn batch(rows: &[(u64, &str)]) -> RecordBatch {
         vec![
             Arc::new(UInt64Array::from(ids)),
             Arc::new(StringArray::from(texts)),
+        ],
+    )
+    .unwrap()
+}
+
+fn cdc_text_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("op", DataType::Utf8, true),
+    ]))
+}
+
+fn cdc_batch(rows: &[(u64, &str, &str)]) -> RecordBatch {
+    let ids: Vec<u64> = rows.iter().map(|(id, _, _)| *id).collect();
+    let bodies: Vec<&str> = rows.iter().map(|(_, body, _)| *body).collect();
+    let ops: Vec<&str> = rows.iter().map(|(_, _, op)| *op).collect();
+    RecordBatch::try_new(
+        cdc_text_schema(),
+        vec![
+            Arc::new(UInt64Array::from(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(ops)),
         ],
     )
     .unwrap()
@@ -790,4 +818,138 @@ async fn sql_text_score_is_projectable_with_text_match() {
         "internal score column leaked: {:?}",
         batches[0].schema()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_text_search_cdc_builds_visible_proof_across_multiple_files() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_sql_cdc_visible";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(split_count(table_name) > 0, "text index was not built");
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![1]);
+
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("text index commit");
+    assert_eq!(view.segments.len(), 1);
+    assert!(
+        view.segments[0].cdc_visibility_complete,
+        "CDC build must mark the split CDC-visible"
+    );
+    assert!(
+        view.segments[0].covers_exactly(&files, true),
+        "CDC split must cover all active files"
+    );
+
+    // Separate CDC writes: update row 1, delete row 2 (tombstone keeps the
+    // old body), insert row 3. Active files grow to four.
+    table
+        .execute_upsert(cdc_batch(&[(1, "cherry tart", "update")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(2, "banana bread", "delete")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(3, "apple banana bread", "insert")]))
+        .await
+        .unwrap();
+
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(
+        files.len() >= 4,
+        "CDC writes must leave multiple active data files: {files:?}"
+    );
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("text index commit");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "CDC writes must rebuild into one exact-cover split"
+    );
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert!(
+        view.segments[0].covers_exactly(&files, true),
+        "rebuilt CDC split must cover the new active file set"
+    );
+
+    for (term, expected) in [
+        ("apple", vec![3]),
+        ("cherry", vec![1]),
+        ("banana", vec![3]),
+        ("tart", vec![1]),
+        ("pie", vec![]),
+    ] {
+        let sql = format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        );
+        assert_eq!(
+            query_ids_in_order(&ctx, &sql).await,
+            expected,
+            "unexpected matches for '{term}'"
+        );
+        // The verified (non-ordered) path must agree with the ordered path.
+        let sql =
+            format!("select id from {base} where text_match(body, '{term}') limit 10");
+        let mut ids = query_ids(&ctx, &sql).await;
+        ids.sort_unstable();
+        let mut expected_sorted = expected.clone();
+        expected_sorted.sort_unstable();
+        assert_eq!(ids, expected_sorted, "verified path mismatch for '{term}'");
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
 }

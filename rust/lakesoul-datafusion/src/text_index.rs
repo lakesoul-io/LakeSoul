@@ -97,6 +97,16 @@ pub fn parse_text_index_from_table_properties(
     parse_index_from_table_properties(properties_json, TEXT_INDEX_COLUMNS_KEY)
 }
 
+/// CDC change column from a table's raw properties JSON.
+///
+/// Matches the native/vector visibility rules: `use_cdc=true` or an explicit
+/// `lakesoul_cdc_change_column` enables CDC, defaulting the column to
+/// `rowKinds` when only `use_cdc` is set.
+pub fn cdc_column_from_table_properties(properties: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(properties).ok()?;
+    lakesoul_metadata::index_source::table_cdc_column(&value)
+}
+
 fn properties_with_text_configs(
     properties: &str,
     configs: &[TextIndexTableConfig],
@@ -324,6 +334,7 @@ pub fn auto_build_text_index<'a>(
     object_store_options: &'a HashMap<String, String>,
     partition_files: &'a HashMap<String, (Vec<String>, u64)>,
     all_active_files: Option<&'a [String]>,
+    cdc_column: Option<&'a str>,
     catalog: &'a IndexCatalog<TextSplitEntry>,
 ) -> LocalBoxFuture<'a, Result<usize>> {
     let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(auto_build_text_index_impl(
@@ -332,6 +343,7 @@ pub fn auto_build_text_index<'a>(
         object_store_options,
         partition_files,
         all_active_files,
+        cdc_column,
         catalog,
     ));
     future
@@ -343,6 +355,7 @@ async fn auto_build_text_index_impl(
     object_store_options: &HashMap<String, String>,
     partition_files: &HashMap<String, (Vec<String>, u64)>,
     all_active_files: Option<&[String]>,
+    cdc_column: Option<&str>,
     catalog: &IndexCatalog<TextSplitEntry>,
 ) -> Result<usize> {
     if configs.is_empty() || partition_files.is_empty() {
@@ -358,13 +371,19 @@ async fn auto_build_text_index_impl(
         return Ok(0);
     };
     let store = store_for_files(first_file, object_store_options)?;
+    let cdc_column = cdc_column.filter(|column| !column.trim().is_empty());
+    let cdc_mode = cdc_column.is_some();
 
     let mut built = 0usize;
     for config in configs {
         let management = &config.management;
         let auto_rebuild = management.rebuild_mode.eq_ignore_ascii_case("auto");
+        // CDC tables always rebuild the touched shards from every active file
+        // through the CDC-aware reader: incremental delta splits cannot remove
+        // old versions or delete tombstones from earlier splits, so a single
+        // CDC-visible split covering the whole shard is the exact-cover proof.
         // Files of each shard, for a full rebuild once its drift fires.
-        let shard_all_files: HashMap<String, Vec<String>> = if auto_rebuild {
+        let shard_all_files: HashMap<String, Vec<String>> = if auto_rebuild || cdc_mode {
             match all_active_files {
                 Some(all) => group_files_by_shard(all, IndexKind::Text, &config.column),
                 None => HashMap::new(),
@@ -393,21 +412,35 @@ async fn auto_build_text_index_impl(
             };
             let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
             let full_shard_files = shard_all_files.get(&prefix).cloned();
+            if cdc_mode && full_shard_files.is_none() {
+                warn!(
+                    index = %prefix,
+                    "skipping CDC text index build: active shard files are unavailable"
+                );
+                continue;
+            }
             // Compaction: once the accumulated delta history of a shard
             // outweighs its compacted base, rebuild it from all active files
-            // into a single fresh split.
+            // into a single fresh split. CDC tables always rebuild from the
+            // active snapshot instead of appending a delta.
             // The drift ratio comes from the commit already resolved above,
             // so the rebuild decision costs no extra catalog round trip.
-            let should_rebuild = auto_rebuild
-                && full_shard_files
+            let should_rebuild = if cdc_mode {
+                full_shard_files
                     .as_ref()
                     .is_some_and(|files| !files.is_empty())
-                && resolved.as_ref().is_some_and(|view| {
-                    lakesoul_text::drift_exceeds_threshold(
-                        &view.segments,
-                        management.max_delta_ratio,
-                    )
-                });
+            } else {
+                auto_rebuild
+                    && full_shard_files
+                        .as_ref()
+                        .is_some_and(|files| !files.is_empty())
+                    && resolved.as_ref().is_some_and(|view| {
+                        lakesoul_text::drift_exceeds_threshold(
+                            &view.segments,
+                            management.max_delta_ratio,
+                        )
+                    })
+            };
             // The heal-from-scratch fallback below must read the whole shard,
             // not just the new files of a delta build.
             let rebuild_files = full_shard_files
@@ -428,6 +461,9 @@ async fn auto_build_text_index_impl(
                 object_store_options.clone().into(),
                 None,
             );
+            if let Some(cdc) = cdc_column {
+                builder = builder.with_cdc_column(cdc);
+            }
             if let Some(view) = &plan.base {
                 builder = builder.with_base(to_resolved_shard(&prefix, view)?);
             }
@@ -444,17 +480,19 @@ async fn auto_build_text_index_impl(
                          rebuilding the shard from scratch"
                     );
                     commit_mode = CommitMode::Rebuild;
-                    match lakesoul_io::text::builder::TextShardIndexBuilder::new(
-                        store.clone(),
-                        config_for_build,
-                        rebuild_files,
-                        pk_column.clone(),
-                        object_store_options.clone().into(),
-                        None,
-                    )
-                    .build()
-                    .await
-                    {
+                    let mut fallback_builder =
+                        lakesoul_io::text::builder::TextShardIndexBuilder::new(
+                            store.clone(),
+                            config_for_build,
+                            rebuild_files,
+                            pk_column.clone(),
+                            object_store_options.clone().into(),
+                            None,
+                        );
+                    if let Some(cdc) = cdc_column {
+                        fallback_builder = fallback_builder.with_cdc_column(cdc);
+                    }
+                    match fallback_builder.build().await {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             failures.push(format!(
@@ -633,6 +671,7 @@ async fn rebuild_text_index_for_table_impl(
     };
     let store = store_for_files(first_file, &object_store_options)?;
     let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
+    let cdc_column = cdc_column_from_table_properties(&table_info.properties);
 
     let mut rebuilt = 0usize;
     let mut failures: Vec<String> = Vec::new();
@@ -646,16 +685,18 @@ async fn rebuild_text_index_for_table_impl(
             // An explicit rebuild claims the shard: clear a pending drop
             // tombstone before publishing a new generation.
             catalog.clear_dropped(&prefix).await?;
-            let result = lakesoul_io::text::builder::TextShardIndexBuilder::new(
+            let mut builder = lakesoul_io::text::builder::TextShardIndexBuilder::new(
                 store.clone(),
                 config.to_text_index_config(),
                 files,
                 pk_column.clone(),
                 object_store_options.clone(),
                 None,
-            )
-            .build()
-            .await;
+            );
+            if let Some(cdc) = cdc_column.as_deref() {
+                builder = builder.with_cdc_column(cdc);
+            }
+            let result = builder.build().await;
             match result {
                 Ok(outcome) => {
                     match commit_if_non_empty(
