@@ -163,6 +163,25 @@ pub(crate) fn join_side_needs_state(source: &IvmTable, join_keys: &[String]) -> 
     source_keys != join_keys
 }
 
+/// Whether the join keys form a plain prefix of the source primary key.
+///
+/// Such a source is already sorted/bucketed by the join key: a keyed lookup
+/// can probe its own PK locator by the prefix columns without a duplicate
+/// side-state table.  This mirrors the multi-join plain-PK-prefix rule and
+/// keeps large fact sources (for example `lineitem` joined on `l_orderkey`)
+/// from being copied into a state table at bootstrap.
+pub(crate) fn join_keys_form_pk_prefix(source: &IvmTable, join_keys: &[String]) -> bool {
+    !join_keys.is_empty()
+        && join_keys.len() <= source.primary_keys.len()
+        && join_keys
+            .iter()
+            .zip(&source.primary_keys)
+            .all(|(key, primary)| key == primary)
+        && join_keys
+            .iter()
+            .all(|key| !source.range_partition_columns.contains(key))
+}
+
 /// Encoder for the hidden join-key column.
 pub(crate) struct JoinKeyEncoder {
     keys: Vec<String>,
@@ -851,6 +870,26 @@ mod tests {
             ),
             vec![IVM_JOIN_KEY_COLUMN.to_string(), "id".to_string()]
         );
+    }
+
+    #[test]
+    fn detects_plain_pk_prefix_join_keys() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("order_key", DataType::Int64, false),
+            Field::new("line_no", DataType::Int32, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        let mut table = source(schema);
+        table.primary_keys = vec!["order_key".to_string(), "line_no".to_string()];
+        assert!(join_side_needs_state(&table, &["order_key".to_string()]));
+        assert!(join_keys_form_pk_prefix(&table, &["order_key".to_string()]));
+        assert!(join_keys_form_pk_prefix(
+            &table,
+            &["order_key".to_string(), "line_no".to_string()]
+        ));
+        assert!(!join_keys_form_pk_prefix(&table, &["line_no".to_string()]));
+        assert!(!join_keys_form_pk_prefix(&table, &["payload".to_string()]));
+        assert!(!join_keys_form_pk_prefix(&table, &[]));
     }
 
     #[test]

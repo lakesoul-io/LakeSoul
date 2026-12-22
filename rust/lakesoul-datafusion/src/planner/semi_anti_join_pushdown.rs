@@ -47,11 +47,6 @@ impl OptimizerRule for SemiAntiJoinPushdownRule {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> DFResult<Transformed<LogicalPlan>> {
-        // IVM's shape analyzer consumes the original semi/anti join placement
-        // before refresh planning; keep the analyzed definition shape stable.
-        if ivm_session_enabled(config) {
-            return Ok(Transformed::no(plan));
-        }
         let LogicalPlan::Join(join) = &plan else {
             return Ok(Transformed::no(plan));
         };
@@ -64,6 +59,12 @@ impl OptimizerRule for SemiAntiJoinPushdownRule {
             && let Some(pushed) = push_down(join)?
         {
             return Ok(Transformed::yes(pushed));
+        }
+        // The aggregate pushdown creates a nested derived semi step whose
+        // column layout the IVM analyzer does not need for the existence
+        // joins it cuts below inner joins; keep that path for host queries.
+        if ivm_session_enabled(config) {
+            return Ok(Transformed::no(plan));
         }
         let Some(pushed) = push_into_aggregate(join)? else {
             return Ok(Transformed::no(plan));
