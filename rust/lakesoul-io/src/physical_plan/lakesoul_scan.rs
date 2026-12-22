@@ -28,6 +28,8 @@ use std::sync::Arc;
 use arrow_schema::{FieldRef, Schema, SchemaRef};
 use async_stream::try_stream;
 use datafusion::catalog::Session;
+use datafusion::common::Statistics;
+use datafusion::common::stats::Precision;
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::listing::{ListingTableUrl, PartitionedFile};
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder};
@@ -40,6 +42,7 @@ use datafusion::physical_expr::{
 };
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -512,6 +515,22 @@ impl ExecutionPlan for LakeSoulScanExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         Vec::new()
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DFResult<Arc<Statistics>> {
+        let mut statistics = Statistics::new_unknown(&self.output_schema);
+        if let Some(total_bytes) = estimated_scan_bytes(&self.units)
+            && total_bytes > 0
+        {
+            // File sizes are compressed bytes; DataFusion only compares the
+            // relative sizes of join inputs to choose the build side.
+            statistics.total_byte_size = Precision::Inexact(total_bytes as usize);
+        }
+        Ok(Arc::new(statistics))
     }
 
     fn apply_expressions(
@@ -1426,4 +1445,76 @@ fn chunk_contiguous(pieces: &[ScanFile], groups: usize) -> Vec<Vec<ScanFile>> {
         out.push(current);
     }
     out
+}
+
+/// Summed bytes of the scan's files (or byte ranges for split parquet pieces),
+/// or `None` when no file carries a known size.
+fn estimated_scan_bytes(units: &[ScanWorkUnit]) -> Option<u64> {
+    let mut total = 0u64;
+    let mut known = false;
+    for unit in units {
+        for file in &unit.files {
+            let bytes = match &file.range {
+                Some(range) => (range.end - range.start).max(0) as u64,
+                None => match file.size {
+                    Some(size) => size,
+                    None => continue,
+                },
+            };
+            known = true;
+            total = total.saturating_add(bytes);
+        }
+    }
+    known.then_some(total)
+}
+
+#[cfg(test)]
+mod statistics_tests {
+    use super::*;
+
+    #[test]
+    fn scan_bytes_sum_known_sizes_and_ranges() {
+        let units = vec![ScanWorkUnit {
+            files: vec![
+                ScanFile {
+                    source: MergeSource::from_file_path(0, "a.parquet", false),
+                    path: "a.parquet".to_string(),
+                    physical_format: PhysicalFormat::Parquet,
+                    size: Some(100),
+                    range: None,
+                },
+                ScanFile {
+                    source: MergeSource::from_file_path(0, "b.parquet", false),
+                    path: "b.parquet".to_string(),
+                    physical_format: PhysicalFormat::Parquet,
+                    size: Some(80),
+                    range: Some(10..30),
+                },
+                ScanFile {
+                    source: MergeSource::from_file_path(0, "c.parquet", false),
+                    path: "c.parquet".to_string(),
+                    physical_format: PhysicalFormat::Parquet,
+                    size: None,
+                    range: None,
+                },
+            ],
+            default_column_value: HashMap::new(),
+            lane: 0,
+        }];
+        assert_eq!(estimated_scan_bytes(&units), Some(120));
+        assert_eq!(
+            estimated_scan_bytes(&[ScanWorkUnit {
+                files: vec![ScanFile {
+                    source: MergeSource::from_file_path(0, "unknown.parquet", false),
+                    path: "unknown.parquet".to_string(),
+                    physical_format: PhysicalFormat::Parquet,
+                    size: None,
+                    range: None,
+                }],
+                default_column_value: HashMap::new(),
+                lane: 0,
+            }]),
+            None
+        );
+    }
 }

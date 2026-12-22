@@ -780,6 +780,7 @@ pub(crate) fn groups_by_bucket(
                 out[bucket].push(PartitionFiles {
                     partition_desc: group.partition_desc.clone(),
                     files,
+                    total_bytes: 0,
                 });
             }
         }
@@ -3752,6 +3753,7 @@ mod tests {
                 "file:///tmp/part-a_0000.parquet".to_string(),
                 "file:///tmp/part-b_0003.parquet".to_string(),
             ],
+            total_bytes: 0,
         }];
         let split = groups_by_bucket(groups, 4);
         assert_eq!(split.len(), 4);
@@ -4228,6 +4230,7 @@ mod bucket_ownership_tests {
                 vec![PartitionFiles {
                     partition_desc: "-5".to_string(),
                     files: vec![format!("bucket-{bucket}.vortex")],
+                    total_bytes: 0,
                 }]
             })
             .collect();

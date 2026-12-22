@@ -91,6 +91,7 @@ rootcause = { workspace = true }
 downcast-rs = "2"
 
 [dev-dependencies]
+lakesoul-metadata = { path = "../lakesoul-metadata", features = ["test-utils"] }
 ctor = "0.4"
 tempfile.workspace = true
 # Captures the write-path metrics in the unit tests.

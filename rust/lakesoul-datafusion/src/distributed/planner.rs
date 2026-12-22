@@ -8,10 +8,11 @@
 //! distributed planner cannot produce a *distributable* plan:
 //!
 //! - a query or table write carrying a runtime subquery (`Expr::ScalarSubquery`
-//!   and its siblings) runs on the coordinator: the statement-local
-//!   result/cardinality state of such a subquery has no stage contract, and a
-//!   decorrelated `LEFT JOIN ... ON true` would silently answer a multi-row
-//!   subquery with duplicate rows instead of PostgreSQL's `21000`. This is a
+//!   and its siblings), or a materialized CTE that could not be inlined, runs
+//!   on the coordinator: the statement-local result/cardinality state of a
+//!   subquery, and the shared buffer of a `MaterializedCteExec`, cannot cross a
+//!   stage boundary, and decorrelating a multi-row subquery would silently
+//!   answer with duplicate rows instead of PostgreSQL's `21000`. This is a
 //!   required execution placement, not fallback: it applies whether or not
 //!   `fallback_to_local` is set;
 //! - the worker resolver fails (Kubernetes discovery without an eligible
@@ -226,6 +227,19 @@ impl LakeSoulDistributedQueryPlanner {
         }
         self.local.create_physical_plan(logical_plan, &state).await
     }
+}
+
+/// Whether any node of `plan` is a materialized CTE that was not inlined.
+fn plan_contains_materialized_cte(plan: &LogicalPlan) -> bool {
+    let mut found = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        if matches!(node, LogicalPlan::MaterializedCte(_)) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
 }
 
 /// Whether any node of `plan` carries a subquery expression.
@@ -506,6 +520,18 @@ impl QueryPlanner for LakeSoulDistributedQueryPlanner {
                 .plan_locally(logical_plan, session, "query with runtime subquery")
                 .await?;
             record_distributed_plan(&plan, "subquery_coordinator");
+            end_current_otel_span();
+            return Ok(plan);
+        }
+        // A materialized CTE that survived logical inlining is non-repeatable
+        // (volatile or row-limiting). Its shared buffer cannot be shipped to a
+        // worker stage, and evaluating the body once per worker/reference
+        // would change semantics, so keep it on the coordinator.
+        if plan_contains_materialized_cte(logical_plan) {
+            let plan = self
+                .plan_locally(logical_plan, session, "query with materialized CTE")
+                .await?;
+            record_distributed_plan(&plan, "materialized_cte_coordinator");
             end_current_otel_span();
             return Ok(plan);
         }

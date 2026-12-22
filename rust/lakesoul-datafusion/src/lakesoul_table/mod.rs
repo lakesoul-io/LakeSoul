@@ -418,7 +418,6 @@ impl LakeSoulTable {
         .build();
         let format_registry =
             Arc::new(LakeSoulFormatRegistry::new(io_config.clone(), false)?);
-
         Ok(Arc::new(LakeSoulTableProvider {
             listing_options: ListingOptions::new(Arc::new(LakeSoulMetaDataFormat::new(
                 self.client(),
@@ -449,6 +448,7 @@ impl LakeSoulTable {
             format_registry,
             deferred_commit: None,
             pending_definition: false,
+            estimated_bytes: None,
             read_snapshot: None,
             read_snapshot_explicit: false,
             read_snapshot_strict: false,

@@ -49,6 +49,22 @@ use crate::session::{PgSessionFactory, SessionIdentity, SessionSettings};
 /// Time zone configured by `SessionSettings::default()`.
 const DEFAULT_TIME_ZONE: &str = "UTC";
 
+#[test]
+fn rewrite_special_statements_materializes_volatile_multi_use_cte() {
+    let sql = "WITH t AS (SELECT random() AS x) \
+               SELECT a.x = b.x AS same FROM t a CROSS JOIN t b";
+    let rewritten = super::rewrite_special_statements(sql, false).unwrap();
+    assert!(
+        rewritten.to_ascii_lowercase().contains("as materialized"),
+        "multi-use volatile CTE must be materialized: {rewritten}"
+    );
+    assert_eq!(
+        super::rewrite_special_statements(sql, true).unwrap(),
+        sql,
+        "IVM analyzes the original CTE shape"
+    );
+}
+
 async fn test_factory() -> Arc<PgSessionFactory> {
     let meta_client = Arc::new(
         MetaDataClient::from_env()

@@ -57,6 +57,10 @@ tracing = { workspace = true }
 rootcause = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+# Query-count instrumentation shared with integration test crates.
+test-utils = []
+
 [dev-dependencies]
 metrics-exporter-prometheus = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }

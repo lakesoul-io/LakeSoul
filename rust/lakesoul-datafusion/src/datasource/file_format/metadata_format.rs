@@ -326,14 +326,15 @@ impl LakeSoulMetaDataFormat {
             // Both version capture and file listing must use the primary:
             // different replica snapshots could miss a committed duplicate.
             let client = Arc::new(self.client.primary_only().await);
-            let provider = LakeSoulTableProvider::try_new_without_session(
-                crate::catalog::LakeSoulProviderOptions::from_session(state),
-                client.clone(),
-                self.conf.clone(),
-                self.table_info(),
-            )
-            .await
-            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+            let provider =
+                LakeSoulTableProvider::try_new_without_session_without_size_hint(
+                    crate::catalog::LakeSoulProviderOptions::from_session(state),
+                    client.clone(),
+                    self.conf.clone(),
+                    self.table_info(),
+                )
+                .await
+                .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
             // Capture versions before the fresh scan is planned. A concurrent
             // commit can invalidate this snapshot, never silently rebase it.
             let snapshot = client
