@@ -2811,6 +2811,18 @@ fn side_of(
     match (on_left, on_right) {
         (true, false) => Some(Side::Left),
         (false, true) => Some(Side::Right),
+        (true, true) if column.relation.is_some() => {
+            // Both sides carry the name (two scans of one table, as in
+            // Q21's self-anti-join).  A qualified column whose relation
+            // matches neither alias belongs to the side that lost its
+            // alias when it was materialized as a derived step: its scan
+            // carries no alias, while the other side kept its own.
+            match (left_alias, right_alias) {
+                (None, Some(_)) => Some(Side::Left),
+                (Some(_), None) => Some(Side::Right),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
