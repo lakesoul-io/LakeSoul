@@ -61,13 +61,3 @@ Core Tag 不会发布 Python 包，`py-vX.Y.Z` Tag 也不会发布 Core 构件�
 | 复用 Flink CDC `3.0` Savepoint | 不支持 | 使用源端保留能力，或独立验证的重放/回填流程。 |
 
 `parquet`、`vortex` 和 `vortex-compact` 的区别、各 Writer 的格式选择方式及 Vortex 回滚边界参见[物理文件格式](../operations/physical-file-formats.md)。
-
-## Gluten Preview
-
-| LakeSoul | Spark | Scala | Gluten | 平台 | 发布方式 | 支持级别 |
-|---|---|---|---|---|---|---|
-| `4.0.0` | `3.5.8` | `2.12` | `1.6.0` | Linux x86_64 GNU | 仅 GitHub Release JAR | Preview |
-
-Gluten 构件为 `lakesoul-spark-gluten-3.5_2.12-4.0.0.jar`。它不会发布到 Maven Central，也不阻塞 Core GA。Preview 表示其依赖链和生产支持承诺尚未达到 GA，生产使用前必须独立验证。
-
-升级前请阅读 [4.0.0 发布说明](https://github.com/lakesoul-io/LakeSoul/blob/v4.0.0/docs/release/release-4.0.0.md)和[升级与恢复指南](https://github.com/lakesoul-io/LakeSoul/blob/v4.0.0/docs/release/upgrade-4.0.0.md)。

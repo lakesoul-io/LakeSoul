@@ -306,17 +306,11 @@ object LakeSoulTableProperties {
 
   val partitionTtl = "partition.ttl"
 
-  val compactionTtl = "compaction.ttl"
-
-  val onlySaveOnceCompaction = "only_save_once_compaction"
-
   val fileFormat = LakeSoulOptions.FILE_FORMAT
 
   val extraTblProps: Set[String] = Set(
     lakeSoulCDCChangePropKey,
     partitionTtl,
-    compactionTtl,
-    onlySaveOnceCompaction,
     skipMergeOnRead,
     fileFormat
   )

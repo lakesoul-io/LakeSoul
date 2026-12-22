@@ -39,7 +39,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 保留期
 
-一次运行需要游标到当前之间的源表历史。Flink `NewCleanJob` 已经感知游标：除了 `dataExpiredTime`、pinned 版本和最新版本，它还会保留从最慢游标到当前之间的版本，因此视图的刷新周期可以长于 `dataExpiredTime`。这类表不要使用旧的 Spark `CleanExpiredData` / `cleanOldCompaction` 路径，它们不感知游标。
+一次运行需要游标到当前之间的源表历史。Flink `NewCleanJob` 已经感知游标：除了 `dataExpiredTime`、pinned 版本和最新版本，它还会保留从最慢游标到当前之间的版本，因此视图的刷新周期可以长于 `dataExpiredTime`。
 
 如果历史缺失，运行会失败；下一次运行会从当前源表状态重建。
 

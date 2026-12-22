@@ -53,9 +53,7 @@ partitions are left untouched.
 A run needs the source history between its cursor and the present. The Flink
 `NewCleanJob` is cursor aware: it keeps versions from the oldest view cursor to
 the present, in addition to `dataExpiredTime`, pinned versions and the latest
-version. A view may therefore refresh less often than `dataExpiredTime`. Avoid
-the legacy Spark `CleanExpiredData` / `cleanOldCompaction` paths on these tables;
-they do not honor cursors.
+version. A view may therefore refresh less often than `dataExpiredTime`.
 
 If history is missing, the run fails; the next run rebuilds from the current
 source state.

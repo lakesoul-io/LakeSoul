@@ -245,7 +245,6 @@ public class NativeVectorizedReader extends SpecificParquetRecordReaderBase<Obje
     private void recreateNativeReader() throws IOException {
         close(true);
         NativeIOReader reader = new NativeIOReader();
-        GlutenUtils.setArrowAllocator(reader);
         for (String path : filePathList) {
             reader.addFile(path);
         }

@@ -1177,7 +1177,7 @@ class UpsertSuiteBase
         requiredDF.select("range", "v2")
       )
 
-      table.compaction()
+      table.newCompaction()
 
       checkAnswer(
         table.toDF.select("range", "hash1", "hash2", "v1", "v2"),

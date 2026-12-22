@@ -75,8 +75,7 @@ design sketch; anything in *Later* is a direction we want feedback on.
   with upserts.
 - **Performance.** 2× faster merge-on-read with window-sliding merge (full and
   partial); 50% lower memory in the primary-key writer via spill-sort; disk LRU
-  cache for object store; [Apache Gluten](https://github.com/apache/gluten) and
-  [Velox](https://github.com/facebookincubator/velox) integration; up to 100×
+  cache for object store; up to 100×
   faster partition pruning; optional routing of read-only metadata queries to a
   PostgreSQL standby; secondary index framework.
 - **Maintenance.** Leveled compaction; async cleanup (vacuum) via Flink CDC on a

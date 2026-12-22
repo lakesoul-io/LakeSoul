@@ -46,7 +46,6 @@ LakeSoul/
 │   ├── lakesoul-common/         # Shared Java utilities (protobuf, config, etc.)
 │   ├── dbt/                     # dbt adapter
 │   ├── lakesoul-spark/          # Apache Spark 3.5 integration (Scala 2.12)
-│   ├── lakesoul-spark-gluten/   # Spark + Gluten/Velox integration (optional Maven profile)
 │   ├── lakesoul-flink/          # Apache Flink integration (Java + Scala)
 │   ├── lakesoul-presto/         # Presto/Trino integration
 │   ├── native-io/
@@ -153,9 +152,6 @@ mvn -q -B clean test -pl integrations/lakesoul-spark -am -Pcross-build -Pparalle
 
 # Run Flink tests
 mvn -q -B clean test -pl integrations/lakesoul-flink -am -Pcross-build
-
-# Enable Gluten/Velox profile
-mvn -q -B clean package -Pgluten -DskipTests
 
 # Generate test report
 mvn surefire-report:report-only -pl integrations/lakesoul-spark -am

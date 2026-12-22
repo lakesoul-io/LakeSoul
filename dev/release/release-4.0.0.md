@@ -21,7 +21,6 @@ Core release tag is `v4.0.0`; the compatible Python release is `2.0.0` with tag
 - Connector Maven coordinates now encode the engine compatibility series in
   the `artifactId`.
 - Official native artifacts support Linux x86_64 GNU only.
-- Spark Gluten integration is available as a GitHub Release Preview.
 
 ## Breaking changes
 
@@ -151,7 +150,6 @@ com.dmetasoul:lakesoul-presto-0.296:4.0.0
 lakesoul-spark-3.5_2.12-4.0.0.jar
 lakesoul-flink-1.20_2.12-4.0.0.jar
 lakesoul-presto-0.296-4.0.0.jar
-lakesoul-spark-gluten-3.5_2.12-4.0.0.jar  # Preview
 lakesoul-4.0.0-src.tar.gz
 SHA256SUMS
 SHA256SUMS.asc
@@ -176,7 +174,6 @@ distinguishes supported baselines from versions exercised by release CI.
 | PostgreSQL | PostgreSQL 14 or later; release CI uses `14.5` | GA |
 | Python | LakeSoul Python `2.0.0`, Python `3.10+`, PyArrow `>=16,<21` | Independent release |
 | Native platform | Linux x86_64 GNU, `x86_64-unknown-linux-gnu` | GA |
-| Gluten | Spark `3.5.8`, Scala `2.12`, Gluten `1.6.0` | Preview |
 
 ## Native platform support
 
@@ -190,20 +187,6 @@ Linux aarch64, Linux musl, macOS, Windows, and 32-bit platforms are
 unsupported. The release does not publish platform-specific connector JARs or
 provide official source-build support for those platforms.
 
-## Gluten Preview
-
-The preview artifact is:
-
-```text
-com.dmetasoul:lakesoul-spark-gluten-3.5_2.12:4.0.0
-```
-
-It targets Spark `3.5.8`, Scala `2.12`, Gluten `1.6.0`, and Linux x86_64 GNU.
-It is distributed as a GitHub Release JAR, is not published to Maven Central,
-and does not block Core GA. Preview means its public dependency chain and
-production support contract are not yet at GA level; validate it independently
-before production use.
-
 ## Known issues and limitations
 
 - Only Linux x86_64 GNU has official native support.
@@ -216,8 +199,6 @@ before production use.
   microsecond values to milliseconds.
 - Case-insensitive Presto lookup fails for physical names that differ only by
   case.
-- Gluten support is Preview and the artifact is available only from the
-  GitHub Release.
 - Mixed-version Spark, Flink, Presto, JAR, native-library, writer, and metadata
   deployments are unsupported.
 

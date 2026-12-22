@@ -28,7 +28,6 @@ MAVEN_MODULES = {
     "integrations/lakesoul-spark/pom.xml": None,
     "integrations/lakesoul-flink/pom.xml": None,
     "integrations/lakesoul-presto/pom.xml": None,
-    "integrations/lakesoul-spark-gluten/pom.xml": None,
 }
 
 
@@ -220,9 +219,6 @@ def expected_artifact_ids(root: Path) -> dict[str, str]:
             f"lakesoul-flink-{compatibility_series(flink)}_{scala}"
         ),
         "integrations/lakesoul-presto/pom.xml": f"lakesoul-presto-{presto}",
-        "integrations/lakesoul-spark-gluten/pom.xml": (
-            f"lakesoul-spark-gluten-{compatibility_series(spark)}_{scala}"
-        ),
     }
 
 

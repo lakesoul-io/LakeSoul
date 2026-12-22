@@ -390,8 +390,8 @@ blob pack 回收**不依赖** Flink clean job；clean job 仍负责清理过期�
 
 ### 保留与清理
 
-快照/标签 pin 住的版本永远不会被清理；每个分区的最新版本始终保留。blob 部分见
-[Clean up unreferenced blob packs](../../operations/cleanup.md)。
+快照/标签 pin 住的版本永远不会被清理；每个分区的最新版本始终保留。blob pack 回收见
+[blob pack vacuum](#blob-pack-vacuum)。
 
 ## 基准与示例
 

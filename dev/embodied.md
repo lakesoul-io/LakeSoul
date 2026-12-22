@@ -156,5 +156,5 @@ from lakesoul.vacuum import vacuum_blobs, VacuumResult
 - [具身数据使用教程（website，英文）](../website/docs/03-Usage%20Docs/20-embodied-data.md)
 - [快照/标签/pin 与 Blob R1 设计](./embodied-snapshot-tag-design.md)
 - [执行计划与历史状态](./embodied-plan.md)
-- [冗余数据清理（含 blob pack vacuum）](../website/docs/03-Usage%20Docs/09-clean-redundant-data.md)
+- [具身数据与 Blob pack vacuum（website）](../website/docs/python/multimodal/overview.md)
 - [Python SDK 文档](../website/docs/03-Usage%20Docs/11-lakesoul-python/01-overview.md)

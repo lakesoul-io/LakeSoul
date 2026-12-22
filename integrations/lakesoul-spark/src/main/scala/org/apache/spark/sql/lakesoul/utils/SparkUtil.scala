@@ -80,6 +80,25 @@ object SparkUtil extends Logging {
     }
   }
 
+  /** Split a compacted file path into the `compact_*` directory and the
+    * relative file path below it. Returns `("", "")` when the path is not in a
+    * compaction directory.
+    */
+  def splitCompactFilePath(filePath: String): (String, String) = {
+    val targetString = "compact_"
+    var directoryPath = ""
+    var basePath = ""
+    val lastCompactIndex = filePath.lastIndexOf(targetString)
+    if (lastCompactIndex != -1) {
+      val nextDirectoryIndex = filePath.indexOf("/", lastCompactIndex)
+      if (nextDirectoryIndex != -1) {
+        directoryPath = filePath.substring(0, nextDirectoryIndex)
+        basePath = filePath.substring(nextDirectoryIndex + 1)
+      }
+    }
+    directoryPath -> basePath
+  }
+
   def makeQualifiedTablePath(tablePath: Path): Path = {
     val spark = SparkSession.active
     val uri = tablePath.toUri.toString

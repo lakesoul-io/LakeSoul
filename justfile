@@ -25,11 +25,6 @@ flink-test-1:
         -Dlog4j2.statusLoggerLevel=OFF
     mvn -q surefire-report:report-only -pl integrations/lakesoul-flink -am
 
-spark-test-gluten:
-    -MAVEN_OPTS="-Xmx4g -Dio.netty.tryReflectionSetAccessible=true" \
-        mvn -q -B test -pl integrations/lakesoul-spark-gluten -am -Pgluten -Pcross-build --file pom.xml -Dtest='LakeSoulGlutenCompatSuite,UpdateGlutenTestSuite,UpsertGlutenTestSuite,DeleteSQLGlutenTestSuite,MergeIntoSQLGlutenTestSuite,' -Dsurefire.failIfNoSpecifiedTests=false
-    mvn -q surefire-report:report-only -pl integrations/lakesoul-spark-gluten -am -Pgluten
-
 cross:
     #!/usr/bin/env bash
     set -euo pipefail

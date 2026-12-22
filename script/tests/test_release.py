@@ -30,7 +30,6 @@ FIXTURE_FILES = [
     "integrations/lakesoul-spark/pom.xml",
     "integrations/lakesoul-flink/pom.xml",
     "integrations/lakesoul-presto/pom.xml",
-    "integrations/lakesoul-spark-gluten/pom.xml",
     "python/pyproject.toml",
     "python/Cargo.toml",
     "python/uv.lock",

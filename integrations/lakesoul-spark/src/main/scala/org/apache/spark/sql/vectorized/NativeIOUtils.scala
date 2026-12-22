@@ -61,11 +61,13 @@ object NativeIOUtils extends Logging {
   }
 
   def asArrowColumnVector(vector: ValueVector): ColumnVector = {
-    GlutenUtils.createArrowColumnVector(vector)
+    new org.apache.spark.sql.arrow.ArrowColumnVector(vector)
   }
 
   def columnVectorToArrowValueVector(vector: ColumnVector): ValueVector = {
-    GlutenUtils.getValueVectorFromArrowVector(vector)
+    vector
+      .asInstanceOf[org.apache.spark.sql.arrow.ArrowColumnVector]
+      .getValueVector
   }
 
   private def asColumnVector(vector: ValueVector): ColumnVector = {

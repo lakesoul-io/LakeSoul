@@ -109,47 +109,6 @@ class LakeSoulTable(object):
         else:
             self._jst.upsert(source, jcolumn)
 
-    def compaction(self, condition=None, force=None, mergeOperatorInfo=None):
-        """
-        Deprecated
-        Compaction delta files for the table.
-        Example::
-            starTable.compaction(
-                condition = "date='2017-01-01'",
-                force = True,
-                mergeOperatorInfo = { "value": "org.apache.spark.sql.lakesoul.test.MergeOpString"} )
-        :param condition: Option condition of compaction, it will compact all partitions by default
-        :type condition: str
-        :param force: If true, compaction will execute ignore delta file num, compaction interval,
-                      *and base file(first write)
-        :type force: bool
-        :param mergeOperatorInfo: Merge operator class info
-        :type mergeOperatorInfo: dict with str as keys and str as values
-        """
-        if condition is None:
-            jcondition = ""
-        elif type(condition) is str:
-            jcondition = condition
-        else:
-            e = (
-                "param condition must be a String value,"
-                + "found to be of type %s" % str(type(condition))
-            )
-            raise TypeError(e)
-
-        if force is None:
-            jforce = True
-        elif type(force) is bool:
-            jforce = force
-        else:
-            e = "param force must be a Boolean value," + "found to be of type %s" % str(
-                type(force)
-            )
-            raise TypeError(e)
-
-        jmo = self._merge_operator_to_jmo(self._spark, mergeOperatorInfo)
-        self._jst.compaction(jcondition, jforce, jmo)
-
     def dropPartition(self, condition):
         if type(condition) is str:
             self._jst.dropPartition(condition)
@@ -309,38 +268,6 @@ class LakeSoulTable(object):
             ) + ", found to be of type %s" % str(type(condition))
             raise TypeError(e)
         return jcondition
-
-    @classmethod
-    def _merge_operator_to_jmo(cls, sparkSession, merge_operator):
-        """
-        convert dict<str, str> to Map<str, str>
-        """
-        # Get the Java map for merge_operator
-        jmo = sparkSession._sc._jvm.java.util.HashMap()
-        if merge_operator is None:
-            return jmo
-        elif type(merge_operator) is not dict:
-            e = "mergeOperator must be a dict, found to be %s" % (
-                str(type(merge_operator))
-            )
-            raise TypeError(e)
-
-        for col, mop in merge_operator.items():
-            if type(col) is not str:
-                e = (
-                    "Keys of dict in mergeOperator must contain only strings with column names"
-                    + (", found '%s' of type '%s" % (str(col), str(type(col))))
-                )
-                raise TypeError(e)
-            if type(mop) is not str:
-                e = (
-                    "Values of dict in mergeOperator must contain only strings with mergeOp class names"
-                    + (", found '%s' of type '%s" % (str(mop), str(type(mop))))
-                )
-                raise TypeError(e)
-            jmo.put(col, mop)
-
-        return jmo
 
     @classmethod
     def registerMergeOperator(cls, sparkSession, class_name, fun_name):

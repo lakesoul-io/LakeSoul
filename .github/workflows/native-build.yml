@@ -25,7 +25,6 @@ on:
       - ".mvn/**"
       - "integrations/lakesoul-common/**"
       - "integrations/lakesoul-spark/**"
-      - "integrations/lakesoul-spark-gluten/**"
       - "integrations/lakesoul-flink/**"
       - "integrations/lakesoul-presto/**"
       - "integrations/native-io/**"

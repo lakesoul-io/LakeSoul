@@ -33,7 +33,6 @@ GA_CONNECTOR_POMS = (
     "integrations/lakesoul-flink/pom.xml",
     "integrations/lakesoul-presto/pom.xml",
 )
-CONNECTOR_POMS = (*GA_CONNECTOR_POMS, "integrations/lakesoul-spark-gluten/pom.xml")
 CENTRAL_POMS = (
     "pom.xml",
     "integrations/lakesoul-common/pom.xml",
@@ -84,7 +83,7 @@ def expected_asset_names(root: Path = ROOT) -> list[str]:
     core = release.core_version(root).maven
     artifact_ids = release.expected_artifact_ids(root)
     return [
-        *(f"{artifact_ids[pom]}-{core}.jar" for pom in CONNECTOR_POMS),
+        *(f"{artifact_ids[pom]}-{core}.jar" for pom in GA_CONNECTOR_POMS),
         f"lakesoul-{core}-src.tar.gz",
         "SBOM.spdx.json",
     ]
@@ -94,7 +93,7 @@ def assemble(output: Path, root: Path = ROOT, *, commit: str = "HEAD") -> None:
     core = release.core_version(root).maven
     artifact_ids = release.expected_artifact_ids(root)
     output.mkdir(parents=True, exist_ok=True)
-    for pom in CONNECTOR_POMS:
+    for pom in GA_CONNECTOR_POMS:
         artifact_id = artifact_ids[pom]
         source = root / Path(pom).parent / "target" / f"{artifact_id}-{core}.jar"
         if not source.is_file():

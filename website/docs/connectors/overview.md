@@ -22,7 +22,6 @@ tables.
 | [Presto](presto.md) | 0.296 | Batch | — | SQL |
 | [Doris](doris.md) | — | Batch | — | SQL |
 | [Kyuubi](kyuubi.md) | — | Batch | — | Hive JDBC |
-| [Hive export](hive.md) | — | Batch | Export | Hive |
 | [Elasticsearch gateway](elasticsearch-gateway.md) | — | Search | — | HTTP / Elasticsearch API |
 
 ## What stays the same

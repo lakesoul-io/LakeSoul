@@ -7,13 +7,6 @@ package com.dmetasoul.lakesoul.tables.execution
 import com.dmetasoul.lakesoul.meta.DBConfig.LAKESOUL_RANGE_PARTITION_SPLITTER
 import com.dmetasoul.lakesoul.meta.SparkMetaVersion
 import com.dmetasoul.lakesoul.tables.LakeSoulTable
-import com.dmetasoul.lakesoul.spark.clean.CleanUtils.{
-  cancelCompactionExpiredDays,
-  cancelTableDataExpiredDays,
-  setCompactionExpiredDays,
-  setTableDataExpiredDays,
-  setTableOnlySaveOnceCompactionValue
-}
 import org.apache.spark.sql.catalyst.analysis.{
   EliminateSubqueryAliases,
   UnresolvedAttribute
@@ -268,79 +261,6 @@ trait LakeSoulTableOperations extends AnalysisHelper {
 
         executeUpsert(this, deltaJoin, condition)
       })
-  }
-
-  protected def executeCompaction(
-      df: DataFrame,
-      snapshotManagement: SnapshotManagement,
-      condition: String,
-      force: Boolean = true,
-      mergeOperatorInfo: Map[String, String],
-      hiveTableName: String = "",
-      hivePartitionName: String = "",
-      cleanOldCompaction: Boolean,
-      fileNumLimit: Option[Int],
-      newBucketNum: Option[Int],
-      fileSizeLimit: Option[Long]
-  ): Unit = {
-    val t = snapshotManagement.getTableInfoOnly
-    sparkSession.sparkContext.setJobDescription(
-      s"Compact(${t.namespace}.${t.short_table_name.getOrElse(t.table_path)}/$condition" +
-        s",f=$force,c=$cleanOldCompaction,n=$fileNumLimit,s=$fileSizeLimit,b=$newBucketNum)"
-    )
-    toDataset(
-      sparkSession,
-      CompactionCommand(
-        snapshotManagement,
-        condition,
-        force,
-        mergeOperatorInfo,
-        hiveTableName,
-        hivePartitionName,
-        cleanOldCompaction,
-        fileNumLimit,
-        newBucketNum,
-        fileSizeLimit
-      )
-    )
-  }
-
-  protected def executeSetCompactionTtl(
-      snapshotManagement: SnapshotManagement,
-      days: Int
-  ): Unit = {
-    val tablePath = snapshotManagement.table_path
-    setCompactionExpiredDays(tablePath, days)
-  }
-
-  protected def executeSetPartitionTtl(
-      snapshotManagement: SnapshotManagement,
-      days: Int
-  ): Unit = {
-    val tablePath = snapshotManagement.table_path
-    setTableDataExpiredDays(tablePath, days)
-  }
-
-  protected def executeSetOnlySaveOnceCompactionValue(
-      snapshotManagement: SnapshotManagement,
-      value: Boolean
-  ): Unit = {
-    val tablePath = snapshotManagement.table_path
-    setTableOnlySaveOnceCompactionValue(tablePath, value)
-  }
-
-  protected def executeCancelCompactionTtl(
-      snapshotManagement: SnapshotManagement
-  ): Unit = {
-    val tablePath = snapshotManagement.table_path
-    cancelCompactionExpiredDays(tablePath)
-  }
-
-  protected def executeCancelPartitionTtl(
-      snapshotManagement: SnapshotManagement
-  ): Unit = {
-    val tablePath = snapshotManagement.table_path
-    cancelTableDataExpiredDays(tablePath)
   }
 
   protected def executeDropTable(

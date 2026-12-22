@@ -363,54 +363,10 @@ class LakeSoulTable(df: => Dataset[Row], snapshotManagement: SnapshotManagement)
     )
   }
 
-  // by default, force perform compaction on whole table
-  def compaction(
-      condition: String = "",
-      force: Boolean = true,
-      mergeOperatorInfo: Map[String, Any] = Map.empty,
-      hiveTableName: String = "",
-      hivePartitionName: String = "",
-      cleanOldCompaction: Boolean = false,
-      fileNumLimit: Option[Int] = None,
-      newBucketNum: Option[Int] = None,
-      fileSizeLimit: Option[String] = None
-  ): Unit = {
-    val newMergeOpInfo = mergeOperatorInfo.map(m => {
-      val key =
-        if (!m._1.startsWith(LakeSoulUtils.MERGE_OP_COL)) {
-          s"${LakeSoulUtils.MERGE_OP_COL}${m._1}"
-        } else {
-          m._1
-        }
-      val value = m._2 match {
-        case cls: MergeOperator[Any] => cls.getClass.getName
-        case name: String            => name
-        case _ => throw LakeSoulErrors.illegalMergeOperatorException(m._2)
-      }
-      (key, value)
-    })
-
-    val parsedFileSizeLimit = fileSizeLimit.map(DBUtil.parseMemoryExpression)
-    executeCompaction(
-      df,
-      snapshotManagement,
-      condition,
-      force,
-      newMergeOpInfo,
-      hiveTableName,
-      hivePartitionName,
-      cleanOldCompaction,
-      fileNumLimit,
-      newBucketNum,
-      parsedFileSizeLimit
-    )
-  }
-
   def newCompaction(
       conditionStr: String = "",
       hiveTableName: String = "",
       hivePartitionName: String = "",
-      cleanOldCompaction: Boolean = false,
       fileNumLimit: Option[Int] = None,
       fileSizeLimit: Option[String] = None,
       newBucketNum: Option[Int] = None
@@ -674,31 +630,6 @@ class LakeSoulTable(df: => Dataset[Row], snapshotManagement: SnapshotManagement)
       )
       snapshotManagement.updateSnapshot()
     }
-  }
-
-  def setCompactionTtl(days: Int): LakeSoulTable = {
-    executeSetCompactionTtl(snapshotManagement, days)
-    this
-  }
-
-  def setPartitionTtl(days: Int): LakeSoulTable = {
-    executeSetPartitionTtl(snapshotManagement, days)
-    this
-  }
-
-  def onlySaveOnceCompaction(value: Boolean): LakeSoulTable = {
-    executeSetOnlySaveOnceCompactionValue(snapshotManagement, value)
-    this
-  }
-
-  def cancelCompactionTtl(): Boolean = {
-    executeCancelCompactionTtl(snapshotManagement)
-    true
-  }
-
-  def cancelPartitionTtl(): Boolean = {
-    executeCancelPartitionTtl(snapshotManagement)
-    true
   }
 
   def dropTable(): Boolean = {

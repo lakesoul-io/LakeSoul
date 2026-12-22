@@ -42,12 +42,12 @@ LakeSoul实现了Flink/Spark Connector。我们可以通过Kyuubi使用Spark/Fli
 
 ### 2. Flink配置项
 
-请根据如下文档来设置连接LakeSoul元数据库需要的PG参数: 
+请根据如下文档来设置连接LakeSoul元数据库需要的PG参数:
 [Setup Metadata Database Connection for Flink](./spark/setup.md#为-flink-设置元数据数据库连接)
 
 在此之后，您可以像往常一样启动 Flink Session集群或Flink Application。
 
-### 3. 操作LakeSoul 
+### 3. 操作LakeSoul
 
 使用Kyuubi beeline来连接Flink SQL Engine:
 
@@ -55,7 +55,7 @@ LakeSoul实现了Flink/Spark Connector。我们可以通过Kyuubi使用Spark/Fli
 $KYUUBI_HOME/bin/beeline -u 'jdbc:hive2://localhost:10009/default;user=admin;?kyuubi.engine.type=FLINK_SQL'
 ```
 
-使用Flink SQL操作LakeSoul: 
+使用Flink SQL操作LakeSoul:
 
 ```SQL
 create catalog lakesoul with('type'='lakesoul');
@@ -74,7 +74,7 @@ drop table `lakesoul`.`default`.test_lakesoul_table_v1;
 ```
 可以将数据存储路径中的 `hdfs://` 替换为 `file://` 。
 
-详细的Flink SQL操作Lakesoul内容参阅 : [Flink Lakesoul Connector](./flink/connector.md) 
+详细的Flink SQL操作Lakesoul内容参阅 : [Flink Lakesoul Connector](./flink/connector.md)
 
 ## Spark SQL访问Lakesoul表
 
@@ -82,10 +82,10 @@ drop table `lakesoul`.`default`.test_lakesoul_table_v1;
 
 下载LakeSoul Spark Jar: https://github.com/lakesoul-io/LakeSoul/releases/download/vVAR::VERSION/lakesoul-spark-3.5_2.12-VAR::VERSION.jar
 
-将该jar拷贝至 `$SPARK_HOME/jars`. 
+将该jar拷贝至 `$SPARK_HOME/jars`.
 
 ### 2. Spark配置项
-1. 请根据如下文档来配置连接LakeSoul元数据需要的PG参数: 
+1. 请根据如下文档来配置连接LakeSoul元数据需要的PG参数:
 [Setup Metadata Database Connection for Spark](./spark/setup.md#为-spark-作业设置-lakesoul_home-环境变量)
 
 2. Add spark conf to `$SPARK_CONF_DIR/spark-defaults.conf`
@@ -109,7 +109,7 @@ drop table `lakesoul`.`default`.test_lakesoul_table_v1;
 $KYUUBI_HOME/bin/beeline -u 'jdbc:hive2://localhost:10009/default;user=admin;?kyuubi.engine.type=SPARK_SQL'
 ```
 
-Spark SQL访问Lakesoul: 
+Spark SQL访问Lakesoul:
 
 ```SQL
 use default;
@@ -127,4 +127,4 @@ drop table test_lakesoul_table_v2;
 
 可以将数据存储路径中的`hdfs://`替换为`file://` 。
 
-详细的Spark SQL操作Lakesoul的内容参阅 : [Operate LakeSoulTable by Spark SQL](./spark/sql-and-api.md#7-使用-spark-sql-操作-lakesoultable) 
+详细的Spark SQL操作Lakesoul的内容参阅 : [Operate LakeSoulTable by Spark SQL](./spark/sql-and-api.md#6-使用-spark-sql-操作-lakesoultable)

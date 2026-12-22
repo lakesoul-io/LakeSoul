@@ -109,9 +109,5 @@ class LakeSoulSparkSessionExtension extends (SparkSessionExtensions => Unit) {
     extensions.injectPlannerStrategy { session =>
       SetPartitionAndOrdering(session)
     }
-
-    extensions.injectColumnar { session =>
-      GlutenCompatPostInjectColumnar(session)
-    }
   }
 }

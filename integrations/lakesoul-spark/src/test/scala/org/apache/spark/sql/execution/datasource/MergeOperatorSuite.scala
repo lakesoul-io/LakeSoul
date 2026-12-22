@@ -432,7 +432,7 @@ class MergeOperatorSuite
         val table = LakeSoulTable.forPath(tableName)
         table.upsert(data2)
         table.upsert(data3)
-        table.compaction()
+        table.newCompaction()
         table.upsert(data4)
         table.toDF
           .select(

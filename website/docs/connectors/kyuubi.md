@@ -41,7 +41,7 @@ And put the jar file under `$FLINK_HOME/lib`.
 
 ### 2. Configurations
 
-Please set the PG parameters related to Lakesoul according to this document: 
+Please set the PG parameters related to Lakesoul according to this document:
 [Setup Metadata Database Connection for Flink](/docs/connectors/spark/setup#setup-metadata-database-connection-for-flink)
 
  After this, you could start flink session cluster or application as usual.
@@ -53,7 +53,7 @@ Use Kyuubi beeline to connect Flink SQL Engine:
 ```bash
 $KYUUBI_HOME/bin/beeline -u 'jdbc:hive2://localhost:10009/default;user=admin;?kyuubi.engine.type=FLINK_SQL'
 ```
-Flink SQL Access Lakesoul : 
+Flink SQL Access Lakesoul :
 
 ```SQL
 create catalog lakesoul with('type'='lakesoul');
@@ -72,7 +72,7 @@ drop table `lakesoul`.`default`.test_lakesoul_table_v1;
 ```
 You could replace the location schema from  `hdfs://` to `file://` .
 
-More details about Flink SQL with LakeSoul refer to : [Flink Lakesoul Connector](/docs/connectors/flink/connector) 
+More details about Flink SQL with LakeSoul refer to : [Flink Lakesoul Connector](/docs/connectors/flink/connector)
 
 ## Spark SQL Access Lakesoul's Table
 
@@ -80,10 +80,10 @@ More details about Flink SQL with LakeSoul refer to : [Flink Lakesoul Connector]
 
 Download LakeSoul Spark Jar from: https://github.com/lakesoul-io/LakeSoul/releases/download/vVAR::VERSION/lakesoul-spark-3.5_2.12-VAR::VERSION.jar
 
-And put the jar file under `$SPARK_HOME/jars`. 
+And put the jar file under `$SPARK_HOME/jars`.
 
 ### 2. Configurations
-1. Please set the PG parameters related to Lakesoul according to this document: 
+1. Please set the PG parameters related to Lakesoul according to this document:
 [Setup Metadata Database Connection for Spark](/docs/connectors/spark/setup#pass-lakesoul_home-environment-variable-to-your-spark-job)
 2. Add spark conf to `$SPARK_CONF_DIR/spark-defaults.conf`
 
@@ -104,7 +104,7 @@ Use Kyuubi beeline to connect Spark SQL Engine:
 ```bash
 $KYUUBI_HOME/bin/beeline -u 'jdbc:hive2://localhost:10009/default;user=admin;?kyuubi.engine.type=SPARK_SQL'
 ```
-Spark SQL Access Lakesoul : 
+Spark SQL Access Lakesoul :
 
 ```SQL
 use default;
@@ -121,4 +121,4 @@ drop table test_lakesoul_table_v2;
 ```
 You could replace the location schema from  `hdfs://` to `file://` .
 
-More details about Spark SQL with LakeSoul refer to : [Operate LakeSoulTable by Spark SQL](/docs/connectors/spark/sql-and-api#7-operate-lakesoultable-by-spark-sql) 
+More details about Spark SQL with LakeSoul refer to : [Operate LakeSoulTable by Spark SQL](/docs/connectors/spark/sql-and-api#6-operate-lakesoultable-by-spark-sql)

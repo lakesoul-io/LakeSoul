@@ -9,7 +9,6 @@ import com.dmetasoul.lakesoul.meta.DBConfig.{
   LAKESOUL_RANGE_PARTITION_SPLITTER
 }
 import com.dmetasoul.lakesoul.meta.{DataFileInfo, MetaUtils}
-import com.dmetasoul.lakesoul.spark.clean.CleanOldCompaction.splitCompactFilePath
 import org.apache.hadoop.fs.{FileSystem, FileUtil, Path}
 import org.apache.hadoop.mapreduce.{JobContext, TaskAttemptContext}
 import org.apache.spark.internal.Logging
@@ -19,6 +18,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.lakesoul.utils.{
   DateFormatter,
   PartitionUtils,
+  SparkUtil,
   TimestampFormatter
 }
 import org.apache.spark.sql.types.StringType
@@ -63,7 +63,7 @@ class DelayedCopyCommitProtocol(
   private[lakesoul] def destinationRelativePath(
       srcFile: DataFileInfo
   ): String = {
-    val (_, srcBasePath) = splitCompactFilePath(srcFile.path)
+    val (_, srcBasePath) = SparkUtil.splitCompactFilePath(srcFile.path)
     if (srcBasePath.nonEmpty) {
       srcBasePath
     } else {
