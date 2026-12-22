@@ -1508,7 +1508,7 @@ fn derived_output_mapping(
     tables: &HashMap<String, IvmTable>,
 ) -> Result<DerivedOutputMapping> {
     let fields = subplan.schema().fields();
-    if matches!(spec, ViewSpec::SumCount { .. }) {
+    if let ViewSpec::SumCount { group_keys, .. } = spec {
         // The optimizer may prune a group key above the aggregate while the
         // MV still materializes it; peel plain projections and map fields by
         // their aggregate output name.
@@ -1524,6 +1524,14 @@ fn derived_output_mapping(
                         }
                         matches!(value, Expr::Column(_))
                     }) {
+                        // An aliased aggregate-output projection between
+                        // the filter and the aggregate: record it for
+                        // source resolution and peel to the aggregate.
+                        if matches!(peel(&inner.input), LogicalPlan::Aggregate(_)) {
+                            projection = Some(inner);
+                            node = peel(&inner.input);
+                            continue;
+                        }
                         break;
                     }
                     projection = Some(inner);
@@ -1544,8 +1552,15 @@ fn derived_output_mapping(
         };
         let groups = aggregate.group_expr.len();
         let mut targets = HashMap::new();
-        for field in aggregate.schema.fields().iter().take(groups) {
-            targets.insert(field.name().clone(), field.name().clone());
+        for (index, field) in aggregate.schema.fields().iter().take(groups).enumerate() {
+            // The materialized key column carries the spec's group key
+            // name, which may be a synthesized identifier when the
+            // aggregate output field is named by its expression text.
+            let column = group_keys
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| field.name().clone());
+            targets.insert(field.name().clone(), column);
         }
         for (index, expr) in aggregate.aggr_expr.iter().enumerate() {
             targets.insert(
@@ -1568,6 +1583,10 @@ fn derived_output_mapping(
                         }
                         match value {
                             Expr::Column(column) => column.name.clone(),
+                            // An aliased aggregate output resolves by its
+                            // aggregate schema name, which is how the
+                            // targets map above is keyed.
+                            Expr::AggregateFunction(_) => value.schema_name().to_string(),
                             _ => field.name().clone(),
                         }
                     }
@@ -2014,9 +2033,13 @@ fn replace_plan(
     target: &LogicalPlan,
     replacement: &LogicalPlan,
 ) -> Result<LogicalPlan> {
+    // A derived source inside a scalar subquery (a HAVING/WHERE comparison)
+    // lives in an expression, not in the plan tree `transform_up` walks;
+    // descend into subquery plans as well or the replacement silently
+    // no-ops and the retry loop spins on the same error forever.
     let transformed = plan
         .clone()
-        .transform_up(|node| {
+        .transform_up_with_subqueries(|node| {
             if &node == target {
                 // A marker may cover a subquery alias (`(SELECT ...) x`);
                 // keep the alias around the replacement so the parent's

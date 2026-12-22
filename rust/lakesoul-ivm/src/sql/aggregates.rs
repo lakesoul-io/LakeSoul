@@ -629,6 +629,11 @@ fn computed_group_key_alias(
             return Some(name.clone());
         }
     }
+    // The aggregate's own output field name: the subquery alias when the
+    // optimizer kept one.  When it is the expression text instead (a
+    // computed grouping key whose select alias the optimizer dropped),
+    // synthesize an identifier: expression text carries commas and
+    // parentheses that break downstream SQL generation.
     let field = aggregate.schema.fields().get(index)?;
     let name = field.name();
     let identifier = name
@@ -638,7 +643,11 @@ fn computed_group_key_alias(
         && name
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '_');
-    identifier.then(|| name.clone())
+    if identifier {
+        Some(name.clone())
+    } else {
+        Some(format!("__ivm_group_{index}"))
+    }
 }
 
 /// Replace the hoisted aliases a predicate refers to by their expressions.
@@ -3121,7 +3130,7 @@ fn peel_plain(plan: &LogicalPlan) -> &LogicalPlan {
 }
 
 /// Whether an expression contains a scalar subquery.
-fn has_scalar_subquery(expr: &Expr) -> bool {
+pub(super) fn has_scalar_subquery(expr: &Expr) -> bool {
     let mut found = false;
     let _ = expr.apply(|node| {
         if matches!(node, Expr::ScalarSubquery(_)) {
@@ -4109,12 +4118,23 @@ mod tests {
         };
         assert_eq!(normalized(having.as_deref()).as_deref(), Some("bucket > 2"));
 
-        // A group expression needs an alias.
-        assert!(
-            analyze("select v % 10, sum(v) from src group by v % 10")
-                .await
-                .is_err()
-        );
+        // A group expression without an alias materializes under a
+        // synthesized key name (the optimizer dropped the select alias;
+        // the aggregate output field is named by its expression text,
+        // which cannot be a column name).
+        let analyzed = analyze("select v % 10, sum(v) from src group by v % 10")
+            .await
+            .unwrap();
+        let ViewSpec::SumCount {
+            group_keys,
+            group_exprs,
+            ..
+        } = analyzed.spec
+        else {
+            panic!("expected a sum/count spec");
+        };
+        assert_eq!(group_keys, vec!["__ivm_group_0".to_string()]);
+        assert_eq!(group_exprs, vec!["(v % 10)".to_string()]);
     }
 
     #[tokio::test]
