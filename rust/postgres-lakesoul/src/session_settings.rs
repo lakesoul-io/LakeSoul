@@ -1765,7 +1765,7 @@ pub(crate) fn settings_generation(
 }
 
 /// Lowercase a parameter name, keeping its dotted namespaces.
-fn normalized_parameter(variable: &ObjectName) -> String {
+pub(crate) fn normalized_parameter(variable: &ObjectName) -> String {
     variable
         .0
         .iter()

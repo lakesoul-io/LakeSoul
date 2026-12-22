@@ -89,7 +89,7 @@ cargo run -p lakesoul -- pg_endpoint --port 5433 \
 
 ## 不支持
 
-`COPY ... TO` 文件、`COPY ... FROM` 文件、`DROP DATABASE`、`DELETE ... USING`、非 `READ COMMITTED` 隔离级别，以及多语句 simple-query batch 里的写入，都会以 SQLSTATE `0A000` 被拒绝。显式事务块里的写入使用 deferred publication；Phase 1 中非 CDC `DELETE` 重写和 `TRUNCATE` 在事务块内会被拒绝。完整列表见[兼容性矩阵](compatibility.md)。
+`COPY ... TO` 文件、`COPY ... FROM` 文件、`DROP DATABASE`、`DELETE ... USING`、非 `READ COMMITTED` 隔离级别，以及多语句 simple-query batch 里的表 DDL，都会以 SQLSTATE `0A000` 被拒绝。显式事务块或此类 batch 里的写入使用 deferred publication；Phase 1 中非 CDC `DELETE` 重写和 `TRUNCATE` 在事务块内会被拒绝。完整列表见[兼容性矩阵](compatibility.md)。
 
 ## 下一步
 

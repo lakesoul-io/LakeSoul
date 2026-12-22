@@ -67,8 +67,9 @@ See [Row-level security and column privileges](row-level-security.md).
 - The transactional primary-key path supports predicate subqueries with
   `IN`, uncorrelated `NOT IN`, `EXISTS`, and `NOT EXISTS`. Nested or
   correlated `NOT IN`, and quantified `ANY`/`ALL`, return `0A000`.
-- A write in a multi-statement simple-query message is refused; split the
-  statements or use an explicit block.
+- In a multi-statement simple-query message, `DELETE` follows the rules of an
+  explicit block and commits or rolls back with the whole message; `TRUNCATE` is
+  refused there.
 - The target may not be a foreign table, an external-file table, a subscription
   target or an IVM internal table.
 

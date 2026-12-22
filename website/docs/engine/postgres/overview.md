@@ -122,8 +122,8 @@ for the metadata database and the first table.
 
 `COPY ... TO` a file, `COPY ... FROM` a file, `DROP DATABASE`,
 `DELETE ... USING`, non-`READ COMMITTED` isolation,
-and writes inside a multi-statement simple-query batch are refused with SQLSTATE
-`0A000`. Writes inside an explicit block use deferred publication; a non-CDC
+and table DDL inside a multi-statement simple-query batch are refused with SQLSTATE
+`0A000`. Writes inside an explicit block or such a batch use deferred publication; a non-CDC
 `DELETE` rewrite and `TRUNCATE` are refused there in Phase 1. See the
 [compatibility matrix](compatibility.md) for the full list.
 

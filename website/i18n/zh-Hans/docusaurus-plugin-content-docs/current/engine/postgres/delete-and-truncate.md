@@ -44,7 +44,7 @@ CDC tombstone 是可 rebase 的 merge commit：兼容的并发写会并入新 sn
 
 - `DELETE ... USING`、`ORDER BY`、`LIMIT` 和多表 DELETE 在 Phase 1 以 `0A000` 拒绝。
 - 非 CDC 重写在显式事务块内暂不支持（其 `UpdateCommit` 发布还没有 staged 表示）。CDC tombstone 是普通 append，可以在事务块内执行，并支持 read-your-writes。
-- 多语句 simple-query 消息中的 DELETE 会被拒绝；请拆成多条消息或使用显式事务块。
+- 多语句 simple-query 消息中的 `DELETE` 遵循显式事务块的规则，并随整条消息一起提交或回滚；`TRUNCATE` 在其中会被拒绝。
 - 目标不能是 foreign table、external-file table、订阅目标或 IVM 内部表。
 
 ## TRUNCATE
