@@ -249,8 +249,9 @@ RESET row_security;
   because the caller has a global or domain-scoped RLS bypass. When a policy
   *would* apply, the statement is refused with `42501` instead of silently
   returning unfiltered rows, matching PostgreSQL.
-- `force` is not accepted; `FORCE` is a table property. `SET LOCAL
-  row_security` is refused; use `SET row_security`.
+- `force` is not accepted; `FORCE` is a table property.
+- `SET LOCAL row_security` lasts until the transaction block ends. `ROLLBACK`
+  undoes a plain `SET row_security` made in the block.
 
 `row_security` only controls RLS. Table-level and column-level privileges are
 always enforced.

@@ -94,8 +94,9 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 单段 `regclass` 转换也遵循该 path。默认 path 仍是 `public, pg_catalog`，
 名称统一折叠为小写。
 
-`SET LOCAL search_path` 返回 `0A000`：非时区会话设置不参与事务，普通
-`SET search_path` 不会随 `ROLLBACK` 恢复。`pg_table_is_visible` 仍把所有可见
+会话设置（包括 `search_path`）遵循事务块：`COMMIT` 保留普通 `SET`，`ROLLBACK`
+撤销它，`SET LOCAL` 在事务块结束时失效。详见
+[会话设置](transactions-and-catalog.md#会话设置)。`pg_table_is_visible` 仍把所有可见
 关系报告为 visible，因此 psql 的 `\dt`/`\d` 列表不会按 path 过滤；同名对象
 较多时请使用限定名。
 
@@ -133,8 +134,7 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 - 针对其他 database、public 域 database、跨域 grantee 或带 `WITH GRANT OPTION`
   的 `GRANT`/`REVOKE ... ON DATABASE`；权限不是 `CONNECT`、`TEMPORARY`、`CREATE`
   或 `ALL`
-- `SET LOCAL search_path` / `SET LOCAL SCHEMA`；请使用 `SET search_path`，
-  它作用于连接的后续语句
+- `SET LOCAL SCHEMA`；请使用 `SET LOCAL search_path`
 - DDL 里的 `STORED AS` / `LOCATION`（改用 `WITH (file_format = ...)`）
 - PostgreSQL 扩展、PL/pgSQL、`LISTEN`/`NOTIFY`
 

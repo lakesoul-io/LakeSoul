@@ -74,7 +74,8 @@ RESET lakesoul.read.time_travel;   -- 或 SET … = DEFAULT
 - **快照语义统一**：`UPDATE` / `DELETE` 的目标表读取的是同一个固定视图，而不是最新提交——该时刻之后写入的行对它们不可见；`INSERT … SELECT` 也照常从固定视图拷贝到别的表。注意新提交是在当前状态之上发布的，如果某行的“后续改动”和固定视图里的行同时命中，写回去会覆盖那个后续改动，必要时请收窄 `WHERE`。
 - 显式的 `lakesoul_table_scan` pin 优先于会话默认值。
 - 只作用于本地 LakeSoul 表；联邦外部表没有 time travel，继续读当前状态。
-- 值必须是带显式偏移的 RFC3339；`SHOW` 会显示为规范化后的 UTC。`SET LOCAL` 被拒绝（该设置是连接级、不会随 `COMMIT`/`ROLLBACK` 回滚）。`RESET ALL` 和 `DISCARD ALL` 会清除它。
+- 值必须是带显式偏移的 RFC3339；`SHOW` 会显示为规范化后的 UTC。`RESET ALL` 和 `DISCARD ALL` 会清除它。
+- `SET LOCAL lakesoul.read.time_travel` 只在当前事务块内固定读取视图；块内的普通 `SET` 会被 `ROLLBACK` 撤销。
 - 设置按连接生效，连接池需要在需要的连接上分别设置。
 
 ## 管理 snapshot 与 tag
