@@ -2149,6 +2149,9 @@ fn validate_cross_join_view(view: &CrossJoinView) -> Result<()> {
             validate_wide_pair_filter(
                 &view.left,
                 &view.right,
+                &[],
+                &[],
+                &JoinKeyExprs::default(),
                 &view.output_columns,
                 filter,
             )?;
@@ -2668,15 +2671,32 @@ fn validate_pair_filter(
     Ok(())
 }
 
-/// Validate a pair filter over a wide join's output columns; the filter
-/// references the intermediate `__left_*` / `__right_*` names.
+/// Validate a pair filter over the joined frame: the join key aliases and the
+/// intermediate `__left_*` / `__right_*` payload names the filter references.
 fn validate_wide_pair_filter(
     left: &IvmTable,
     right: &IvmTable,
+    join_keys: &[String],
+    right_keys: &[String],
+    key_exprs: &JoinKeyExprs,
     output_columns: &[JoinOutputColumn],
     filter: &str,
 ) -> Result<()> {
-    let mut fields = Vec::with_capacity(output_columns.len());
+    let mut fields = Vec::with_capacity(join_keys.len() * 2 + output_columns.len());
+    for (index, key) in join_keys.iter().enumerate() {
+        let left_type = match key_exprs.left.get(index).filter(|expr| !expr.is_empty()) {
+            Some(expr) => expression_type(&left.schema, expr)?.0,
+            None => field_type(&left.schema, key)?,
+        };
+        fields.push(Field::new(key.clone(), left_type, true));
+        let right_key = right_keys.get(index).unwrap_or(key);
+        let right_type = match key_exprs.right.get(index).filter(|expr| !expr.is_empty())
+        {
+            Some(expr) => expression_type(&right.schema, expr)?.0,
+            None => field_type(&right.schema, right_key)?,
+        };
+        fields.push(Field::new(format!("__right_{key}"), right_type, true));
+    }
     for column in output_columns {
         let (schema, alias) = match column.side {
             JoinSide::Left => {
@@ -2886,6 +2906,9 @@ fn validate_join_view(view: &JoinView) -> Result<()> {
             validate_wide_pair_filter(
                 &view.left,
                 &view.right,
+                &view.join_keys,
+                right_keys,
+                &view.key_exprs,
                 &view.output_columns,
                 filter,
             )?;

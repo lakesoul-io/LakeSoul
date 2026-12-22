@@ -514,18 +514,6 @@ async fn validate_row_view(view: &RowView) -> Result<()> {
     Ok(())
 }
 
-/// Register a scalar-subquery relation under the name the rendered SQL uses.
-/// A plan produced from a PG session can carry a search_path qualifier
-/// (`public.customer`); the shared helper creates the catalog and schema
-/// first so the qualified name resolves.
-fn register_scalar_relation(
-    context: &SessionContext,
-    name: &str,
-    provider: Arc<dyn datafusion::catalog::TableProvider>,
-) -> Result<()> {
-    super::register_relation(context, name, provider)
-}
-
 /// A session with the view's scalar subquery tables registered as empty
 /// relations (enough to parse and plan the filter).
 fn scalar_context(view: &RowView) -> Result<SessionContext> {
@@ -537,7 +525,7 @@ fn scalar_context(view: &RowView) -> Result<SessionContext> {
                     table.schema.clone(),
                     vec![vec![]],
                 )?);
-            register_scalar_relation(&context, name, provider)
+            super::register_relation(&context, name, provider)
                 .map_err(|error| report!("row view {}: {error}", view.view_id))?;
         }
     }
@@ -565,7 +553,7 @@ impl IvmRuntime {
                 self.current_table_frame(&context, table)?,
                 change_column(table),
             )?;
-            register_scalar_relation(&context, name, frame.into_view())
+            super::register_relation(&context, name, frame.into_view())
                 .map_err(|error| report!("row view {}: {error}", view.view_id))?;
         }
         Ok(context)

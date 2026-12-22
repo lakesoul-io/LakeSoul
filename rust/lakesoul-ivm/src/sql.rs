@@ -31,7 +31,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::SessionContext;
 use datafusion::sql::unparser::Unparser;
 use rootcause::report;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod aggregates;
@@ -77,6 +77,10 @@ pub struct AnalyzeRequest {
     /// keyed by their synthetic table id.  An external source can only be the
     /// right side of a `LEFT JOIN`; every other use is rejected.
     pub external_sources: HashMap<String, crate::external::ExternalSourceSpec>,
+    /// The columns of a derived step's output that its consumers reference,
+    /// as `(qualifier, name)`.  `None` means the statement is the outermost
+    /// plan, so every materialized join column is an explicit output.
+    pub referenced_columns: Option<HashSet<(Option<String>, String)>>,
 }
 impl AnalyzeRequest {
     fn state_table(&self) -> Result<String> {
@@ -1829,12 +1833,20 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(analyzed.spec, ViewSpec::LeftJoin { .. }));
-        // Selecting the padded side of the outer join stays rejected.
-        assert!(
-            analyze_multi("select b.k, b.v from a left join b on a.k = b.k", tables,)
+        // Selecting the padded side's key materializes it as its own nullable
+        // column instead of reading the preserved key.
+        let analyzed =
+            analyze_multi("select b.k, b.v from a left join b on a.k = b.k", tables)
                 .await
-                .is_err()
-        );
+                .unwrap();
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(output_columns.len(), 2);
+        assert_eq!(output_columns[0].side, JoinSide::Right);
+        assert_eq!(output_columns[0].column, "k");
+        assert_eq!(output_columns[1].side, JoinSide::Right);
+        assert_eq!(output_columns[1].column, "v");
     }
 
     #[test]
@@ -2195,14 +2207,18 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsupported_join_and_union_shapes() {
-        // A single-sided outer join reads only the kept side, and only when
-        // the other side is keyed by the join keys; the padded side stays
-        // rejected.
-        assert!(
+        // A single-sided outer join selecting the padded side's key
+        // materializes that key as its own nullable output column.
+        let analyzed =
             analyze_optimized("select b.k from src a left join src b on a.k = b.k")
                 .await
-                .is_err()
-        );
+                .unwrap();
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(output_columns.len(), 1);
+        assert_eq!(output_columns[0].side, JoinSide::Right);
+        assert_eq!(output_columns[0].column, "k");
         // A null-safe join needs plain columns as its keys: a computed key
         // would be compared null-safely too.
         assert!(

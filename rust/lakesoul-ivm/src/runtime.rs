@@ -2395,24 +2395,34 @@ pub struct GroupingColumn {
     pub name: String,
 }
 
+/// The parsed expression, type and nullability of a stored scalar expression
+/// over a schema.
+fn expression_type_parsed(
+    source_schema: &Schema,
+    expression: &str,
+) -> Result<(Expr, DataType, bool)> {
+    let context = refresh_session();
+    let df_schema = DFSchema::try_from(source_schema.clone())
+        .map_err(|error| report!("invalid source schema: {error}"))?;
+    let parsed = context
+        .state()
+        .create_logical_expr(expression, &df_schema)
+        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    let data_type = parsed
+        .get_type(&df_schema)
+        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    let nullable = parsed
+        .nullable(&df_schema)
+        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    Ok((parsed, data_type, nullable))
+}
+
 /// The type and nullability of a stored scalar expression over a schema.
 pub(crate) fn expression_type(
     source_schema: &Schema,
     expression: &str,
 ) -> Result<(DataType, bool)> {
-    let context = refresh_session();
-    let df_schema = DFSchema::try_from(source_schema.clone())
-        .map_err(|error| report!("invalid source schema: {error}"))?;
-    let expression = context
-        .state()
-        .create_logical_expr(expression, &df_schema)
-        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
-    let data_type = expression
-        .get_type(&df_schema)
-        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
-    let nullable = expression
-        .nullable(&df_schema)
-        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    let (_, data_type, nullable) = expression_type_parsed(source_schema, expression)?;
     Ok((data_type, nullable))
 }
 
@@ -2430,16 +2440,11 @@ pub(crate) fn key_expression_type(
     source_schema: &Schema,
     expression: &str,
 ) -> Result<(DataType, bool)> {
-    let (data_type, nullable) = expression_type(source_schema, expression)?;
+    let (parsed, data_type, nullable) =
+        expression_type_parsed(source_schema, expression)?;
     if !nullable {
         return Ok((data_type, nullable));
     }
-    let context = refresh_session();
-    let df_schema = DFSchema::try_from(source_schema.clone())
-        .map_err(|error| report!("invalid source schema: {error}"))?;
-    let Ok(parsed) = context.state().create_logical_expr(expression, &df_schema) else {
-        return Ok((data_type, nullable));
-    };
     let mut strict = true;
     let _ = parsed.apply(|node| {
         use datafusion::prelude::Expr;
@@ -3471,7 +3476,9 @@ pub(crate) fn register_relation(
 ) -> Result<()> {
     let reference = datafusion::common::TableReference::from(name);
     let config = context.copied_config();
-    let catalog_name = &config.options().catalog.default_catalog;
+    let catalog_name = reference
+        .catalog()
+        .unwrap_or(config.options().catalog.default_catalog.as_str());
     let schema_name = reference
         .schema()
         .unwrap_or(config.options().catalog.default_schema.as_str());

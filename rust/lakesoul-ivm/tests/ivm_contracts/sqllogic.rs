@@ -2190,14 +2190,29 @@ fn sqllogic_right_join() {
             SltSource::keyed("__SRC__", fact.clone(), group_keys(&["id"])),
             SltSource::keyed("__SRC2__", dim.clone(), group_keys(&["jk"])),
         ],
-        left_join_view_schema_for(
+        wide_outer_join_view_schema_for(
             &dim,
             &fact,
             &group_keys(&["jk"]),
             &group_keys(&["id"]),
             &group_keys(&["jk"]),
-            "rv",
-            "lv",
+            &[
+                JoinOutputColumn {
+                    side: JoinSide::Right,
+                    column: "jk".to_string(),
+                    name: "__ivm_right_key_jk".to_string(),
+                },
+                JoinOutputColumn {
+                    side: JoinSide::Right,
+                    column: "lv".to_string(),
+                    name: "lv".to_string(),
+                },
+                JoinOutputColumn {
+                    side: JoinSide::Left,
+                    column: "rv".to_string(),
+                    name: "rv".to_string(),
+                },
+            ],
         )
         .unwrap(),
         keyed_join_output_primary_keys(&group_keys(&["jk"]), &group_keys(&["id"])),

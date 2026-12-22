@@ -301,19 +301,19 @@ pub(crate) fn multi_join_column_alias(source: usize, column: &str) -> String {
 /// Join the source frames of a multi-way inner join, apply the pair
 /// conditions and project the output (and, when keyed, every source's row
 /// identity).
-#[allow(clippy::too_many_arguments)]
 fn multi_join_frame(
     context: &SessionContext,
     frames: Vec<DataFrame>,
     schemas: &[SchemaRef],
     primary_keys: &[Vec<String>],
-    keys: &[MultiJoinKey],
-    conditions: &[MultiJoinCondition],
-    pair_filters: &[MultiJoinPairFilter],
-    columns: &[MultiJoinColumn],
+    view: &MultiJoinView,
     keyed: bool,
-    null_safe: bool,
 ) -> Result<DataFrame> {
+    let keys = &view.keys;
+    let conditions = &view.conditions;
+    let pair_filters = &view.pair_filters;
+    let columns = &view.columns;
+    let null_safe = view.null_safe;
     let source_count = schemas.len();
     let mut needed: Vec<Vec<String>> = vec![Vec::new(); source_count];
     let mut push = |source: usize, column: &str| {
@@ -1160,18 +1160,8 @@ impl IvmRuntime {
                 frame.ok_or_else(|| report!("multi join source frame is missing"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let current_rows = multi_join_frame(
-            context,
-            frames,
-            schemas,
-            primary_keys,
-            &view.keys,
-            &view.conditions,
-            &view.pair_filters,
-            &view.columns,
-            true,
-            view.null_safe,
-        )?;
+        let current_rows =
+            multi_join_frame(context, frames, schemas, primary_keys, view, true)?;
         let mut affected_sources = vec![None; view.sources.len()];
         affected_sources[changed] = Some(affected);
         Ok(Some((current_rows, affected_sources)))
@@ -1516,12 +1506,8 @@ impl IvmRuntime {
                         frames,
                         &schemas,
                         &primary_keys,
-                        &view.keys,
-                        &view.conditions,
-                        &view.pair_filters,
-                        &view.columns,
+                        view,
                         true,
-                        view.null_safe,
                     )?);
                 }
                 let mut current_rows = terms
@@ -1782,12 +1768,8 @@ impl IvmRuntime {
                     frames,
                     &schemas,
                     &primary_keys,
-                    &view.keys,
-                    &view.conditions,
-                    &view.pair_filters,
-                    &view.columns,
+                    view,
                     false,
-                    view.null_safe,
                 )?);
             }
             if let Some(first) = terms.pop() {
@@ -1941,18 +1923,8 @@ impl IvmRuntime {
                     view.filters[index].as_deref(),
                 )?);
             }
-            let joined = multi_join_frame(
-                &context,
-                frames,
-                &schemas,
-                &primary_keys,
-                &view.keys,
-                &view.conditions,
-                &view.pair_filters,
-                &view.columns,
-                keyed,
-                view.null_safe,
-            )?;
+            let joined =
+                multi_join_frame(&context, frames, &schemas, &primary_keys, view, keyed)?;
             let joined = if keyed {
                 joined
                     .with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
