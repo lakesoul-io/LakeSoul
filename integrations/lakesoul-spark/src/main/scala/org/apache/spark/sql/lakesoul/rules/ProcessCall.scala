@@ -23,7 +23,7 @@ case class ProcessCall(spark: SparkSession) extends Rule[LogicalPlan] {
     case CallStatement(ident, args) =>
       if (!checkLakeSoulActions(ident)) {
         throw new AnalysisException(
-          "Please check. Just support LakeSoulTable.rollback(xx) and LakeSoulTable.compaction(xx)"
+          "Please check. Just support LakeSoulTable.rollback(xx)"
         )
       }
       val norArgs = normalizeArgs(args)
@@ -35,9 +35,9 @@ case class ProcessCall(spark: SparkSession) extends Rule[LogicalPlan] {
       return false
     }
     if (
-      ident(0).equalsIgnoreCase("lakesoultable") && (ident(1).equalsIgnoreCase(
+      ident(0).equalsIgnoreCase("lakesoultable") && ident(1).equalsIgnoreCase(
         "rollback"
-      ) || ident(1).equalsIgnoreCase("compaction"))
+      )
     ) {
       true
     } else {

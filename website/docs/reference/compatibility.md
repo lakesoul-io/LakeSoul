@@ -61,13 +61,3 @@ Official connector JARs embed Linux x86_64 GNU native libraries. LakeSoul `4.0.0
 | Flink CDC `3.0` savepoint reuse | Unsupported | Use source retention or an independently verified replay/backfill procedure. |
 
 See [Physical File Formats](/docs/operations/physical-file-formats) for the differences between `parquet`, `vortex`, and `vortex-compact`, format selection in each writer, and the Vortex rollback boundary.
-
-## Gluten Preview
-
-| LakeSoul | Spark | Scala | Gluten | Platform | Distribution | Support level |
-|---|---|---|---|---|---|---|
-| `4.0.0` | `3.5.8` | `2.12` | `1.6.0` | Linux x86_64 GNU | GitHub Release JAR only | Preview |
-
-The Gluten artifact is `lakesoul-spark-gluten-3.5_2.12-4.0.0.jar`. It is not published to Maven Central and does not block Core GA. Preview status means its dependency chain and production support contract are not yet at GA level.
-
-See the [4.0.0 release notes](https://github.com/lakesoul-io/LakeSoul/blob/v4.0.0/docs/release/release-4.0.0.md) and [upgrade and recovery guide](https://github.com/lakesoul-io/LakeSoul/blob/v4.0.0/docs/release/upgrade-4.0.0.md) before upgrading.

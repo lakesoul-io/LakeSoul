@@ -18,6 +18,7 @@ import org.apache.hadoop.mapreduce.lib.output.FileOutputFormat
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
 import org.apache.spark._
 import org.apache.spark.internal.Logging
+import org.apache.spark.rdd.RDD
 import org.apache.spark.internal.io.{FileCommitProtocol, SparkHadoopWriterUtils}
 import org.apache.spark.shuffle.FetchFailedException
 import org.apache.spark.sql.SparkSession
@@ -35,17 +36,13 @@ import org.apache.spark.sql.execution.datasources.FileFormatWriter.ConcurrentOut
 import org.apache.spark.sql.execution.datasources.v2.lakesoul.NativeLakeSoulOutputWriter
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.lakesoul.rules.withPartitionAndOrdering
 import org.apache.spark.sql.lakesoul.sources.LakeSoulSQLConf
 import org.apache.spark.sql.lakesoul.{
   DelayedCommitProtocol,
   DelayedCopyCommitProtocol
 }
-import org.apache.spark.sql.vectorized.GlutenUtils
-import org.apache.spark.sql.vectorized.GlutenUtils.{
-  addLocalSortPlan,
-  getChildForSort,
-  nativeWrap
-}
+import org.apache.spark.sql.vectorized.ArrowFakeRowAdaptor
 import org.apache.spark.util.{SerializableConfiguration, Utils}
 
 import java.util.{Date, UUID}
@@ -58,6 +55,61 @@ object LakeSoulFileWriter extends Logging {
   val HASH_BUCKET_ID_KEY = "hash_bucket_id"
   val SNAPPY_COMPRESS_RATIO = 3
   val COPY_FILE_WRITER_KEY = "copy_file_writer"
+
+  private def nativeWrap(
+      plan: SparkPlan,
+      isArrowColumnarInput: Boolean,
+      tryEnableColumnarWriter: Boolean
+  ): (RDD[InternalRow], Boolean) = {
+    if (isArrowColumnarInput && tryEnableColumnarWriter) {
+      plan match {
+        case withPartitionAndOrdering(_, _, child) =>
+          return nativeWrap(
+            child,
+            isArrowColumnarInput,
+            tryEnableColumnarWriter
+          )
+        case _ =>
+      }
+      // in this case, we drop columnar to row
+      // and use columnar batch directly as input
+      (
+        ArrowFakeRowAdaptor(plan match {
+          case ColumnarToRowExec(child)                        => child
+          case WholeStageCodegenExec(ColumnarToRowExec(child)) => child
+          case WholeStageCodegenExec(ProjectExec(_, child))    => child
+          case _                                               => plan
+        }).execute(),
+        true
+      )
+    } else {
+      (plan.execute(), false)
+    }
+  }
+
+  private def getChildForSort(child: SparkPlan): SparkPlan = {
+    child
+  }
+
+  private def addLocalSortPlan(
+      plan: SparkPlan,
+      orderingExpr: Seq[SortOrder]
+  ): SparkPlan = {
+    plan match {
+      case aqe: AdaptiveSparkPlanExec =>
+        SortExec(
+          orderingExpr,
+          global = false,
+          child = aqe.copy(supportsColumnar = true)
+        )
+      case _ =>
+        SortExec(
+          orderingExpr,
+          global = false,
+          child = getChildForSort(plan)
+        )
+    }
+  }
 
   /** Basic work flow of this command is:
     *   1. Driver side setup, including output committer initialization and data
@@ -188,8 +240,7 @@ object LakeSoulFileWriter extends Logging {
       sparkSession.sessionState.conf.getConf(LakeSoulSQLConf.NATIVE_IO_ENABLE)
 
     val isArrowColumnarInput = nativeIOEnable &&
-      ((isCompaction && !isCDC) // none cdc compaction is an arrow columnar scan
-        || GlutenUtils.isGlutenEnabled)
+      (isCompaction && !isCDC) // none cdc compaction is an arrow columnar scan
     // for compaction, only when static bucket!=-1
     // for all other cases, only when no partition && no bucket spec
     // otherwise, we need row writer

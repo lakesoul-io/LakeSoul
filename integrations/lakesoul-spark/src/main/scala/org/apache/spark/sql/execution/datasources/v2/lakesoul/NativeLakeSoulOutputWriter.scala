@@ -17,7 +17,7 @@ import org.apache.spark.sql.execution.datasources.OutputWriter
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.lakesoul.sources.LakeSoulSQLConf
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.sql.vectorized.{GlutenUtils, NativeIOUtils}
+import org.apache.spark.sql.vectorized.NativeIOUtils
 
 import java.util
 import scala.collection.JavaConverters.mapAsScalaMapConverter
@@ -45,7 +45,6 @@ class NativeLakeSoulOutputWriter(
 
   private var closed = false
 
-  GlutenUtils.setArrowAllocator(nativeIOWriter)
   nativeIOWriter.setRowGroupRowNumber(NATIVE_IO_WRITE_MAX_ROW_GROUP_SIZE)
   if (path.endsWith(".parquet") || path.endsWith(".vortex")) {
     nativeIOWriter.addFile(path)

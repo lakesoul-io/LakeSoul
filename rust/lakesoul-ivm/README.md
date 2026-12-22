@@ -493,8 +493,7 @@ needs none).  A typical trap: the two branches of a
   `ivm.pending_versions` until the epoch commits, aborts or is rebuilt.
   `ivm.source_streams` exposes the cursor watermark, latest version and lag for
   alerting; a long-paused view keeps its history until it advances or is
-  dropped. The legacy Spark `CleanExpiredData` and `cleanOldCompaction` paths
-  are not covered. See the retention notes in [`lib.rs`](src/lib.rs).
+  dropped. See the retention notes in [`lib.rs`](src/lib.rs).
 
 ## Reading materialized views
 

@@ -424,8 +424,7 @@ removes expired data files, commit metadata and discard entries.
 ### Retention and cleanup
 
 Snapshot/tag-pinned versions are never cleaned; the latest partition version is always kept.
-See [Clean up unreferenced blob packs](/docs/operations/cleanup#clean-up-unreferenced-blob-packs)
-for the blob section of the cleanup guide.
+Blob packs are reclaimed by [blob pack vacuum](#blob-pack-vacuum).
 
 ## Benchmarks and examples
 

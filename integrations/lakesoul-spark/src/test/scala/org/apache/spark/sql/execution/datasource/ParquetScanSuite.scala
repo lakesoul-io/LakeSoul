@@ -134,7 +134,7 @@ class ParquetScanSuite
         .format("lakesoul")
         .save(tablePath)
       val table = LakeSoulTable.forPath(tablePath)
-      table.compaction()
+      table.newCompaction()
       LakeSoulTable.uncached(tablePath)
 
       val plan = table.toDF.queryExecution.toString()
@@ -168,7 +168,7 @@ class ParquetScanSuite
           .save(tablePath)
 
         val table = LakeSoulTable.forPath(tablePath)
-        table.compaction()
+        table.newCompaction()
         val plan = table.toDF.queryExecution.toString()
 
         logInfo(plan)
@@ -198,7 +198,7 @@ class ParquetScanSuite
         .save(tablePath)
 
       val table = LakeSoulTable.forPath(tablePath)
-      table.compaction("range=20201101")
+      table.newCompaction("range=20201101")
 
       withSQLConf(
         LakeSoulSQLConf.BUCKET_SCAN_MULTI_PARTITION_ENABLE.key -> "true"

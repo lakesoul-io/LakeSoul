@@ -11,7 +11,6 @@ import com.dmetasoul.lakesoul.meta.{
   DataOperation,
   SparkMetaVersion
 }
-import com.dmetasoul.lakesoul.spark.clean.CleanOldCompaction.splitCompactFilePath
 import com.dmetasoul.lakesoul.tables.LakeSoulTable
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkConf
@@ -506,12 +505,6 @@ class NewCompactionSuite
   //
   //      assert(!rangeInfo.groupBy(_.file_bucket_id).forall(_._2.length == 1))
   //
-  //      /* usage for call compaction
-  //      * call LakeSoulTable.compaction(condition=>map('range',1),tablePath=>'file://path')
-  //      * call LakeSoulTable.compaction(condition=>map('range',1),tableName=>'lakesoul')
-  //      * call LakeSoulTable.compaction(tableName=>'lakesoul',hiveTableName=>'hive')
-  //      * call LakeSoulTable.compaction(tableName=>'lakesoul',cleanOld=>true)
-  //      */
   //      sql("call LakeSoulTable.newCompaction(condition=>map('range',1),tablePath=>'" + tableName + "')")
   //      Thread.sleep(1000)
   //
@@ -886,10 +879,11 @@ class NewCompactionSuite
               s"but there is a larger $compactedFileMax file size"
           )
 
-          val (compactDir, _) = splitCompactFilePath(compactedFiles.head.path)
+          val (compactDir, _) =
+            SparkUtil.splitCompactFilePath(compactedFiles.head.path)
           assert(
             compactedFiles.forall(file =>
-              splitCompactFilePath(file.path)._1.equals(compactDir)
+              SparkUtil.splitCompactFilePath(file.path)._1.equals(compactDir)
             ),
             s"Compaction should produce file with the same compaction dir, but the file list are ${compactedFiles.map(_.path).mkString("Array(", ", ", ")")}"
           )
@@ -1053,7 +1047,6 @@ class NewCompactionSuite
           LakeSoulTable.uncached(tablePath)
           spark.time({
             lakeSoulTable.newCompaction(fileSizeLimit = Some(compactFileSize))
-            //          lakeSoulTable.compaction(fileSizeLimit = Some(compactFileSize), force = true)
           })
 
           // Get PartitionInfo count after compaction
@@ -1070,10 +1063,11 @@ class NewCompactionSuite
               s"but there is a larger $compactedFileMax file size"
           )
 
-          val (compactDir, _) = splitCompactFilePath(compactedFiles.head.path)
+          val (compactDir, _) =
+            SparkUtil.splitCompactFilePath(compactedFiles.head.path)
           assert(
             compactedFiles.forall(file =>
-              splitCompactFilePath(file.path)._1.equals(compactDir)
+              SparkUtil.splitCompactFilePath(file.path)._1.equals(compactDir)
             ),
             s"Compaction should produce file with the same compaction dir, but the file list are ${compactedFiles.map(_.path).mkString("Array(", ", ", ")")}"
           )
@@ -2274,7 +2268,6 @@ class NewCompactionSuite
   //          for (c <- 1 to compactRounds) {
   //            println(s"compactRound = $c")
   //
-  //            lakeSoulTable.compaction(fileNumLimit = Some(2), fileSizeLimit = Some("10KB"), force = false)
   //            Thread.sleep(compactGapMs) // Simulate compaction delay
   //          }
   //        }

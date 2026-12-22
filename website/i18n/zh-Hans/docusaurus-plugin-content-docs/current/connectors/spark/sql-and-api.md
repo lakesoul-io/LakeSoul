@@ -20,7 +20,7 @@ LakeSoul 中表名可以是一个路径，数据存储的目录就是 LakeSoulTa
 
 通过 DataFrame.write.saveAsTable，会创建表，可以通过表名访问，路径默认为 `spark.sql.warehouse.dir`/current_database/table_name，后续可以通过路径或表名访问。如需自定义表路径，则可以加上 `option("path", "s3://bucket/...")` 选项。
 
-通过 SQL 建表时，表名可以是路径或一个表名，路径必须是绝对路径。如果是表名，则路径的规则和上面 Dataframe.write.saveAsTable 一致，可以在 `CREATE TABLE` SQL 中通过 LOCATION 子句设置。关于如何在 SQL 中创建主键分区表，可以参考 [7. 使用 Spark SQL 操作 LakeSoul 表](#7-使用-spark-sql-操作-lakesoultable)
+通过 SQL 建表时，表名可以是路径或一个表名，路径必须是绝对路径。如果是表名，则路径的规则和上面 Dataframe.write.saveAsTable 一致，可以在 `CREATE TABLE` SQL 中通过 LOCATION 子句设置。关于如何在 SQL 中创建主键分区表，可以参考 [6. 使用 Spark SQL 操作 LakeSoulTable](#6-使用-spark-sql-操作-lakesoultable)
 
 ### 1.2 元数据管理
 LakeSoul 通过数据是管理 meta 数据，因此可以高效的处理元数据，并且 meta 集群可以很方便的在云上进行扩容。
@@ -85,7 +85,7 @@ df.write
 ```
 
 ## 2. Read LakeSoulTable
-可以通过 Spark read api 或者构建 LakeSoulTable 来读取数据，LakeSoul 也支持通过 Spark SQL 读取数据，详见 [7. 使用 Spark SQL 操作 LakeSoulTable](#7-使用-spark-sql-操作-lakesoultable)
+可以通过 Spark read api 或者构建 LakeSoulTable 来读取数据，LakeSoul 也支持通过 Spark SQL 读取数据，详见 [6. 使用 Spark SQL 操作 LakeSoulTable](#6-使用-spark-sql-操作-lakesoultable)
 
 ### 2.1 代码示例
 
@@ -178,62 +178,14 @@ lakeSoulTable.delete("date='2021-01-01'")
 lakeSoulTable.delete()
 ```
 
-## 6. Compaction
-执行 upsert 会生成 delta 文件，当 delta 文件过多时，会影响读取效率，此时可以执行 compaction 合并文件。  
-
-当执行全表 compaction 时，可以给 compaction 设置条件，只有符合条件的 range 分区才会执行 compaction 操作。  
-
-### 6.1 代码示例
-
-```scala
-import com.dmetasoul.lakesoul.tables.LakeSoulTable
-import org.apache.spark.sql._
-val spark = SparkSession.builder.master("local")
-  .config("spark.sql.extensions", "com.dmetasoul.lakesoul.sql.LakeSoulSparkSessionExtension")
-  .getOrCreate()
-
-val tablePath = "s3a://bucket-name/table/path/is/also/table/name"
-val lakeSoulTable = LakeSoulTable.forPath(tablePath)
-
-//对指定分区执行 compaction 操作
-lakeSoulTable.compaction("date='2021-01-01'")
-//对全表所有分区执行 compaction 操作
-lakeSoulTable.compaction()
-//对全表所有分区执行 compaction 操作，会检测是否符合执行 compaction 的条件，只有符合条件的才会执行
-lakeSoulTable.compaction(false)
-//使用sql执行
-spark.sql("call LakeSoulTable.compaction(condition=>map('date','2021-01-01'),tablePath=>'"+tablePath+"')")
-spark.sql("call LakeSoulTable.compaction(tableName=>'lakesoul_table_name')")
-
-```
-
-### 6.2 Compaction 后挂载到 Hive Meta
-自 2.0 版本起，LakeSoul 支持将 Compaction 后的目录路径，挂载到指定的 Hive 表，并保持所有 Range 分区名不变和自定义分区名功能。该功能可以方便下游一些只能支持访问 Hive 的系统读取到 LakeSoul 的数据。更推荐的方式是通过 Kyuubi 来支持 Hive JDBC，这样可以直接使用 Hive JDBC 调用 Spark 引擎来访问 LakeSoul 表，包括 Merge on Read 读取
-
-要使用 LakeSoul 导出分区到 Hive Meta 的功能，保持 hive 分区名不变，可以执行如下 Compaction 调用：
-```scala
-import com.dmetasoul.lakesoul.tables.LakeSoulTable
-val lakeSoulTable = LakeSoulTable.forName("lakesoul_test_table")
-lakeSoulTable.compaction("date='2021-01-01'", "spark_catalog.default.hive_test_table")
-spark.sql("call LakeSoulTable.compaction(tableName=>'lakesoul_table_name',hiveTableName=>'spark_catalog.default.hive_test_table',condition=>map('date','2021-01-01'))")
-```
-自定义 hive 分区名，可以执行如下 Compaction 调用：
-```scala
-import com.dmetasoul.lakesoul.tables.LakeSoulTable
-val lakeSoulTable = LakeSoulTable.forName("lakesoul_test_table")
-lakeSoulTable.compaction("date='2021-01-02'", "spark_catalog.default.hive_test_table", "date='20210102'")
-```
-
-**注意** 如果将 LakeSoul Catalog 设置为了 Spark 默认 Catalog，则 Hive 表名前面需要加上 `spark_catalog`。
-
-## 7. 使用 Spark SQL 操作 LakeSoulTable
+## 6. 使用 Spark SQL 操作 LakeSoulTable
 LakeSoul 支持 Spark SQL 读写数据，使用时需要设置 `spark.sql.catalog.lakesoul` 为 `org.apache.spark.sql.lakesoul.catalog.LakeSoulCatalog`。同时也可以将 LakeSoul 设置为默认 Catalog，即增加 `spark.sql.defaultCatalog=lakesoul` 配置项。
 需要注意的是：
   - 不能对 hash 分区的表执行 `insert into` 功能，请使用 `MERGE INTO` SQL 语法；
 
-### 7.1 代码示例
+### 6.1 代码示例
 
-#### 7.1.1 DDL SQL
+#### 6.1.1 DDL SQL
 
 ```sql
 # 创建主键表，需要通过 TBLPROPERTIES 设置主键名和哈希分桶数，没有设置则为非主键表
@@ -248,7 +200,7 @@ CREATE TABLE default.table_name (id string, date string, data string) USING lake
 
 同时也支持使用 ALTER TABLE 增加或删除列，该部分与 Spark SQL 语法相同，暂不支持修改列的类型。
 
-#### 7.1.2 DML SQL
+#### 6.1.2 DML SQL
 
 ```sql
 # INSERT INTO
@@ -269,25 +221,25 @@ MERGE INTO default.`table_name` AS t USING source_table AS s
 * 可以使用 LOCATION 子句或 `path` 表属性来设置表路径，如果没有设置路径，则默认为 `spark.sql.warehouse.dir`/database_name/table_name
 * 可以使用表路径来读写一个 LakeSoul 表，在 SQL 中表名部分需要写成 lakesoul.default.`table_path`
 
-## 8. Operator on Hash Primary Keys
+## 7. Operator on Hash Primary Keys
 指定 hash 分区后，LakeSoul 各 range 分区内的数据根据 hash 主键字段分片且分片数据有序，因此部分算子作用于 hash 主键字段时，无需 shuffle 和 sort。  
  
 LakeSoul 目前支持 join、intersect 和 except 算子的优化，后续将支持更多算子。
 
 
-### 8.1 Join on Hash Keys
+### 7.1 Join on Hash Keys
 支持的场景：
   - 对于同一张表，不同分区的数据根据 hash 字段进行 join 时，无需 shuffle 和 sort
   - 若两张不同表的 hash 字段类型和字段数量相同，且 hash bucket 数量相同，它们之间根据 hash 字段进行 join 时，也无需 shuffle 和 sort
 
-### 8.2 Intersect/Except on Hash Keys
+### 7.2 Intersect/Except on Hash Keys
 支持的场景：
   - 对同一张表不同分区的 hash 字段执行 intersect/except 时，无需 shuffle、sort 和 distinct
   - 对两张不同的表，若它们拥有相同的 hash 字段类型和字段数量且 hash bucket 数量相同，对 hash 字段执行 intersect/except 时，无需 shuffle、sort 和 distinct
 
 range 分区内，hash 主键字段值是唯一的，因此 intersect 或 except 的结果是不重复的，后续操作不需要再次去重，例如可以直接 `count` 获取不重复数据的数量，无需 `count distinct`。
 
-### 8.3 代码示例
+### 7.3 代码示例
 ```scala
 import org.apache.spark.sql._
 val spark = SparkSession.builder.master("local")
@@ -364,13 +316,13 @@ spark.sql(
 
 ```
 
-## 9. Schema 演进
+## 8. Schema 演进
 LakeSoul 支持 schema 演进功能，可以新增列 (分区字段无法修改)。新增列后，读取现有数据，该新增列会是 NULL。你可以通过使用 upsert 功能，为现有数据追加该新列。
 
-### 9.1 Merge Schema
+### 8.1 Merge Schema
 在写数据时指定 `mergeSchema` 为 `true`，或者启用 `autoMerge` 来 merge schema，新的 schema 为表原本 schema 和当前写入数据 schema 的并集。  
 
-### 9.2 代码示例
+### 8.2 代码示例
 ```scala
 df.write
   .mode("append")
@@ -389,10 +341,10 @@ val spark = SparkSession.builder.master("local")
   .getOrCreate()
 ```
 
-## 10. Drop Partition
+## 9. Drop Partition
 删除分区，也就是删除 range 分区，实际上并不会真正删掉数据文件，可以使用 cleanup 功能清理失效数据
 
-### 10.1 代码示例
+### 9.1 代码示例
 
 ```scala
 import com.dmetasoul.lakesoul.tables.LakeSoulTable
@@ -409,10 +361,10 @@ lakeSoulTable.dropPartition("date='2021-01-01'")
 
 ```
 
-## 11. Drop Table
+## 10. Drop Table
 删除表会直接删除表的所有 meta 数据和文件数据
 
-### 11.1 代码示例
+### 10.1 代码示例
 
 ```scala
 import com.dmetasoul.lakesoul.tables.LakeSoulTable

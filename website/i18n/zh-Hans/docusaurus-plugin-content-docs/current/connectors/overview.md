@@ -20,7 +20,6 @@ SPDX-License-Identifier: Apache-2.0
 | [Presto](presto.md) | 0.296 | 批量 | — | SQL |
 | [Doris](doris.md) | — | 批量 | — | SQL |
 | [Kyuubi](kyuubi.md) | — | 批量 | — | Hive JDBC |
-| [Hive 导出](hive.md) | — | 批量 | 导出 | Hive |
 | [Elasticsearch 网关](elasticsearch-gateway.md) | — | 检索 | — | HTTP / Elasticsearch API |
 
 ## 不变的部分

@@ -262,47 +262,6 @@ def test_sql(spark_and_file):
     spark.sql("show tables").show()
 
 
-# TODO: update to new version
-def test_compaction(spark_and_file):
-    # spark, temp_file = spark_and_file
-    # __overwriteHashLakeSoulTable(
-    #     spark, temp_file, [("a", 1), ("b", 2), ("c", 3), ("d", 4)]
-    # )
-    # table = LakeSoulTable.forPath(spark, temp_file)
-    # df = spark.createDataFrame(
-    #     [("a", 11), ("b", 22), ("e", 55), ("f", 66)], ["key", "value"]
-    # )
-    # table.upsert(df._jdf)
-    # table.compaction()
-    # __checkAnswer(
-    #     spark,
-    #     table.toDF().select("key", "value"),
-    #     ([("a", 11), ("b", 22), ("c", 3), ("d", 4), ("e", 55), ("f", 66)]),
-    # )
-    pass
-
-
-# TODO: update to new version
-def test_compaction_with_merge_operator(spark_and_file):
-    #     spark, temp_file = spark_and_file
-    #     __overwriteHashLakeSoulTable(
-    #         spark, temp_file, [("a", 1), ("b", 2), ("c", 3), ("d", 4)]
-    #     )
-    #     table = LakeSoulTable.forPath(spark, temp_file)
-    #     df = spark.createDataFrame(
-    #         [("a", 11), ("b", 22), ("e", 55), ("f", 66)], ["key", "value"]
-    #     )
-    #     table.upsert(df._jdf)
-    #     merge_info = {"value": "org.apache.spark.sql.lakesoul.MergeOpLong"}
-    #     table.compaction(mergeOperatorInfo=merge_info)
-    #     __checkAnswer(
-    #         spark,
-    #         table.toDF().select("key", "value"),
-    #         ([("a", 12), ("b", 24), ("c", 3), ("d", 4), ("e", 55), ("f", 66)]),
-    #     )
-    pass
-
-
 # FIXME: this failed (LOGIC?)
 def test_snapshot_query(spark_and_file):
     # spark, temp_file = spark_and_file

@@ -91,9 +91,8 @@
 //! LakeSoul does not delete history by default, but the opt-in cleanup
 //! facilities do:
 //!
-//! * `partition.ttl` / `compaction.ttl` (Flink async clean job, Spark
-//!   `CleanExpiredData`) delete old `partition_info` versions and their files;
-//! * `cleanOldCompaction` deletes the files of older compaction versions;
+//! * `partition.ttl` (Flink async clean job) deletes old `partition_info`
+//!   versions and their files;
 //! * `dataExpiredTime` drives the async discard/compaction cleanup.
 //!
 //! The SQL entry rejects a user-visible source or target that carries
@@ -107,8 +106,7 @@
 //! versions inside `dataExpiredTime` together with the files and
 //! `data_commit_info` rows referenced by those versions. Older history can be
 //! removed once no cursor or pending epoch needs it; in that case the view
-//! rebuilds from the current state. The legacy Spark `CleanExpiredData` and
-//! `cleanOldCompaction` paths are not covered.
+//! rebuilds from the current state.
 //!
 //! The Flink `NewCleanJob` is cursor aware: for each source table and
 //! partition it retains every version at or after the oldest

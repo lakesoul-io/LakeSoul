@@ -11,7 +11,6 @@
 /.bench
 /.idea/
 /spark-warehouse/
-/integrations/lakesoul-spark-gluten/target/
 /derby.log
 /.metals/
 /.vscode/
@@ -66,7 +65,6 @@ integrations/lakesoul-spark/bin
 integrations/lakesoul-flink/bin
 integrations/lakesoul-common/bin
 integrations/lakesoul-presto/bin
-integrations/lakesoul-spark-gluten/bin
 **/.envrc
 **/.zed
 /metastore_db/

@@ -364,21 +364,6 @@ jobs:
           distribution: temurin
           cache: maven
 
-      - name: Install Gluten Maven dependencies
-        run: |
-          archive="$RUNNER_TEMP/gluten-maven-deps-1.6.0-spark35.tar.gz"
-          curl --fail --location --retry 3 \
-            --output "$archive" \
-            https://dmetasoul-bucket.obs.cn-southwest-2.myhuaweicloud.com/releases/lakesoul/gluten-maven-deps-1.6.0-spark35.tar.gz
-          echo "1648fb089c30b3222d62bbfbf0a98eefba380ac732face29e229bfb90c6cd713  $archive" |
-            sha256sum --check
-          mkdir -p "$HOME/.m2/repository"
-          tar -xf "$archive" -C "$HOME/.m2/repository"
-      - name: Build unpublished Gluten Preview JAR
-        run: >-
-          mvn -B package -pl :lakesoul-spark-gluten-3.5_2.12 -am
-          -Pcross-build,gluten -DskipTests -Dmaven.deploy.skip=true
-          -Dspark.shade.skip=true
       - name: Build and sign Core reactor except Presto
         run: >-
           mvn -B clean install -pl "!:lakesoul-presto-0.296"
@@ -402,8 +387,7 @@ jobs:
           python script/verify_native_jars.py \
             "integrations/lakesoul-spark/target/$(python script/get_jar_name.py integrations/lakesoul-spark)" \
             "integrations/lakesoul-flink/target/$(python script/get_jar_name.py integrations/lakesoul-flink)" \
-            "integrations/lakesoul-presto/target/$(python script/get_jar_name.py integrations/lakesoul-presto)" \
-            "integrations/lakesoul-spark-gluten/target/$(python script/get_jar_name.py integrations/lakesoul-spark-gluten)"
+            "integrations/lakesoul-presto/target/$(python script/get_jar_name.py integrations/lakesoul-presto)"
       - name: Verify JARs, sources, Javadoc, and detached signatures
         run: python script/verify_release_artifacts.py artifacts --signatures
       - name: Upload dry-run release JARs

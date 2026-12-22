@@ -57,7 +57,7 @@ com.dmetasoul:lakesoul-flink-1.20_2.12:4.0.0
 com.dmetasoul:lakesoul-presto-0.296:4.0.0
 ```
 
-`lakesoul-spark-gluten-3.5_2.12:4.0.0` is a GitHub Release Preview, not a Maven Central GA artifact. `4.0.0` does not publish relocation artifacts for the old connector names. Remove the old JARs from application images, Spark `--jars`, Flink `lib`, and Presto plugin directories; do not place old and new artifacts on the same classpath.
+`4.0.0` does not publish relocation artifacts for the old connector names. Remove the old JARs from application images, Spark `--jars`, Flink `lib`, and Presto plugin directories; do not place old and new artifacts on the same classpath.
 
 ## 3. Behavior changes
 

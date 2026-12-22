@@ -303,15 +303,15 @@ PG 唯一键错误。JVM 侧有完整实现（`integrations/lakesoul-common/src/
 ## 6. P1-2 保留策略与 cursor 约束
 
 - 事实：默认**不自动删除**历史；唯一风险来自 opt-in 的 `partition.ttl` /
-  `compaction.ttl` / 异步清理 job / `cleanOldCompaction`。
+  `compaction.ttl` / 异步清理 job。
 - v1 策略：文档约束"IVM 消费的表不配置上述 TTL"，不做 cursor-aware GC（后续已实现，见下）。
 - 后续（P2）：新建 `ivm.cursors` 水位检查点，清理前校验 `min(cursor) - grace`；
   该项已由 Flink `NewCleanJob` 的 cursor-aware retention 实现。
 
 **实施记录（已完成）**：约束写入 crate 级文档
 （`rust/lakesoul-ivm/src/lib.rs` 的 `# Retention` 一节）：IVM 消费的表必须保持默认
-保留策略，不配置 `partition.ttl` / `compaction.ttl` / `dataExpiredTime`，也不启用
-`cleanOldCompaction`；cursor-aware GC 已由 Flink `NewCleanJob` 实现（见 §6 实施记录）。
+保留策略，不配置 `partition.ttl` / `compaction.ttl` / `dataExpiredTime`；
+cursor-aware GC 已由 Flink `NewCleanJob` 实现（见 §6 实施记录）。
 
 **实施记录（2026-11）**：Flink `NewCleanJob` 已按 `ivm.cursors` 的每个
 `(source_table_id, partition_desc)` 最小 `last_version` 保留源版本、commit 和文件；
