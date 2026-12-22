@@ -565,6 +565,34 @@ impl super::IvmRuntime {
 }
 
 impl super::IvmRuntime {
+    /// Warm the source's persistent primary-key lookup index for a join side
+    /// state that was just created from the full source.  The next window's
+    /// delta update reads the before image by source primary key; building
+    /// that index during the cold/sync window keeps steady-state refreshes
+    /// from paying the full file-index construction cost.
+    pub(crate) async fn warm_join_side_source_index(
+        &self,
+        source: &IvmTable,
+        window: &super::SourceWindow,
+    ) -> crate::error::Result<()> {
+        if window.added_files.is_empty() || source.primary_keys.is_empty() {
+            return Ok(());
+        }
+        let context = super::refresh_session();
+        let delta =
+            self.groups_table_frame(&context, source, window.added_files.clone())?;
+        let pk_exprs = source
+            .primary_keys
+            .iter()
+            .map(|key| datafusion::prelude::col(key.as_str()))
+            .collect::<Vec<_>>();
+        let contribution = delta.select(pk_exprs)?.distinct()?;
+        let _ = self
+            .lookup_source_before_by_pks(&context, source, window, contribution)
+            .await?;
+        Ok(())
+    }
+
     /// Incrementally replace a side state from one source window.
     ///
     /// The source row identity is stable while its join key can change.  The
@@ -629,14 +657,14 @@ impl super::IvmRuntime {
             .ok()
             .filter(|count| *count > 1)
             .unwrap_or(1);
+        let bucket_columns = source.effective_bucket_columns();
         let route_columns = if bucket_count > 1
-            && !source.bucket_columns.is_empty()
-            && source
-                .bucket_columns
+            && !bucket_columns.is_empty()
+            && bucket_columns
                 .iter()
                 .all(|column| pk_names.contains(&column.as_str()))
         {
-            Some(source.bucket_columns.clone())
+            Some(bucket_columns.to_vec())
         } else {
             None
         };

@@ -5420,7 +5420,16 @@ impl IvmRuntime {
             commit_ids.extend(state_written.commit_ids);
         }
         let written = append_dataframe(output, &self.client, frame).await?;
+        let wrote_output = !written.commit_ids.is_empty();
         commit_ids.extend(written.commit_ids);
+        if wrote_output {
+            if let Some(index) = pair_index {
+                self.remember_mirror_synced(index, output).await;
+            }
+            if let Some(state) = state {
+                self.remember_mirror_synced(state, output).await;
+            }
+        }
         Ok(commit_ids)
     }
 
@@ -5433,9 +5442,11 @@ impl IvmRuntime {
         let context = refresh_session_local();
         let frame = self.current_table_frame(&context, output)?;
         state.truncate(&self.client).await?;
-        Ok(append_dataframe(state, &self.client, frame)
+        let commit_ids = append_dataframe(state, &self.client, frame)
             .await?
-            .commit_ids)
+            .commit_ids;
+        self.remember_mirror_synced(state, output).await;
+        Ok(commit_ids)
     }
 
     async fn ensure_join_state(
@@ -5454,11 +5465,17 @@ impl IvmRuntime {
         // lags the MV's.  Repair it from the MV before applying the next
         // window.  (A partition-timestamp comparison cannot see this: the
         // mirror's newest partition always predates the MV's last write.)
-        if !state_stale && !output_files.is_empty() {
+        if !state_stale
+            && !output_files.is_empty()
+            && !self.mirror_is_synced(state, output).await?
+        {
             state_stale = mirror_epoch_stale(
                 max_table_epoch(self, state).await?,
                 max_table_epoch(self, output).await?,
             );
+            if !state_stale {
+                self.remember_mirror_synced(state, output).await;
+            }
         }
         if state_stale {
             self.sync_join_state(output, state).await
@@ -5523,7 +5540,10 @@ impl IvmRuntime {
                 let output_files = output.current_files(&self.client).await?;
                 let index_files = table.current_files(&self.client).await?;
                 let mut stale = index_files.is_empty() && !output_files.is_empty();
-                if !stale && !output_files.is_empty() {
+                if !stale
+                    && !output_files.is_empty()
+                    && !self.mirror_is_synced(&table, output).await?
+                {
                     // The index is appended before the MV in the same
                     // refresh, so its partitions always look older; the
                     // epoch watermark is the reliable currency signal.
@@ -5531,6 +5551,9 @@ impl IvmRuntime {
                         max_table_epoch(self, &table).await?,
                         max_table_epoch(self, output).await?,
                     );
+                    if !stale {
+                        self.remember_mirror_synced(&table, output).await;
+                    }
                 }
                 if stale {
                     // The MV is committed before this duplicate index.  A
@@ -5590,9 +5613,11 @@ impl IvmRuntime {
             .collect::<Vec<_>>();
         let frame = project_frame(frame, &fields)?;
         index.truncate(&self.client).await?;
-        Ok(append_dataframe(index, &self.client, frame)
+        let commit_ids = append_dataframe(index, &self.client, frame)
             .await?
-            .commit_ids)
+            .commit_ids;
+        self.remember_mirror_synced(index, output).await;
+        Ok(commit_ids)
     }
 
     /// Persist a join view spec (idempotent).
@@ -5703,7 +5728,9 @@ impl IvmRuntime {
                 JoinSide::Right,
                 view.right_filter.as_deref(),
             )?)?;
-        let left_side_state = if keyed {
+        let left_changed = !left_window.added_files.is_empty();
+        let right_changed = !right_window.added_files.is_empty();
+        let mut left_side_state = if keyed {
             self.ensure_join_side_state(
                 &view.view_id,
                 &left_state_source,
@@ -5714,7 +5741,7 @@ impl IvmRuntime {
         } else {
             None
         };
-        let right_side_state = if keyed {
+        let mut right_side_state = if keyed {
             self.ensure_join_side_state(
                 &view.view_id,
                 &right_state_source,
@@ -5725,16 +5752,34 @@ impl IvmRuntime {
         } else {
             None
         };
-        if let Some(state) = &left_side_state {
-            let ids = if state.current_files(&self.client).await?.is_empty() {
-                self.sync_join_side_state(
-                    &left_state_source,
-                    state,
-                    &view.join_keys,
-                    &view.key_exprs.left,
-                )
-                .await?
-            } else {
+        // A side state is only consulted when the opposite side changes: a
+        // left delta probes the right state, and vice versa.  Seeding an
+        // empty side state from its full source is therefore unnecessary on a
+        // window that never changes the opposite side, and can be deferred
+        // until such a window actually arrives.  Once a side state exists it
+        // stays current by applying its own deltas.
+        let left_state_empty = match &left_side_state {
+            Some(state) => state.current_files(&self.client).await?.is_empty(),
+            None => false,
+        };
+        if left_state_empty && !right_changed {
+            left_side_state = None;
+        } else if let Some(state) = &left_side_state {
+            let ids = if left_state_empty {
+                let ids = self
+                    .sync_join_side_state(
+                        &left_state_source,
+                        state,
+                        &view.join_keys,
+                        &view.key_exprs.left,
+                    )
+                    .await?;
+                if left_changed {
+                    self.warm_join_side_source_index(&left_state_source, &left_window)
+                        .await?;
+                }
+                ids
+            } else if left_changed {
                 self.apply_join_side_delta(
                     &left_state_source,
                     state,
@@ -5743,19 +5788,33 @@ impl IvmRuntime {
                     &view.key_exprs.left,
                 )
                 .await?
+            } else {
+                Vec::new()
             };
             commit_ids.extend(ids);
         }
-        if let Some(state) = &right_side_state {
-            let ids = if state.current_files(&self.client).await?.is_empty() {
-                self.sync_join_side_state(
-                    &right_state_source,
-                    state,
-                    right_join_keys,
-                    &view.key_exprs.right,
-                )
-                .await?
-            } else {
+        let right_state_empty = match &right_side_state {
+            Some(state) => state.current_files(&self.client).await?.is_empty(),
+            None => false,
+        };
+        if right_state_empty && !left_changed {
+            right_side_state = None;
+        } else if let Some(state) = &right_side_state {
+            let ids = if right_state_empty {
+                let ids = self
+                    .sync_join_side_state(
+                        &right_state_source,
+                        state,
+                        right_join_keys,
+                        &view.key_exprs.right,
+                    )
+                    .await?;
+                if right_changed {
+                    self.warm_join_side_source_index(&right_state_source, &right_window)
+                        .await?;
+                }
+                ids
+            } else if right_changed {
                 self.apply_join_side_delta(
                     &right_state_source,
                     state,
@@ -5764,6 +5823,8 @@ impl IvmRuntime {
                     &view.key_exprs.right,
                 )
                 .await?
+            } else {
+                Vec::new()
             };
             commit_ids.extend(ids);
         }

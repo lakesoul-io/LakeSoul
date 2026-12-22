@@ -1170,7 +1170,10 @@ impl IvmRuntime {
         schemas: &[SchemaRef],
         primary_keys: &[Vec<String>],
         edges: &[MultiJoinEdge],
-        index_states: &[(MultiJoinIndexSpec, IvmTable)],
+        index_specs: &[MultiJoinIndexSpec],
+        index_states: &mut Vec<(MultiJoinIndexSpec, IvmTable)>,
+        commit_ids: &mut Vec<String>,
+        epoch: i64,
     ) -> Result<Option<(DataFrame, Vec<Option<DataFrame>>)>> {
         if view
             .sources
@@ -1232,15 +1235,32 @@ impl IvmRuntime {
                             .collect::<Vec<_>>(),
                     )?
                     .distinct()?;
-                let rows = if let Some((spec, index)) = index_states
+                let rows = if let Some(spec) = index_specs
                     .iter()
-                    .find(|(spec, _)| spec.source == to && &spec.keys == to_keys)
+                    .find(|spec| spec.source == to && &spec.keys == to_keys)
                 {
+                    let index = match index_states.iter().find(|(existing, _)| {
+                        existing.source == spec.source
+                            && existing.keys == spec.keys
+                            && existing.exprs == spec.exprs
+                    }) {
+                        Some((_, index)) => index.clone(),
+                        None => {
+                            let (index, ids) = self
+                                .ensure_or_seed_multi_join_key_index(
+                                    context, view, spec, epoch,
+                                )
+                                .await?;
+                            commit_ids.extend(ids);
+                            index_states.push((spec.clone(), index.clone()));
+                            index
+                        }
+                    };
                     self.lookup_multi_join_index_rows(
                         context,
                         &view.sources[to],
                         spec,
-                        index,
+                        &index,
                         view.null_safe,
                         contribution,
                     )
@@ -1309,6 +1329,32 @@ impl IvmRuntime {
         let mut affected_sources = vec![None; view.sources.len()];
         affected_sources[changed] = Some(affected);
         Ok(Some((current_rows, affected_sources)))
+    }
+
+    /// Create and seed one join-key index on demand from the source's current
+    /// state.  Existing populated indexes are refreshed incrementally.
+    async fn ensure_or_seed_multi_join_key_index(
+        &self,
+        context: &SessionContext,
+        view: &MultiJoinView,
+        spec: &MultiJoinIndexSpec,
+        epoch: i64,
+    ) -> Result<(IvmTable, Vec<String>)> {
+        let source = &view.sources[spec.source];
+        let index = self
+            .ensure_multi_join_key_index(&view.view_id, source, spec)
+            .await?;
+        if index.has_current_files(&self.client).await? {
+            return Ok((index, Vec::new()));
+        }
+        let current = filter_deletes(
+            self.current_table_frame(context, source)?,
+            change_column(source),
+        )?;
+        let ids = self
+            .seed_multi_join_key_index(context, &index, source, spec, current, epoch)
+            .await?;
+        Ok((index, ids))
     }
 
     /// Ensure one narrow join-key index of a keyed multi-join edge.
@@ -1490,17 +1536,30 @@ impl IvmRuntime {
             .as_ref()
             .map(|edges| multi_join_index_specs(view, edges))
             .unwrap_or_default();
+        // Key indexes are created and seeded lazily the first time a delta
+        // walk actually probes that source through a non-PK join key.  Until
+        // then the source's current state is authoritative, so no eager
+        // 80M-row index copy is needed for a source that never changes.
         let mut index_states = Vec::with_capacity(index_specs.len());
         if keyed {
             for spec in &index_specs {
-                let index = self
-                    .ensure_multi_join_key_index(
-                        &view.view_id,
-                        &view.sources[spec.source],
-                        spec,
-                    )
-                    .await?;
-                index_states.push((spec.clone(), index));
+                if let Some(existing) = self
+                    .metadata
+                    .get_state(&view.view_id, StateRole::MultiJoinKeyIndex(spec.position))
+                    .await?
+                {
+                    let index = self.open_table_by_id(&existing.table_id).await?;
+                    let expected_schema =
+                        multi_join_key_index_schema_for(&view.sources[spec.source])?;
+                    let expected_keys =
+                        multi_join_key_index_primary_keys(&view.sources[spec.source]);
+                    if index.schema == expected_schema
+                        && index.primary_keys == expected_keys
+                        && index.has_current_files(&self.client).await?
+                    {
+                        index_states.push((spec.clone(), index));
+                    }
+                }
             }
         }
         let identity = windows
@@ -1524,18 +1583,7 @@ impl IvmRuntime {
         let context = refresh_session();
         for (spec, index) in &index_states {
             let source = &view.sources[spec.source];
-            if !index.has_current_files(&self.client).await? {
-                let current = filter_deletes(
-                    self.current_table_frame(&context, source)?,
-                    change_column(source),
-                )?;
-                commit_ids.extend(
-                    self.seed_multi_join_key_index(
-                        &context, index, source, spec, current, epoch,
-                    )
-                    .await?,
-                );
-            } else if !windows[spec.source].added_files.is_empty() {
+            if !windows[spec.source].added_files.is_empty() {
                 let window = &windows[spec.source];
                 let delta = self.groups_table_frame(
                     &context,
@@ -1562,9 +1610,6 @@ impl IvmRuntime {
                     .await?,
                 );
             }
-        }
-        if !index_states.is_empty() {
-            self.checkpoint_epoch_states(&record).await?;
         }
         let schemas = view
             .sources
@@ -1673,7 +1718,10 @@ impl IvmRuntime {
                         &schemas,
                         &primary_keys,
                         edges.as_deref().unwrap_or(&[]),
-                        &index_states,
+                        &index_specs,
+                        &mut index_states,
+                        &mut commit_ids,
+                        epoch,
                     )
                     .await?
                 {
@@ -1699,7 +1747,10 @@ impl IvmRuntime {
                             &schemas,
                             &primary_keys,
                             edges.as_deref().unwrap_or(&[]),
-                            &index_states,
+                            &index_specs,
+                            &mut index_states,
+                            &mut commit_ids,
+                            epoch,
                         )
                         .await?
                     {
@@ -1730,6 +1781,9 @@ impl IvmRuntime {
                 }
             };
 
+            if !index_states.is_empty() {
+                self.checkpoint_epoch_states(&record).await?;
+            }
             let identity_names = multi_join_primary_keys(&primary_keys);
             let identity_refs = identity_names
                 .iter()
@@ -1966,18 +2020,18 @@ impl IvmRuntime {
             .as_ref()
             .map(|edges| multi_join_index_specs(view, edges))
             .unwrap_or_default();
-        let mut index_states = Vec::with_capacity(index_specs.len());
-        if keyed {
-            for spec in &index_specs {
-                let index = self
-                    .ensure_multi_join_key_index(
-                        &view.view_id,
-                        &view.sources[spec.source],
-                        spec,
-                    )
-                    .await?;
-                index.truncate(self.client()).await?;
-                index_states.push((spec.clone(), index));
+        // Join-key indexes are seeded lazily on the first refresh that needs
+        // them; a rebuilt view drops any previous index state so the lazy
+        // seeder sees the rebuilt source snapshot.
+        for spec in &index_specs {
+            let role = StateRole::MultiJoinKeyIndex(spec.position);
+            if let Some(existing) = self.metadata.get_state(&view.view_id, role).await? {
+                let table = self.open_table_by_id(&existing.table_id).await?;
+                self.metadata.unregister_state(&view.view_id, role).await?;
+                let _ = self
+                    .client
+                    .drop_table(&table.table_name, &table.namespace)
+                    .await;
             }
         }
 
@@ -2016,26 +2070,6 @@ impl IvmRuntime {
         let epoch = record.epoch;
         let mut commit_ids = Vec::new();
         let context = refresh_session();
-        for (spec, index) in &index_states {
-            let source = &view.sources[spec.source];
-            let current = filter_deletes(
-                self.groups_table_frame(
-                    &context,
-                    source,
-                    baselines[spec.source].groups.clone(),
-                )?,
-                change_column(source),
-            )?;
-            commit_ids.extend(
-                self.seed_multi_join_key_index(
-                    &context, index, source, spec, current, epoch,
-                )
-                .await?,
-            );
-        }
-        if !index_states.is_empty() {
-            self.checkpoint_epoch_states(&record).await?;
-        }
 
         if !baselines
             .iter()

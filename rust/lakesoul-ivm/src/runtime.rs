@@ -2848,6 +2848,18 @@ pub struct IvmRuntime {
     /// It is deliberately scoped to one source window: a right change starts
     /// a new window and invalidates every previous answer.
     semi_anti_right_keys: Mutex<SemiAntiRightKeyCache>,
+    /// Partition-version snapshots of mirror pairs (join pair index / output
+    /// state vs. their output MV) that were already verified in sync.  A
+    /// steady-state refresh usually appends the same epoch to both tables, so
+    /// checking the cheap metadata versions avoids a full scan of both tables
+    /// just to compare their maximum epoch.
+    mirror_sync: Mutex<HashMap<(String, String), MirrorSyncEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MirrorSyncEntry {
+    output_versions: Vec<PartitionVersion>,
+    mirror_versions: Vec<PartitionVersion>,
 }
 
 /// The shared right-key answers of one source window.
@@ -4090,6 +4102,58 @@ impl IvmRuntime {
         Ok((commit_ids, repaired_tables))
     }
 
+    /// Whether a mirror/output pair is still at the partition versions the
+    /// runtime last verified as in sync.  Metadata versions are cheap to
+    /// refresh and change on every append, so a crash or an external writer
+    /// invalidates the cached verification.
+    pub(crate) async fn mirror_is_synced(
+        &self,
+        mirror: &IvmTable,
+        output: &IvmTable,
+    ) -> Result<bool> {
+        let mirror_versions = output_partition_versions(&self.client, mirror).await?;
+        let output_versions = output_partition_versions(&self.client, output).await?;
+        let key = (mirror.table_id.clone(), output.table_id.clone());
+        let cached = self
+            .mirror_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned();
+        Ok(cached.is_some_and(|entry| {
+            entry.output_versions == output_versions
+                && entry.mirror_versions == mirror_versions
+        }))
+    }
+
+    /// Remember that a mirror/output pair just received the same write and is
+    /// known to be in sync.  Best effort: a metadata failure only means the
+    /// next refresh falls back to the epoch scan.
+    pub(crate) async fn remember_mirror_synced(
+        &self,
+        mirror: &IvmTable,
+        output: &IvmTable,
+    ) {
+        let Ok(mirror_versions) = output_partition_versions(&self.client, mirror).await
+        else {
+            return;
+        };
+        let Ok(output_versions) = output_partition_versions(&self.client, output).await
+        else {
+            return;
+        };
+        self.mirror_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                (mirror.table_id.clone(), output.table_id.clone()),
+                MirrorSyncEntry {
+                    output_versions,
+                    mirror_versions,
+                },
+            );
+    }
+
     /// Record the current auxiliary state versions on a pending epoch.
     ///
     /// This is called immediately after the state portion of a refresh so a
@@ -5310,6 +5374,7 @@ impl IvmRuntime {
             metadata,
             view_rows: Mutex::new(HashMap::new()),
             semi_anti_right_keys: Mutex::new(SemiAntiRightKeyCache::default()),
+            mirror_sync: Mutex::new(HashMap::new()),
         }
     }
 
