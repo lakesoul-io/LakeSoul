@@ -3671,106 +3671,6 @@ impl LeftJoinView {
     }
 }
 
-async fn latest_table_timestamp(
-    runtime: &IvmRuntime,
-    table: &IvmTable,
-) -> Result<Option<i64>> {
-    Ok(runtime
-        .client
-        .get_all_partition_info(&table.table_id)
-        .await?
-        .into_iter()
-        .map(|partition| partition.timestamp)
-        .max())
-}
-
-/// Whether a mirror state that is older than its output is still current
-/// because the output's newer versions are only compactions.
-///
-/// The output is written before its mirror, so a state timestamp older than
-/// the output means either a missed state write or an external compaction of
-/// the output.  If every output partition's latest commit is a compaction and
-/// the state is at least as new as the version before that compaction, the
-/// state already contains the same rows and does not need a full rewrite.
-async fn mirror_state_compaction_only(
-    runtime: &IvmRuntime,
-    state: &IvmTable,
-    output: &IvmTable,
-) -> Result<bool> {
-    let Some(state_timestamp) = latest_table_timestamp(runtime, state).await? else {
-        return Ok(false);
-    };
-    let Some(output_timestamp) = latest_table_timestamp(runtime, output).await? else {
-        return Ok(false);
-    };
-    if state_timestamp >= output_timestamp {
-        return Ok(true);
-    }
-    let versions = super::output_partition_versions(&runtime.client, output).await?;
-    if versions.is_empty() {
-        return Ok(false);
-    }
-    for version in versions {
-        if version.version <= 0 {
-            return Ok(false);
-        }
-        let Some(current) = runtime
-            .client
-            .get_partition_info_by_version(
-                &output.table_id,
-                &version.partition_desc,
-                version.version as i32,
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
-        if current.commit_op
-            != lakesoul_metadata_proto::entity::CommitOp::CompactionCommit as i32
-        {
-            return Ok(false);
-        }
-        let Some(previous) = runtime
-            .client
-            .get_partition_info_by_version(
-                &output.table_id,
-                &version.partition_desc,
-                (version.version - 1) as i32,
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
-        // A sequence of compactions may have run since the state was written.
-        // Walk back to the last non-compaction commit; the state only has to
-        // be at least as new as that data version.
-        let mut previous = previous;
-        let mut previous_version = version.version - 1;
-        while previous.commit_op
-            == lakesoul_metadata_proto::entity::CommitOp::CompactionCommit as i32
-            && previous_version > 0
-        {
-            previous_version -= 1;
-            let Some(earlier) = runtime
-                .client
-                .get_partition_info_by_version(
-                    &output.table_id,
-                    &version.partition_desc,
-                    previous_version as i32,
-                )
-                .await?
-            else {
-                return Ok(false);
-            };
-            previous = earlier;
-        }
-        if previous.timestamp > state_timestamp {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Whether a join view takes the keyed (upsert) path.
 fn join_is_keyed(view: &JoinView) -> bool {
     !view.left.primary_keys.is_empty() || !view.right.primary_keys.is_empty()
@@ -5438,6 +5338,53 @@ impl IvmRuntime {
     }
 }
 
+/// The largest epoch among a table's current logical rows.
+///
+/// A mirror state (the join pair index, the split-target state) holds
+/// the same rows as its output MV, epochs included, and every refresh
+/// appends the same delta frame to both (mirror first, output last).
+/// The mirror is therefore current exactly when its max epoch reaches
+/// the output's: a crash between the two appends leaves the output
+/// ahead, which the next refresh repairs with a full sync.  A
+/// timestamp comparison cannot express this: the mirror is always
+/// written just before the output, so its newest partition always
+/// looks older after a successful refresh.
+async fn max_table_epoch(runtime: &IvmRuntime, table: &IvmTable) -> Result<Option<i64>> {
+    let context = refresh_session_local();
+    let frame = runtime.current_table_frame(&context, table)?;
+    if frame
+        .schema()
+        .field_with_name(None, IVM_EPOCH_COLUMN)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    // The epoch column is Int64 in every MV schema this crate builds.
+    let frame = frame.select(vec![col(IVM_EPOCH_COLUMN)])?;
+    let mut maximum: Option<i64> = None;
+    for batch in frame.collect().await? {
+        if let Some(values) = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+        {
+            for value in values.values() {
+                maximum = Some(maximum.map_or(*value, |current| current.max(*value)));
+            }
+        }
+    }
+    Ok(maximum)
+}
+
+/// Whether a mirror's epoch watermark lags its output's.
+fn mirror_epoch_stale(mirror: Option<i64>, output: Option<i64>) -> bool {
+    match (mirror, output) {
+        (Some(mirror), Some(output)) => mirror < output,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
 impl IvmRuntime {
     /// Write a join refresh output and, when configured, its keyed output
     /// state table.  The state table has the same schema and primary keys as
@@ -5502,29 +5449,16 @@ impl IvmRuntime {
         let output_files = output.current_files(&self.client).await?;
         let state_files = state.current_files(&self.client).await?;
         let mut state_stale = state_files.is_empty() && !output_files.is_empty();
-        // The MV is written before its optional mirror state.  If the state
-        // commit failed after the MV commit, the state's latest partition
-        // timestamp is behind the MV's; repair it from the MV before applying
-        // the next window.  Equal timestamps are left alone.  A newer output
-        // compaction is not a missing state write: the compaction preserves
-        // the rows, so the mirror is still current.
-        if !state_stale
-            && !output_files.is_empty()
-            && latest_table_timestamp(self, state).await?
-                < latest_table_timestamp(self, output).await?
-        {
-            let compaction_only = mirror_state_compaction_only(self, state, output)
-                .await
-                .unwrap_or(false);
-            if compaction_only {
-                tracing::debug!(
-                    state = %state.table_name,
-                    output = %output.table_name,
-                    "join mirror timestamp difference is compaction only"
-                );
-            } else {
-                state_stale = true;
-            }
+        // The mirror is written before the MV in the same refresh; if that
+        // commit failed after the MV commit, the mirror's epoch watermark
+        // lags the MV's.  Repair it from the MV before applying the next
+        // window.  (A partition-timestamp comparison cannot see this: the
+        // mirror's newest partition always predates the MV's last write.)
+        if !state_stale && !output_files.is_empty() {
+            state_stale = mirror_epoch_stale(
+                max_table_epoch(self, state).await?,
+                max_table_epoch(self, output).await?,
+            );
         }
         if state_stale {
             self.sync_join_state(output, state).await
@@ -5589,24 +5523,14 @@ impl IvmRuntime {
                 let output_files = output.current_files(&self.client).await?;
                 let index_files = table.current_files(&self.client).await?;
                 let mut stale = index_files.is_empty() && !output_files.is_empty();
-                if !stale
-                    && !output_files.is_empty()
-                    && latest_table_timestamp(self, &table).await?
-                        < latest_table_timestamp(self, output).await?
-                {
-                    let compaction_only =
-                        mirror_state_compaction_only(self, &table, output)
-                            .await
-                            .unwrap_or(false);
-                    if compaction_only {
-                        tracing::debug!(
-                            index = %table.table_name,
-                            output = %output.table_name,
-                            "join pair index timestamp difference is compaction only"
-                        );
-                    } else {
-                        stale = true;
-                    }
+                if !stale && !output_files.is_empty() {
+                    // The index is appended before the MV in the same
+                    // refresh, so its partitions always look older; the
+                    // epoch watermark is the reliable currency signal.
+                    stale = mirror_epoch_stale(
+                        max_table_epoch(self, &table).await?,
+                        max_table_epoch(self, output).await?,
+                    );
                 }
                 if stale {
                     // The MV is committed before this duplicate index.  A
