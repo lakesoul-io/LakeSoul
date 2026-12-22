@@ -2931,11 +2931,15 @@ class LakeSoulScan:
         return read_lakesoul(self)
 
     def to_daft(self) -> Any:
+        from lakesoul.daft import _require_daft, read_lakesoul
+
+        # Resolve the optional dependency before inspecting scan state: callers
+        # may invoke this method with a placeholder object, and the documented
+        # failure is the lakesoul[daft] install hint, not an attribute error.
+        _require_daft()
         limit = self._text_order_limit()
         if limit is not None:
             from daft import col
-
-            from lakesoul.daft import read_lakesoul
 
             dataframe = read_lakesoul(self)
             sorting = [col(TEXT_SEARCH_SCORE_COLUMN)]
@@ -2948,8 +2952,6 @@ class LakeSoulScan:
             if not self._text_order_requested_scores():
                 dataframe = dataframe.exclude(TEXT_SEARCH_SCORE_COLUMN)
             return dataframe
-        from lakesoul.daft import read_lakesoul
-
         return read_lakesoul(self)
 
     def to_torch(self) -> Any:
