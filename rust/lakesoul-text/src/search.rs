@@ -75,8 +75,9 @@ pub(crate) fn has_query_syntax(query: &str) -> bool {
 }
 
 /// `~` and `^` are only explicit operators when they follow an ASCII word and
-/// are followed by a number; this keeps natural expressions such as
-/// `1~9` and `x^2` on the term-OR path while retaining `apple~1` and `apple^2`.
+/// are followed by a number: `apple~1`, `apple^2`, and single-letter powers
+/// such as `x^2` use QueryParser. Numeric ranges such as `1~9` have no ASCII
+/// letter before the operator and stay on the term-OR path.
 fn has_fuzzy_or_boost(word: &str, operator: char) -> bool {
     let Some((before, after)) = word.split_once(operator) else {
         return false;
@@ -369,6 +370,7 @@ mod tests {
             "8*13米地基怎么设计",
             "照片16:9与18:9的区别",
             "what type of substance minimizes h+ and oh- changes",
+            "1~9",
         ] {
             assert!(!has_query_syntax(query), "unexpected syntax: {query}");
         }
@@ -389,6 +391,7 @@ mod tests {
             "*.xaml",
             "apple~1",
             "apple^2",
+            "x^2",
             "[1 TO 5]",
             "apple\\ pie",
         ] {

@@ -2619,6 +2619,7 @@ class LakeSoulScan:
         _time_zone: str | None = None,
         _snapshot: int | None = None,
         _tag: str | None = None,
+        _text_score_explicit: bool | None = None,
     ) -> None:
         _validate_scan_runtime_options(
             batch_size=batch_size,
@@ -2629,6 +2630,11 @@ class LakeSoulScan:
         self._table = table
         self._partitions = dict(partitions)
         self._columns = columns
+        self._text_score_explicit = (
+            columns is not None and TEXT_SEARCH_SCORE_COLUMN in columns
+            if _text_score_explicit is None
+            else _text_score_explicit
+        )
         self._filter = filter
         self._batch_size = batch_size
         self._thread_count = thread_count
@@ -2660,7 +2666,7 @@ class LakeSoulScan:
 
     @property
     def schema(self) -> pa.Schema:
-        scan_config = self.to_scan_config()
+        scan_config = self._scan_config()
         if self._columns is None:
             return scan_config.schema
         from lakesoul.arrow.dataset import schema_projection
@@ -2668,7 +2674,13 @@ class LakeSoulScan:
         return schema_projection(scan_config.schema, list(self._columns))
 
     def select(self, *columns: str | Sequence[str]) -> LakeSoulScan:
-        return self._replace(columns=_normalize_variadic_columns(columns))
+        normalized = _normalize_variadic_columns(columns)
+        return self._replace(
+            columns=normalized,
+            _text_score_explicit=(
+                normalized is not None and TEXT_SEARCH_SCORE_COLUMN in normalized
+            ),
+        )
 
     def filter(self, expression: ds.Expression | None) -> LakeSoulScan:
         return self._replace(filter=_validate_filter(expression))
@@ -2784,12 +2796,19 @@ class LakeSoulScan:
         return None, commits
 
     def to_arrow_dataset(self) -> ds.Dataset:
+        self._require_unsupported_text_order("to_arrow_dataset")
         from lakesoul.arrow import lakesoul_dataset
 
-        return lakesoul_dataset(self.to_scan_config())
+        return lakesoul_dataset(self._scan_config())
 
     def to_scan_config(self) -> Any:
+        self._require_unsupported_text_order("to_scan_config")
         return self._scan_config()
+
+    def _raw_arrow_dataset(self) -> ds.Dataset:
+        from lakesoul.arrow import lakesoul_dataset
+
+        return lakesoul_dataset(self._scan_config())
 
     def _text_order_limit(self) -> int | None:
         """Return the global BM25 top-k limit when ordered text scan is on.
@@ -2801,44 +2820,7 @@ class LakeSoulScan:
         ``LakeSoulTextSearchExec``), then the global top-k is sorted by BM25
         score and truncated to ``k``.
         """
-        options = self._reader_options
-        order_by = options.get("text_search_order_by")
-        if order_by is None or str(order_by).strip().lower() in {
-            "",
-            "false",
-            "0",
-            "no",
-        }:
-            if "text_search_limit" in options:
-                raise ValueError(
-                    "text_search_limit requires text_search_order_by='true'"
-                )
-            return None
-        normalized = str(order_by).strip().lower()
-        if normalized not in {"true", "1", "yes", "score", "score_desc"}:
-            raise ValueError(
-                "text_search_order_by must be 'true' (or 'score_desc'), "
-                f"got {order_by!r}"
-            )
-        limit_raw = options.get("text_search_limit")
-        if limit_raw is None:
-            raise ValueError(
-                "text_search_order_by requires text_search_limit; it has the "
-                "same meaning as SQL LIMIT for ORDER BY text_score DESC"
-            )
-        if isinstance(limit_raw, bool):
-            raise ValueError(
-                f"text_search_limit must be a positive integer, got {limit_raw!r}"
-            )
-        try:
-            limit = int(str(limit_raw).strip())
-        except (TypeError, ValueError) as error:
-            raise ValueError(
-                f"text_search_limit must be a positive integer, got {limit_raw!r}"
-            ) from error
-        if limit < 1:
-            raise ValueError(f"text_search_limit must be >= 1, got {limit_raw!r}")
-        return limit
+        return _text_order_limit_from_options(self._reader_options)
 
     def _text_order_requested_scores(self) -> bool:
         return (
@@ -2846,18 +2828,50 @@ class LakeSoulScan:
             == "true"
         )
 
+    def _text_keep_score(self) -> bool:
+        """Whether the output should retain the reserved BM25 score column."""
+        return self._text_order_requested_scores() or self._text_score_explicit
+
+    def _text_output_columns(self) -> tuple[str, ...] | None:
+        """Columns the caller asked for, after internal PK/score additions."""
+        if self._columns is None:
+            return None
+        if self._text_keep_score():
+            return self._columns
+        return tuple(
+            column for column in self._columns if column != TEXT_SEARCH_SCORE_COLUMN
+        )
+
+    def _text_read_columns(self) -> tuple[str, ...] | None:
+        """Projection to read, including PKs and score needed for ordering.
+
+        Ordered scans must read every primary-key column even when the caller
+        projected only payload columns: the native verifier needs the PK, and
+        the global top-k tie-break sorts by PK ascending.
+        """
+        if self._columns is None:
+            return None
+        columns = list(self._columns)
+        for primary_key in self._table.primary_keys:
+            if primary_key not in columns:
+                columns.append(primary_key)
+        if TEXT_SEARCH_SCORE_COLUMN not in columns:
+            columns.append(TEXT_SEARCH_SCORE_COLUMN)
+        return tuple(columns)
+
     def _ordered_text_table(self) -> pa.Table:
         """Materialize candidates, then apply the SQL-equivalent global top-k."""
         limit = self._text_order_limit()
         if limit is None:
             raise ValueError("ordered text scan was not requested")
-        read_columns = list(self._columns) if self._columns is not None else None
-        if read_columns is not None and TEXT_SEARCH_SCORE_COLUMN not in read_columns:
-            read_columns.append(TEXT_SEARCH_SCORE_COLUMN)
+        read_columns = self._text_read_columns()
         read_started = time.perf_counter()
         reader = (
-            self.to_arrow_dataset()
-            .scanner(columns=read_columns, filter=self._filter)
+            self._raw_arrow_dataset()
+            .scanner(
+                columns=list(read_columns) if read_columns is not None else None,
+                filter=self._filter,
+            )
             .to_reader()
         )
         try:
@@ -2870,9 +2884,9 @@ class LakeSoulScan:
         candidate_rows = table.num_rows
         sort_started = time.perf_counter()
         sorting: list[tuple[str, str]] = [(TEXT_SEARCH_SCORE_COLUMN, "descending")]
-        primary_keys = tuple(self._table.primary_keys)
-        if primary_keys and primary_keys[0] in table.column_names:
-            sorting.append((primary_keys[0], "ascending"))
+        for primary_key in self._table.primary_keys:
+            if primary_key in table.column_names:
+                sorting.append((primary_key, "ascending"))
         table = table.sort_by(sorting).slice(0, limit)
         sort_ms = (time.perf_counter() - sort_started) * 1000.0
         if os.environ.get("LAKESOUL_TEXT_SEARCH_PROFILE"):
@@ -2881,8 +2895,11 @@ class LakeSoulScan:
                 file=sys.stderr,
                 flush=True,
             )
-        if (
-            not self._text_order_requested_scores()
+        wanted = self._text_output_columns()
+        if wanted is not None:
+            table = table.select(list(wanted))
+        elif (
+            not self._text_keep_score()
             and TEXT_SEARCH_SCORE_COLUMN in table.column_names
         ):
             table = table.drop([TEXT_SEARCH_SCORE_COLUMN])
@@ -2941,15 +2958,25 @@ class LakeSoulScan:
         if limit is not None:
             from daft import col
 
-            dataframe = read_lakesoul(self)
+            from lakesoul.daft.source import LakeSoulDataSource
+
+            read_columns = self._text_read_columns()
+            dataframe = LakeSoulDataSource(
+                self._scan_config(),
+                columns=read_columns,
+                partition_columns=self._table.partition_by,
+            ).read()
             sorting = [col(TEXT_SEARCH_SCORE_COLUMN)]
             descending = [True]
-            primary_keys = tuple(self._table.primary_keys)
-            if primary_keys and primary_keys[0] in dataframe.column_names:
-                sorting.append(col(primary_keys[0]))
-                descending.append(False)
+            for primary_key in self._table.primary_keys:
+                if primary_key in dataframe.column_names:
+                    sorting.append(col(primary_key))
+                    descending.append(False)
             dataframe = dataframe.sort(sorting, desc=descending).limit(limit)
-            if not self._text_order_requested_scores():
+            wanted = self._text_output_columns()
+            if wanted is not None:
+                dataframe = dataframe.select(*wanted)
+            elif not self._text_keep_score():
                 dataframe = dataframe.exclude(TEXT_SEARCH_SCORE_COLUMN)
             return dataframe
         return read_lakesoul(self)
@@ -3037,61 +3064,34 @@ class LakeSoulScan:
                     "set 'text_search_column' explicitly"
                 )
             reader_options["text_search_column"] = column
-        order_by = reader_options.get("text_search_order_by")
-        if order_by is not None:
-            normalized = str(order_by).strip().lower()
-            if normalized not in {"true", "1", "yes", "score", "score_desc"}:
-                raise ValueError(
-                    "text_search_order_by must be 'true' (or 'score_desc'), "
-                    f"got {order_by!r}"
-                )
-            limit_raw = reader_options.get("text_search_limit")
-            if limit_raw is None:
-                raise ValueError(
-                    "text_search_order_by requires text_search_limit; it has "
-                    "the same meaning as SQL LIMIT for ORDER BY text_score DESC"
-                )
-            if isinstance(limit_raw, bool):
-                raise ValueError(
-                    f"text_search_limit must be a positive integer, got {limit_raw!r}"
-                )
-            try:
-                limit = int(str(limit_raw).strip())
-            except (TypeError, ValueError) as error:
-                raise ValueError(
-                    f"text_search_limit must be a positive integer, got {limit_raw!r}"
-                ) from error
-            if limit < 1:
-                raise ValueError(f"text_search_limit must be >= 1, got {limit_raw!r}")
-            # Mirror LakeSoulTextSearchExec: every bucket takes
-            # max(10 * LIMIT, 100) candidates, then the global top-k is selected
-            # by BM25 score.  Scores are required to sort globally.
-            reader_options["text_search_order_by"] = "true"
-            reader_options["text_search_limit"] = str(limit)
-            reader_options["text_search_scores"] = "true"
-            reader_options["text_search_verify"] = "true"
-            reader_options["text_search_top_k"] = str(max(10 * limit, 100))
-            cfg = next((c for c in configs if c.get("column") == column), None)
-            if cfg is not None:
-                # The native reader enables the exact-cover index-only fast
-                # path only when the index header matches this analyzer and a
-                # single split covers the bucket's only active data file.
-                reader_options["text_search_index_only"] = "true"
-                reader_options["text_search_expected_tokenizer"] = str(
-                    cfg.get("tokenizer", "jieba")
-                )
-                reader_options["text_search_expected_positions"] = str(
-                    bool(cfg.get("with_positions", True))
-                ).lower()
-                reader_options["text_search_expected_stored"] = str(
-                    bool(cfg.get("stored", False))
-                ).lower()
-        else:
-            if "text_search_limit" in reader_options:
-                raise ValueError(
-                    "text_search_limit requires text_search_order_by='true'"
-                )
+        limit = _text_order_limit_from_options(reader_options)
+        if limit is None:
+            reader_options.pop("text_search_order_by", None)
             reader_options.setdefault("text_search_top_k", "10")
+            return
+        # Mirror LakeSoulTextSearchExec: every bucket takes
+        # max(10 * LIMIT, 100) candidates, then the global top-k is selected
+        # by BM25 score.  Scores are required to sort globally.
+        reader_options["text_search_order_by"] = "true"
+        reader_options["text_search_limit"] = str(limit)
+        reader_options["text_search_scores"] = "true"
+        reader_options["text_search_verify"] = "true"
+        reader_options["text_search_top_k"] = str(max(10 * limit, 100))
+        cfg = next((c for c in configs if c.get("column") == column), None)
+        if cfg is not None:
+            # The native reader enables the exact-cover index-only fast
+            # path only when the index header matches this analyzer and a
+            # single split covers the bucket's only active data file.
+            reader_options["text_search_index_only"] = "true"
+            reader_options["text_search_expected_tokenizer"] = str(
+                cfg.get("tokenizer", "jieba")
+            )
+            reader_options["text_search_expected_positions"] = str(
+                bool(cfg.get("with_positions", True))
+            ).lower()
+            reader_options["text_search_expected_stored"] = str(
+                bool(cfg.get("stored", False))
+            ).lower()
 
     def _scan_config(self) -> Any:
         from lakesoul.arrow import LakeSoulScanConfig
@@ -3146,6 +3146,7 @@ class LakeSoulScan:
             "_time_zone": self._time_zone,
             "_snapshot": self._snapshot,
             "_tag": self._tag,
+            "_text_score_explicit": self._text_score_explicit,
         }
         values.update(updates)
         # A score-requesting scan must read the reserved score column; add it
@@ -3168,6 +3169,49 @@ class LakeSoulScan:
         ):
             values["columns"] = (*values["columns"], VECTOR_DISTANCE_COLUMN)
         return LakeSoulScan(**values)
+
+
+_TEXT_ORDER_TRUE = frozenset({"true", "1", "yes", "score", "score_desc"})
+_TEXT_ORDER_FALSE = frozenset({"", "false", "0", "no"})
+
+
+def _text_order_limit_from_options(options: Mapping[str, Any]) -> int | None:
+    """Validate ordered-text options and return the top-k limit, if enabled.
+
+    Shared by ``LakeSoulScan._text_order_limit`` and
+    ``LakeSoulScan._resolve_text_search_options`` so explicit ``false`` values
+    are treated as disabled in both places.
+    """
+    order_by = options.get("text_search_order_by")
+    normalized = "" if order_by is None else str(order_by).strip().lower()
+    if normalized in _TEXT_ORDER_FALSE:
+        if "text_search_limit" in options:
+            raise ValueError("text_search_limit requires text_search_order_by='true'")
+        return None
+    if normalized not in _TEXT_ORDER_TRUE:
+        raise ValueError(
+            "text_search_order_by must be 'true' (or 'score_desc') or 'false', "
+            f"got {order_by!r}"
+        )
+    limit_raw = options.get("text_search_limit")
+    if limit_raw is None:
+        raise ValueError(
+            "text_search_order_by requires text_search_limit; it has the "
+            "same meaning as SQL LIMIT for ORDER BY text_score DESC"
+        )
+    if isinstance(limit_raw, bool):
+        raise ValueError(
+            f"text_search_limit must be a positive integer, got {limit_raw!r}"
+        )
+    try:
+        limit = int(str(limit_raw).strip())
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"text_search_limit must be a positive integer, got {limit_raw!r}"
+        ) from error
+    if limit < 1:
+        raise ValueError(f"text_search_limit must be >= 1, got {limit_raw!r}")
+    return limit
 
 
 def _text_search_uses_scores(options: Mapping[str, Any]) -> bool:

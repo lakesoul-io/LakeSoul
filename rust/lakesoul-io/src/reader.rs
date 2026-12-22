@@ -1302,6 +1302,12 @@ fn text_index_only_stream(
     if shards.len() != 1 || !shards[0].is_kind(lakesoul_common::IndexKind::Text) {
         return Ok(None);
     }
+    // Mutation/delete chains require merge-on-read verification. Text commits
+    // are split-based today; keep this guard explicit so the fast path cannot
+    // silently outgrow its exact-cover assumptions.
+    if shards[0].mutation_head.is_some() || shards[0].mutation_records != 0 {
+        return Ok(None);
+    }
     let Ok(splits) = shards[0].segments_as::<lakesoul_text::TextSplitEntry>() else {
         return Ok(None);
     };

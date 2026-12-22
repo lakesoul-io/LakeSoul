@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import time
+from urllib.parse import urlparse
 
 import pyarrow as pa
 import pytest
@@ -109,15 +112,104 @@ def _ordered_scan(table: object, query: str, limit: int, *, scores: bool = False
     return table.scan(columns=cols).options(reader_options=options)
 
 
-def _sql_ids(table: object, query: str, limit: int) -> list[int]:
+def _sql_column(table: object, query: str, limit: int, column: str) -> list[object]:
     literal = "'" + query.replace("'", "''") + "'"
     sql = (
-        f'SELECT id FROM "lakesoul"."{NAMESPACE}"."{table.name}" '
+        f'SELECT {column} FROM "lakesoul"."{NAMESPACE}"."{table.name}" '
         f"WHERE text_match(body, {literal}) "
         f"ORDER BY text_score(body, {literal}) DESC LIMIT {limit}"
     )
     session = table.catalog.session()
-    return [int(value) for value in session.sql(sql).column("id").to_pylist()]
+    return session.sql(sql).column(column).to_pylist()
+
+
+def _sql_ids(table: object, query: str, limit: int) -> list[int]:
+    return [int(value) for value in _sql_column(table, query, limit, "id")]
+
+
+def _sql_scores(table: object, query: str, limit: int) -> list[float]:
+    literal = "'" + query.replace("'", "''") + "'"
+    sql = (
+        f'SELECT text_score(body, {literal}) AS "__lakesoul_text_score" '
+        f'FROM "lakesoul"."{NAMESPACE}"."{table.name}" '
+        f"WHERE text_match(body, {literal}) "
+        f"ORDER BY text_score(body, {literal}) DESC LIMIT {limit}"
+    )
+    session = table.catalog.session()
+    return [
+        float(value)
+        for value in session.sql(sql).column("__lakesoul_text_score").to_pylist()
+    ]
+
+
+def _ordered_options(query: str, limit: int) -> dict[str, str]:
+    return {
+        "text_search_query": query,
+        "text_search_order_by": "true",
+        "text_search_limit": str(limit),
+    }
+
+
+def _text_lease_ids(marker: str) -> set[str]:
+    """Read-only probe of text index_lease rows for a table marker."""
+    psql = shutil.which("psql")
+    assert psql, "psql is required to observe text index lease release"
+    configured = os.environ.get(
+        "LAKESOUL_PG_URL",
+        "postgresql://lakesoul_test:lakesoul_test@localhost:5432/lakesoul_test",
+    ).removeprefix("jdbc:")
+    parsed = urlparse(configured)
+    assert parsed.scheme in {"postgres", "postgresql"}
+    env = os.environ.copy()
+    env["PGPASSWORD"] = os.environ.get("LAKESOUL_PG_PASSWORD", "lakesoul_test")
+    env["PGOPTIONS"] = "-c default_transaction_read_only=on -c statement_timeout=5000"
+    literal = "'" + marker.replace("'", "''") + "'"
+    sql = (
+        "SELECT l.lease_id FROM index_lease l "
+        "JOIN index_shard s ON s.shard_id = l.shard_id "
+        f"WHERE s.kind = 'text' AND s.index_prefix LIKE {literal}"
+    )
+    result = subprocess.run(
+        [
+            psql,
+            "-X",
+            "--no-psqlrc",
+            "-tA",
+            "--set=ON_ERROR_STOP=1",
+            "--host",
+            parsed.hostname or "localhost",
+            "--port",
+            str(parsed.port or 5432),
+            "--username",
+            os.environ.get("LAKESOUL_PG_USERNAME", "lakesoul_test"),
+            "--dbname",
+            parsed.path.lstrip("/"),
+            "--command",
+            sql,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, (
+        "read-only index_lease observation failed: " + result.stderr
+    )
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}
+
+
+def _assert_text_leases_released(marker: str, baseline: set[str]) -> None:
+    deadline = time.monotonic() + 5.0
+    while True:
+        current = _text_lease_ids(marker) - baseline
+        if not current:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"text index leases were not released: {sorted(current)}"
+            )
+        time.sleep(0.05)
 
 
 def test_ordered_scan_matches_sql_and_hides_score() -> None:
@@ -174,12 +266,15 @@ def test_repeated_zero_result_scan_releases_multibucket_leases() -> None:
     table, table_path = _create_table(
         "text_scan_order_lease_release", hash_bucket_num=4
     )
+    marker = f"%{table.name}%"
+    baseline_leases = _text_lease_ids(marker)
     try:
         for _ in range(12):
             empty = _ordered_scan(table, "no_such_term_83d1", 5).to_arrow_table()
             assert empty.num_rows == 0
             matches = _ordered_scan(table, "apple", 3).to_arrow_table()
             assert matches.column("id").to_pylist() == _sql_ids(table, "apple", 3)
+        _assert_text_leases_released(marker, baseline_leases)
     finally:
         table.drop()
         shutil.rmtree(table_path, ignore_errors=True)
@@ -215,6 +310,139 @@ def test_ordered_scan_validates_limit() -> None:
         )
         with pytest.raises(ValueError, match="text_search_limit"):
             scan.to_arrow_table()
+
+        scan = table.scan(columns=("id",)).options(
+            reader_options={
+                "text_search_query": "apple",
+                "text_search_order_by": "false",
+                "text_search_limit": "10",
+            }
+        )
+        with pytest.raises(ValueError, match="text_search_order_by"):
+            scan.to_arrow_table()
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_ordered_scan_projection_without_primary_key_keeps_tie_break() -> None:
+    table, table_path = _create_table("text_scan_order_projection", hash_bucket_num=1)
+    options = _ordered_options("apple", 3)
+    try:
+        # With one bucket, rows 2/3/5/6/7 have equal BM25 scores; the tie-break
+        # is primary key ascending, so the top three are 1 (higher tf), 2, 3.
+        # Sorting by PK requires reading it even when only body was projected.
+        assert _sql_ids(table, "apple", 3) == [1, 2, 3]
+        expected_bodies = _sql_column(table, "apple", 3, "body")
+
+        scanned = (
+            table.scan(columns=("body",)).options(reader_options=options)
+        ).to_arrow_table()
+        assert scanned.column_names == ["body"]
+        assert scanned.column("body").to_pylist() == expected_bodies
+
+        chained = (
+            table.scan().select("body").options(reader_options=options).to_arrow_table()
+        )
+        assert chained.column_names == ["body"]
+        assert chained.column("body").to_pylist() == expected_bodies
+
+        daft = (
+            table.scan(columns=("body",))
+            .options(reader_options=options)
+            .to_daft()
+            .collect()
+            .to_arrow()
+        )
+        assert daft.column_names == ["body"]
+        assert daft.column("body").to_pylist() == expected_bodies
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_ordered_scan_keeps_explicitly_projected_score() -> None:
+    table, table_path = _create_table(
+        "text_scan_order_explicit_score", hash_bucket_num=1
+    )
+    options = _ordered_options("apple", 3)
+    try:
+        expected_ids = _sql_ids(table, "apple", 3)
+        expected_scores = _sql_scores(table, "apple", 3)
+
+        both = (
+            table.scan(columns=("id", "__lakesoul_text_score"))
+            .options(reader_options=options)
+            .to_arrow_table()
+        )
+        assert both.column_names == ["id", "__lakesoul_text_score"]
+        assert both.column("id").to_pylist() == expected_ids
+        assert both.column("__lakesoul_text_score").to_pylist() == pytest.approx(
+            expected_scores
+        )
+
+        score_only = (
+            table.scan(columns=("__lakesoul_text_score",))
+            .options(reader_options=options)
+            .to_arrow_table()
+        )
+        assert score_only.column_names == ["__lakesoul_text_score"]
+        assert score_only.column("__lakesoul_text_score").to_pylist() == pytest.approx(
+            expected_scores
+        )
+
+        # Payload + explicit score falls back to verified row reads; the
+        # internal PK used for verification/sorting must not be returned.
+        body_and_score = (
+            table.scan(columns=("body", "__lakesoul_text_score"))
+            .options(reader_options=options)
+            .to_arrow_table()
+        )
+        assert body_and_score.column_names == ["body", "__lakesoul_text_score"]
+        assert body_and_score.column("body").to_pylist() == _sql_column(
+            table, "apple", 3, "body"
+        )
+        assert body_and_score.column(
+            "__lakesoul_text_score"
+        ).to_pylist() == pytest.approx(expected_scores)
+
+        daft = (
+            table.scan(columns=("id", "__lakesoul_text_score"))
+            .options(reader_options=options)
+            .to_daft()
+            .collect()
+            .to_arrow()
+        )
+        assert daft.column_names == ["id", "__lakesoul_text_score"]
+        assert daft.column("id").to_pylist() == expected_ids
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_ordered_scan_accepts_false_and_rejects_config_apis() -> None:
+    table, table_path = _create_table("text_scan_order_false_option")
+    try:
+        disabled = (
+            table.scan(columns=("id",))
+            .options(
+                reader_options={
+                    "text_search_query": "apple",
+                    "text_search_order_by": "false",
+                }
+            )
+            .to_arrow_table()
+        )
+        assert disabled.column_names == ["id"]
+        assert disabled.num_rows > 0
+
+        ordered = _ordered_scan(table, "apple", 3)
+        with pytest.raises(ValueError, match="not supported for to_arrow_dataset"):
+            ordered.to_arrow_dataset()
+        with pytest.raises(ValueError, match="not supported for to_scan_config"):
+            ordered.to_scan_config()
+        # The schema property still resolves the underlying scan schema.
+        assert "__lakesoul_text_score" in ordered.schema.names
     finally:
         table.drop()
         shutil.rmtree(table_path, ignore_errors=True)

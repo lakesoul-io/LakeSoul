@@ -197,7 +197,11 @@ impl LakeSoulTextSearchExec {
                 let exact_single_file = view.segments.len() == 1
                     && view.segments[0].data_files.len() == 1
                     && view.segments[0].data_files[0] == file_uris[0];
-                index_only_eligible = same_config && exact_single_file;
+                // Text commits are split-based today, but keep the fast path
+                // conservative: mutation semantics require verification.
+                let no_mutations =
+                    view.mutation_head.is_none() && view.mutation_records == 0;
+                index_only_eligible = same_config && exact_single_file && no_mutations;
             }
             if !lakesoul_io::index::cache::is_loaded(
                 IndexKind::Text,
@@ -476,10 +480,20 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
         let resolve_started = std::time::Instant::now();
         let mut configs = Vec::with_capacity(self.file_groups.len());
         for (group, values) in self.file_groups.iter().zip(&self.partition_values) {
-            let config = tokio::task::block_in_place(|| {
+            let config = match tokio::task::block_in_place(|| {
                 lakesoul_io::session::GLOBAL_RUNTIME
                     .block_on(self.reader_config(group, values))
-            })?;
+            }) {
+                Ok(config) => config,
+                Err(error) => {
+                    // Earlier bucket configs may hold index leases; drop them
+                    // with the process-wide runtime entered so release tasks
+                    // survive this DataFusion session.
+                    let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
+                    drop(configs);
+                    return Err(error);
+                }
+            };
             configs.push(config);
         }
         let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
@@ -492,16 +506,26 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
                 .map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
             let mut sync_reader =
                 SyncSendableMutableLakeSoulReader::new_with_global_runtime(reader);
-            sync_reader
-                .start_blocked()
-                .map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
-            let mut batches = Vec::new();
-            while let Some(batch) = sync_reader.next_rb_blocked() {
-                let batch =
-                    batch.map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
-                batches.push(batch);
-            }
-            Ok(batches)
+            let result: DFResult<Vec<arrow::record_batch::RecordBatch>> = (|| {
+                sync_reader
+                    .start_blocked()
+                    .map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
+                let mut batches = Vec::new();
+                while let Some(batch) = sync_reader.next_rb_blocked() {
+                    let batch = batch
+                        .map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
+                    batches.push(batch);
+                }
+                Ok(batches)
+            })(
+            );
+            // Drop the reader (and its text index leases) with the process-wide
+            // runtime entered. The DataFusion session runtime may shut down
+            // before fire-and-forget lease releases run, leaving lease rows
+            // behind until TTL expiry.
+            let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
+            drop(sync_reader);
+            result
         }
 
         let read_started = std::time::Instant::now();
@@ -538,8 +562,7 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
         let input_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
         let sort_started = std::time::Instant::now();
         let batches = if self.text_search.order_by {
-            let primary_key = self.primary_keys.first().map(String::as_str);
-            order_by_score(batches, self.text_search.top_k, &schema, primary_key)?
+            order_by_score(batches, self.text_search.top_k, &schema, &self.primary_keys)?
         } else {
             project_batches(batches, &schema)?
         };
@@ -656,13 +679,14 @@ fn index_only_reader_schema(
 /// truncated to the global `top_k`, then project to `output_schema` (which
 /// drops the internal score column).
 ///
-/// Ties are broken by the primary key ascending so the global top-k is
-/// deterministic and matches the Python ordered scan's ranking.
+/// Ties are broken by the primary-key columns ascending (all of them, in
+/// order) so the global top-k is deterministic and matches the Python ordered
+/// scan's ranking.
 fn order_by_score(
     batches: Vec<arrow::record_batch::RecordBatch>,
     top_k: usize,
     output_schema: &SchemaRef,
-    primary_key: Option<&str>,
+    primary_keys: &[String],
 ) -> DFResult<Vec<arrow::record_batch::RecordBatch>> {
     let batches: Vec<_> = batches
         .into_iter()
@@ -688,16 +712,16 @@ fn order_by_score(
             nulls_first: false,
         }),
     }];
-    if let Some(primary_key) = primary_key
-        && let Ok(pk_index) = combined.schema().index_of(primary_key)
-    {
-        sort_columns.push(arrow::compute::SortColumn {
-            values: Arc::clone(combined.column(pk_index)),
-            options: Some(arrow::compute::SortOptions {
-                descending: false,
-                nulls_first: false,
-            }),
-        });
+    for primary_key in primary_keys {
+        if let Ok(pk_index) = combined.schema().index_of(primary_key) {
+            sort_columns.push(arrow::compute::SortColumn {
+                values: Arc::clone(combined.column(pk_index)),
+                options: Some(arrow::compute::SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                }),
+            });
+        }
     }
     let indices = arrow::compute::lexsort_to_indices(&sort_columns, None)?;
     let limit = top_k.min(indices.len());
@@ -711,4 +735,54 @@ fn order_by_score(
         Arc::clone(output_schema),
         columns,
     )?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Float32Array, Int64Array, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    #[test]
+    fn order_by_score_breaks_ties_by_all_primary_keys() {
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new(TEXT_SCORE_FIELD, DataType::Float32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(StringArray::from(vec!["b", "a", "a", "b"])),
+                Arc::new(Int64Array::from(vec![2, 2, 1, 1])),
+                Arc::new(Float32Array::from(vec![1.0, 1.0, 1.0, 1.0])),
+            ],
+        )
+        .unwrap();
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let sorted = order_by_score(
+            vec![batch],
+            4,
+            &output_schema,
+            &["tenant".to_string(), "id".to_string()],
+        )
+        .unwrap();
+        let tenants = sorted[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let ids = sorted[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let rows: Vec<(&str, i64)> = (0..sorted[0].num_rows())
+            .map(|index| (tenants.value(index), ids.value(index)))
+            .collect();
+        assert_eq!(rows, vec![("a", 1), ("a", 2), ("b", 1), ("b", 2)]);
+    }
 }
