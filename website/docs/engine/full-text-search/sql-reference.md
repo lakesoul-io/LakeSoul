@@ -79,10 +79,12 @@ but do not use the top-k index path.
   ordinary text; only explicit syntax (quoted phrases, standalone
   `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, `text:` field prefix,
   prefix/suffix wildcards, `~`/`^`) uses the query parser.
-- Exact-cover queries (no CDC, one active file, one split, matching analyzer,
-  PK/score-only projection) use the index-only fast path. Queries with extra
-  predicates (for example `AND id > 0`) or payload projections still read and
-  verify rows; extra predicates are evaluated after `LIMIT`.
+- Exact-cover queries (one split covering every active file of the bucket,
+  matching analyzer, PK/score-only projection, no pending mutations; CDC tables
+  also need a CDC-visible split built by a full rebuild) use the index-only fast
+  path. CDC writes rebuild the touched shard from all active files. Queries with
+  extra predicates (for example `AND id > 0`) or payload projections still read
+  and verify rows; extra predicates are evaluated after `LIMIT`.
 
 ## Tokenizers
 

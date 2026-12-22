@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul 提供基于 **Tantivy** 的全文检索能力。索引与表数据存放在同一对象存储上，随数据写入增量构建，可通过 scan API、Daft 或 DataFusion SQL 引擎进行检索。
 
-由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于无 CDC、单活动文件、单 split 完整覆盖且 analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数；更新、追加、compaction、CDC、payload 投影与额外过滤仍走精确校验。
+由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于单个 split 覆盖 bucket 全部活动文件、analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数。CDC 表在 split 由 CDC 可见行构建（merge-on-read 后过滤 delete 墓碑）时同样满足条件；CDC 写会从完整活动快照重建为单个这样的 split。旧格式/增量多 split 索引、payload 投影与额外过滤仍走精确校验。
 
 Python SDK 支持：
 
@@ -291,6 +291,7 @@ LIMIT 10;
 - 存在多个文本列时必须显式指定 `text_search_column`/`column`。
 - 短语查询需要 `with_positions=true`（默认）；关闭位置后仅支持词项/布尔查询。
 - `write_ray` 不会构建或更新二级索引；请使用 `build_text_index()`。
+- CDC 表每次写入都会从全部活动文件重建受影响 shard（Phase 1 为全量快照重建，未使用增量 delta/mutation 链）。旧格式/增量多 split CDC 索引、活动文件集合与当前 split 覆盖不一致的时间旅行快照、以及全删除后无 split 的 shard 会回退到精确校验。
 - 目前索引可从 Python SDK/Daft 与 DataFusion SQL 引擎访问；Spark/Flink 集成尚未暴露。
 
 ## 参见

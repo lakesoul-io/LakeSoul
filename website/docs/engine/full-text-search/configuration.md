@@ -196,9 +196,13 @@ retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
 ### 4.3 SQL
 
 - Query syntax and limits: [Text SQL reference](sql-reference.md).
-- The index top-k path requires a finite `LIMIT`; exact-cover ordered PK/score queries (no CDC, one file, one split, matching analyzer, no extra filter) use the index-only fast path, while other queries fall back to verification. The SQL candidate budget per
-  bucket is `max(10 × LIMIT, 100)`, and the residual `text_match` predicate or
-  I/O exact verification removes stale candidates.
+- The index top-k path requires a finite `LIMIT`; exact-cover ordered PK/score
+  queries (one split covering every active file, matching analyzer, no pending
+  mutations, no extra filter; CDC tables need a CDC-visible full rebuild) use the
+  index-only fast path, while other queries fall back to verification. CDC
+  writes rebuild the touched shard from the complete active file set. The SQL
+  candidate budget per bucket is `max(10 × LIMIT, 100)`, and the residual
+  `text_match` predicate or I/O exact verification removes stale candidates.
 - `ORDER BY text_score(...) DESC` defines relevance ordering; `text_score` is
   projectable and alias ordering is supported.
 

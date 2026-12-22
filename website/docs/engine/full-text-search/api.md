@@ -322,9 +322,13 @@ let hits = prepared.search("quick fox", 10)?;
   for direct term matching; explicit Tantivy syntax or in-batch scores use a tiny
   in-memory Tantivy index.
 - The exact-cover index-only path (`text_search_index_only`) returns candidate
-  PKs and scores directly when one split covers a bucket's only active file with
-  matching analyzer configuration, no CDC, PK/score-only projection, and no extra
-  filter; all other cases use row verification.
+  PKs and scores directly when one split's `data_files` cover every active file
+  of the bucket, the analyzer configuration matches, only PK/score is projected,
+  there are no pending mutations and no extra filter. CDC tables additionally
+  require a split built from CDC-visible rows (`cdc_visibility_complete=true`),
+  which is produced by a full rebuild over all active files through the
+  CDC-aware reader. Legacy/delta/multi-split indexes and mismatched snapshots
+  use row verification.
 
 ### 5.3 Contracts
 

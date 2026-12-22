@@ -162,7 +162,7 @@ rows = (
 ### 4.3 SQL
 
 - `text_score`/`text_match` 的查询语法和限制见[文本 SQL 参考](sql-reference.md)。
-- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。精确覆盖的 PK/score 有序查询（无 CDC、单文件、单 split、配置一致、无额外过滤）会走 index-only 快路径；其他查询回退精确校验。
+- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。精确覆盖的 PK/score 有序查询（单个 split 覆盖全部活动文件、配置一致、无待应用 mutation、无额外过滤；CDC 表需 CDC 可见全量重建）会走 index-only 快路径；其他查询回退精确校验。CDC 写入会从全部活动文件重建受影响 shard。
 - `ORDER BY text_score(...) DESC` 决定相关性排序；`text_score` 可以投影，也可以用别名排序。
 
 ## 5. 运行时环境变量

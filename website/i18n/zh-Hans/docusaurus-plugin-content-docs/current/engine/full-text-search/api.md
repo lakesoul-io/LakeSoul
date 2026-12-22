@@ -250,7 +250,7 @@ let hits = prepared.search("quick fox", 10)?;
 - `search_index(&index, query, top_k)` 与 `search_index_with(..., analyzer)`：一次性查询兼容入口；内部不再在命中循环里重开主键列。
 - `search_splits(&indexes, query, top_k_per_split, top_k)`：逐 split 查询后调用 `merge_hits`，按主键保留最高分并排序。
 - `verify::matching_ids` / `matching_scores`：对一组当前行 `(pk, Option<text>)` 返回精确匹配结果与分数。普通 OR 查询复用 analyzer 直接做词项匹配；显式 Tantivy 语法或批内分数使用内存小 Tantivy 索引。
-- 精确覆盖快路径（`text_search_index_only`）：单个 split 完整覆盖 bucket 唯一活动文件、analyzer 配置一致、无 CDC、仅 PK/score 投影且无额外过滤时，直接返回候选 PK 与分数；其余情况回退行校验。
+- 精确覆盖快路径（`text_search_index_only`）：单个 split 的 `data_files` 恰好覆盖 bucket 全部活动文件、analyzer 配置一致、仅 PK/score 投影、无待应用 mutation 且无额外过滤时，直接返回候选 PK 与分数。CDC 表还要求 split 由 CDC 可见行构建（`cdc_visibility_complete=true`），该证明只由“走 CDC-aware reader、从全部活动文件重建”产生；旧格式/多 split 索引与快照不匹配时回退行校验。
 
 ### 5.3 构建/查询约定
 

@@ -269,7 +269,7 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 - 构建：Python `write_arrow` 流式写入（`auto_build_index=False`）后调用 `build_text_index()`；分别记录写数据和索引构建耗时，峰值为进程 `VmHWM`。
 - 查询：top-100；Python 有序 scan 使用 `text_search_order_by=true`、`text_search_limit=100`、`columns=("id",)`；DataFusion SQL 使用 `WHERE text_match(body, q) ORDER BY text_score(body, q) DESC LIMIT 100`。两者每 bucket 候选预算均为 `max(10 × 100, 100) = 1000`；单线程顺序查询；warmup 20 条；每个入口独立进程；cgroup `CPUQuota=1600%` / `MemoryMax=48G`，jemalloc。
 - 查询集：SciFact（300/300）、TREC-COVID（50/50）使用全部评估查询；T2Retrieval、MS MARCO、mMARCO 使用 100 条等距采样（`stride:100/22812`、`stride:100/6980`、`stride:100/6980`），质量指标仅代表采样集。
-- 精确覆盖 index-only 快路径：当有序查询只投影主键/分数、表无 CDC 列、当前 bucket 只有一个活动文件且只有一个 split 完整覆盖它、索引 header 与表分词器配置一致、且没有额外过滤时，直接由索引返回候选 PK 与 BM25 分数；其余情况回退到 merge-on-read + 精确校验读路径。CDC、更新、追加、compaction、payload 投影和额外谓词不走快路径。
+- 精确覆盖 index-only 快路径：当有序查询只投影主键/分数、单个 split 覆盖当前 bucket 全部活动文件、索引 header 与表分词器配置一致、无待应用 mutation 且没有额外过滤时，直接由索引返回候选 PK 与 BM25 分数。CDC 表还要求 split 由 CDC 可见行构建（`cdc_visibility_complete=true`）：CDC 写会从完整活动快照重建受影响 shard，并在 merge-on-read 后过滤 delete 墓碑。旧格式/增量多 split 索引、索引滞后、payload 投影和额外谓词回退到 merge-on-read + 精确校验读路径。
 
 **构建（Python SDK，1 shard，真实 MinIO）**：
 
@@ -322,7 +322,7 @@ SciFact 4b 的质量得分为 nDCG@10 0.660019、Recall@100 0.889222。
 3. **SQL 残余 `text_match` 分词器不一致**。旧 SQL 物理计划中的残余 `FilterExec` 使用 2 参数默认 `jieba`，而表配置是 `default`；SciFact 的 9 条含 `-`/`+` 的查询因此少行（同一查询 2 参数匹配 1046 行、4 参数表配置匹配 1174 行）。修复：逻辑下推规则把残余 `text_match` 改写为表配置 analyzer；有序且只有该精确 `text_match` 时去掉重复 `FilterExec`。
 4. **SQL 投影未裁剪**：旧文本 scan 忽略 projection，`SELECT id` 实际返回 `id, body`；现已裁剪并补充回归。
 5. **Python metadata pool 与 lease 生命周期**：进程级 catalog 曾在每次查询的临时 Tokio runtime 上初始化 bb8 pool，空结果后 runtime 销毁导致后续查询超时；现将 catalog 绑定到 `GLOBAL_RUNTIME`。`OneReader`/同步 reader 在正常读取、构造失败、`start()` 失败与 stream 析构路径上都进入 `GLOBAL_RUNTIME` 再释放索引租约；SQL 文本执行器也在读取结束后进入 `GLOBAL_RUNTIME` 再丢弃 reader。回归测试直接查询 `index_lease` 表断言租约行已删除。
-6. **缺少可信覆盖证明**：当前快路径只在 §口径 的保守条件下启用；CDC、增量/更新、payload 与额外过滤仍走精确校验回退。
+6. **缺少可信覆盖证明**：快路径要求精确文件覆盖、analyzer 配置一致、无待应用 mutation；CDC 表还要求 CDC 可见构建证明。CDC 全量重建现在会携带该证明；旧格式/增量 CDC 索引、payload 投影与额外过滤仍走精确校验回退。
 7. **自然语言查询被误判为显式语法（质量根因）**：旧 `has_query_syntax` 把任意 `-`、`+`、括号、冒号、`*` 等字符都切到 QueryParser；修复后只有明确语法形式才走查询解析器。证据与全查询得分见下。
 
 **质量得分修复（2026-12-21）**：
@@ -341,8 +341,9 @@ SciFact 4b 的质量得分为 nDCG@10 0.660019、Recall@100 0.889222。
 
 - 查询语法与 `jieba` 标点过滤修复改变了含自然语言标点查询的排序/文档长度，因此 SciFact/TREC/T2/mMARCO 的得分提升、逐查询结果与修复前不同，这是预期修正；修复后 scan 与 SQL 在全部数据集上集合与顺序 100% 一致（SciFact/TREC 全查询；T2/MS/mMARCO 采样；T2/mMARCO 过滤版 100/100）。
 - 快路径性能验证（查询语法修复前）曾与优化前逐查询 ID 完全一致；当前快路径与回退路径共用同一索引搜索/打分，回退路径由更新、CDC、payload 与混合 bucket 回归测试覆盖。
-- `pytest tests/text -q` 25 passed（含有序扫描任意投影、显式分数投影、PK tie-break、显式 `text_search_order_by=false`、`to_arrow_dataset()`/`to_scan_config()` 拒绝以及 `index_lease` 行清理断言）；Rust `text_search_tests` 8 passed；`lakesoul-text` 27 + 9 passed；`lakesoul-io` 302 passed、1 ignored。
-- CDC 表、更新/追加/compaction、4-bucket 大语料、payload 投影与额外谓词仍是后续工作；额外谓词在 `LIMIT` 之后求值的问题需要把过滤下推到 top-k 之前。
+- CDC 快路径由多文件 insert/update/delete/reinsert 回归覆盖：重建 split 覆盖全部活动文件并带 `cdc_visibility_complete=true`；Python 有序 scan 与 SQL 只返回可见行，并实际命中 index-only 快路径。
+- `pytest tests/text -q` 27 passed（含有序扫描任意投影、显式分数投影、PK tie-break、显式 `text_search_order_by=false`、`to_arrow_dataset()`/`to_scan_config()` 拒绝、`index_lease` 行清理断言，以及多文件 CDC insert/update/delete/reinsert 的 Python/SQL/Daft 快路径测试）；Rust `text_search_tests` 9 passed；`lakesoul-text` 28 + 9 passed；`lakesoul-io` 302 passed、1 ignored。
+- CDC 表现在在 CDC-aware 全量重建后支持 BM25 精确覆盖快路径；活动文件集合与当前索引不一致的时间旅行快照、全删除后无 split 的 shard、payload 投影与额外谓词仍走精确校验回退。额外谓词在 `LIMIT` 之后求值的问题仍需把过滤下推到 top-k 之前。CDC 4-bucket 大语料尚未做基准测试。
 - 4-bucket 下 SQL 快路径（12.91 ms）仍快于 Python scan（22.75 ms）：SQL 并行读取 bucket，Python scan 在 Python 侧合并再排序。
 - 质量口径：全部为全查询集；延迟口径：SciFact/TREC-COVID 为全查询，T2Retrieval/MS MARCO/mMARCO 为 100 条等距采样。
 

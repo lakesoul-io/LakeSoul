@@ -83,6 +83,12 @@ use `table.build_text_index()`, which reads the table's object-store config.
   materializes splits into local cache; the in-process cache reuses prepared
   reader snapshots and primary-key fast-field columns rather than reopening the
   column per hit.
+- CDC tables are rebuilt from all active files on every write: the builder
+  filters delete tombstones after merge-on-read and writes one split covering
+  the complete active snapshot (`cdc_visibility_complete = true`), which is the
+  exact-cover proof for the index-only fast path. Incremental delta splits are
+  not used for CDC tables; legacy CDC indexes stay on verified reads until
+  rebuilt.
 - A new index commit switches queries to the new split set; in-flight queries
   keep their resolved snapshot. The first open after a process restart pays
   download/unpack and reader preparation once if the local cache is absent.

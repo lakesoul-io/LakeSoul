@@ -128,8 +128,11 @@ Data commit (write_arrow / write_daft / SQL INSERT / CDC)
 Key points:
 
 - **Build input is the merge-on-read output.** Multiple physical versions of a key
-  are merged to the current visible row before the builder sees them; CDC deletes
-  are filtered on supported paths.
+  are merged to the current visible row before the builder sees them. CDC tables
+  use the CDC-aware reader (delete tombstones filtered) and force a full shard
+  rebuild from every active file, so the single resulting split records
+  `cdc_visibility_complete = true` and one `data_files` list covering the whole
+  active snapshot.
 - **Strictly increasing fast path.** If keys are strictly increasing and unique,
   the new split cannot be superseded by an earlier row in the same input, so the
   builder skips per-document `delete_term`. If order or uniqueness cannot be
@@ -142,7 +145,11 @@ Key points:
   streaming, and written via `object_store` multipart in fixed-size chunks; two
   full copies of the index never need to stay in memory.
 - **Rebuild scope.** `build_text_index(rebuild=True)` and auto triggers read all
-  active files of the shard; `rebuild_mode=none` only appends deltas.
+  active files of the shard; `rebuild_mode=none` only appends deltas for
+  non-CDC tables. CDC tables always rebuild each touched shard from its complete
+  active file set because delta splits cannot retract updates or delete
+  tombstones; legacy or incremental CDC indexes therefore stop using the fast
+  path until rebuilt.
 - **Failure handling.** If an incremental build fails, the write path may rebuild
   from active files; an index build/commit failure does not delete committed
   data files and leaves the previous index readable.
@@ -158,7 +165,7 @@ SQL / scan / Daft
   ├─ per split: analyze query → TopDocs (BM25) → materialize primary keys
   ├─ merge candidates by primary key (keep highest score)
   ├─ inject a primary-key candidate filter
-  ├─ exact-cover fast path (no CDC, one active file, one split, matching analyzer, PK/score only) → return candidates and scores
+  ├─ exact-cover fast path (one split covers all active files, CDC-visible build for CDC tables, matching analyzer, PK/score only, no mutations) → return candidates and scores
   └─ otherwise read current rows (merge-on-read / CDC) → exact verification → return real matches
 ```
 
@@ -191,6 +198,15 @@ candidate primary keys → current rows (merge-on-read + CDC tombstone filtering
                             rebuild tiny in-memory Tantivy over current text with same tokenizer
                        → drop non-matching/deleted rows, keep current BM25 scores
 ```
+
+For an **exact-cover** query (one split covering every active file of the bucket,
+matching analyzer/header, PK/score-only projection, no pending mutations and no
+extra filter), the reader returns candidate PKs and scores directly from the
+index, skipping the row read and verification above. CDC tables additionally
+require `cdc_visibility_complete` on the split, produced only by a full rebuild
+over all active files through the CDC-aware reader. Legacy CDC indexes,
+multi-split/incremental indexes, snapshots whose active files differ from the
+split's coverage, or builds without the proof fall back automatically.
 
 Consequences:
 
