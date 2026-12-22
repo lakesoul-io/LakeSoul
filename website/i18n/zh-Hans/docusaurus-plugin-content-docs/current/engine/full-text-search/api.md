@@ -152,9 +152,10 @@ candidates = (
 
 - 排序模式（`text_search_order_by=true`）：全局按 BM25 排序并截断到 `text_search_limit`，结果集合和顺序与同参数的 DataFusion SQL 一致（同分按主键升序）。
 - 低层模式：每个 shard/bucket 独立取 `text_search_top_k` 个候选；最终结果数量上限约为 `top_k × shard 数`，不保证全局顺序。
-- 请求分数时，保留列 `__lakesoul_text_score` 会被追加到输出 schema；未请求分数时不会出现（排序模式内部使用的分数也不会暴露）。
+- 设置 `text_search_scores=true` 或显式投影 `__lakesoul_text_score` 时，会返回保留分数列；否则不会出现（排序模式内部使用的分数也不会暴露）。
+- 有序 scan 即使只投影 payload 列，也会在内部读取全部主键列，用于精确校验与同分 tie-break；调用方未请求的主键列会从输出中移除。
 - 对当前行做精确校验后，已更新或已删除行的陈旧索引项不会返回；但陈旧候选仍会占用候选预算。
-- 排序模式支持 `to_arrow_table()`、`to_batches()`、`to_reader()`、`to_daft()`；`to_ray()`/`to_torch()`/`to_huggingface()` 不支持全局排序，会明确报错。直接调用 `to_arrow_dataset()` 会绕过 Python 层排序。
+- 排序模式支持 `to_arrow_table()`、`to_batches()`、`to_reader()`、`to_daft()`；`to_ray()`/`to_torch()`/`to_huggingface()` 不支持全局排序，会明确报错。`to_arrow_dataset()` 和 `to_scan_config()` 无法表达 Python 层的全局排序与截断，对有序 scan 也会抛出 `ValueError`。
 
 ## 3. Daft API
 

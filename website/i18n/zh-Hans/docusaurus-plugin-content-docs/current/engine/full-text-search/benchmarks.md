@@ -321,7 +321,7 @@ SciFact 4b 的质量得分为 nDCG@10 0.660019、Recall@100 0.889222。
 2. **回表与候选预算占主成本**。TREC-COVID 在快路径前的阶段探针中，`read_ms` 约 270–295 ms，验证约 0.8–29 ms，排序 < 0.5 ms。只优化校验不足以接近引擎级，必须消除回表。
 3. **SQL 残余 `text_match` 分词器不一致**。旧 SQL 物理计划中的残余 `FilterExec` 使用 2 参数默认 `jieba`，而表配置是 `default`；SciFact 的 9 条含 `-`/`+` 的查询因此少行（同一查询 2 参数匹配 1046 行、4 参数表配置匹配 1174 行）。修复：逻辑下推规则把残余 `text_match` 改写为表配置 analyzer；有序且只有该精确 `text_match` 时去掉重复 `FilterExec`。
 4. **SQL 投影未裁剪**：旧文本 scan 忽略 projection，`SELECT id` 实际返回 `id, body`；现已裁剪并补充回归。
-5. **Python metadata pool 生命周期**：进程级 catalog 曾在每次查询的临时 Tokio runtime 上初始化 bb8 pool，空结果后 runtime 销毁导致后续查询超时；现将 catalog 绑定到 `GLOBAL_RUNTIME`，并由 `OneReader` 显式保留/释放租约。
+5. **Python metadata pool 与 lease 生命周期**：进程级 catalog 曾在每次查询的临时 Tokio runtime 上初始化 bb8 pool，空结果后 runtime 销毁导致后续查询超时；现将 catalog 绑定到 `GLOBAL_RUNTIME`。`OneReader`/同步 reader 在正常读取、构造失败、`start()` 失败与 stream 析构路径上都进入 `GLOBAL_RUNTIME` 再释放索引租约；SQL 文本执行器也在读取结束后进入 `GLOBAL_RUNTIME` 再丢弃 reader。回归测试直接查询 `index_lease` 表断言租约行已删除。
 6. **缺少可信覆盖证明**：当前快路径只在 §口径 的保守条件下启用；CDC、增量/更新、payload 与额外过滤仍走精确校验回退。
 7. **自然语言查询被误判为显式语法（质量根因）**：旧 `has_query_syntax` 把任意 `-`、`+`、括号、冒号、`*` 等字符都切到 QueryParser；修复后只有明确语法形式才走查询解析器。证据与全查询得分见下。
 
@@ -341,7 +341,7 @@ SciFact 4b 的质量得分为 nDCG@10 0.660019、Recall@100 0.889222。
 
 - 查询语法与 `jieba` 标点过滤修复改变了含自然语言标点查询的排序/文档长度，因此 SciFact/TREC/T2/mMARCO 的得分提升、逐查询结果与修复前不同，这是预期修正；修复后 scan 与 SQL 在全部数据集上集合与顺序 100% 一致（SciFact/TREC 全查询；T2/MS/mMARCO 采样；T2/mMARCO 过滤版 100/100）。
 - 快路径性能验证（查询语法修复前）曾与优化前逐查询 ID 完全一致；当前快路径与回退路径共用同一索引搜索/打分，回退路径由更新、CDC、payload 与混合 bucket 回归测试覆盖。
-- `pytest tests/text -q` 22 passed；Rust `text_search_tests` 8 passed；`lakesoul-text` 27 + 9 passed；`lakesoul-io` 285 passed、1 ignored。
+- `pytest tests/text -q` 25 passed（含有序扫描任意投影、显式分数投影、PK tie-break、显式 `text_search_order_by=false`、`to_arrow_dataset()`/`to_scan_config()` 拒绝以及 `index_lease` 行清理断言）；Rust `text_search_tests` 8 passed；`lakesoul-text` 27 + 9 passed；`lakesoul-io` 302 passed、1 ignored。
 - CDC 表、更新/追加/compaction、4-bucket 大语料、payload 投影与额外谓词仍是后续工作；额外谓词在 `LIMIT` 之后求值的问题需要把过滤下推到 top-k 之前。
 - 4-bucket 下 SQL 快路径（12.91 ms）仍快于 Python scan（22.75 ms）：SQL 并行读取 bucket，Python scan 在 Python 侧合并再排序。
 - 质量口径：全部为全查询集；延迟口径：SciFact/TREC-COVID 为全查询，T2Retrieval/MS MARCO/mMARCO 为 100 条等距采样。

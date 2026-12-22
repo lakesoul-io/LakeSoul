@@ -177,13 +177,19 @@ Behavior:
   with the same parameters (ties by primary key ascending).
 - Low-level mode: each shard/bucket takes its own top-k; total rows are bounded
   by roughly `top_k × number of shards`; no global order is guaranteed.
-- With scores requested, `__lakesoul_text_score` is appended to the output
-  schema; without it the column is absent (including internal ordering scores).
+- With `text_search_scores=true` or an explicit `__lakesoul_text_score`
+  projection, the score column is returned; otherwise it is absent (including
+  internal ordering scores).
+- Ordered scans read all primary-key columns internally for verification and
+  tie-breaking even when the caller projects only payload columns; keys the
+  caller did not request are dropped from the output.
 - Exact verification drops stale index entries from updated or deleted rows,
   but stale candidates can still consume the candidate budget.
 - Ordering mode supports `to_arrow_table()`, `to_batches()`, `to_reader()`, and
   `to_daft()`; `to_ray()`/`to_torch()`/`to_huggingface()` reject global ordering
-  explicitly. Calling `to_arrow_dataset()` directly bypasses the Python sort.
+  explicitly. `to_arrow_dataset()` and `to_scan_config()` also reject ordered
+  scans with a `ValueError` because they cannot express the Python-side global
+  sort and limit.
 
 ## 3. Daft API
 
