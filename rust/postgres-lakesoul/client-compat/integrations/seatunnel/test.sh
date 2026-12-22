@@ -35,15 +35,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Maven Central answers 429 when CI's shared egress IPs exceed its rate limit,
+# on both of its hostnames. Try the Google mirror from .mvn/settings.xml first.
+fetch_maven() {
+  local dest=$1
+  local path=$2
+  if [[ ! -f "$dest" ]]; then
+    fetch_url "$dest" \
+      "https://maven-central-asia.storage-download.googleapis.com/maven2/$path" \
+      "https://repo1.maven.org/maven2/$path"
+  fi
+}
+
 install_connector() {
   local artifact=$1
   local dest=$2
-  local path="org/apache/seatunnel/$artifact/$SEATUNNEL_VERSION/$artifact-$SEATUNNEL_VERSION.jar"
-  if [[ ! -f "$dest" ]]; then
-    fetch_url "$dest" \
-      "https://repo1.maven.org/maven2/$path" \
-      "https://repo.maven.apache.org/maven2/$path"
-  fi
+  fetch_maven "$dest" \
+    "org/apache/seatunnel/$artifact/$SEATUNNEL_VERSION/$artifact-$SEATUNNEL_VERSION.jar"
 }
 
 if [[ ! -x "$SEATUNNEL_HOME/bin/seatunnel.sh" ]]; then
@@ -58,11 +66,8 @@ fi
 mkdir -p "$SEATUNNEL_HOME/connectors" "$SEATUNNEL_HOME/lib"
 install_connector connector-jdbc "$SEATUNNEL_HOME/connectors/connector-jdbc-$SEATUNNEL_VERSION.jar"
 install_connector connector-fake "$SEATUNNEL_HOME/connectors/connector-fake-$SEATUNNEL_VERSION.jar"
-if [[ ! -f "$SEATUNNEL_HOME/lib/postgresql-42.7.8.jar" ]]; then
-  fetch_url "$SEATUNNEL_HOME/lib/postgresql-42.7.8.jar" \
-    "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.8/postgresql-42.7.8.jar" \
-    "https://repo.maven.apache.org/maven2/org/postgresql/postgresql/42.7.8/postgresql-42.7.8.jar"
-fi
+fetch_maven "$SEATUNNEL_HOME/lib/postgresql-42.7.8.jar" \
+  "org/postgresql/postgresql/42.7.8/postgresql-42.7.8.jar"
 
 PG_URL="jdbc:postgresql://$PGHOST:$PGPORT/$PGDATABASE?sslmode=require"
 render() {
