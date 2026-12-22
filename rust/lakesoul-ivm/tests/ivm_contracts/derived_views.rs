@@ -8,16 +8,18 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, Date32Array, Decimal128Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
 use lakesoul_ivm::{
     IVM_COUNT_COLUMN, IVM_EPOCH_COLUMN, IVM_NONNULL_COUNT_COLUMN, IVM_ROW_KINDS_COLUMN,
     IVM_SOURCE_COLUMN, IvmRuntime, IvmSqlExecutor, IvmTable, IvmTableOptions,
-    WindowColumn, WindowFunction, WindowGroupSpec, multi_agg_mv_schema_for,
-    multi_window_mv_schema_for_with_payload, row_expr_mv_schema_for,
-    sum_count_mv_schema_for, top_k_mv_schema_for, window_columns_mv_schema_for,
-    window_columns_mv_schema_for_with_payload,
+    PhysicalFormat, WindowColumn, WindowFunction, WindowGroupSpec,
+    multi_agg_mv_schema_for, multi_window_mv_schema_for_with_payload,
+    row_expr_mv_schema_for, sum_count_mv_schema_for, top_k_mv_schema_for,
+    window_columns_mv_schema_for, window_columns_mv_schema_for_with_payload,
 };
 use tempfile::tempdir;
 
@@ -59,6 +61,125 @@ async fn create_source(
             IvmTableOptions::new(name, table_path(dir, name), source_schema())
                 .with_primary_keys(vec!["k".to_string()])
                 .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap()
+}
+
+async fn create_source_no_cdc_parquet(
+    runtime: &IvmRuntime,
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> IvmTable {
+    let mut options = IvmTableOptions::new(name, table_path(dir, name), source_schema())
+        .with_primary_keys(vec!["k".to_string()])
+        .with_file_format(PhysicalFormat::Parquet);
+    options.hash_bucket_num = "2".to_string();
+    runtime.create_table(options).await.unwrap()
+}
+
+/// A source whose value column is `w` instead of `v`, so a three-way join can
+/// name both sides without the analyzer rejecting a duplicate output column.
+fn source_schema_w() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("g", DataType::Utf8, false),
+        Field::new("w", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn source_batch_w(rows: &[(i64, &str, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        source_schema_w(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.3))),
+        ],
+    )
+    .unwrap()
+}
+
+fn source_schema_w_date() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("g", DataType::Utf8, false),
+        Field::new("w", DataType::Int64, false),
+        Field::new("d", DataType::Date32, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn source_batch_w_date(rows: &[(i64, &str, i64, i32, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        source_schema_w_date(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+            Arc::new(Date32Array::from_iter_values(rows.iter().map(|row| row.3))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.4))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn create_source_w_composite_no_cdc_parquet_date(
+    runtime: &IvmRuntime,
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> IvmTable {
+    let mut options =
+        IvmTableOptions::new(name, table_path(dir, name), source_schema_w_date())
+            .with_primary_keys(vec!["g".to_string(), "k".to_string()])
+            .with_file_format(PhysicalFormat::Parquet);
+    options.hash_bucket_num = "2".to_string();
+    runtime.create_table(options).await.unwrap()
+}
+
+async fn create_source_w(
+    runtime: &IvmRuntime,
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> IvmTable {
+    runtime
+        .create_table(
+            IvmTableOptions::new(name, table_path(dir, name), source_schema_w())
+                .with_primary_keys(vec!["k".to_string()])
+                .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap()
+}
+
+/// The same source without an explicit CDC column: the runtime uses the
+/// internal `rowKinds` column, like the TPC-H fixture tables.
+async fn create_source_no_cdc(
+    runtime: &IvmRuntime,
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> IvmTable {
+    runtime
+        .create_table(
+            IvmTableOptions::new(name, table_path(dir, name), source_schema())
+                .with_primary_keys(vec!["k".to_string()]),
+        )
+        .await
+        .unwrap()
+}
+
+/// The lineitem shape: a composite `(orderkey, linenumber)` primary key.
+async fn create_source_w_composite_no_cdc(
+    runtime: &IvmRuntime,
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> IvmTable {
+    runtime
+        .create_table(
+            IvmTableOptions::new(name, table_path(dir, name), source_schema_w())
+                .with_primary_keys(vec!["g".to_string(), "k".to_string()]),
         )
         .await
         .unwrap()
@@ -5057,4 +5178,1929 @@ async fn two_lookups_with_the_same_keys_fuse_and_stay_correct() {
             .unwrap();
     }
     drop(dir);
+}
+
+/// The sink target schema: the user columns plus the two internal columns.
+fn sink_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Utf8, false),
+        Field::new("revenue", DataType::Int64, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]))
+}
+
+async fn read_sink_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(String, i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select g, revenue, cnt from mv order by g")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let revenue = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                groups.value(row).to_string(),
+                revenue.value(row),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+async fn full_three_way(
+    runtime: &IvmRuntime,
+    a: &IvmTable,
+    b: &IvmTable,
+    c: &IvmTable,
+) -> Vec<(String, i64, i64)> {
+    let context = SessionContext::new();
+    for (name, table) in [("a", a), ("b", b), ("c", c)] {
+        context
+            .register_table(name, Arc::new(runtime.table_provider(table)))
+            .unwrap();
+    }
+    let batches = context
+        .sql(
+            "select a.g as g, sum(c.w) as revenue, count(*) as cnt \
+             from a join b on a.k = b.k join c on b.v = c.k \
+             where a.op <> 'delete' and b.op <> 'delete' and c.op <> 'delete' \
+             group by a.g order by g",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let revenue = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                groups.value(row).to_string(),
+                revenue.value(row),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// The full recompute when the group key is the last join side's key (the
+/// TPC-H shape: group by `lineitem.l_orderkey`, join `orders.o_orderkey`).
+async fn full_three_way_last_key(
+    runtime: &IvmRuntime,
+    a: &IvmTable,
+    b: &IvmTable,
+    c: &IvmTable,
+) -> Vec<(String, i64, i64)> {
+    let context = SessionContext::new();
+    for (name, table) in [("a", a), ("b", b), ("c", c)] {
+        context
+            .register_table(name, Arc::new(runtime.table_provider(table)))
+            .unwrap();
+    }
+    let batches = context
+        .sql(
+            "select c.g as g, sum(c.w) as revenue, count(*) as cnt \
+             from a join b on a.k = b.g join c on b.k = c.g \
+             where a.op <> 'delete' and b.op <> 'delete' and c.op <> 'delete' \
+               and a.g = 'BUILDING' and b.v < 100 and c.w > 0 \
+             group by c.g order by g",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let revenue = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                groups.value(row).to_string(),
+                revenue.value(row),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+async fn full_three_way_last_key_date(
+    runtime: &IvmRuntime,
+    a: &IvmTable,
+    b: &IvmTable,
+    c: &IvmTable,
+) -> Vec<(String, i64, i64)> {
+    let context = SessionContext::new();
+    for (name, table) in [("a", a), ("b", b), ("c", c)] {
+        context
+            .register_table(name, Arc::new(runtime.table_provider(table)))
+            .unwrap();
+    }
+    let batches = context
+        .sql(
+            "select c.g as g, sum(c.w) as revenue, count(*) as cnt \
+             from a join b on a.k = b.g join c on b.k = c.g \
+             where a.op <> 'delete' and b.op <> 'delete' and c.op <> 'delete' \
+               and a.g = 'BUILDING' and b.v < 100 \
+               and c.d > CAST('1995-03-15' AS date) \
+             group by c.g order by g",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let revenue = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                groups.value(row).to_string(),
+                revenue.value(row),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+fn source_schema_w_decimal() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("g", DataType::Utf8, false),
+        Field::new("w", DataType::Decimal128(15, 2), false),
+        Field::new("d", DataType::Date32, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn source_batch_w_decimal(rows: &[(i64, &str, i128, i32, &str)]) -> RecordBatch {
+    let values = Decimal128Array::from_iter_values(rows.iter().map(|row| row.2))
+        .with_precision_and_scale(15, 2)
+        .unwrap();
+    RecordBatch::try_new(
+        source_schema_w_decimal(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(values),
+            Arc::new(Date32Array::from_iter_values(rows.iter().map(|row| row.3))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.4))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn create_source_w_composite_no_cdc_parquet_decimal(
+    runtime: &IvmRuntime,
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> IvmTable {
+    let mut options =
+        IvmTableOptions::new(name, table_path(dir, name), source_schema_w_decimal())
+            .with_primary_keys(vec!["g".to_string(), "k".to_string()])
+            .with_file_format(PhysicalFormat::Parquet);
+    options.hash_bucket_num = "2".to_string();
+    runtime.create_table(options).await.unwrap()
+}
+
+fn sink_schema_decimal() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Utf8, false),
+        Field::new("revenue", DataType::Decimal128(28, 2), true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]))
+}
+
+async fn read_sink_mv_decimal(
+    runtime: &IvmRuntime,
+    mv: &IvmTable,
+) -> Vec<(String, String, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select g, revenue, cnt from mv order by g")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let revenue = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                groups.value(row).to_string(),
+                revenue.value_as_string(row),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+async fn full_three_way_decimal(
+    runtime: &IvmRuntime,
+    a: &IvmTable,
+    b: &IvmTable,
+    c: &IvmTable,
+) -> Vec<(String, String, i64)> {
+    let context = SessionContext::new();
+    for (name, table) in [("a", a), ("b", b), ("c", c)] {
+        context
+            .register_table(name, Arc::new(runtime.table_provider(table)))
+            .unwrap();
+    }
+    let batches = context
+        .sql(
+            "select c.g as g, \
+                    sum(cast(c.w * (1 - 0.06) as decimal(18,2))) as revenue, \
+                    count(*) as cnt \
+             from a join b on a.k = b.g join c on b.k = c.g \
+             where a.op <> 'delete' and b.op <> 'delete' and c.op <> 'delete' \
+               and a.g = 'BUILDING' and b.v < 100 \
+               and c.d > CAST('1995-03-15' AS date) \
+             group by c.g order by g",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let groups = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let revenue = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                groups.value(row).to_string(),
+                revenue.value_as_string(row),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// A three-way join aggregate whose target is a projection sink: the state
+/// schema (`g, sum_v, count_v, ...`) differs from the user columns
+/// (`g, revenue, cnt, ...`).  The sink must still see every changed group.
+#[test_log::test(tokio::test)]
+async fn three_way_join_aggregate_through_a_sink_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = create_source(&runtime, &dir, &format!("ivm_der3_a_{suffix}")).await;
+    let b = create_source(&runtime, &dir, &format!("ivm_der3_b_{suffix}")).await;
+    let c = create_source_w(&runtime, &dir, &format!("ivm_der3_c_{suffix}")).await;
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_der3_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                sink_schema(),
+            )
+            .with_primary_keys(vec!["g".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT a.g, SUM(c.w) AS revenue, COUNT(*) AS cnt \
+         FROM {} a JOIN {} b ON a.k = b.k JOIN {} c ON b.v = c.k GROUP BY a.g",
+        mv.table_name, a.table_name, b.table_name, c.table_name
+    );
+
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "a", 10, "insert"), (2, "b", 20, "insert")]),
+    )
+    .await
+    .unwrap();
+    b.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "x", 1, "insert"), (2, "y", 2, "insert")]),
+    )
+    .await
+    .unwrap();
+    c.append_batch(
+        runtime.client(),
+        source_batch_w(&[(1, "p", 100, "insert"), (2, "q", 200, "insert")]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way(runtime, &a, &b, &c).await
+    );
+
+    // A new row on the last join side must reach the sink's group.
+    c.append_batch(runtime.client(), source_batch_w(&[(1, "r", 50, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way(runtime, &a, &b, &c).await
+    );
+
+    for table in [&a, &b, &c, &mv] {
+        runtime
+            .client()
+            .drop_table(&table.table_name, "default")
+            .await
+            .unwrap();
+    }
+    drop(dir);
+}
+
+/// The same three-way join aggregate over sources without an explicit CDC
+/// column: the TPC-H fixture tables use the internal `rowKinds` column, and a
+/// direct SQL `INSERT` (IVM off) writes only that column.
+#[test_log::test(tokio::test)]
+async fn three_way_join_aggregate_without_cdc_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = create_source_no_cdc(&runtime, &dir, &format!("ivm_der3n_a_{suffix}")).await;
+    let b = create_source_no_cdc(&runtime, &dir, &format!("ivm_der3n_b_{suffix}")).await;
+    let c = create_source_w_composite_no_cdc(
+        &runtime,
+        &dir,
+        &format!("ivm_der3n_c_{suffix}"),
+    )
+    .await;
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_der3n_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                sink_schema(),
+            )
+            .with_primary_keys(vec!["g".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT c.g, SUM(c.w) AS revenue, COUNT(*) AS cnt \
+         FROM {} a JOIN {} b ON a.k = b.g JOIN {} c ON b.k = c.g \
+         WHERE a.g = 'BUILDING' AND b.v < 100 AND c.w > 0 GROUP BY c.g",
+        mv.table_name, a.table_name, b.table_name, c.table_name
+    );
+
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "BUILDING", 0, "insert"), (2, "OTHER", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+    b.append_batch(
+        runtime.client(),
+        source_batch(&[(10, "1", 0, "insert"), (20, "2", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+    c.append_batch(
+        runtime.client(),
+        source_batch_w(&[
+            (100, "10", 50, "insert"),
+            (101, "10", 100, "insert"),
+            (200, "20", 200, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way_last_key(runtime, &a, &b, &c).await
+    );
+
+    let delta = (0..1_000)
+        .map(|index| (1_000 + index as i64, "10", 1, "insert"))
+        .collect::<Vec<_>>();
+    c.append_batch(runtime.client(), source_batch_w(&delta))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way_last_key(runtime, &a, &b, &c).await
+    );
+
+    for table in [&a, &b, &c, &mv] {
+        runtime
+            .client()
+            .drop_table(&table.table_name, "default")
+            .await
+            .unwrap();
+    }
+    drop(dir);
+}
+
+/// The same shape at a larger cardinality: 10k groups and 100k source rows,
+/// then one new row per group.  This is the scale at which the TPC-H Q3
+/// benchmark starts losing groups.
+#[test_log::test(tokio::test)]
+#[ignore = "large synthetic reproduction; run manually"]
+async fn three_way_join_aggregate_many_groups_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a =
+        create_source_no_cdc_parquet(&runtime, &dir, &format!("ivm_der3m_a_{suffix}"))
+            .await;
+    let b =
+        create_source_no_cdc_parquet(&runtime, &dir, &format!("ivm_der3m_b_{suffix}"))
+            .await;
+    let c = create_source_w_composite_no_cdc(
+        &runtime,
+        &dir,
+        &format!("ivm_der3m_c_{suffix}"),
+    )
+    .await;
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_der3m_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                sink_schema(),
+            )
+            .with_primary_keys(vec!["g".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT c.g, SUM(c.w) AS revenue, COUNT(*) AS cnt \
+         FROM {} a JOIN {} b ON a.k = b.g JOIN {} c ON b.k = c.g \
+         WHERE a.g = 'BUILDING' AND b.v < 100 AND c.w > 0 GROUP BY c.g",
+        mv.table_name, a.table_name, b.table_name, c.table_name
+    );
+
+    const GROUPS: i64 = 60_000;
+    const LINES: i64 = 10;
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "BUILDING", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+    let mut orders = (0..GROUPS)
+        .map(|group| (group, "1", 0, "insert"))
+        .collect::<Vec<_>>();
+    // A group whose only lineitems are before the date boundary: the full
+    // query excludes it, and the incremental path must exclude it too.
+    orders.push((999_999, "1", 0, "insert"));
+    b.append_batch(runtime.client(), source_batch(&orders))
+        .await
+        .unwrap();
+    let mut lineitems = Vec::with_capacity((GROUPS * LINES) as usize);
+    for group in 0..GROUPS {
+        for line in 0..LINES {
+            lineitems.push((
+                group * LINES + line,
+                Box::leak(group.to_string().into_boxed_str()) as &str,
+                1,
+                "insert",
+            ));
+        }
+    }
+    c.append_batch(runtime.client(), source_batch_w(&lineitems))
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way_last_key(runtime, &a, &b, &c).await
+    );
+
+    let delta = (0..GROUPS)
+        .map(|group| {
+            (
+                1_000_000 + group,
+                Box::leak(group.to_string().into_boxed_str()) as &str,
+                1,
+                "insert",
+            )
+        })
+        .collect::<Vec<_>>();
+    c.append_batch(runtime.client(), source_batch_w(&delta))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way_last_key(runtime, &a, &b, &c).await
+    );
+
+    for table in [&a, &b, &c, &mv] {
+        runtime
+            .client()
+            .drop_table(&table.table_name, "default")
+            .await
+            .unwrap();
+    }
+    drop(dir);
+}
+
+/// The Q3 date-filter shape: the lineitem-side filter is on a `Date32`
+/// column, and the delta rows are new lineitems for existing orders.
+#[test_log::test(tokio::test)]
+async fn three_way_join_aggregate_date_filter_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a =
+        create_source_no_cdc_parquet(&runtime, &dir, &format!("ivm_der3d_a_{suffix}"))
+            .await;
+    let b =
+        create_source_no_cdc_parquet(&runtime, &dir, &format!("ivm_der3d_b_{suffix}"))
+            .await;
+    let c = create_source_w_composite_no_cdc_parquet_date(
+        &runtime,
+        &dir,
+        &format!("ivm_der3d_c_{suffix}"),
+    )
+    .await;
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_der3d_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                sink_schema(),
+            )
+            .with_primary_keys(vec!["g".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT c.g, SUM(c.w) AS revenue, COUNT(*) AS cnt \
+         FROM {} a JOIN {} b ON a.k = b.g JOIN {} c ON b.k = c.g \
+         WHERE a.g = 'BUILDING' AND b.v < 100 AND c.d > CAST('1995-03-15' AS date) \
+         GROUP BY c.g",
+        mv.table_name, a.table_name, b.table_name, c.table_name
+    );
+
+    const GROUPS: i64 = 10_000;
+    const LINES: i64 = 10;
+    const SHIP_DATE: i32 = 9_282;
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "BUILDING", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+    let orders = (0..GROUPS)
+        .map(|group| (group, "1", 0, "insert"))
+        .collect::<Vec<_>>();
+    b.append_batch(runtime.client(), source_batch(&orders))
+        .await
+        .unwrap();
+    let mut lineitems = Vec::with_capacity((GROUPS * LINES) as usize);
+    for group in 0..GROUPS {
+        for line in 0..LINES {
+            lineitems.push((
+                group * LINES + line,
+                Box::leak(group.to_string().into_boxed_str()) as &str,
+                1,
+                if line < LINES / 2 { SHIP_DATE } else { 9_000 },
+                "insert",
+            ));
+        }
+    }
+    for line in 0..LINES {
+        lineitems.push((2_000_000 + line, "999999", 1, 9_000, "insert"));
+    }
+    c.append_batch(runtime.client(), source_batch_w_date(&lineitems))
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way_last_key_date(runtime, &a, &b, &c).await
+    );
+
+    let mut delta = (0..GROUPS)
+        .map(|group| {
+            (
+                1_000_000 + group,
+                Box::leak(group.to_string().into_boxed_str()) as &str,
+                1,
+                SHIP_DATE,
+                "insert",
+            )
+        })
+        .collect::<Vec<_>>();
+    // The previously excluded group now gets one passing lineitem.
+    delta.push((3_000_000, "999999", 1, SHIP_DATE, "insert"));
+    c.append_batch(runtime.client(), source_batch_w_date(&delta))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_sink_mv(runtime, &mv).await,
+        full_three_way_last_key_date(runtime, &a, &b, &c).await
+    );
+
+    for table in [&a, &b, &c, &mv] {
+        runtime
+            .client()
+            .drop_table(&table.table_name, "default")
+            .await
+            .unwrap();
+    }
+    drop(dir);
+}
+
+/// The Q3 aggregate shape: a decimal payload through the derived join and a
+/// decimal `SUM` in the sink target.
+#[test_log::test(tokio::test)]
+async fn three_way_join_decimal_aggregate_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a =
+        create_source_no_cdc_parquet(&runtime, &dir, &format!("ivm_der3c_a_{suffix}"))
+            .await;
+    let b =
+        create_source_no_cdc_parquet(&runtime, &dir, &format!("ivm_der3c_b_{suffix}"))
+            .await;
+    let c = create_source_w_composite_no_cdc_parquet_decimal(
+        &runtime,
+        &dir,
+        &format!("ivm_der3c_c_{suffix}"),
+    )
+    .await;
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_der3c_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                sink_schema_decimal(),
+            )
+            .with_primary_keys(vec!["g".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} \
+         SELECT c.g, SUM(CAST(c.w * (1 - 0.06) AS DECIMAL(18,2))) AS revenue, \
+                COUNT(*) AS cnt \
+         FROM {} a JOIN {} b ON a.k = b.g JOIN {} c ON b.k = c.g \
+         WHERE a.g = 'BUILDING' AND b.v < 100 AND c.d > CAST('1995-03-15' AS date) \
+         GROUP BY c.g",
+        mv.table_name, a.table_name, b.table_name, c.table_name
+    );
+
+    const GROUPS: i64 = 10_000;
+    const LINES: i64 = 10;
+    const SHIP_DATE: i32 = 9_282;
+    const VALUE: i128 = 10_000;
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "BUILDING", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+    let orders = (0..GROUPS)
+        .map(|group| (group, "1", 0, "insert"))
+        .collect::<Vec<_>>();
+    b.append_batch(runtime.client(), source_batch(&orders))
+        .await
+        .unwrap();
+    let mut lineitems = Vec::with_capacity((GROUPS * LINES) as usize);
+    for group in 0..GROUPS {
+        for line in 0..LINES {
+            lineitems.push((
+                group * LINES + line,
+                Box::leak(group.to_string().into_boxed_str()) as &str,
+                VALUE,
+                SHIP_DATE,
+                "insert",
+            ));
+        }
+    }
+    c.append_batch(runtime.client(), source_batch_w_decimal(&lineitems))
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_sink_mv_decimal(runtime, &mv).await,
+        full_three_way_decimal(runtime, &a, &b, &c).await
+    );
+
+    let delta = (0..GROUPS)
+        .map(|group| {
+            (
+                1_000_000 + group,
+                Box::leak(group.to_string().into_boxed_str()) as &str,
+                VALUE,
+                SHIP_DATE,
+                "insert",
+            )
+        })
+        .collect::<Vec<_>>();
+    c.append_batch(runtime.client(), source_batch_w_decimal(&delta))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_sink_mv_decimal(runtime, &mv).await,
+        full_three_way_decimal(runtime, &a, &b, &c).await
+    );
+
+    for table in [&a, &b, &c, &mv] {
+        runtime
+            .client()
+            .drop_table(&table.table_name, "default")
+            .await
+            .unwrap();
+    }
+    drop(dir);
+}
+
+/// A dimension whose key column has a different name from the fact's key
+/// (`f.k = d.dk`): the derived pair join materializes the key pair once
+/// under the left name, and an outer aggregate that groups by the right
+/// name (or simply carries it in the subplan schema) must still resolve.
+fn dim_schema_dk() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("g", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn dim_batch_dk(rows: &[(i64, &str, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        dim_schema_dk(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.3))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_key_sum_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select k, sum_v from mv order by k")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((keys.value(row), sums.value(row)));
+        }
+    }
+    rows
+}
+
+#[test_log::test(tokio::test)]
+async fn aggregate_over_join_with_differently_named_keys_is_materialized() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let fact = create_source(&runtime, &dir, &format!("ivm_der_dk_f_{suffix}")).await;
+    let dim = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_der_dk_d_{suffix}"),
+                table_path(&dir, "dk_dim"),
+                dim_schema_dk(),
+            )
+            .with_primary_keys(vec!["dk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+
+    let join = lakesoul_ivm::wide_keyed_join_view_schema_for(
+        &source_schema(),
+        &dim_schema_dk(),
+        &["k".to_string()],
+        &["dk".to_string()],
+        &["k".to_string()],
+        &[lakesoul_ivm::JoinOutputColumn {
+            side: lakesoul_ivm::JoinSide::Right,
+            column: "v".to_string(),
+            name: "v".to_string(),
+        }],
+    )
+    .unwrap();
+    let mv_schema =
+        sum_count_mv_schema_for(&join, &["k".to_string()], Some("v")).unwrap();
+    let mut mv_options = IvmTableOptions::new(
+        format!("ivm_der_dk_mv_{suffix}"),
+        table_path(&dir, "dk_mv"),
+        mv_schema,
+    )
+    .with_primary_keys(vec!["k".to_string()]);
+    mv_options.hash_bucket_num = "8".to_string();
+    let mv = runtime.create_table(mv_options).await.unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT d.dk AS k, SUM(d.v) AS sum_v FROM {} f          JOIN {} d ON f.k = d.dk GROUP BY d.dk",
+        mv.table_name, fact.table_name, dim.table_name
+    );
+
+    fact.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "a", 10, "insert"), (2, "a", 20, "insert")]),
+    )
+    .await
+    .unwrap();
+    dim.append_batch(
+        runtime.client(),
+        dim_batch_dk(&[(1, "x", 7, "insert"), (2, "y", 8, "insert")]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read_key_sum_mv(runtime, &mv).await, vec![(1, 7), (2, 8)]);
+
+    // The dimension value updates through the derived step.
+    dim.append_batch(runtime.client(), dim_batch_dk(&[(1, "x", 70, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_key_sum_mv(runtime, &mv).await, vec![(1, 70), (2, 8)]);
+}
+
+async fn read_year_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(String, i32, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select gname, yr, sum_v from mv order by gname, yr")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let names = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let years = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        let sums = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                names.value(row).to_string(),
+                years.value(row),
+                sums.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// The Q9 shape: a computed group key (`extract(year ...)`) over a derived
+/// join projection.  The optimizer substitutes the projection's expression
+/// into the grouping key, so the outer aggregate must recover the alias
+/// from its own output field, and the key must be provably non-nullable
+/// over the NOT NULL date column.
+#[test_log::test(tokio::test)]
+async fn aggregate_over_join_with_extracted_year_key_is_materialized() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let fact = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_deryr_f_{suffix}"),
+                table_path(&dir, "yr_fact"),
+                source_schema_w_date(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let dim = create_source(&runtime, &dir, &format!("ivm_deryr_d_{suffix}")).await;
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("gname", DataType::Utf8, false),
+        Field::new("yr", DataType::Int32, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_deryr_mv_{suffix}"),
+                table_path(&dir, "yr_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["gname".to_string(), "yr".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT gname, yr, SUM(amt) AS sum_v FROM (           SELECT d.g AS gname, extract(year FROM f.d) AS yr, f.w AS amt            FROM {} f JOIN {} d ON f.k = d.k) sub GROUP BY gname, yr",
+        mv.table_name, fact.table_name, dim.table_name
+    );
+
+    fact.append_batch(
+        runtime.client(),
+        source_batch_w_date(&[
+            (1, "a", 10, 9282, "insert"),
+            (2, "a", 20, 9556, "insert"),
+            (3, "b", 5, 9145, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[
+            (1, "x", 7, "insert"),
+            (2, "y", 8, "insert"),
+            (3, "x", 9, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_year_mv(runtime, &mv).await,
+        vec![("x".to_string(), 1995, 15), ("y".to_string(), 1996, 20)]
+    );
+
+    fact.append_batch(
+        runtime.client(),
+        source_batch_w_date(&[(4, "a", 1, 9282, "insert")]),
+    )
+    .await
+    .unwrap();
+    dim.append_batch(runtime.client(), source_batch(&[(4, "x", 0, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_year_mv(runtime, &mv).await,
+        vec![("x".to_string(), 1995, 16), ("y".to_string(), 1996, 20)]
+    );
+}
+
+async fn read_pair_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(String, String, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select ga, gc, sum_v from mv order by ga, gc")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ga = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let gc = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let sums = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                ga.value(row).to_string(),
+                gc.value(row).to_string(),
+                sums.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// The Q7 shape: a computed inner projection over a multi-way join whose
+/// sources carry the same column names (`g` on both ends).  The derived
+/// multi-join materializes the collisions under qualified names and the
+/// outer aggregate renames each reference to its own source's column.
+#[test_log::test(tokio::test)]
+async fn aggregate_over_join_with_colliding_column_names_is_materialized() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = create_source(&runtime, &dir, &format!("ivm_dercol_a_{suffix}")).await;
+    let b = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_dercol_b_{suffix}"),
+                table_path(&dir, "col_b"),
+                source_schema_w(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let c = create_source(&runtime, &dir, &format!("ivm_dercol_c_{suffix}")).await;
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("ga", DataType::Utf8, false),
+        Field::new("gc", DataType::Utf8, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_dercol_mv_{suffix}"),
+                table_path(&dir, "col_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["ga".to_string(), "gc".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT ga, gc, SUM(amt) AS sum_v FROM (           SELECT a.g AS ga, c.g AS gc, b.w + 1 AS amt            FROM {} a JOIN {} b ON a.k = b.k JOIN {} c ON b.k = c.k         ) sub GROUP BY ga, gc",
+        mv.table_name, a.table_name, b.table_name, c.table_name
+    );
+
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "a1", 100, "insert"), (2, "a2", 200, "insert")]),
+    )
+    .await
+    .unwrap();
+    b.append_batch(
+        runtime.client(),
+        source_batch_w(&[(1, "b1", 10, "insert"), (2, "b2", 20, "insert")]),
+    )
+    .await
+    .unwrap();
+    c.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "c1", 7, "insert"), (2, "c2", 8, "insert")]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_pair_mv(runtime, &mv).await,
+        vec![
+            ("a1".to_string(), "c1".to_string(), 11),
+            ("a2".to_string(), "c2".to_string(), 21),
+        ]
+    );
+
+    a.append_batch(runtime.client(), source_batch(&[(3, "a3", 0, "insert")]))
+        .await
+        .unwrap();
+    b.append_batch(runtime.client(), source_batch_w(&[(3, "b3", 30, "insert")]))
+        .await
+        .unwrap();
+    c.append_batch(runtime.client(), source_batch(&[(3, "c3", 0, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_pair_mv(runtime, &mv).await,
+        vec![
+            ("a1".to_string(), "c1".to_string(), 11),
+            ("a2".to_string(), "c2".to_string(), 21),
+            ("a3".to_string(), "c3".to_string(), 31),
+        ]
+    );
+}
+
+fn q16_part_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("brand", DataType::Utf8, false),
+        Field::new("typ", DataType::Utf8, false),
+        Field::new("size", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q16_part_batch(rows: &[(i64, &str, &str, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q16_part_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.3))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.4))),
+        ],
+    )
+    .unwrap()
+}
+
+fn q16_supply_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("supp", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q16_supply_batch(rows: &[(i64, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q16_supply_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+        ],
+    )
+    .unwrap()
+}
+
+fn q16_supplier_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("sk", DataType::Int64, false),
+        Field::new("info", DataType::Utf8, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q16_supplier_batch(rows: &[(i64, &str, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q16_supplier_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_q16_mv(
+    runtime: &IvmRuntime,
+    mv: &IvmTable,
+) -> Vec<(String, String, i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select brand, typ, size, supplier_cnt from mv order by brand, typ, size")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let brands = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let typs = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let sizes = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let counts = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                brands.value(row).to_string(),
+                typs.value(row).to_string(),
+                sizes.value(row),
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// The Q16 shape: `NOT IN` over a filtered supplier, joined under a
+/// `COUNT(DISTINCT)` group-by.  The anti-join over the compound left side
+/// materializes as its own derived step (the join first, then the
+/// semi/anti step), and supplier-side changes re-evaluate membership.
+#[test_log::test(tokio::test)]
+async fn aggregate_over_anti_join_with_count_distinct_is_materialized() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let part = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q16_part_{suffix}"),
+                table_path(&dir, "q16_part"),
+                q16_part_schema(),
+            )
+            .with_primary_keys(vec!["pk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let supply = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q16_supply_{suffix}"),
+                table_path(&dir, "q16_supply"),
+                q16_supply_schema(),
+            )
+            .with_primary_keys(vec!["pk".to_string(), "supp".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let supplier = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q16_supplier_{suffix}"),
+                table_path(&dir, "q16_supplier"),
+                q16_supplier_schema(),
+            )
+            .with_primary_keys(vec!["sk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("brand", DataType::Utf8, false),
+        Field::new("typ", DataType::Utf8, false),
+        Field::new("size", DataType::Int64, false),
+        Field::new("supplier_cnt", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q16_mv_{suffix}"),
+                table_path(&dir, "q16_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec![
+                "brand".to_string(),
+                "typ".to_string(),
+                "size".to_string(),
+            ])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT p.brand, p.typ, p.size, \
+         COUNT(DISTINCT ps.supp) AS supplier_cnt \
+         FROM {} p JOIN {} ps ON p.pk = ps.pk \
+         WHERE ps.supp NOT IN (SELECT sk FROM {} WHERE info LIKE '%Complaints%') \
+         GROUP BY p.brand, p.typ, p.size",
+        mv.table_name, part.table_name, supply.table_name, supplier.table_name
+    );
+
+    part.append_batch(
+        runtime.client(),
+        q16_part_batch(&[
+            (1, "Brand#1", "TYPE A", 49, "insert"),
+            (2, "Brand#1", "TYPE A", 49, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    supply
+        .append_batch(
+            runtime.client(),
+            q16_supply_batch(&[
+                (1, 1, "insert"),
+                (1, 2, "insert"),
+                (1, 3, "insert"),
+                (2, 2, "insert"),
+                (2, 4, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+    supplier
+        .append_batch(
+            runtime.client(),
+            q16_supplier_batch(&[(2, "Customer Complaints rose", "insert")]),
+        )
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_q16_mv(runtime, &mv).await,
+        vec![("Brand#1".to_string(), "TYPE A".to_string(), 49, 3)]
+    );
+
+    // A supplier becoming complainy removes it from every group; a
+    // partsupp delete then drops the other supplier.
+    supplier
+        .append_batch(
+            runtime.client(),
+            q16_supplier_batch(&[(3, "more Customer Complaints", "insert")]),
+        )
+        .await
+        .unwrap();
+    supply
+        .append_batch(runtime.client(), q16_supply_batch(&[(2, 4, "delete")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_q16_mv(runtime, &mv).await,
+        vec![("Brand#1".to_string(), "TYPE A".to_string(), 49, 1)]
+    );
+}
+
+/// A residual cross-source predicate over a multi-way join (the Q7 nation
+/// pairing): an `OR` of conjunctions over two sources is neither a side
+/// filter nor a column comparison, so it materializes as a pair filter
+/// over the joined frame.
+#[test_log::test(tokio::test)]
+async fn aggregate_over_join_with_cross_source_or_filter_is_materialized() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = create_source(&runtime, &dir, &format!("ivm_deror_a_{suffix}")).await;
+    let b = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_deror_b_{suffix}"),
+                table_path(&dir, "or_b"),
+                source_schema_w(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let c = create_source(&runtime, &dir, &format!("ivm_deror_c_{suffix}")).await;
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("ga", DataType::Utf8, false),
+        Field::new("gc", DataType::Utf8, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_deror_mv_{suffix}"),
+                table_path(&dir, "or_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["ga".to_string(), "gc".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT ga, gc, SUM(amt) AS sum_v FROM (\
+           SELECT a.g AS ga, c.g AS gc, b.w + 1 AS amt \
+           FROM {} a JOIN {} b ON a.k = b.k JOIN {} c ON b.k = c.k \
+           WHERE (a.g = 'a1' AND c.g = 'c2') OR (a.g = 'a2' AND c.g = 'c1')\
+         ) sub GROUP BY ga, gc",
+        mv.table_name, a.table_name, b.table_name, c.table_name
+    );
+
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[
+            (1, "a1", 0, "insert"),
+            (2, "a2", 0, "insert"),
+            (3, "a1", 0, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    b.append_batch(
+        runtime.client(),
+        source_batch_w(&[
+            (1, "b1", 10, "insert"),
+            (2, "b2", 20, "insert"),
+            (3, "b3", 30, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    c.append_batch(
+        runtime.client(),
+        source_batch(&[
+            (1, "c1", 0, "insert"),
+            (2, "c2", 0, "insert"),
+            (3, "c2", 0, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_pair_mv(runtime, &mv).await,
+        vec![("a1".to_string(), "c2".to_string(), 31)]
+    );
+
+    a.append_batch(runtime.client(), source_batch(&[(4, "a2", 0, "insert")]))
+        .await
+        .unwrap();
+    b.append_batch(runtime.client(), source_batch_w(&[(4, "b4", 40, "insert")]))
+        .await
+        .unwrap();
+    c.append_batch(runtime.client(), source_batch(&[(4, "c1", 0, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_pair_mv(runtime, &mv).await,
+        vec![
+            ("a1".to_string(), "c2".to_string(), 31),
+            ("a2".to_string(), "c1".to_string(), 41),
+        ]
+    );
+}
+
+async fn read_promo_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, Option<f64>)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select id, promo from mv order by id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let promos = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                ids.value(row),
+                if promos.is_null(row) {
+                    None
+                } else {
+                    Some(promos.value(row))
+                },
+            ));
+        }
+    }
+    rows
+}
+
+/// The Q14 shape: a global computed aggregate (a division of two sums)
+/// over a derived pair join with differently named keys.
+#[test_log::test(tokio::test)]
+async fn global_division_over_join_with_differently_named_keys_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let fact = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q14_f_{suffix}"),
+                table_path(&dir, "q14_fact"),
+                source_schema_w_date(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let dim = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q14_d_{suffix}"),
+                table_path(&dir, "q14_dim"),
+                dim_schema_dk(),
+            )
+            .with_primary_keys(vec!["dk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("promo", DataType::Float64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q14_mv_{suffix}"),
+                table_path(&dir, "q14_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT 1 AS id, \
+         100.0 * SUM(CASE WHEN d.g LIKE 'PROMO%' THEN f.w ELSE 0 END) / SUM(f.w) AS promo \
+         FROM {} f JOIN {} d ON f.k = d.dk",
+        mv.table_name, fact.table_name, dim.table_name
+    );
+
+    fact.append_batch(
+        runtime.client(),
+        source_batch_w_date(&[
+            (1, "a", 30, 9282, "insert"),
+            (2, "a", 70, 9282, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    dim.append_batch(
+        runtime.client(),
+        dim_batch_dk(&[(1, "PROMO X", 0, "insert"), (2, "REGULAR", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    // 100 * 30 / 100 = 30 exactly.
+    let got = read_promo_mv(runtime, &mv).await;
+    assert_eq!(got, vec![(1, Some(30.0))], "bootstrap promo: {got:?}");
+
+    dim.append_batch(
+        runtime.client(),
+        dim_batch_dk(&[(2, "PROMO Y", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    let got = read_promo_mv(runtime, &mv).await;
+    assert_eq!(got, vec![(1, Some(100.0))], "incremental promo: {got:?}");
+}
+
+fn q14_fact_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("amt", DataType::Decimal128(15, 2), false),
+        Field::new("disc", DataType::Decimal128(15, 2), false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q14_fact_batch(rows: &[(i64, i128, i128, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q14_fact_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(
+                Decimal128Array::from_iter_values(rows.iter().map(|row| row.1))
+                    .with_precision_and_scale(15, 2)
+                    .unwrap(),
+            ),
+            Arc::new(
+                Decimal128Array::from_iter_values(rows.iter().map(|row| row.2))
+                    .with_precision_and_scale(15, 2)
+                    .unwrap(),
+            ),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.3))),
+        ],
+    )
+    .unwrap()
+}
+
+/// The Q14 decimal shape: sums of `CAST(price * (1 - disc) AS
+/// DECIMAL(18,2))` divided.  The maintained result must match the full
+/// query's `Float64` division bit for bit.
+#[test_log::test(tokio::test)]
+async fn global_decimal_division_over_join_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let fact = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q14d_f_{suffix}"),
+                table_path(&dir, "q14d_fact"),
+                q14_fact_schema(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let dim = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q14d_d_{suffix}"),
+                table_path(&dir, "q14d_dim"),
+                dim_schema_dk(),
+            )
+            .with_primary_keys(vec!["dk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("promo", DataType::Float64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q14d_mv_{suffix}"),
+                table_path(&dir, "q14d_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT 1 AS id, * FROM (\
+         SELECT 100.00 * SUM(CASE WHEN d.g LIKE 'PROMO%' THEN CAST(f.amt * (1 - f.disc) AS DECIMAL(18,2)) ELSE 0 END) \
+         / SUM(CAST(f.amt * (1 - f.disc) AS DECIMAL(18,2))) AS promo \
+         FROM {} f, {} d WHERE f.k = d.dk) q",
+        mv.table_name, fact.table_name, dim.table_name
+    );
+    // amt/disc are stored scaled by 100.
+    fact.append_batch(
+        runtime.client(),
+        q14_fact_batch(&[
+            (1, 100000, 6, "insert"),
+            (2, 33333, 6, "insert"),
+            (3, 77777, 11, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    dim.append_batch(
+        runtime.client(),
+        dim_batch_dk(&[
+            (1, "PROMO X", 0, "insert"),
+            (2, "REGULAR", 0, "insert"),
+            (3, "REGULAR", 0, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    let got = read_promo_mv(runtime, &mv).await;
+
+    let context = SessionContext::new();
+    context
+        .register_table("f", Arc::new(runtime.table_provider(&fact)))
+        .unwrap();
+    context
+        .register_table("d", Arc::new(runtime.table_provider(&dim)))
+        .unwrap();
+    let batches = context
+        .sql(
+            "select 100.00 * sum(case when d.g like 'PROMO%' then cast(f.amt * (1 - f.disc) as decimal(18,2)) else 0 end) \
+             / sum(cast(f.amt * (1 - f.disc) as decimal(18,2))) from f join d on f.k = d.dk \
+             where f.op <> 'delete' and d.op <> 'delete'",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let full = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::Float64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(
+        got,
+        vec![(1, Some(full))],
+        "maintained promo {got:?} != full {full:?} (bits {:?} vs {:?})",
+        got.first().and_then(|row| row.1).map(f64::to_bits),
+        full.to_bits()
+    );
 }
