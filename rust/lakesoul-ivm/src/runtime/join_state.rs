@@ -587,9 +587,13 @@ impl super::IvmRuntime {
             .map(|key| datafusion::prelude::col(key.as_str()))
             .collect::<Vec<_>>();
         let contribution = delta.select(pk_exprs)?.distinct()?;
-        let _ = self
+        // Execute the lookup now: constructing the lazy frame only plans it
+        // and leaves the per-file primary-key indexes to be built by the
+        // first warm refresh instead of the cold one.
+        let before = self
             .lookup_source_before_by_pks(&context, source, window, contribution)
             .await?;
+        let _ = before.collect().await?;
         Ok(())
     }
 

@@ -4634,7 +4634,7 @@ impl IvmRuntime {
         } else {
             None
         };
-        let old_frame = match &old_raw {
+        let mut old_frame = match &old_raw {
             Some(old) => project_group_keys_frame(
                 &context,
                 old.clone(),
@@ -4644,6 +4644,19 @@ impl IvmRuntime {
             )?,
             None => dataframe(&context, Vec::new(), &parts.source.schema)?,
         };
+        // A global lookup re-evaluates all groups and reuses the old affected
+        // groups in several frames (index update, HAVING probe, source read).
+        // Materialize the window-sized before image once instead of running
+        // its keyed source lookup per reference.
+        if keyed
+            && parts
+                .lookup
+                .as_ref()
+                .is_some_and(|lookup| lookup.join_keys.is_empty())
+        {
+            let batches = old_frame.collect().await?;
+            old_frame = context.read_batches(batches)?;
+        }
         if let Some(index) = &index {
             commit_ids.extend(
                 self.update_recomputed_index(
@@ -4881,6 +4894,18 @@ impl IvmRuntime {
                 Some(frame) => frame,
                 None => self.current_table_frame(&context, parts.source)?,
             }
+        };
+        // A narrowed global-lookup refresh runs a small affected-key source
+        // read.  The refresh SQL references `src` from several CTEs (affected
+        // keys, group aggregate, retained/insert comparisons), so a lazy
+        // keyed lookup there is executed once per reference and per batch.
+        // Materialize the bounded affected source rows once; the SQL then
+        // reuses the in-memory batches.
+        let src = if restricted_source {
+            let batches = src.collect().await?;
+            context.read_batches(batches)?
+        } else {
+            src
         };
         let src = project_group_keys_frame(
             &context,
