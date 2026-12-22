@@ -7,7 +7,9 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Array, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
 use lakesoul_ivm::{
@@ -1490,6 +1492,61 @@ async fn read_global_summary(
     rows
 }
 
+async fn read_global_full_summary(
+    runtime: &IvmRuntime,
+    target: &IvmTable,
+) -> Vec<(i64, Option<i64>, Option<f64>, i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(target)))
+        .unwrap();
+    let batches = context
+        .sql("select id, sum_v, avg_v, cnt, cnt_v from mv order by id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let avgs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let counts = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let value_counts = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                ids.value(row),
+                (!sums.is_null(row)).then(|| sums.value(row)),
+                (!avgs.is_null(row)).then(|| avgs.value(row)),
+                counts.value(row),
+                value_counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
 /// A global (no `GROUP BY`) computed aggregate is maintained by the
 /// MV-as-state layout under a synthesized constant group key: the refresh
 /// folds the delta into the single accumulator row, and an empty source
@@ -1624,5 +1681,656 @@ async fn global_aggregate_uses_the_mv_as_state() {
     assert_eq!(
         read_global_summary(runtime, &target).await,
         vec![(1, Some(7), Some(7.0), 1)]
+    );
+}
+
+fn nullable_source_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("g", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, true),
+        Field::new(CHANGE, DataType::Utf8, false),
+    ]))
+}
+
+fn nullable_source_batch(rows: &[(i64, &str, Option<i64>, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        nullable_source_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+            Arc::new(Int64Array::from_iter(rows.iter().map(|row| row.2))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.3))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_nullable_group_aggregates(
+    runtime: &IvmRuntime,
+    target: &IvmTable,
+) -> Vec<(String, Option<i64>, Option<f64>, i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(target)))
+        .unwrap();
+    let batches = context
+        .sql("select g, sum_v, avg_v, cnt, cnt_v from mv order by g")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let avgs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let counts = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let value_counts = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                keys.value(row).to_string(),
+                (!sums.is_null(row)).then(|| sums.value(row)),
+                (!avgs.is_null(row)).then(|| avgs.value(row)),
+                counts.value(row),
+                value_counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// F1: a live group whose SUM has no non-NULL contributors is NULL, while a
+/// genuine sum of zero stays zero.
+#[test_log::test(tokio::test)]
+async fn sum_returns_null_when_no_non_null_contributors_remain() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_null_sum_src_{suffix}"),
+                table_path(&dir, "src"),
+                nullable_source_schema(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE),
+        )
+        .await
+        .unwrap();
+    let target_schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Utf8, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new("avg_v", DataType::Float64, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("cnt_v", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_null_sum_target_{suffix}"),
+                table_path(&dir, "target"),
+                target_schema,
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let statement = format!(
+        "INSERT INTO {} SELECT g, SUM(v) AS sum_v, AVG(v) AS avg_v, \
+         COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {} GROUP BY g",
+        target.table_name, source.table_name
+    );
+    let runtime = executor.runtime();
+    source
+        .append_batch(
+            runtime.client(),
+            nullable_source_batch(&[
+                (1, "a", Some(10), "insert"),
+                (2, "a", None, "insert"),
+                (3, "b", Some(1), "insert"),
+                (4, "b", Some(-1), "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        executor.execute(&statement).await.unwrap().action.label(),
+        "bootstrap"
+    );
+    assert_eq!(
+        read_nullable_group_aggregates(runtime, &target).await,
+        vec![
+            ("a".to_string(), Some(10), Some(10.0), 2, 1),
+            ("b".to_string(), Some(0), Some(0.0), 2, 2),
+        ]
+    );
+    source
+        .append_batch(
+            runtime.client(),
+            nullable_source_batch(&[(1, "a", Some(10), "delete")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        executor.execute(&statement).await.unwrap().action.label(),
+        "incremental"
+    );
+    assert_eq!(
+        read_nullable_group_aggregates(runtime, &target).await,
+        vec![
+            ("a".to_string(), None, None, 1, 0),
+            ("b".to_string(), Some(0), Some(0.0), 2, 2),
+        ]
+    );
+}
+
+/// F1 global: an all-NULL bootstrap is NULL, and a nullable CASE SUM returns
+/// NULL after its only matching row is deleted.
+#[test_log::test(tokio::test)]
+async fn global_all_null_sum_and_case_sum_are_null_safe() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_null_global_src_{suffix}"),
+                table_path(&dir, "src"),
+                nullable_source_schema(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE),
+        )
+        .await
+        .unwrap();
+    let target_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new("avg_v", DataType::Float64, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("cnt_v", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_null_global_target_{suffix}"),
+                table_path(&dir, "target"),
+                target_schema,
+            )
+            .with_primary_keys(vec!["id".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let statement = format!(
+        "INSERT INTO {} SELECT 1 AS id, SUM(v) AS sum_v, AVG(v) AS avg_v, \
+         COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {}",
+        target.table_name, source.table_name
+    );
+    let runtime = executor.runtime();
+    source
+        .append_batch(
+            runtime.client(),
+            nullable_source_batch(&[(1, "a", None, "insert")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        executor.execute(&statement).await.unwrap().action.label(),
+        "bootstrap"
+    );
+    let rows = read_global_full_summary(runtime, &target).await;
+    assert_eq!(rows, vec![(1, None, None, 1, 0)]);
+
+    let case_target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_null_case_target_{suffix}"),
+                table_path(&dir, "case_target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("g", DataType::Utf8, false),
+                    Field::new("sum_v", DataType::Int64, true),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let case_statement = format!(
+        "INSERT INTO {} SELECT g, SUM(CASE WHEN v > 1 THEN v END) AS sum_v \
+         FROM {} GROUP BY g",
+        case_target.table_name, source.table_name
+    );
+    assert_eq!(
+        executor
+            .execute(&case_statement)
+            .await
+            .unwrap()
+            .action
+            .label(),
+        "bootstrap"
+    );
+    let read_case = |runtime: &IvmRuntime| {
+        let context = SessionContext::new();
+        context
+            .register_table("mv", Arc::new(runtime.table_provider(&case_target)))
+            .unwrap();
+        async move {
+            let batches = context
+                .sql("select g, sum_v from mv order by g")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .is_null(0)
+        }
+    };
+    assert!(read_case(runtime).await);
+    source
+        .append_batch(
+            runtime.client(),
+            nullable_source_batch(&[(2, "a", Some(5), "insert")]),
+        )
+        .await
+        .unwrap();
+    executor.execute(&case_statement).await.unwrap();
+    assert!(!read_case(runtime).await);
+    source
+        .append_batch(
+            runtime.client(),
+            nullable_source_batch(&[(2, "a", Some(5), "delete")]),
+        )
+        .await
+        .unwrap();
+    executor.execute(&case_statement).await.unwrap();
+    assert!(read_case(runtime).await);
+}
+
+/// F2: a retraction from a floating-point accumulator must not lose the
+/// surviving row, and integer AVG uses an exact integer sum.
+#[test_log::test(tokio::test)]
+async fn float_sum_and_integer_avg_recover_after_retraction() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let float_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("g", DataType::Utf8, false),
+        Field::new("v", DataType::Float64, false),
+        Field::new(CHANGE, DataType::Utf8, false),
+    ]));
+    let float_source = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_float_src_{suffix}"),
+                table_path(&dir, "float_src"),
+                float_schema.clone(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE),
+        )
+        .await
+        .unwrap();
+    let float_batch = |rows: &[(i64, &str, f64, &str)]| {
+        RecordBatch::try_new(
+            float_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap()
+    };
+    let target_schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Utf8, false),
+        Field::new("sum_v", DataType::Float64, true),
+        Field::new("avg_v", DataType::Float64, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("cnt_v", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_float_target_{suffix}"),
+                table_path(&dir, "float_target"),
+                target_schema,
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let statement = format!(
+        "INSERT INTO {} SELECT g, SUM(v) AS sum_v, AVG(v) AS avg_v, \
+         COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {} GROUP BY g",
+        target.table_name, float_source.table_name
+    );
+    let runtime = executor.runtime();
+    float_source
+        .append_batch(
+            runtime.client(),
+            float_batch(&[(1, "a", 1e20, "insert"), (2, "a", 1.0, "insert")]),
+        )
+        .await
+        .unwrap();
+    executor.execute(&statement).await.unwrap();
+    float_source
+        .append_batch(runtime.client(), float_batch(&[(1, "a", 1e20, "delete")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        executor.execute(&statement).await.unwrap().action.label(),
+        "incremental"
+    );
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(&target)))
+        .unwrap();
+    let batches = context
+        .sql("select sum_v, avg_v, cnt, cnt_v from mv")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let sums = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let avgs = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!((sums.value(0), avgs.value(0)), (1.0, 1.0));
+    float_source
+        .append_batch(runtime.client(), float_batch(&[(3, "a", 7.0, "insert")]))
+        .await
+        .unwrap();
+    executor.execute(&statement).await.unwrap();
+    let batches = context
+        .sql("select sum_v, avg_v from mv")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let sums = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    let avgs = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!((sums.value(0), avgs.value(0)), (8.0, 4.0));
+
+    // BIGINT AVG through DataFusion's CAST(v AS DOUBLE) coercion keeps an
+    // exact integer sum.
+    let int_source = source(&runtime, &dir, &format!("mvcnt_bigint_src_{suffix}")).await;
+    let int_target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_bigint_avg_target_{suffix}"),
+                table_path(&dir, "int_target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("g", DataType::Utf8, false),
+                    Field::new("sum_v", DataType::Int64, true),
+                    Field::new("avg_v", DataType::Float64, true),
+                    Field::new("cnt", DataType::Int64, false),
+                    Field::new("cnt_v", DataType::Int64, false),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let int_statement = format!(
+        "INSERT INTO {} SELECT g, SUM(v) AS sum_v, AVG(CAST(v AS DOUBLE)) AS avg_v, \
+         COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {} GROUP BY g",
+        int_target.table_name, int_source.table_name
+    );
+    int_source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[
+                (1, "a", 9_007_199_254_740_992, "insert"),
+                (2, "a", 1, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+    executor.execute(&int_statement).await.unwrap();
+    int_source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, "a", 9_007_199_254_740_992, "delete")]),
+        )
+        .await
+        .unwrap();
+    executor.execute(&int_statement).await.unwrap();
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(&int_target)))
+        .unwrap();
+    let batches = context
+        .sql("select sum_v, avg_v from mv")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let sums = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let avgs = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!((sums.value(0), avgs.value(0)), (1, 1.0));
+}
+
+/// F3: the simple grouped AVG shape accepts a preserved decimal cast and
+/// matches DataFusion's decimal average result.
+#[test_log::test(tokio::test)]
+async fn decimal_avg_through_groups_schema_and_refresh() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = source(&runtime, &dir, &format!("mvdec_src_{suffix}")).await;
+    let target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_dec_avg_target_{suffix}"),
+                table_path(&dir, "target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("g", DataType::Utf8, false),
+                    Field::new("avg_v", DataType::Decimal128(22, 6), true),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["g".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let statement = format!(
+        "INSERT INTO {} SELECT g, AVG(CAST(v AS DECIMAL(18,2))) AS avg_v \
+         FROM {} GROUP BY g",
+        target.table_name, source.table_name
+    );
+    let runtime = executor.runtime();
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, "a", 10, "insert"), (2, "a", 1, "insert")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        executor.execute(&statement).await.unwrap().action.label(),
+        "bootstrap"
+    );
+    let read_avg = |runtime: &IvmRuntime| {
+        let context = SessionContext::new();
+        context
+            .register_table("mv", Arc::new(runtime.table_provider(&target)))
+            .unwrap();
+        async move {
+            let batches = context
+                .sql("select avg_v from mv")
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            let values = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap();
+            values.value(0)
+        }
+    };
+    assert_eq!(read_avg(runtime).await, 5_500_000);
+    source
+        .append_batch(runtime.client(), source_batch(&[(2, "a", 1, "delete")]))
+        .await
+        .unwrap();
+    executor.execute(&statement).await.unwrap();
+    assert_eq!(read_avg(runtime).await, 10_000_000);
+}
+
+/// F4: a source column named `w` does not collide with the signed weight
+/// alias on the global accumulator path.
+#[test_log::test(tokio::test)]
+async fn global_aggregate_with_source_column_named_w_bootstraps() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("w", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(CHANGE, DataType::Utf8, false),
+    ]));
+    let source = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_w_src_{suffix}"),
+                table_path(&dir, "src"),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column(CHANGE),
+        )
+        .await
+        .unwrap();
+    let batch = |rows: &[(i64, i64, i64, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap()
+    };
+    let target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_w_target_{suffix}"),
+                table_path(&dir, "target"),
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("sum_v", DataType::Int64, true),
+                    Field::new("avg_v", DataType::Float64, true),
+                    Field::new("cnt", DataType::Int64, false),
+                    Field::new("cnt_v", DataType::Int64, false),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ])),
+            )
+            .with_primary_keys(vec!["id".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let statement = format!(
+        "INSERT INTO {} SELECT 1 AS id, SUM(v) AS sum_v, AVG(v) AS avg_v, \
+         COUNT(*) AS cnt, COUNT(v) AS cnt_v FROM {}",
+        target.table_name, source.table_name
+    );
+    let runtime = executor.runtime();
+    source
+        .append_batch(
+            runtime.client(),
+            batch(&[(1, 100, 10, "insert"), (2, 200, 20, "insert")]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        executor.execute(&statement).await.unwrap().action.label(),
+        "bootstrap"
+    );
+    assert_eq!(
+        read_global_full_summary(runtime, &target).await,
+        vec![(1, Some(30), Some(15.0), 2, 2)]
     );
 }

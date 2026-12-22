@@ -8,9 +8,10 @@
 
 use super::*;
 
-use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray};
+use arrow::array::{ArrayRef, Int64Array, StringArray};
 use datafusion::common::ScalarValue;
 use datafusion::prelude::{col, lit};
+use datafusion::sql::unparser::Unparser;
 
 use crate::metadata::{PartitionVersion, StateRole};
 use crate::table::{
@@ -204,6 +205,74 @@ fn call_inner(call: &str) -> Option<&str> {
     let open = call.find('(')?;
     let close = call.rfind(')')?;
     (close == call.len() - 1 && close > open).then(|| &call[open + 1..close])
+}
+
+/// A weight alias that cannot collide with a source column, so a source
+/// column literally named `w` does not make the signed contribution ambiguous.
+fn unique_weight_alias(schema: &Schema) -> String {
+    let mut alias = "__ivm_w".to_string();
+    let mut suffix = 0usize;
+    while schema.field_with_name(&alias).is_ok() {
+        suffix += 1;
+        alias = format!("__ivm_w_{suffix}");
+    }
+    alias
+}
+
+/// The argument to accumulate for an AVG.  DataFusion coerces `avg(v)` on an
+/// integer column to `avg(CAST(v AS Float64))`; accumulating that sum in a
+/// Float64 loses integer values above 2^53 on retraction.  Strip a Float64
+/// coercion over an integer expression so the hidden sum stays exact Int64;
+/// casts over already-floating or decimal inputs are preserved (float plans
+/// stay on the row/recompute path).
+fn exact_average_argument(inner: &str, source_schema: &Schema) -> String {
+    let Ok(df_schema) = DFSchema::try_from(source_schema.clone()) else {
+        return inner.to_string();
+    };
+    let context = refresh_session_local();
+    let Ok(expr) = context.state().create_logical_expr(inner, &df_schema) else {
+        return inner.to_string();
+    };
+    if let datafusion::prelude::Expr::Cast(cast) = &expr
+        && matches!(
+            cast.field.data_type(),
+            DataType::Float64 | DataType::Float32
+        )
+        && let Ok(input_type) = cast.expr.as_ref().get_type(&df_schema)
+        && matches!(
+            input_type,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+        )
+        && let Ok(ast) = Unparser::default().expr_to_sql(cast.expr.as_ref())
+    {
+        return ast.to_string();
+    }
+    inner.to_string()
+}
+
+/// The rendered argument of the SUM measure with this output column.
+fn sum_measure_inner<'a>(
+    measures: &'a [(String, String, DataType)],
+    output: &str,
+) -> Option<&'a str> {
+    measures
+        .iter()
+        .find(|(_, column, _)| column == output)
+        .map(|(inner, _, _)| inner.as_str())
+}
+
+/// The signed non-NULL count contribution of one SUM measure.
+fn sum_count_contribution(inner: &str, weight: &str, count_column: &str) -> String {
+    format!(
+        "cast(coalesce(sum(case when {inner} is not null then cast({weight} as bigint) else cast(0 as bigint) end), 0) as bigint) as d_{count_column}"
+    )
 }
 
 /// Build the partial-state plan of a multi-aggregate view, or `None` when an
@@ -445,11 +514,22 @@ pub(crate) struct MvStateAverage {
     pub count_column: String,
 }
 
+/// The hidden non-NULL count of one `SUM` measure's argument.  A live group
+/// with rows but no non-NULL inputs to a SUM yields NULL, not the coalesced
+/// accumulator zero; a genuine sum of zero has count > 0 and stays 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MvStateSumCount {
+    /// The visible `SUM` output column.
+    pub output: String,
+    /// The hidden non-NULL count column.
+    pub count_column: String,
+}
+
 /// The compact accumulator layout of a multi-aggregate view when its MV is
 /// also the state table.
 #[derive(Debug, Clone)]
 pub(crate) struct MvStatePlan {
-    /// `(input expression, MV column, type)` for each SUM accumulator.
+    /// `(input expression, MV column, type)` for each SUM/COUNT accumulator.
     pub measures: Vec<(String, String, DataType)>,
     /// `(rendered expression, MV column, type)` for each scalar over the
     /// group keys; carried through the state instead of summed.
@@ -458,9 +538,10 @@ pub(crate) struct MvStatePlan {
     pub indicators: Vec<MvStateIndicator>,
     /// `AVG` accumulators, carried by hidden sum/count columns.
     pub averages: Vec<MvStateAverage>,
-    /// Measure columns that are `COUNT`s (0 over an empty source, where a
-    /// `SUM` measure is NULL in a global view).
+    /// Measure columns that are `COUNT`s (always 0 over an empty set).
     pub count_columns: Vec<String>,
+    /// Hidden non-NULL counts for `SUM` measures.
+    pub sum_counts: Vec<MvStateSumCount>,
 }
 
 impl MvStatePlan {
@@ -471,6 +552,9 @@ impl MvStatePlan {
             .iter()
             .map(|indicator| (indicator.count_column.clone(), DataType::Int64))
             .collect::<Vec<_>>();
+        for sum_count in &self.sum_counts {
+            columns.push((sum_count.count_column.clone(), DataType::Int64));
+        }
         for average in &self.averages {
             columns.push((average.sum_column.clone(), average.sum_type.clone()));
             columns.push((average.count_column.clone(), DataType::Int64));
@@ -546,14 +630,22 @@ fn mv_state_indicator(
     })
 }
 
-/// Whether the state merge can accumulate this SUM result type.  The merge
-/// kernel currently supports integer and Decimal128 sums; other numeric types
-/// keep the row/partial path.
+/// Whether the state merge can accumulate this SUM result type exactly.  The
+/// merge kernel accumulates Int64 and Decimal128 without loss; a Float64
+/// accumulator cannot recover a small surviving value after a large row is
+/// retracted (`[1e20, 1]` minus `1e20`), so floating sums and averages stay on
+/// the row/recompute path.
 fn mv_state_measure_supported(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Int64 | DataType::Float64 | DataType::Decimal128(..)
-    )
+    matches!(data_type, DataType::Int64 | DataType::Decimal128(..))
+}
+
+/// The argument of a non-DISTINCT aggregate call, or `None` for an empty or
+/// unsupported argument.  Shared by the SUM, COUNT and AVG planner branches so
+/// they validate arguments identically.
+fn aggregate_argument_inner(call: &str) -> Option<&str> {
+    let inner = call_inner(call)?.trim();
+    (!inner.is_empty() && !inner.to_ascii_uppercase().contains("DISTINCT"))
+        .then_some(inner)
 }
 
 /// Whether a scalar column supports the `max` merge used to carry it through
@@ -632,6 +724,7 @@ pub(crate) fn multi_agg_mv_state_plan(
         .collect::<Vec<_>>();
     let mut measures = Vec::new();
     let mut count_columns = Vec::new();
+    let mut sum_counts = Vec::new();
     let mut scalars = Vec::new();
     let mut indicators = Vec::new();
     if !base.is_empty() {
@@ -650,32 +743,26 @@ pub(crate) fn multi_agg_mv_state_plan(
                     if !mv_state_measure_supported(data_type) {
                         return Ok(None);
                     }
-                    let Some(inner) = call_inner(&column.call) else {
+                    let Some(inner) = aggregate_argument_inner(&column.call) else {
                         return Ok(None);
                     };
-                    let inner = inner.trim();
-                    if inner.is_empty() || inner.to_ascii_uppercase().contains("DISTINCT")
-                    {
-                        return Ok(None);
-                    }
                     measures.push((
                         inner.to_string(),
                         column.output.clone(),
                         data_type.clone(),
                     ));
+                    sum_counts.push(MvStateSumCount {
+                        output: column.output.clone(),
+                        count_column: format!("__ivm_sumcnt_{}", column.output),
+                    });
                 }
                 MultiAggPartialKind::Count => {
                     if !matches!(data_type, DataType::Int64) {
                         return Ok(None);
                     }
-                    let Some(inner) = call_inner(&column.call) else {
+                    let Some(inner) = aggregate_argument_inner(&column.call) else {
                         return Ok(None);
                     };
-                    let inner = inner.trim();
-                    if inner.is_empty() || inner.to_ascii_uppercase().contains("DISTINCT")
-                    {
-                        return Ok(None);
-                    }
                     // `COUNT(*)` counts rows; `COUNT(x)` counts non-nulls.
                     // Both are sums of a 0/1 expression, so the existing
                     // measure merge maintains them exactly under deletes.
@@ -762,13 +849,10 @@ pub(crate) fn multi_agg_mv_state_plan(
     }
     let mut averages = Vec::new();
     for (call, output, result) in aggregates.iter().filter(|(call, _, _)| is_avg(call)) {
-        let Some(inner) = call_inner(call) else {
+        let Some(inner) = aggregate_argument_inner(call) else {
             return Ok(None);
         };
-        let inner = inner.trim();
-        if inner.is_empty() || inner.to_ascii_uppercase().contains("DISTINCT") {
-            return Ok(None);
-        }
+        let inner = exact_average_argument(inner, source_schema);
         let Ok((sum_type, _)) = expression_type(source_schema, &format!("sum({inner})"))
         else {
             return Ok(None);
@@ -781,7 +865,7 @@ pub(crate) fn multi_agg_mv_state_plan(
             return Ok(None);
         }
         averages.push(MvStateAverage {
-            inner: inner.to_string(),
+            inner,
             output: output.clone(),
             sum_column: format!("__ivm_avgsum_{output}"),
             sum_type,
@@ -814,6 +898,7 @@ pub(crate) fn multi_agg_mv_state_plan(
         indicators,
         averages,
         count_columns,
+        sum_counts,
     }))
 }
 
@@ -4294,7 +4379,7 @@ impl IvmRuntime {
         indicators: &[MvStateIndicator],
         averages: &[MvStateAverage],
         measure_columns: &[String],
-        count_columns: &[String],
+        sum_counts: &[MvStateSumCount],
         epoch: i64,
     ) -> DataFusionResult<RecordBatch> {
         let num_rows = batch.num_rows();
@@ -4304,7 +4389,6 @@ impl IvmRuntime {
         let rows = rows.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
             DataFusionError::Execution("d_rows is not bigint".to_string())
         })?;
-        let global = schema.field_with_name(IVM_GLOBAL_GROUP_COLUMN).is_ok();
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
             let name = field.name();
@@ -4373,22 +4457,20 @@ impl IvmRuntime {
                 })?;
                 let array = arrow::compute::cast(&array, field.data_type())
                     .map_err(|error| DataFusionError::Execution(error.to_string()))?;
-                // A global SUM over an empty source is NULL, not the
-                // coalesced 0 the contribution computed; COUNT stays 0.
-                if global
-                    && measure_columns.iter().any(|measure| measure == name)
-                    && !count_columns.contains(name)
+                if measure_columns.iter().any(|measure| measure == name)
+                    && let Some(sum_count) = sum_counts
+                        .iter()
+                        .find(|sum_count| sum_count.output == *name)
                 {
-                    let mask = BooleanArray::from(
-                        rows.values()
-                            .iter()
-                            .map(|count| *count > 0)
-                            .collect::<Vec<_>>(),
-                    );
-                    let nulls =
-                        arrow::array::new_null_array(field.data_type(), array.len());
-                    arrow::compute::kernels::zip::zip(&mask, &array, &nulls)
-                        .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                    let count = batch
+                        .column_by_name(&format!("d_{}", sum_count.count_column))
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(format!(
+                                "missing d_{}",
+                                sum_count.count_column
+                            ))
+                        })?;
+                    super::keyed_plan::finalize_sum(array, count, field.data_type())?
                 } else {
                     array
                 }
@@ -4597,6 +4679,7 @@ impl IvmRuntime {
         delta: &DataFrame,
         measures: &[(String, String, DataType)],
         indicators: &[MvStateIndicator],
+        sum_counts: &[MvStateSumCount],
     ) -> Result<KeyedContributions> {
         if view.source.primary_keys.len() != 1 {
             return Err(report!(
@@ -4643,26 +4726,36 @@ impl IvmRuntime {
             }),
         ));
         let keys = quoted_list(&view.group_keys);
+        let weight = quote_ident(&unique_weight_alias(&view.source.schema));
         let mut contributions = measures
             .iter()
             .map(|(inner, column, data_type)| {
                 Ok(format!(
-                    "cast(coalesce(sum({inner} * w), 0) as {}) as d_{column}",
+                    "cast(coalesce(sum({inner} * {weight}), 0) as {}) as d_{column}",
                     Self::data_type_sql(data_type)?
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         contributions.extend(indicators.iter().map(|indicator| {
             format!(
-                "cast(coalesce(sum(({}) * w), 0) as bigint) as d_{}",
+                "cast(coalesce(sum(({}) * {weight}), 0) as bigint) as d_{}",
                 indicator.condition, indicator.count_column
             )
         }));
+        for sum_count in sum_counts {
+            let inner = sum_measure_inner(measures, &sum_count.output)
+                .ok_or_else(|| report!("missing SUM measure for {}", sum_count.output))?;
+            contributions.push(sum_count_contribution(
+                inner,
+                &weight,
+                &sum_count.count_column,
+            ));
+        }
         let contributions = contributions.join(", ");
         let contrib_sql = format!(
             "select {keys}, ivm_group_row({keys}) as \"{IVM_GROUP_ROW_COLUMN}\", \
-                    {contributions}, cast(coalesce(sum(w), 0) as bigint) as d_rows \
-             from (select *, -1 as w from old union all select *, 1 as w from new) t{filter} \
+                    {contributions}, cast(coalesce(sum({weight}), 0) as bigint) as d_rows \
+             from (select *, -1 as {weight} from old union all select *, 1 as {weight} from new) t{filter} \
              group by {keys}",
             filter = filter_where(view.filter.as_deref())
         );
@@ -4759,6 +4852,13 @@ impl IvmRuntime {
                         true,
                     )));
                 }
+                for sum_count in sum_counts {
+                    fields.push(Arc::new(Field::new(
+                        format!("d_{}", sum_count.count_column),
+                        DataType::Int64,
+                        true,
+                    )));
+                }
                 fields.push(Arc::new(Field::new("d_rows", DataType::Int64, true)));
                 Arc::new(Schema::new(fields))
             }
@@ -4799,6 +4899,10 @@ impl IvmRuntime {
                     .collect::<Vec<_>>();
                 sums.extend(indicators.iter().map(|indicator| {
                     let alias = quote_ident(&format!("d_{}", indicator.count_column));
+                    format!("sum({alias}) as {alias}")
+                }));
+                sums.extend(sum_counts.iter().map(|sum_count| {
+                    let alias = quote_ident(&format!("d_{}", sum_count.count_column));
                     format!("sum({alias}) as {alias}")
                 }));
                 let sums = sums.join(", ");
@@ -4854,43 +4958,52 @@ impl IvmRuntime {
         } else {
             view.group_keys.clone()
         };
-        let (measures, scalars, indicators, averages, count_columns) = if mv_state {
-            let Some(plan) = multi_agg_mv_state_plan(
-                &view.group_keys,
-                &view.aggregates,
-                &view.source.schema,
-            )?
-            else {
-                return Err(report!("multi-agg MV state is not eligible"));
-            };
-            (
-                plan.measures,
-                plan.scalars,
-                plan.indicators,
-                plan.averages,
-                plan.count_columns,
-            )
-        } else {
-            let mut measures = Vec::new();
-            for (call, column, _) in &view.aggregates {
-                let call = call.trim();
-                let inner = if call
-                    .get(..4)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SUM("))
-                    && call.ends_with(')')
-                {
-                    call[4..call.len() - 1].trim()
-                } else {
-                    return Err(report!(
-                        "multi-agg state refresh only supports SUM aggregates"
-                    ));
+        let (measures, scalars, indicators, averages, count_columns, sum_counts) =
+            if mv_state {
+                let Some(plan) = multi_agg_mv_state_plan(
+                    &view.group_keys,
+                    &view.aggregates,
+                    &view.source.schema,
+                )?
+                else {
+                    return Err(report!("multi-agg MV state is not eligible"));
                 };
-                let data_type =
-                    view.mv.schema.field_with_name(column)?.data_type().clone();
-                measures.push((inner.to_string(), column.clone(), data_type));
-            }
-            (measures, Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        };
+                (
+                    plan.measures,
+                    plan.scalars,
+                    plan.indicators,
+                    plan.averages,
+                    plan.count_columns,
+                    plan.sum_counts,
+                )
+            } else {
+                let mut measures = Vec::new();
+                for (call, column, _) in &view.aggregates {
+                    let call = call.trim();
+                    let inner = if call
+                        .get(..4)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("SUM("))
+                        && call.ends_with(')')
+                    {
+                        call[4..call.len() - 1].trim()
+                    } else {
+                        return Err(report!(
+                            "multi-agg state refresh only supports SUM aggregates"
+                        ));
+                    };
+                    let data_type =
+                        view.mv.schema.field_with_name(column)?.data_type().clone();
+                    measures.push((inner.to_string(), column.clone(), data_type));
+                }
+                (
+                    measures,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            };
         self.register_multi_agg_view(view).await?;
         if !mv_state {
             self.register_state_tables(&view.view_id, &[(StateRole::State, state)])
@@ -4972,6 +5085,7 @@ impl IvmRuntime {
                     delta,
                     &measures,
                     &indicators,
+                    &sum_counts,
                 )
                 .await?,
             )
@@ -5088,11 +5202,12 @@ impl IvmRuntime {
             context.register_table("new", new.into_view())?;
         }
         let keys = quoted_list(&view.group_keys);
+        let weight = quote_ident(&unique_weight_alias(&view.source.schema));
         let mut contributions = measures
             .iter()
             .map(|(inner, column, data_type)| {
                 Ok(format!(
-                    "cast(coalesce(sum({inner} * w), 0) as {}) as d_{column}",
+                    "cast(coalesce(sum({inner} * {weight}), 0) as {}) as d_{column}",
                     Self::data_type_sql(data_type)?
                 ))
             })
@@ -5117,13 +5232,22 @@ impl IvmRuntime {
         );
         contributions.extend(indicators.iter().map(|indicator| {
             format!(
-                "cast(coalesce(sum(({}) * w), 0) as bigint) as d_{}",
+                "cast(coalesce(sum(({}) * {weight}), 0) as bigint) as d_{}",
                 indicator.condition, indicator.count_column
             )
         }));
+        for sum_count in &sum_counts {
+            let inner = sum_measure_inner(&measures, &sum_count.output)
+                .ok_or_else(|| report!("missing SUM measure for {}", sum_count.output))?;
+            contributions.push(sum_count_contribution(
+                inner,
+                &weight,
+                &sum_count.count_column,
+            ));
+        }
         for average in &averages {
             contributions.push(format!(
-                "cast(coalesce(sum(case when {} is not null then {} * w end), 0) as {}) as d_{}",
+                "cast(coalesce(sum(case when {} is not null then {} * {weight} end), 0) as {}) as d_{}",
                 average.inner,
                 average.inner,
                 Self::data_type_sql(&average.sum_type)?,
@@ -5134,11 +5258,13 @@ impl IvmRuntime {
             // same argument, whose expressions DataFusion would otherwise
             // deduplicate into one aggregate.
             contributions.push(format!(
-                "cast(coalesce(sum(case when {} is not null then cast(w as bigint) else cast(0 as bigint) end), 0) as bigint) as d_{}",
+                "cast(coalesce(sum(case when {} is not null then cast({weight} as bigint) else cast(0 as bigint) end), 0) as bigint) as d_{}",
                 average.inner, average.count_column
             ));
         }
-        contributions.push("cast(coalesce(sum(w), 0) as bigint) as d_rows".to_string());
+        contributions.push(format!(
+            "cast(coalesce(sum({weight}), 0) as bigint) as d_rows"
+        ));
         let group_row = if mv_state {
             String::new()
         } else {
@@ -5154,7 +5280,7 @@ impl IvmRuntime {
         };
         let contrib_sql = format!(
             "select {keys_sql}{group_row}, {contributions} \
-             from (select *, -1 as w from old union all select *, 1 as w from new) t{filter}{group_by}",
+             from (select *, -1 as {weight} from old union all select *, 1 as {weight} from new) t{filter}{group_by}",
             contributions = contributions.join(", "),
             filter = filter_where(view.filter.as_deref())
         );
@@ -5194,7 +5320,7 @@ impl IvmRuntime {
                             .iter()
                             .map(|(_, column, _)| column.clone())
                             .collect::<Vec<_>>(),
-                        &count_columns,
+                        &sum_counts,
                         epoch,
                     )?;
                     chunk_rows += batch.num_rows();
@@ -5375,6 +5501,14 @@ impl IvmRuntime {
         };
         // The merge is a logical extension node: the bucket shuffle, the keyed
         // lookup and the state merge are all planned as worker stages.
+        let layout = super::keyed_plan::StateMergeLayout::new(
+            measure_columns,
+            scalar_columns,
+            indicators.clone(),
+            averages.clone(),
+            count_columns.clone(),
+            sum_counts.clone(),
+        );
         let merge = super::keyed_plan::state_merge_dataframe(
             &context,
             contrib,
@@ -5382,11 +5516,7 @@ impl IvmRuntime {
             state_groups_by_bucket,
             state_bucket_num,
             effective_group_keys.clone(),
-            measure_columns,
-            scalar_columns,
-            indicators.clone(),
-            averages.clone(),
-            count_columns.clone(),
+            layout,
             key,
             epoch,
         )?;
@@ -6075,7 +6205,10 @@ mod mv_state_plan_tests {
         assert_eq!(indicator.count_column, "__ivm_cnt_has_a");
         assert_eq!(
             plan.hidden_columns(),
-            vec![("__ivm_cnt_has_a".to_string(), DataType::Int64)]
+            vec![
+                ("__ivm_cnt_has_a".to_string(), DataType::Int64),
+                ("__ivm_sumcnt_total".to_string(), DataType::Int64),
+            ]
         );
     }
 
