@@ -211,18 +211,14 @@ pub fn validate_sink_view(view: &SinkView) -> Result<()> {
         ));
     }
     for key in &view.target.primary_keys {
-        let field = view.target.schema.field_with_name(key).map_err(|_| {
+        // A FULL JOIN target key may be nullable (its original left key is
+        // NULL on right-only rows), so only require the key column to exist.
+        view.target.schema.field_with_name(key).map_err(|_| {
             report!(
                 "sink target {}: primary key {key} is not in the schema",
                 view.target.table_name
             )
         })?;
-        if field.is_nullable() {
-            return Err(report!(
-                "sink target {}: primary key {key} must be non-nullable",
-                view.target.table_name
-            ));
-        }
     }
     Ok(())
 }

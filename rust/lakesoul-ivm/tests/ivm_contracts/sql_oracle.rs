@@ -25,12 +25,12 @@ use lakesoul_ivm::{
     array_agg_expr_mv_schema_for, array_agg_groups_mv_schema_for,
     array_agg_mv_schema_for, avg_mv_schema_for, bool_agg_groups_mv_schema_for,
     computed_agg_mv_schema_for, distinct_agg_groups_mv_schema_for,
-    distinct_agg_mv_schema_for, grouping_sets_mv_schema_for, join_condition_column_name,
-    join_key_expression_name, keyed_join_output_primary_keys, keyed_join_view_schema_for,
-    keyed_join_view_schema_with_keys, left_aggregate_mv_schema_for,
-    left_aggregate_mv_schema_with_outputs, left_join_view_schema_for,
-    left_join_view_schema_with_keys, lookup_chain_mv_schema_for,
-    lookup_chain_step_id_column, lookup_join_view_schema_for,
+    distinct_agg_mv_schema_for, full_join_view_schema_for, grouping_sets_mv_schema_for,
+    join_condition_column_name, join_key_expression_name, keyed_join_output_primary_keys,
+    keyed_join_view_schema_for, keyed_join_view_schema_with_keys,
+    left_aggregate_mv_schema_for, left_aggregate_mv_schema_with_outputs,
+    left_join_view_schema_for, left_join_view_schema_with_keys,
+    lookup_chain_mv_schema_for, lookup_chain_step_id_column, lookup_join_view_schema_for,
     median_groups_mv_schema_for, median_mv_schema_for, min_max_expr_mv_schema_for,
     min_max_groups_mv_schema_for, min_max_mv_schema_for, multi_agg_mv_schema_for,
     multi_join_mv_schema_for, multi_join_primary_keys, multi_window_mv_schema_for,
@@ -877,8 +877,8 @@ async fn oracle_null_safe_left_join_matches_full_recompute() {
 
 #[test_log::test(tokio::test)]
 async fn oracle_null_safe_full_join_matches_full_recompute() {
-    // A null-safe FULL join: both sides may be padded, so the common key
-    // column and the original left key are materialized separately.
+    // A null-safe FULL join: both sides may be padded, and the key column
+    // carries either side's key.
     let schema = nullable_source_schema();
     let keys = vec!["k".to_string()];
     let join_keys = vec!["v".to_string()];
@@ -897,42 +897,20 @@ async fn oracle_null_safe_full_join_matches_full_recompute() {
         true,
         &seed,
         nullable_join_key_schema(
-            &wide_outer_join_view_schema_for(
-                &schema,
-                &schema,
-                &keys,
-                &keys,
-                &join_keys,
-                &[
-                    JoinOutputColumn {
-                        side: JoinSide::Left,
-                        column: "v".to_string(),
-                        name: "__ivm_left_key_v".to_string(),
-                    },
-                    JoinOutputColumn {
-                        side: JoinSide::Left,
-                        column: "k".to_string(),
-                        name: "lk".to_string(),
-                    },
-                    JoinOutputColumn {
-                        side: JoinSide::Right,
-                        column: "k".to_string(),
-                        name: "rk".to_string(),
-                    },
-                ],
+            &full_join_view_schema_for(
+                &schema, &schema, &keys, &keys, &join_keys, "k", "k",
             )
             .unwrap(),
             join_keys.len(),
         ),
         keyed_join_output_primary_keys(&keys, &keys),
-        "SELECT a.v, a.k AS lk, b.k AS rk FROM __SRC__ a FULL JOIN __SRC1__ b \
+        "SELECT a.v, a.k, b.k FROM __SRC__ a FULL JOIN __SRC1__ b \
          ON a.v IS NOT DISTINCT FROM b.v",
-        "SELECT coalesce(a.v, b.v) AS v, a.v AS lv, a.k AS lk, b.k AS rk, \
-                a.k AS lpk, b.k AS rpk \
+        "SELECT a.v AS v, a.k, b.k, a.k AS lpk, b.k AS rpk \
          FROM (SELECT * FROM __SRC__ WHERE op <> 'delete') a FULL JOIN \
          (SELECT * FROM __SRC1__ WHERE op <> 'delete') b \
          ON a.v IS NOT DISTINCT FROM b.v",
-        "SELECT v, \"__ivm_left_key_v\", lk, rk, \"__left_pk_k\", \"__right_pk_k\" \
+        "SELECT v, left_value, right_value, \"__left_pk_k\", \"__right_pk_k\" \
          FROM __MV__",
     )
     .await;

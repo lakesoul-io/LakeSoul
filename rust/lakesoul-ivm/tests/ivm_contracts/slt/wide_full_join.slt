@@ -1,5 +1,5 @@
 # A wide FULL JOIN materializes several columns per side; unmatched rows of
-# either side keep NULLs on the other side, including each original key.
+# either side keep NULLs on the other side.
 
 statement ok
 /*ivm-append __SRC1__: id=1,jk=10,lv=1,ln=11,op=insert*/
@@ -13,11 +13,11 @@ INSERT INTO __MV__ SELECT l.jk, l.lv, l.ln, r.rv, r.rn FROM __SRC1__ l FULL JOIN
 statement ok
 /*ivm-expect-action bootstrap*/
 
-query IIIIIIII rowsort
-SELECT jk, "__ivm_left_key_jk", lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
+query IIIIIII rowsort
+SELECT jk, lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
 ----
-10 10 1 11 5 55 1 5
-20 NULL NULL NULL 6 66 NULL 6
+10 1 11 5 55 1 5
+NULL NULL NULL 6 66 NULL 6
 
 # A new fact fills the unmatched right row.
 statement ok
@@ -29,11 +29,11 @@ INSERT INTO __MV__ SELECT l.jk, l.lv, l.ln, r.rv, r.rn FROM __SRC1__ l FULL JOIN
 statement ok
 /*ivm-expect-action incremental*/
 
-query IIIIIIII rowsort
-SELECT jk, "__ivm_left_key_jk", lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
+query IIIIIII rowsort
+SELECT jk, lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
 ----
-10 10 1 11 5 55 1 5
-20 20 2 22 6 66 2 6
+10 1 11 5 55 1 5
+20 2 22 6 66 2 6
 
 # A dimension delete leaves its fact unmatched.
 statement ok
@@ -45,11 +45,11 @@ INSERT INTO __MV__ SELECT l.jk, l.lv, l.ln, r.rv, r.rn FROM __SRC1__ l FULL JOIN
 statement ok
 /*ivm-expect-action incremental*/
 
-query IIIIIIII rowsort
-SELECT jk, "__ivm_left_key_jk", lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
+query IIIIIII rowsort
+SELECT jk, lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
 ----
-10 10 1 11 5 55 1 5
-20 20 2 22 NULL NULL 2 NULL
+10 1 11 5 55 1 5
+20 2 22 NULL NULL 2 NULL
 
 # A fact delete leaves its dimension row unmatched.
 statement ok
@@ -61,8 +61,8 @@ INSERT INTO __MV__ SELECT l.jk, l.lv, l.ln, r.rv, r.rn FROM __SRC1__ l FULL JOIN
 statement ok
 /*ivm-expect-action incremental*/
 
-query IIIIIIII rowsort
-SELECT jk, "__ivm_left_key_jk", lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
+query IIIIIII rowsort
+SELECT jk, lv, ln, rv, rn, "__left_pk_id", "__right_pk_rid" FROM __MV__
 ----
-10 NULL NULL NULL 5 55 NULL 5
-20 20 2 22 NULL NULL 2 NULL
+20 2 22 NULL NULL 2 NULL
+NULL NULL NULL 5 55 NULL 5

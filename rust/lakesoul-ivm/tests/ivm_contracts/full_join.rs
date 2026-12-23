@@ -216,7 +216,7 @@ async fn sql_full_join_rows(
     );
     let frame = context
         .sql(&format!(
-            "select l.id, r.rid, coalesce(l.jk, r.jk) as jk, l.lv, r.rv from \
+            "select l.id, r.rid, l.jk as jk, l.lv, r.rv from \
              (select * from l where \"{CHANGE_COLUMN}\" <> 'delete') l \
              full join (select * from r where \"{CHANGE_COLUMN}\" <> 'delete') r \
              on {predicate}"
@@ -447,7 +447,7 @@ async fn null_safe_full_join_matches_null_keys_and_sql() {
     assert_eq!(
         full_join_rows(runtime, output).await,
         vec![
-            (None, Some(12), Some("c".to_string()), None, Some(102)),
+            (None, Some(12), None, None, Some(102)),
             (Some(1), Some(10), None, Some("L1".to_string()), Some(100)),
             (
                 Some(2),

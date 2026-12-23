@@ -38,8 +38,9 @@ use lakesoul_ivm::{
     array_agg_mv_schema_for, avg_mv_schema_for, bool_agg_mv_schema_for,
     computed_agg_mv_schema_for, cross_join_view_schema_for,
     distinct_agg_groups_mv_schema_for, distinct_agg_mv_schema_for,
-    full_join_view_schema_with_keys, grouping_sets_mv_schema_for,
-    join_key_expression_name, keyed_join_output_primary_keys, keyed_join_view_schema_for,
+    full_join_view_schema_for, full_join_view_schema_with_keys,
+    grouping_sets_mv_schema_for, join_key_expression_name,
+    keyed_join_output_primary_keys, keyed_join_view_schema_for,
     keyed_join_view_schema_with_keys, left_aggregate_mv_schema_for,
     left_aggregate_mv_schema_with_outputs, left_join_view_schema_for,
     left_join_view_schema_with_keys, lookup_chain_mv_schema_for,
@@ -2155,29 +2156,14 @@ fn sqllogic_full_join() {
             SltSource::keyed("__SRC__", fact.clone(), group_keys(&["id"])),
             SltSource::keyed("__SRC2__", dim.clone(), group_keys(&["rid"])),
         ],
-        wide_outer_join_view_schema_for(
+        full_join_view_schema_for(
             &fact,
             &dim,
             &group_keys(&["id"]),
             &group_keys(&["rid"]),
             &group_keys(&["jk"]),
-            &[
-                JoinOutputColumn {
-                    side: JoinSide::Left,
-                    column: "jk".to_string(),
-                    name: "__ivm_left_key_jk".to_string(),
-                },
-                JoinOutputColumn {
-                    side: JoinSide::Left,
-                    column: "lv".to_string(),
-                    name: "lv".to_string(),
-                },
-                JoinOutputColumn {
-                    side: JoinSide::Right,
-                    column: "rv".to_string(),
-                    name: "rv".to_string(),
-                },
-            ],
+            "lv",
+            "rv",
         )
         .unwrap(),
         keyed_join_output_primary_keys(&group_keys(&["id"]), &group_keys(&["rid"])),
@@ -2757,29 +2743,14 @@ fn sqllogic_full_join_names_filter() {
             SltSource::keyed("__SRC1__", fact.clone(), group_keys(&["id"])),
             SltSource::keyed("__SRC2__", dim.clone(), group_keys(&["rid"])),
         ],
-        wide_outer_join_view_schema_for(
+        full_join_view_schema_for(
             &fact,
             &dim,
             &group_keys(&["id"]),
             &group_keys(&["rid"]),
             &group_keys(&["jk"]),
-            &[
-                JoinOutputColumn {
-                    side: JoinSide::Left,
-                    column: "jk".to_string(),
-                    name: "__ivm_left_key_jk".to_string(),
-                },
-                JoinOutputColumn {
-                    side: JoinSide::Left,
-                    column: "lv".to_string(),
-                    name: "lv".to_string(),
-                },
-                JoinOutputColumn {
-                    side: JoinSide::Right,
-                    column: "rv".to_string(),
-                    name: "rv".to_string(),
-                },
-            ],
+            "lv",
+            "rv",
         )
         .unwrap(),
         keyed_join_output_primary_keys(&group_keys(&["id"]), &group_keys(&["rid"])),
@@ -2816,11 +2787,6 @@ fn sqllogic_wide_full_join() {
             &group_keys(&["rid"]),
             &group_keys(&["jk"]),
             &[
-                JoinOutputColumn {
-                    side: JoinSide::Left,
-                    column: "jk".to_string(),
-                    name: "__ivm_left_key_jk".to_string(),
-                },
                 JoinOutputColumn {
                     side: JoinSide::Left,
                     column: "lv".to_string(),

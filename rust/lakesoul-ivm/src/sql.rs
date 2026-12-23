@@ -2169,13 +2169,12 @@ mod tests {
                 .spec,
             ViewSpec::MultiAgg { .. }
         ));
-        // Joins and computed projections are later slices.
         assert!(analyze("select k + 1 from src").await.is_err());
-        assert!(
-            analyze("select * from src a join src b on a.k = b.k")
-                .await
-                .is_err()
-        );
+        // Same-named payloads from both sides get distinct physical columns.
+        let joined = analyze_optimized("select * from src a join src b on a.k = b.k")
+            .await
+            .unwrap();
+        assert!(matches!(joined.spec, ViewSpec::Join { .. }));
     }
 
     #[tokio::test]
@@ -2229,16 +2228,23 @@ mod tests {
             .await
             .is_err()
         );
-        // Inner joins take no extra conditions over columns the pair does
-        // not carry (payload comparisons are maintained, see
-        // `analyzes_theta_joins`).
-        assert!(
-            analyze_optimized(
-                "select a.k, a.v, b.v from src a join src b on a.k = b.k and a.g < b.g"
-            )
-            .await
-            .is_err()
-        );
+        // A cross-side residual materializes the columns it compares, even
+        // when the two sides share payload names.
+        let analyzed = analyze_optimized(
+            "select a.k, a.v, b.v from src a join src b on a.k = b.k and a.g < b.g",
+        )
+        .await
+        .unwrap();
+        let ViewSpec::Join {
+            pair_filter,
+            output_columns,
+            ..
+        } = analyzed.spec
+        else {
+            panic!("expected an inner join spec");
+        };
+        assert!(pair_filter.is_some());
+        assert_eq!(output_columns.len(), 4);
         // UNION ALL branches must keep the primary keys of keyed sources and
         // have matching output schemas.
         let left = source_table("a");

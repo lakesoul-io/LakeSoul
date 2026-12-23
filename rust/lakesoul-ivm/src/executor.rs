@@ -1233,8 +1233,9 @@ fn join_output_mapping_fields(
     right_keys: &[String],
     key_exprs: &JoinKeyExprs,
     output_columns: &[JoinOutputColumn],
+    left_value: &str,
+    lookup: bool,
     inner: bool,
-    full_join: bool,
     subplan: &LogicalPlan,
 ) -> Result<Vec<DerivedFieldMapping>> {
     let fields = join_mapping_fields(subplan);
@@ -1282,23 +1283,31 @@ fn join_output_mapping_fields(
             Some(JoinSide::Left) => {
                 if let Some(index) = plain_key(join_keys, &key_exprs.left, &field.source)
                 {
-                    if full_join {
-                        // A FULL JOIN can pad the left side, so the common key
-                        // is not the original left column on right-only rows.
-                        find_output(JoinSide::Left, &field.source, &field.output)
-                    } else {
-                        Some(join_keys[index].clone())
-                    }
+                    // The common key column always carries the left key (a
+                    // right-only FULL JOIN row leaves it NULL).
+                    Some(join_keys[index].clone())
                 } else if output_columns.is_empty() {
-                    // The compact state names its two payloads left_value and
-                    // right_value; the source column only identifies which
-                    // payload it is.
-                    Some("left_value".to_string())
+                    if lookup && field.source != left_value {
+                        // The compact lookup layout stores the left primary
+                        // keys separately under their own source names.
+                        Some(field.source.clone())
+                    } else {
+                        // The compact state names its two payloads left_value
+                        // and right_value; the source column only identifies
+                        // which payload it is.
+                        Some("left_value".to_string())
+                    }
                 } else {
-                    Some(
-                        find_output(JoinSide::Left, &field.source, &field.output)
-                            .unwrap_or_else(|| field.output.clone()),
-                    )
+                    let found = find_output(JoinSide::Left, &field.source, &field.output);
+                    if found.is_some() {
+                        found
+                    } else if lookup {
+                        // A lookup join carries the left primary keys itself,
+                        // under their source column names.
+                        Some(field.source.clone())
+                    } else {
+                        Some(field.output.clone())
+                    }
                 }
             }
             Some(JoinSide::Right) => {
@@ -1496,6 +1505,7 @@ fn semi_anti_output_mapping(
 fn derived_output_mapping(
     spec: &ViewSpec,
     subplan: &LogicalPlan,
+    tables: &HashMap<String, IvmTable>,
 ) -> Result<DerivedOutputMapping> {
     let fields = subplan.schema().fields();
     if matches!(spec, ViewSpec::SumCount { .. }) {
@@ -1576,29 +1586,71 @@ fn derived_output_mapping(
         }
         return Ok(DerivedOutputMapping { rename, positional });
     }
-    if let ViewSpec::Window { columns, .. } = spec {
+    if let ViewSpec::Window {
+        source_table_id,
+        partition_keys,
+        payload_columns,
+        columns,
+        ..
+    } = spec
+    {
         // The trailing subplan fields are the window outputs; the leading
-        // input columns that the MV does not keep stay unmapped and fail
-        // naturally when a consumer references them.
+        // input columns the state keeps (partition keys, source primary keys
+        // and carried payload columns) map by their source column name.  The
+        // remaining input columns stay unmapped.
+        let source = find_table(tables, source_table_id)?;
+        let carried: HashSet<&str> = source
+            .primary_keys
+            .iter()
+            .chain(partition_keys.iter())
+            .map(String::as_str)
+            .collect();
+        let payloads: HashSet<&str> =
+            payload_columns.iter().map(String::as_str).collect();
+        let projection = match peel(subplan) {
+            LogicalPlan::Projection(projection) => Some(projection),
+            _ => None,
+        };
         let outputs = columns.len();
         let start = fields.len().saturating_sub(outputs);
-        let mut rename = Vec::with_capacity(outputs);
+        let mut rename = Vec::with_capacity(fields.len());
         let mut positional = vec![None; fields.len()];
-        for (index, field) in fields.iter().enumerate().skip(start) {
-            let Some(column) = columns.get(index - start).map(|c| c.column.clone())
-            else {
+        for (index, field) in fields.iter().enumerate() {
+            if index >= start {
+                let Some(column) = columns.get(index - start).map(|c| c.column.clone())
+                else {
+                    continue;
+                };
+                rename.push((field.name().clone(), column.clone()));
+                positional[index] = Some(column);
                 continue;
-            };
-            rename.push((field.name().clone(), column.clone()));
-            positional[index] = Some(column);
+            }
+            let source_name = projection
+                .and_then(|projection| projection.expr.get(index))
+                .and_then(mapping_column)
+                .map(|column| column.name.clone())
+                .unwrap_or_else(|| field.name().clone());
+            if carried.contains(source_name.as_str())
+                || payloads.contains(source_name.as_str())
+            {
+                rename.push((field.name().clone(), source_name.clone()));
+                positional[index] = Some(source_name);
+            }
         }
         return Ok(DerivedOutputMapping { rename, positional });
     }
-    if let ViewSpec::MultiWindow { windows, .. } = spec {
+    if let ViewSpec::MultiWindow {
+        source_table_id,
+        windows,
+        payload_columns,
+        ..
+    } = spec
+    {
         // The chain nodes are materialized top-down: the analyzer collected
         // them from the subplan's top window, and every node's trailing
-        // outputs are that clause's window columns.  The leading input columns
-        // the MV does not keep stay unmapped.
+        // outputs are that clause's window columns.  Map the projected fields
+        // the state keeps (window outputs, source/partition keys and carried
+        // payloads); the rest stay unmapped.
         let mut rename = Vec::new();
         let mut columns_by_name: HashMap<String, String> = HashMap::new();
         let mut node = peel(subplan);
@@ -1628,10 +1680,41 @@ fn derived_output_mapping(
                 other => other,
             };
         }
-        let positional = fields
+        let source = find_table(tables, source_table_id)?;
+        let carried: HashSet<&str> = source
+            .primary_keys
             .iter()
-            .map(|field| columns_by_name.get(field.name()).cloned())
+            .chain(windows.iter().flat_map(|group| group.partition_keys.iter()))
+            .map(String::as_str)
             .collect();
+        let payloads: HashSet<&str> =
+            payload_columns.iter().map(String::as_str).collect();
+        let projection = match peel(subplan) {
+            LogicalPlan::Projection(projection) => Some(projection),
+            _ => None,
+        };
+        let mut positional = Vec::with_capacity(fields.len());
+        for (index, field) in fields.iter().enumerate() {
+            if let Some(column) = columns_by_name.get(field.name()) {
+                positional.push(Some(column.clone()));
+                continue;
+            }
+            let source_name = projection
+                .and_then(|projection| projection.expr.get(index))
+                .and_then(mapping_column)
+                .map(|column| column.name.clone())
+                .unwrap_or_else(|| field.name().clone());
+            if carried.contains(source_name.as_str())
+                || payloads.contains(source_name.as_str())
+            {
+                if field.name() != &source_name {
+                    rename.push((field.name().clone(), source_name.clone()));
+                }
+                positional.push(Some(source_name));
+            } else {
+                positional.push(None);
+            }
+        }
         return Ok(DerivedOutputMapping { rename, positional });
     }
     if let ViewSpec::MultiAgg {
@@ -1726,8 +1809,9 @@ fn derived_output_mapping(
             right_keys,
             key_exprs,
             output_columns,
-            true,
+            "",
             false,
+            true,
             subplan,
         )?;
         return Ok(DerivedOutputMapping::from_fields(fields));
@@ -1745,8 +1829,9 @@ fn derived_output_mapping(
             right_keys,
             key_exprs,
             output_columns,
+            "",
             false,
-            true,
+            false,
             subplan,
         )?;
         return Ok(DerivedOutputMapping::from_fields(fields));
@@ -1756,6 +1841,7 @@ fn derived_output_mapping(
         right_keys,
         key_exprs,
         output_columns,
+        left_value,
         ..
     }
     | ViewSpec::LookupJoin {
@@ -1763,15 +1849,18 @@ fn derived_output_mapping(
         right_keys,
         key_exprs,
         output_columns,
+        left_value,
         ..
     } = spec
     {
+        let lookup = matches!(spec, ViewSpec::LookupJoin { .. });
         let fields = join_output_mapping_fields(
             join_keys,
             right_keys,
             key_exprs,
             output_columns,
-            false,
+            left_value,
+            lookup,
             false,
             subplan,
         )?;
@@ -2744,7 +2833,7 @@ impl IvmSqlExecutor {
                     .collect::<Vec<_>>()
             ));
         }
-        let state_mapping = derived_output_mapping(&state_spec, &plan)?;
+        let state_mapping = derived_output_mapping(&state_spec, &plan, &tables)?;
         let mut positional = HashMap::new();
         for (index, (target, select)) in
             target_fields.iter().zip(select_fields).enumerate()
@@ -3620,12 +3709,12 @@ impl IvmSqlExecutor {
         // skip creating a new one).
         let spec_key = format!("spec:{}", definition_hash(&spec)?);
         if let Some(step) = caches.derived.get(&spec_key).cloned() {
-            let mapping = derived_output_mapping(&spec, subplan)?.rename;
+            let mapping = derived_output_mapping(&spec, subplan, tables)?.rename;
             return Ok((step.table, step.view_id, mapping));
         }
         // The materialized columns must cover every subplan output field
         // (the replacement projection renames them back).
-        let mapping = derived_output_mapping(&spec, subplan)?.rename;
+        let mapping = derived_output_mapping(&spec, subplan, tables)?.rename;
         let schema = expected_mv_schema(&spec, tables)?;
         for (_, column) in &mapping {
             if schema.field_with_name(column).is_err() {
@@ -5331,7 +5420,6 @@ fn expected_mv_schema(
             right_value,
             output_columns,
             identity_column,
-            null_safe,
             ..
         } => {
             let left = find_table(tables, left_table_id)?;
@@ -5368,7 +5456,9 @@ fn expected_mv_schema(
                     output_columns,
                 )?
             };
-            if *null_safe && !join_keys.is_empty() {
+            // The common key carries the left key, which is NULL on a
+            // right-only row, so every FULL JOIN key column is nullable.
+            if !join_keys.is_empty() {
                 nullable_join_key_schema(&schema, join_keys.len())
             } else {
                 schema

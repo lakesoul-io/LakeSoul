@@ -12,12 +12,12 @@ INSERT INTO __MV__ SELECT l.jk, l.lv, r.rv FROM __SRC1__ l FULL JOIN __SRC2__ r 
 statement ok
 /*ivm-expect-action bootstrap*/
 
-query IIIIII rowsort
-SELECT jk, "__ivm_left_key_jk", lv, rv, "__left_pk_id", "__right_pk_rid" FROM __MV__
+query IIIII rowsort
+SELECT jk, left_value, right_value, "__left_pk_id", "__right_pk_rid" FROM __MV__
 ----
-10 10 1 5 1 5
-20 20 2 NULL 2 NULL
-30 NULL NULL 6 NULL 6
+10 1 5 1 5
+20 2 NULL 2 NULL
+NULL NULL 6 NULL 6
 
 # A fact delete leaves the dimension row unmatched.
 statement ok
@@ -29,12 +29,12 @@ INSERT INTO __MV__ SELECT l.jk, l.lv, r.rv FROM __SRC1__ l FULL JOIN __SRC2__ r 
 statement ok
 /*ivm-expect-action incremental*/
 
-query IIIIII rowsort
-SELECT jk, "__ivm_left_key_jk", lv, rv, "__left_pk_id", "__right_pk_rid" FROM __MV__
+query IIIII rowsort
+SELECT jk, left_value, right_value, "__left_pk_id", "__right_pk_rid" FROM __MV__
 ----
-10 NULL NULL 5 NULL 5
-20 20 2 NULL 2 NULL
-30 NULL NULL 6 NULL 6
+20 2 NULL 2 NULL
+NULL NULL 5 NULL 5
+NULL NULL 6 NULL 6
 
 # Filtered derived tables rebuild the view with side filters.
 statement ok
@@ -43,8 +43,8 @@ INSERT INTO __MV__ SELECT l.jk, l.lv, r.rv FROM (SELECT * FROM __SRC1__ WHERE lv
 statement ok
 /*ivm-expect-action rebuild*/
 
-query IIIIII rowsort
-SELECT jk, "__ivm_left_key_jk", lv, rv, "__left_pk_id", "__right_pk_rid" FROM __MV__
+query IIIII rowsort
+SELECT jk, left_value, right_value, "__left_pk_id", "__right_pk_rid" FROM __MV__
 ----
-20 20 2 NULL 2 NULL
-30 NULL NULL 6 NULL 6
+20 2 NULL 2 NULL
+NULL NULL 6 NULL 6
