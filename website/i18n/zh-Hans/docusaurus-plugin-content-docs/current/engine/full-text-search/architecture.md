@@ -145,7 +145,7 @@ SQL / scan / Daft
          → 丢弃不匹配/已删除的行，保留候选 BM25 分数
 ```
 
-对于**精确覆盖**的查询（单个 split 的 `data_files` 恰好覆盖当前 bucket 全部活动文件、索引 header/analyzer 一致、只投影 PK/score、无待应用 mutation、无额外过滤），reader 直接返回索引候选 PK 与分数，跳过上面的回表和校验。CDC 表还要求 split 带有 CDC 可见性构建证明（`cdc_visibility_complete`），该证明只由“走 CDC-aware reader、从全部活动文件重建”产生。旧 CDC 索引、多 split/增量索引、活动文件集合与 split 覆盖不一致的快照、以及任何没有证明的构建都会自动回退。
+对于**精确覆盖**的查询（单个 split 的 `data_files` 恰好覆盖当前 bucket 全部活动文件、索引 header/analyzer 一致、只投影 PK/score、无待应用 mutation、无额外过滤），reader 直接返回索引候选 PK 与分数，跳过上面的回表和校验。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 分数查询走精确校验；Python 有序 scan 只投影主键与 `__lakesoul_text_score` 时满足条件。CDC 表还要求 split 带有 CDC 可见性构建证明（`cdc_visibility_complete`），该证明只由“走 CDC-aware reader、从全部活动文件重建”产生。旧 CDC 索引、多 split/增量索引、活动文件集合与 split 覆盖不一致的快照、以及任何没有证明的构建都会自动回退。分区表的 SQL scan 会物化分区列并尊重投影，目前仍走精确校验路径；Python 有序 scan 仍可按分区使用精确覆盖快路径。
 
 因此：
 

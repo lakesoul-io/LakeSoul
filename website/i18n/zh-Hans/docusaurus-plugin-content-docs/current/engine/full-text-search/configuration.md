@@ -162,7 +162,7 @@ rows = (
 ### 4.3 SQL
 
 - `text_score`/`text_match` 的查询语法和限制见[文本 SQL 参考](sql-reference.md)。
-- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。精确覆盖的 PK/score 有序查询（单个 split 覆盖全部活动文件、配置一致、无待应用 mutation、无额外过滤；CDC 表需 CDC 可见全量重建）会走 index-only 快路径；其他查询回退精确校验。CDC 写入会从全部活动文件重建受影响 shard。
+- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。精确覆盖的 PK/score 有序查询（单个 split 覆盖全部活动文件、配置一致、无待应用 mutation、无额外过滤；CDC 表需 CDC 可见全量重建）会走 index-only 快路径；其他查询回退精确校验。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 分数查询仍走精确校验；Python 有序 scan 投影主键 + `__lakesoul_text_score` 时走快路径。CDC 写入会从全部活动文件重建受影响 shard。分区表会物化分区列并尊重 SQL 投影，但分区表的 SQL 文本查询目前走精确校验路径（Python 有序 scan 仍可按分区使用精确覆盖快路径）。
 - `ORDER BY text_score(...) DESC` 决定相关性排序；`text_score` 可以投影，也可以用别名排序。
 
 ## 5. 运行时环境变量

@@ -202,11 +202,17 @@ candidate primary keys → current rows (merge-on-read + CDC tombstone filtering
 For an **exact-cover** query (one split covering every active file of the bucket,
 matching analyzer/header, PK/score-only projection, no pending mutations and no
 extra filter), the reader returns candidate PKs and scores directly from the
-index, skipping the row read and verification above. CDC tables additionally
-require `cdc_visibility_complete` on the split, produced only by a full rebuild
-over all active files through the CDC-aware reader. Legacy CDC indexes,
-multi-split/incremental indexes, snapshots whose active files differ from the
-split's coverage, or builds without the proof fall back automatically.
+index, skipping the row read and verification above. In SQL, projecting
+`text_score(...)` keeps the text column in the scan projection, so
+score-projecting SQL queries use verification instead; Python ordered scans
+projecting only the PK and `__lakesoul_text_score` qualify. CDC tables
+additionally require `cdc_visibility_complete` on the split, produced only by a
+full rebuild over all active files through the CDC-aware reader. Legacy CDC
+indexes, multi-split/incremental indexes, snapshots whose active files differ
+from the split's coverage, or builds without the proof fall back automatically.
+SQL scans of partitioned tables materialise the range-partition columns and
+honour the projection, and currently stay on the verified path; Python ordered
+scans can still use the per-partition exact-cover fast path.
 
 Consequences:
 

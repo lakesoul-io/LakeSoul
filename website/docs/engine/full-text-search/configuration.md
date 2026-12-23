@@ -28,7 +28,7 @@ property. Each entry is a JSON object:
 | `tokenizer` | `jieba` | `jieba`, `default`, `en_stem`, `whitespace`, or `raw` |
 | `with_positions` | `true` | Index term positions for phrase queries; disabling shrinks the index but removes phrase support |
 | `stored` | `false` | Store original text in the index; not needed for search unless reading text directly from the index |
-| `rebuild_mode` | `auto` | `auto`: rebuild a shard from active files when delta exceeds the threshold; `none`: append deltas only |
+| `rebuild_mode` | `auto` | `auto`: rebuild a shard from active files when delta exceeds the threshold; `none`: append deltas only. CDC tables always rebuild touched shards from active files regardless of this setting |
 | `max_delta_ratio` | `1.0` | Text compaction threshold: rebuild when `delta_docs / base_docs > max_delta_ratio`; must be > 0 |
 | `shard_max_delta_ratio` | `0.1` | Shared index field; **the text auto-build path currently uses only `max_delta_ratio`** |
 | `gc_enabled` | `true` | Best-effort old-split GC after a successful write-path commit |
@@ -199,8 +199,14 @@ retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
 - The index top-k path requires a finite `LIMIT`; exact-cover ordered PK/score
   queries (one split covering every active file, matching analyzer, no pending
   mutations, no extra filter; CDC tables need a CDC-visible full rebuild) use the
-  index-only fast path, while other queries fall back to verification. CDC
-  writes rebuild the touched shard from the complete active file set. The SQL
+  index-only fast path, while other queries fall back to verification. In SQL,
+  projecting `text_score(...)` also puts the text column in the scan projection,
+  so score-projecting SQL queries stay on verification; the Python ordered scan
+  with a PK + `__lakesoul_text_score` projection uses the fast path. CDC writes
+  rebuild the touched shard from the complete active file set. Partitioned
+  tables materialise partition columns and honour SQL projection, but SQL
+  partitioned text queries currently use the verified path (Python ordered
+  scans can still take the per-partition exact-cover fast path). The SQL
   candidate budget per bucket is `max(10 × LIMIT, 100)`, and the residual
   `text_match` predicate or I/O exact verification removes stale candidates.
 - `ORDER BY text_score(...) DESC` defines relevance ordering; `text_score` is
