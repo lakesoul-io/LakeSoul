@@ -131,8 +131,11 @@ Key points:
   are merged to the current visible row before the builder sees them. CDC tables
   use the CDC-aware reader (delete tombstones filtered) and force a full shard
   rebuild from every active file, so the single resulting split records
-  `cdc_visibility_complete = true` and one `data_files` list covering the whole
-  active snapshot.
+  `cdc_visibility_complete = true`, the exact `cdc_change_column` used for the
+  build, and one `data_files` list covering the whole active snapshot. When a
+  CDC rebuild has no indexable documents (for example all rows were deleted),
+  it still publishes an empty split carrying that proof so the shard is not
+  treated as permanently pending.
 - **Strictly increasing fast path.** If keys are strictly increasing and unique,
   the new split cannot be superseded by an earlier row in the same input, so the
   builder skips per-document `delete_term`. If order or uniqueness cannot be
@@ -148,11 +151,17 @@ Key points:
   active files of the shard; `rebuild_mode=none` only appends deltas for
   non-CDC tables. CDC tables always rebuild each touched shard from its complete
   active file set because delta splits cannot retract updates or delete
-  tombstones; legacy or incremental CDC indexes therefore stop using the fast
-  path until rebuilt.
+  tombstones; automatic CDC maintenance rebuilds only the touched `(partition,
+  bucket)` shards of the write (each from its full active files), while explicit
+  `build_text_index` rebuilds every shard. Legacy or incremental CDC indexes,
+  and CDC splits whose recorded change column differs from the table property,
+  therefore stop using the fast path until rebuilt.
 - **Failure handling.** If an incremental build fails, the write path may rebuild
   from active files; an index build/commit failure does not delete committed
-  data files and leaves the previous index readable.
+  data files and leaves the previous index readable. Automatic CDC maintenance
+  attempts every remaining touched partition and configured text column, then
+  reports all failures together; a failed shard keeps its older split and stays
+  on exact verification until a later rebuild succeeds.
 
 ## 4. Search flow
 
@@ -165,7 +174,7 @@ SQL / scan / Daft
   ├─ per split: analyze query → TopDocs (BM25) → materialize primary keys
   ├─ merge candidates by primary key (keep highest score)
   ├─ inject a primary-key candidate filter
-  ├─ exact-cover fast path (one split covers all active files, CDC-visible build for CDC tables, matching analyzer, PK/score only, no mutations) → return candidates and scores
+  ├─ exact-cover fast path (one split covers all active files, CDC-visible build with matching change column for CDC tables, matching analyzer, PK/score only, no mutations) → return candidates and scores (possibly empty)
   └─ otherwise read current rows (merge-on-read / CDC) → exact verification → return real matches
 ```
 
@@ -206,9 +215,12 @@ index, skipping the row read and verification above. In SQL, projecting
 `text_score(...)` keeps the text column in the scan projection, so
 score-projecting SQL queries use verification instead; Python ordered scans
 projecting only the PK and `__lakesoul_text_score` qualify. CDC tables
-additionally require `cdc_visibility_complete` on the split, produced only by a
-full rebuild over all active files through the CDC-aware reader. Legacy CDC
-indexes, multi-split/incremental indexes, snapshots whose active files differ
+additionally require `cdc_visibility_complete` and a `cdc_change_column` equal
+to the current table/query change column; both are produced only by a full
+rebuild over all active files through the CDC-aware reader. A covered empty
+split is still an exact-cover proof, so an all-delete shard uses the fast path
+and returns no hits. Legacy CDC indexes, splits built with another change
+column, multi-split/incremental indexes, snapshots whose active files differ
 from the split's coverage, or builds without the proof fall back automatically.
 SQL scans of partitioned tables materialise the range-partition columns and
 honour the projection, and currently stay on the verified path; Python ordered

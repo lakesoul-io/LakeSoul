@@ -73,7 +73,8 @@ build_partition_text_index(
 
 - 索引按（分区，哈希 bucket）shard 构建。每个 split 是一个不可变的 `.split` bundle；新行作为 delta split 追加，已有 split 不会被原地修改。
 - 查询读取当前 catalog commit 对应的全部 split，按主键合并候选，并用当前行文本做精确校验。`SplitCache` 会把 split 下载并解包到本地缓存；进程内缓存复用 prepared reader snapshot 和主键 fast-field 列，不按命中逐条重开列。
-- CDC 表每次写入都会从全部活动文件重建：构建器在 merge-on-read 后过滤 delete 墓碑，并写出覆盖完整活动快照的单个 split（`cdc_visibility_complete = true`），作为 index-only 快路径的精确覆盖证明。CDC 表不使用增量 delta split；旧 CDC 索引在重建前保持精确校验路径。
+- CDC 表每次写入都会从全部活动文件重建：构建器在 merge-on-read 后过滤 delete 墓碑，并写出覆盖完整活动快照的单个 split（`cdc_visibility_complete = true` 并记录构建时的 `cdc_change_column`），作为 index-only 快路径的精确覆盖证明。自动维护只重建本次写入命中的 `(partition, bucket)` shard，但每个被选 shard 仍会读取其全部活动文件；显式重建覆盖所有 shard。全删除/零文档的 CDC 重建会发布覆盖空 split，使 deferred 维护不再重复重建该 shard，并让快路径返回空结果。CDC 表不使用增量 delta split；旧 CDC 索引或用其他 change column 构建的 split 在重建前保持精确校验路径。
+- CDC 维护按已配置文本列与受影响的 partition 隔离失败：会继续尝试剩余工作，最后抛出一次聚合错误。失败 shard 保留之前的 split，并回退精确校验。
 - 新写入提交新的索引 commit 后，查询会切换到新 commit 的 split 集合；旧 commit 的在途查询继续持有自己的 snapshot。进程重启后的第一次打开需要支付下载/解包和准备 reader 的一次性成本。
 - 构建器从 shard 的 merge-on-read 行流读取并流式写入 Tantivy。输入主键严格递增且唯一时跳过逐文档 `delete_term`；顺序不满足或出现重复主键时会回退到通用 upsert 路径，重复主键在该批输入中仍以最后一条为准。
 - 同一主键的旧版本可能暂时留在旧 delta split 中；查询期的精确校验负责过滤这些陈旧候选。它们仍会占用候选预算，所以大量更新后应适时 compact。

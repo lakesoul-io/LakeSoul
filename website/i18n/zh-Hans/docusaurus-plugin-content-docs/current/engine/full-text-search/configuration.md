@@ -23,7 +23,7 @@ SPDX-License-Identifier: Apache-2.0
 | `tokenizer` | `jieba` | `jieba`、`default`、`en_stem`、`whitespace` 或 `raw` |
 | `with_positions` | `true` | 记录词位置，支持短语查询；关闭可减小索引，但短语查询不可用 |
 | `stored` | `false` | 在索引中保存原文；检索本身不需要，除非需要从索引直接取原文 |
-| `rebuild_mode` | `auto` | `auto`：delta 超过阈值时从活跃文件重建 shard；`none`：只追加 delta |
+| `rebuild_mode` | `auto` | `auto`：delta 超过阈值时从活跃文件重建 shard；`none`：只追加 delta。CDC 表无论此设置如何，都会从活跃文件重建被写到的 `(partition, bucket)` shard |
 | `max_delta_ratio` | `1.0` | 文本 compaction 阈值：`delta_docs / base_docs > max_delta_ratio` 时重建；必须大于 0 |
 | `shard_max_delta_ratio` | `0.1` | 通用索引字段；**文本自动构建当前只使用 `max_delta_ratio`**，该字段不参与文本触发 |
 | `gc_enabled` | `true` | 写路径提交成功后是否触发尽力而为的旧 split GC |
@@ -31,6 +31,8 @@ SPDX-License-Identifier: Apache-2.0
 | `gc_keep_generations` | `1` | 保留的 generation 数（包含当前 generation） |
 
 > 文本构建的 `rebuild_mode=auto` 决策发生在**本次增量构建之前**，依据是已提交 catalog 中当前 generation 的 `base = 第一个 split 文档数`、`delta = 总 split 文档数 - base`。因此纯追加也会累积 delta，达到阈值后的下一次写入会触发整 shard 重建。`rebuild_mode=none` 适合只追加、且愿意手动 compaction 的表。
+
+> **CDC 文本索引**只由 canonical 表属性 `lakesoul_cdc_change_column` 启用，旧的 `cdc_change_column` 读取别名对文本不生效。构建出的 split 会把该列记录为 CDC 证明的一部分，因此修改该属性（或切换 CDC 开关）会使旧证明失效：查询回退精确校验，维护会用新列重建 shard。修改 change column 后建议执行一次显式重建。
 
 ### 1.1 分词器选择
 
@@ -162,7 +164,7 @@ rows = (
 ### 4.3 SQL
 
 - `text_score`/`text_match` 的查询语法和限制见[文本 SQL 参考](sql-reference.md)。
-- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。精确覆盖的 PK/score 有序查询（单个 split 覆盖全部活动文件、配置一致、无待应用 mutation、无额外过滤；CDC 表需 CDC 可见全量重建）会走 index-only 快路径；其他查询回退精确校验。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 分数查询仍走精确校验；Python 有序 scan 投影主键 + `__lakesoul_text_score` 时走快路径。CDC 写入会从全部活动文件重建受影响 shard。分区表会物化分区列并尊重 SQL 投影，但分区表的 SQL 文本查询目前走精确校验路径（Python 有序 scan 仍可按分区使用精确覆盖快路径）。
+- 索引 top-k 路径需要有限 `LIMIT`；SQL 下推时每个 bucket 的候选预算为 `max(10 × LIMIT, 100)`，上层 `text_match` 谓词（或 I/O 精确校验）过滤陈旧候选。精确覆盖的 PK/score 有序查询（单个 split 覆盖全部活动文件、配置一致、无待应用 mutation、无额外过滤；CDC 表需 CDC 可见全量重建且记录的 change column 与表属性一致）会走 index-only 快路径；其他查询回退精确校验。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 分数查询仍走精确校验；Python 有序 scan 投影主键 + `__lakesoul_text_score` 时走快路径。CDC 写入会从完整活动文件重建被写到的 shard；全删除重建会发布覆盖空 split，快路径返回空结果。分区表会物化分区列并尊重 SQL 投影，但分区表的 SQL 文本查询目前走精确校验路径（Python 有序 scan 仍可按分区使用精确覆盖快路径）。
 - `ORDER BY text_score(...) DESC` 决定相关性排序；`text_score` 可以投影，也可以用别名排序。
 
 ## 5. 运行时环境变量
@@ -207,7 +209,8 @@ rows = (
 | 首次查询慢 | split 尚未物化或 reader 未准备 | 预热查询；确认 `LAKESOUL_TEXT_SPLIT_CACHE_DIR` 可写且位于合适的磁盘 |
 | 每次查询都慢 | 进程内 cache 被关闭或每次 commit 改变 | 检查是否设置 `LAKESOUL_CACHE=0`、是否频繁写入导致新 commit/重新加载 |
 | 磁盘占用高 | 本地 SplitCache 累积或旧 generation 未到 GC 宽限期 | 检查 `LAKESOUL_TEXT_SPLIT_CACHE_DIR` 和 GC 配置；按维护流程清理 |
-| 写入返回索引错误但数据已提交 | 索引维护发生在数据提交之后 | 重试 `build_text_index()`/`rebuild=True`，或切换到 `deferred` 后台维护 |
+| 写入返回索引错误但数据已提交 | 索引维护发生在数据提交之后；CDC 维护会在尝试其余 partition/配置后聚合报错 | 重试 `build_text_index()`/`rebuild=True`，或切换到 `deferred` 后台维护 |
+| CDC 删除后仍能命中旧结果，或快路径未生效 | 表使用旧 `cdc_change_column`，或索引由其他 CDC change column 构建 | 使用 `lakesoul_cdc_change_column`；修改后执行 `build_text_index(rebuild=True)` |
 
 ## 下一步
 

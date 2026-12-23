@@ -411,6 +411,7 @@ def build_partition_index(
     config: Mapping[str, Any],
     store_config: Mapping[str, str] | None = None,
     rebuild: bool = False,
+    bucket_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Build (or update, or rebuild) one partition's index shards.
 
@@ -423,6 +424,10 @@ def build_partition_index(
         store_config: Object-store credentials; ``None`` means local storage.
         rebuild: Rebuild every shard from scratch instead of appending a
             delta update.
+        bucket_ids: Restrict the build to these hash buckets of the partition;
+            ``None`` builds every bucket. The active file list of each selected
+            shard is still read in full, so a touched-shard rebuild does not
+            narrow the data snapshot.
 
     Returns:
         Summary dict with ``status``, ``shards_total``, ``shards_succeeded``,
@@ -450,6 +455,9 @@ def build_partition_index(
         rebuild = True
 
     shards = group_files_by_shard(client, table_info.table_id, partition_desc, pk_cols)
+    if bucket_ids is not None:
+        wanted_buckets = set(bucket_ids)
+        shards = [shard for shard in shards if shard.bucket_id in wanted_buckets]
     if not shards:
         return {
             "status": "ok",
@@ -637,23 +645,46 @@ def incremental_build_index(
     )
     if kind == "text" and cdc_column:
         # CDC writes mark any prior delta split stale (updates/deletes cannot
-        # be retracted from old splits). Rebuild every touched partition's
-        # shards from the complete active file set through the CDC-aware
-        # builder, which publishes the exact-cover CDC proof.
-        touched_partitions = sorted({file_info.partition for file_info in file_infos})
+        # be retracted from old splits). Rebuild only the touched shards of
+        # each touched partition from the complete active file set through the
+        # CDC-aware builder, which publishes the exact-cover CDC proof. A
+        # failing config/partition must not prevent the remaining independent
+        # partitions or columns from being maintained; report all failures
+        # together after every attempt.
+        touched_shards: dict[str, set[int]] = collections.defaultdict(set)
+        for file_info in file_infos:
+            touched_shards[file_info.partition].add(extract_bucket_id(file_info.path))
         succeeded = 0
+        failures: list[str] = []
         for config in configs:
-            for partition_desc in touched_partitions:
-                result = build_partition_index(
-                    kind,
-                    table_name=table.name,
-                    namespace=table.namespace,
-                    partition_desc=partition_desc,
-                    config=config,
-                    store_config=store_config,
-                    rebuild=True,
-                )
-                succeeded += int(result.get("shards_succeeded", 0))
+            for partition_desc in sorted(touched_shards):
+                try:
+                    result = build_partition_index(
+                        kind,
+                        table_name=table.name,
+                        namespace=table.namespace,
+                        partition_desc=partition_desc,
+                        config=config,
+                        store_config=store_config,
+                        rebuild=True,
+                        bucket_ids=sorted(touched_shards[partition_desc]),
+                    )
+                    succeeded += int(result.get("shards_succeeded", 0))
+                except Exception as error:  # noqa: BLE001 - aggregate all failures
+                    failures.append(
+                        f"column '{config['column']}', partition "
+                        f"'{partition_desc}': {error}"
+                    )
+                    print(
+                        f"ERROR building CDC {kind} index for column "
+                        f"'{config['column']}' partition '{partition_desc}': "
+                        f"{error}"
+                    )
+        if failures:
+            raise RuntimeError(
+                "CDC text index build failed for "
+                f"{len(failures)} config/partition pair(s): " + "; ".join(failures)
+            )
         return succeeded
 
     shards = group_file_infos_by_shard(file_infos)

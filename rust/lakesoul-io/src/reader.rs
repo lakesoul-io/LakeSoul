@@ -1312,11 +1312,13 @@ fn text_index_only_stream(
         return Ok(None);
     };
     // Exact cover: the single split must have been built from every active
-    // file of this bucket, and for CDC tables from CDC-visible rows. Only
-    // then does the index row set equal the reader's visible snapshot.
-    let cdc_required = !io_config.cdc_column().is_empty();
+    // file of this bucket, and its CDC visibility identity must match the
+    // reader's CDC mode/change column. Only then does the index row set equal
+    // the reader's visible snapshot.
+    let cdc_column = io_config.cdc_column();
+    let cdc_column = (!cdc_column.is_empty()).then_some(cdc_column.as_str());
     if splits.len() != 1
-        || !splits[0].covers_exactly(io_config.files_slice(), cdc_required)
+        || !splits[0].covers_exactly_for(io_config.files_slice(), cdc_column)
     {
         return Ok(None);
     }

@@ -325,17 +325,24 @@ let hits = prepared.search("quick fox", 10)?;
   PKs and scores directly when one split's `data_files` cover every active file
   of the bucket, the analyzer configuration matches, only PK/score is projected,
   there are no pending mutations and no extra filter. CDC tables additionally
-  require a split built from CDC-visible rows (`cdc_visibility_complete=true`),
-  which is produced by a full rebuild over all active files through the
-  CDC-aware reader. Legacy/delta/multi-split indexes and mismatched snapshots
-  use row verification.
+  require a split built from CDC-visible rows (`cdc_visibility_complete=true`)
+  whose recorded `cdc_change_column` matches the current table/query change
+  column; both are produced by a full rebuild over all active files through the
+  CDC-aware reader. A covered empty split is still valid and returns no hits.
+  Legacy/delta/multi-split indexes, splits built with another change column,
+  and mismatched snapshots use row verification.
 
 ### 5.3 Contracts
 
 - Primary keys inside a split are `u64`; results are `TextHit { id: u64, score:
   f32 }`.
 - `TextSplitEntry` contains `split_id`, `filename`, `num_docs`, `file_size`,
-  `format_version`, and `data_files`.
+  `format_version`, `data_files`, `cdc_visibility_complete`, and the optional
+  `cdc_change_column` recorded for CDC builds.
+- CDC text builds are always full shard rebuilds: `TextShardIndexBuilder`
+  rejects combining `with_base` with `with_cdc_column` instead of publishing a
+  delta split marked CDC-visible. A CDC full rebuild with no indexable
+  documents publishes a covered empty split so the proof remains exact.
 - If `TextSplitWriter::finish` fails or the writer is dropped early, no catalog
   entry is published; the object must upload successfully before the upper layer
   commits `IndexCatalog`.

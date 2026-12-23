@@ -90,6 +90,32 @@ fn cdc_batch(rows: &[(u64, &str, &str)]) -> RecordBatch {
     .unwrap()
 }
 
+fn cdc_two_ops_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("op", DataType::Utf8, true),
+        Field::new("op2", DataType::Utf8, true),
+    ]))
+}
+
+fn cdc_two_ops_batch(rows: &[(u64, &str, &str, &str)]) -> RecordBatch {
+    let ids: Vec<u64> = rows.iter().map(|(id, _, _, _)| *id).collect();
+    let bodies: Vec<&str> = rows.iter().map(|(_, body, _, _)| *body).collect();
+    let ops: Vec<&str> = rows.iter().map(|(_, _, op, _)| *op).collect();
+    let op2s: Vec<&str> = rows.iter().map(|(_, _, _, op2)| *op2).collect();
+    RecordBatch::try_new(
+        cdc_two_ops_schema(),
+        vec![
+            Arc::new(UInt64Array::from(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(ops)),
+            Arc::new(StringArray::from(op2s)),
+        ],
+    )
+    .unwrap()
+}
+
 fn cdc_text_partitioned_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::UInt64, false),
@@ -906,9 +932,14 @@ async fn sql_text_search_cdc_builds_visible_proof_across_multiple_files() {
         view.segments[0].cdc_visibility_complete,
         "CDC build must mark the split CDC-visible"
     );
+    assert_eq!(
+        view.segments[0].cdc_change_column.as_deref(),
+        Some("op"),
+        "CDC split must record the change column it was built with"
+    );
     assert!(
-        view.segments[0].covers_exactly(&files, true),
-        "CDC split must cover all active files"
+        view.segments[0].covers_exactly_for(&files, Some("op")),
+        "CDC split must cover all active files with matching CDC identity"
     );
 
     // Separate CDC writes: update row 1, delete row 2 (tombstone keeps the
@@ -945,8 +976,9 @@ async fn sql_text_search_cdc_builds_visible_proof_across_multiple_files() {
         "CDC writes must rebuild into one exact-cover split"
     );
     assert!(view.segments[0].cdc_visibility_complete);
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
     assert!(
-        view.segments[0].covers_exactly(&files, true),
+        view.segments[0].covers_exactly_for(&files, Some("op")),
         "rebuilt CDC split must cover the new active file set"
     );
 
@@ -1235,7 +1267,8 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
         .expect("text index commit");
     assert_eq!(view.segments.len(), 1);
     assert!(view.segments[0].cdc_visibility_complete);
-    assert!(view.segments[0].covers_exactly(&files, true));
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
 
     // Another maintenance pass sees the CDC proof and does no work.
     let again = crate::index_maintenance::build_pending_indices(
@@ -1282,7 +1315,8 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
         .expect("text index commit");
     assert_eq!(view.segments.len(), 1);
     assert!(view.segments[0].cdc_visibility_complete);
-    assert!(view.segments[0].covers_exactly(&files, true));
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
 
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
@@ -1298,6 +1332,294 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
             "unexpected deferred CDC matches for '{term}'"
         );
     }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_cdc_all_delete_publishes_covered_empty_split() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_all_delete";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(built > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+
+    // Delete every visible row. The rebuild has no indexable documents, but it
+    // must still publish a CDC-covered empty split so pending maintenance stops
+    // and the exact-cover fast path can answer with no hits.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "delete"),
+            (2, "banana bread", "delete"),
+        ]))
+        .await
+        .unwrap();
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(built > 0, "all-delete CDC update must rebuild the shard");
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("empty CDC split must be committed");
+    assert_eq!(view.segments.len(), 1);
+    assert_eq!(view.segments[0].num_docs, 0);
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
+    assert!(
+        view.segments[0].covers_exactly_for(&files, Some("op")),
+        "empty CDC split must cover every active tombstone file"
+    );
+
+    let again = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        again, 0,
+        "a covered-empty CDC split must not be rebuilt on every maintenance pass"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    for sql in [
+        format!(
+            "select id from {base} where text_match(body, 'apple') \
+             order by text_score(body, 'apple') desc limit 10"
+        ),
+        format!(
+            "select id from {base} where text_match(body, 'banana') \
+             order by text_score(body, 'banana') desc limit 10"
+        ),
+    ] {
+        assert!(
+            query_ids_in_order(&ctx, &sql).await.is_empty(),
+            "deleted rows must not resurface through the empty CDC split"
+        );
+    }
+
+    // A later insert recovers a normal visible split and the same proof.
+    table
+        .execute_upsert(cdc_batch(&[(3, "date tart", "insert")]))
+        .await
+        .unwrap();
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(built > 0, "insert after all-delete must rebuild the shard");
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("recovered CDC split");
+    assert_eq!(view.segments.len(), 1);
+    assert_eq!(view.segments[0].num_docs, 1);
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
+    let sql = format!(
+        "select id from {base} where text_match(body, 'date') \
+         order by text_score(body, 'date') desc limit 10"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![3]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_proof_identity_invalidates_after_change_column_update() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_identity_change";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_two_ops_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_two_ops_batch(&[
+            (1, "apple pie", "insert", "insert"),
+            (2, "banana bread", "insert", "insert"),
+        ]))
+        .await
+        .unwrap();
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("initial CDC text commit");
+    assert_eq!(view.segments.len(), 1);
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
+    assert!(
+        !view.segments[0].covers_exactly_for(&files, Some("op2")),
+        "a split built with another change column must not satisfy the new CDC identity"
+    );
+
+    let probe_ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let probe_base = format!("\"lakesoul\".default.{table_name}");
+    let probe_sql = format!("select id from {probe_base} where id = 2 order by id");
+    assert_eq!(query_ids_in_order(&probe_ctx, &probe_sql).await, vec![2]);
+
+    // Switch the table's CDC change column. The existing split's recorded
+    // identity no longer matches, so the fast path must stop trusting it and
+    // maintenance must rebuild the shard with the new column.
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let mut properties: serde_json::Value =
+        serde_json::from_str(&table_info.properties).unwrap();
+    properties["lakesoul_cdc_change_column"] =
+        serde_json::Value::String("op2".to_string());
+    client
+        .update_table_properties(&table_info.table_id, &properties.to_string())
+        .await
+        .unwrap();
+
+    // Until maintenance rebuilds, queries must fall back to the exact scan
+    // instead of trusting the stale CDC proof, and must return the right rows.
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    let ctx_before =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(query_ids_in_order(&ctx_before, &sql).await, vec![1]);
+
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(
+        built > 0,
+        "changing lakesoul_cdc_change_column must invalidate the old CDC proof"
+    );
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("rebuilt CDC text commit");
+    assert_eq!(view.segments.len(), 1);
+    assert_eq!(
+        view.segments[0].cdc_change_column.as_deref(),
+        Some("op2"),
+        "the rebuilt split must record the new change column"
+    );
+    assert!(!view.segments[0].covers_exactly_for(&files, Some("op")));
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op2")));
+
+    let again = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, 0, "the rebuilt proof must satisfy maintenance");
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![1]);
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);

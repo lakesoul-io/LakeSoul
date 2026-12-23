@@ -85,10 +85,19 @@ use `table.build_text_index()`, which reads the table's object-store config.
   column per hit.
 - CDC tables are rebuilt from all active files on every write: the builder
   filters delete tombstones after merge-on-read and writes one split covering
-  the complete active snapshot (`cdc_visibility_complete = true`), which is the
-  exact-cover proof for the index-only fast path. Incremental delta splits are
-  not used for CDC tables; legacy CDC indexes stay on verified reads until
-  rebuilt.
+  the complete active snapshot (`cdc_visibility_complete = true` and the
+  recorded `cdc_change_column`), which is the exact-cover proof for the
+  index-only fast path. Automatic maintenance rebuilds only the touched
+  `(partition, bucket)` shards of the write, while each selected shard still
+  reads all of its active files; explicit rebuilds cover every shard. An
+  all-delete/zero-document CDC rebuild publishes a covered empty split so
+  deferred maintenance stops rebuilding it and the fast path can return an
+  empty result. Incremental delta splits are not used for CDC tables; legacy
+  CDC indexes or splits built with another change column stay on verified
+  reads until rebuilt.
+- CDC maintenance isolates failures per configured text column and touched
+  partition: it attempts the remaining work, then raises one aggregate error.
+  A failed shard keeps its previous split and falls back to verification.
 - A new index commit switches queries to the new split set; in-flight queries
   keep their resolved snapshot. The first open after a process restart pays
   download/unpack and reader preparation once if the local cache is absent.

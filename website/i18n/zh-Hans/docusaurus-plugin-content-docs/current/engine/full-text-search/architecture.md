@@ -104,12 +104,12 @@ Split 内固定 schema：
 
 关键点：
 
-- **Build 输入是 merge-on-read 输出**。同一主键的多个物理版本在进入 builder 前已按当前可见行合并。CDC 表走 CDC-aware reader（过滤 delete 墓碑）并强制从全部活动文件重建整个 shard，因此生成的单个 split 记录 `cdc_visibility_complete = true`，且 `data_files` 覆盖完整活动快照。
+- **Build 输入是 merge-on-read 输出**。同一主键的多个物理版本在进入 builder 前已按当前可见行合并。CDC 表走 CDC-aware reader（过滤 delete 墓碑）并强制从全部活动文件重建整个 shard，因此生成的单个 split 记录 `cdc_visibility_complete = true`、构建时使用的准确 `cdc_change_column`，且 `data_files` 覆盖完整活动快照。CDC 重建没有任何可索引文档时（例如全表删除）仍会发布一个携带该证明的空 split，避免 shard 被视为永久 pending。
 - **严格递增快路径**：输入主键严格递增且唯一时，新 split 不可能被同一输入内的旧版本覆盖，因此跳过每篇文档的 `delete_term`。顺序不满足或出现重复主键时，builder 立即丢弃临时索引并回退通用 upsert 路径；后者保留“同一输入中最后一条胜出”的语义。
 - **流式处理**：builder 从 `stream_shard_batches` 逐批读取 Arrow batch，按批提取 `(pk, text)` 并写入 Tantivy，不再一次加载整个 shard 的 RecordBatch 和字符串。
 - **流式打包**：LSTX 文件按文件顺序读取并在读取时计算 CRC，通过 `object_store` multipart 以固定大小分块上传；内存中不会保留两份完整索引。
-- **Rebuild 覆盖范围**：`auto` 模式按漂移阈值从 shard 的全部活跃数据文件重建；非 CDC 表的 `none` 模式只追加 delta；手动 `build_text_index(rebuild=True)` 走同一重建路径。CDC 表每次写入都从完整活动文件重建受影响 shard（delta split 无法撤回旧版本/删除墓碑）；旧格式或增量 CDC 索引在重建前不会进入快路径。
-- **失败处理**：增量构建失败时，写路径可能从 shard 的活跃文件重建；索引提交失败或构建失败不会删除已提交的湖仓数据文件，旧索引仍可供读取。
+- **Rebuild 覆盖范围**：`auto` 模式按漂移阈值从 shard 的全部活跃数据文件重建；非 CDC 表的 `none` 模式只追加 delta；手动 `build_text_index(rebuild=True)` 走同一重建路径。CDC 表每次写入都从完整活动文件重建受影响的 `(partition, bucket)` shard（自动维护只重建写到的 shard，每个被选 shard 仍读取其全部活动文件；显式 `build_text_index` 重建全部 shard，delta split 无法撤回旧版本/删除墓碑）；旧格式、增量 CDC 索引或 `cdc_change_column` 与当前表属性不一致的 CDC split 在重建前不会进入快路径。
+- **失败处理**：增量构建失败时，写路径可能从 shard 的活跃文件重建；索引提交失败或构建失败不会删除已提交的湖仓数据文件，旧索引仍可供读取。自动 CDC 维护会尝试其余所有受影响的 partition 与已配置文本列，最后一次性汇总全部失败；失败 shard 保留旧 split 并在重建成功前回退精确校验。
 
 ## 4. 查询数据流
 
@@ -122,7 +122,7 @@ SQL / scan / Daft
   ├─ 每个 split：分析查询 → TopDocs（BM25）→ 主键物化
   ├─ 按主键合并候选（保留最高分）
   ├─ 注入候选主键过滤条件
-  ├─ 精确覆盖快路径（单 split 覆盖全部活动文件、CDC 表带 CDC 可见性证明、配置一致、仅 PK/score、无 mutation）→ 直接返回候选与分数
+  ├─ 精确覆盖快路径（单 split 覆盖全部活动文件、CDC 表带 CDC 可见性证明且 change column 匹配、配置一致、仅 PK/score、无 mutation）→ 直接返回候选与分数（可能为空）
   └─ 其他场景：读取当前行（merge-on-read / CDC 后）→ 精确校验 → 返回真实命中行
 ```
 
@@ -145,7 +145,7 @@ SQL / scan / Daft
          → 丢弃不匹配/已删除的行，保留候选 BM25 分数
 ```
 
-对于**精确覆盖**的查询（单个 split 的 `data_files` 恰好覆盖当前 bucket 全部活动文件、索引 header/analyzer 一致、只投影 PK/score、无待应用 mutation、无额外过滤），reader 直接返回索引候选 PK 与分数，跳过上面的回表和校验。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 分数查询走精确校验；Python 有序 scan 只投影主键与 `__lakesoul_text_score` 时满足条件。CDC 表还要求 split 带有 CDC 可见性构建证明（`cdc_visibility_complete`），该证明只由“走 CDC-aware reader、从全部活动文件重建”产生。旧 CDC 索引、多 split/增量索引、活动文件集合与 split 覆盖不一致的快照、以及任何没有证明的构建都会自动回退。分区表的 SQL scan 会物化分区列并尊重投影，目前仍走精确校验路径；Python 有序 scan 仍可按分区使用精确覆盖快路径。
+对于**精确覆盖**的查询（单个 split 的 `data_files` 恰好覆盖当前 bucket 全部活动文件、索引 header/analyzer 一致、只投影 PK/score、无待应用 mutation、无额外过滤），reader 直接返回索引候选 PK 与分数，跳过上面的回表和校验。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 分数查询走精确校验；Python 有序 scan 只投影主键与 `__lakesoul_text_score` 时满足条件。CDC 表还要求 split 带有 CDC 可见性构建证明（`cdc_visibility_complete`）且记录的 `cdc_change_column` 与当前表/查询一致，该证明只由“走 CDC-aware reader、从全部活动文件重建”产生。覆盖空 split 仍构成精确覆盖证明，因此全删除 shard 走快路径并返回空。旧 CDC 索引、用其他 change column 构建的 split、多 split/增量索引、活动文件集合与 split 覆盖不一致的快照、以及任何没有证明的构建都会自动回退。分区表的 SQL scan 会物化分区列并尊重投影，目前仍走精确校验路径；Python 有序 scan 仍可按分区使用精确覆盖快路径。
 
 因此：
 

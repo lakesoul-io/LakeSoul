@@ -280,10 +280,10 @@ def test_cdc_text_search_uses_visible_rows_and_fast_path(
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-def test_cdc_all_delete_shard_falls_back_and_recovers(
+def test_cdc_all_delete_shard_publishes_covered_empty_split(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    """A shard whose rebuild has no documents falls back, then recovers."""
+    """A shard whose rebuild has no documents publishes a covered empty split."""
     catalog = _catalog()
     name = "text_cdc_all_delete_recovery"
     table_path = f"/tmp/lakesoul_test/{name}"
@@ -308,20 +308,119 @@ def test_cdc_all_delete_shard_falls_back_and_recovers(
         table.write_arrow(_batch([(1, "apple pie", "insert")]), format="parquet")
         assert _ordered_ids(table, "apple") == [1]
 
-        # Deleting the only row leaves the rebuild empty, so no new split is
-        # published; the stale split no longer covers the active files and
-        # the query falls back to exact verification.
+        # Deleting the only row leaves the rebuild empty. The builder still
+        # publishes a CDC-covered empty split over the active tombstone file,
+        # so the proof is exact (no stale rows) and the fast path is used for
+        # an empty result instead of repeatedly rebuilding the shard.
         table.write_arrow(_batch([(1, "apple pie", "delete")]), format="parquet")
         monkeypatch.setenv("LAKESOUL_TEXT_SEARCH_PROFILE", "1")
-        capfd.readouterr()
-        assert _ordered_ids(table, "apple") == []
+        _assert_fast_path_used(capfd, lambda: _ordered_ids(table, "apple"))
         assert _ordered_ids(table, "pie") == []
-        assert "text_index_only" not in capfd.readouterr().err
+        _assert_fast_path_used(capfd, lambda: _sql_ids(table, "apple"))
 
-        # A later insert rebuilds a visible split and restores the fast path.
+        # A later insert replaces the empty split with a visible one.
         table.write_arrow(_batch([(2, "banana bread", "insert")]), format="parquet")
         assert _ordered_ids(table, "banana") == [2]
         _assert_fast_path_used(capfd, lambda: _ordered_ids(table, "banana"))
+    finally:
+        try:
+            catalog.drop_table(name, if_exists=True)
+        except Exception:
+            pass
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_cdc_incremental_build_rebuilds_only_touched_shards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CDC write rebuilds only the touched bucket from its full active files."""
+    from lakesoul.index import build_shard as real_build_shard
+    from lakesoul.index import extract_bucket_id
+
+    catalog = _catalog()
+    name = "text_cdc_touched_shards"
+    table_path = f"/tmp/lakesoul_test/{name}"
+    try:
+        catalog.drop_table(name, if_exists=True)
+    except Exception:
+        pass
+    shutil.rmtree(table_path, ignore_errors=True)
+    table = catalog.create_table(
+        name,
+        path=f"file://{table_path}",
+        schema=_schema(),
+        primary_keys=["id"],
+        hash_bucket_num=2,
+        text_index=[{"column": "body", "tokenizer": "default"}],
+        properties={
+            "use_cdc": "true",
+            "lakesoul_cdc_change_column": "op",
+        },
+    )
+    try:
+        table.write_arrow(
+            _batch(
+                [
+                    (1, "apple pie", "insert"),
+                    (2, "banana bread", "insert"),
+                    (3, "cherry tart", "insert"),
+                    (4, "date cake", "insert"),
+                ]
+            ),
+            format="parquet",
+        )
+        files_before, _ = table.catalog._client.get_data_files_and_pks_by_table_name(
+            table.name, namespace=table.namespace
+        )
+        buckets_before = {extract_bucket_id(path) for path in files_before}
+        assert buckets_before == {0, 1}, files_before
+
+        calls: list[dict[str, object]] = []
+
+        def recording_build_shard(
+            kind, store_config, file_paths, pk_columns, config, **kwargs
+        ):
+            calls.append(
+                {
+                    "kind": kind,
+                    "files": list(file_paths),
+                    "rebuild": kwargs.get("rebuild"),
+                    "cdc_column": kwargs.get("cdc_column"),
+                }
+            )
+            return real_build_shard(
+                kind,
+                store_config,
+                file_paths,
+                pk_columns,
+                config,
+                **kwargs,
+            )
+
+        monkeypatch.setattr("lakesoul.index.build_shard", recording_build_shard)
+        table.write_arrow(_batch([(5, "elderberry jam", "insert")]), format="parquet")
+
+        files_after, _ = table.catalog._client.get_data_files_and_pks_by_table_name(
+            table.name, namespace=table.namespace
+        )
+        new_files = set(files_after) - set(files_before)
+        assert len(new_files) == 1, new_files
+        touched_bucket = extract_bucket_id(next(iter(new_files)))
+        expected_files = {
+            path for path in files_after if extract_bucket_id(path) == touched_bucket
+        }
+        assert len(expected_files) >= 2, (
+            "the touched shard must be rebuilt from all of its active files"
+        )
+        assert len(calls) == 1, calls
+        assert calls[0]["kind"] == "text"
+        assert calls[0]["rebuild"] is True
+        assert calls[0]["cdc_column"] == "op"
+        assert set(calls[0]["files"]) == expected_files
+        assert new_files <= set(calls[0]["files"])
+
+        assert set(_ordered_ids(table, "apple")) == {1}
+        assert set(_ordered_ids(table, "elderberry")) == {5}
     finally:
         try:
             catalog.drop_table(name, if_exists=True)

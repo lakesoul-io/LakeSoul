@@ -250,7 +250,7 @@ async fn pending_for_text_column(
                     let proven = view.mutation_head.is_none()
                         && view.mutation_records == 0
                         && view.segments.len() == 1
-                        && view.segments[0].covers_exactly(&files, true);
+                        && view.segments[0].covers_exactly_for(&files, cdc_column);
                     if proven { Vec::new() } else { files.clone() }
                 } else {
                     pending_shard_files(&files, &view.segments)

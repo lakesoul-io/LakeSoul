@@ -200,9 +200,10 @@ impl LakeSoulTextSearchExec {
                 let same_config = serde_json::from_slice::<TextIndexConfig>(&view.header)
                     .ok()
                     .is_some_and(|header| header == self.config);
+                let cdc_column =
+                    (!self.cdc_column.is_empty()).then_some(self.cdc_column.as_str());
                 let exact_cover = view.segments.len() == 1
-                    && view.segments[0]
-                        .covers_exactly(&file_uris, !self.cdc_column.is_empty());
+                    && view.segments[0].covers_exactly_for(&file_uris, cdc_column);
                 // Text commits are split-based today, but keep the fast path
                 // conservative: mutation semantics require verification.
                 let no_mutations =

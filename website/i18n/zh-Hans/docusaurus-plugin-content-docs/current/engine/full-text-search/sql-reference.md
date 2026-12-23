@@ -63,7 +63,7 @@ WHERE text_match(body, 'lakehouse');
 - 索引路径返回的候选会再由 `text_match`（或 I/O 层的精确校验）对当前行复核，陈旧索引项不会作为结果返回。
 - 残余 `text_match` 会改写为表配置的分词器；当查询只有该精确 `text_match` 且有 `ORDER BY text_score DESC LIMIT k` 时，上层重复过滤会被去掉，由索引精确校验负责。
 - 自然语言查询中的 `-`、`+`、括号、冒号等按普通标点处理，只有显式语法（引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^`）才使用查询解析器。
-- 满足精确覆盖条件（单个 split 覆盖 bucket 全部活动文件、配置一致、仅投影 PK/score、无待应用 mutation；CDC 表还要求由全量重建产生的 CDC 可见 split）时走 index-only 快路径。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 的分数查询走精确校验路径；Python 有序 scan 只投影主键与 `__lakesoul_text_score` 时走快路径。CDC 写入会从全部活动文件重建受影响 shard。带额外谓词（如 `AND id > 0`）或 payload 投影的查询仍走回表校验，额外谓词在 `LIMIT` 之后求值。分区表上的 SQL scan 会物化分区列并尊重投影，但分区表的 SQL 文本查询目前仍走精确校验路径；Python 有序 scan 仍可按分区使用精确覆盖快路径。
+- 满足精确覆盖条件（单个 split 覆盖 bucket 全部活动文件、配置一致、仅投影 PK/score、无待应用 mutation；CDC 表还要求由全量重建产生的 CDC 可见 split 且记录的 change column 与表属性一致）时走 index-only 快路径。SQL 中投影 `text_score(...)` 会把文本列带进 scan 投影，因此 SQL 的分数查询走精确校验路径；Python 有序 scan 只投影主键与 `__lakesoul_text_score` 时走快路径。CDC 写入会从全部活动文件重建受影响 shard；全删除重建会发布覆盖空 split，快路径返回空。带额外谓词（如 `AND id > 0`）或 payload 投影的查询仍走回表校验，额外谓词在 `LIMIT` 之后求值。分区表上的 SQL scan 会物化分区列并尊重投影，但分区表的 SQL 文本查询目前仍走精确校验路径；Python 有序 scan 仍可按分区使用精确覆盖快路径。
 
 ## 分词器
 

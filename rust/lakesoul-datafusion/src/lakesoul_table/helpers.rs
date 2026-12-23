@@ -86,7 +86,7 @@ pub(crate) fn create_io_config_builder_from_table_info(
         .map_or("false".to_string(), |use_cdc| use_cdc.clone());
     let cdc_column = properties
         .cdc_change_column
-        .map_or("".to_string(), |cdc_column| cdc_column.clone());
+        .map_or_else(String::new, |cdc_column| cdc_column.trim().to_string());
     let dynamic_partition = hash_partitions.len() + range_partitions.len() > 0;
 
     let physical_format = crate::catalog::table_file_format(&table_info.properties)?;

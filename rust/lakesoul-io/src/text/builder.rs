@@ -104,6 +104,9 @@ impl TextShardIndexBuilder {
 
     /// Build from CDC-visible rows: filter delete tombstones after
     /// merge-on-read and mark the split as CDC visibility complete.
+    ///
+    /// This requires a full shard rebuild over the complete active file set.
+    /// Combining it with [`Self::with_base`] is rejected by [`Self::build`].
     pub fn with_cdc_column(mut self, cdc_column: impl Into<String>) -> Self {
         let column = cdc_column.into();
         let column = column.trim();
@@ -136,6 +139,16 @@ impl TextShardIndexBuilder {
     }
 
     async fn build_impl(self) -> Result<TextBuildOutcome> {
+        // CDC proof is only valid for a full rebuild over the complete active
+        // file set. A delta build on top of an existing commit cannot retract
+        // old versions or delete tombstones, so reject the combination here
+        // instead of relying on every caller to choose the right commit mode.
+        if self.base.is_some() && self.cdc_column.is_some() {
+            return Err(report!(
+                "CDC text index builds must be full shard rebuilds: \
+                 with_base cannot be combined with with_cdc_column"
+            ));
+        }
         let index_prefix = self.index_prefix();
         let header = serde_json::to_vec(&self.config).map_err(|error| {
             report!("failed to serialize text index config: {}", error)
@@ -150,11 +163,16 @@ impl TextShardIndexBuilder {
         let mut split = match self.build_sorted_streaming(&index_prefix).await? {
             StreamingAttempt::Built(split) => split,
             StreamingAttempt::Empty => {
-                return Ok(TextBuildOutcome {
-                    index_prefix,
-                    header,
-                    new_splits: Vec::new(),
-                });
+                match self.build_empty_split(&index_prefix).await? {
+                    Some(split) => split,
+                    None => {
+                        return Ok(TextBuildOutcome {
+                            index_prefix,
+                            header,
+                            new_splits: Vec::new(),
+                        });
+                    }
+                }
             }
             StreamingAttempt::NotSorted => {
                 warn!(
@@ -164,30 +182,37 @@ impl TextShardIndexBuilder {
                 );
                 let documents = self.read_documents().await?;
                 if documents.is_empty() {
-                    return Ok(TextBuildOutcome {
-                        index_prefix,
-                        header,
-                        new_splits: Vec::new(),
-                    });
-                }
-                write_split(
-                    &self.store,
-                    &index_prefix,
-                    &self.config,
-                    &documents,
-                    DEFAULT_WRITER_MEMORY_BUDGET,
-                )
-                .await
-                .map_err(|error| {
-                    report!(
-                        "failed to write text index split at '{index_prefix}': {error}"
+                    match self.build_empty_split(&index_prefix).await? {
+                        Some(split) => split,
+                        None => {
+                            return Ok(TextBuildOutcome {
+                                index_prefix,
+                                header,
+                                new_splits: Vec::new(),
+                            });
+                        }
+                    }
+                } else {
+                    write_split(
+                        &self.store,
+                        &index_prefix,
+                        &self.config,
+                        &documents,
+                        DEFAULT_WRITER_MEMORY_BUDGET,
                     )
-                })?
+                    .await
+                    .map_err(|error| {
+                        report!(
+                            "failed to write text index split at '{index_prefix}': {error}"
+                        )
+                    })?
+                }
             }
         };
         // Coverage bookkeeping: the split indexes exactly these data files.
         split.data_files = self.file_paths.clone();
         split.cdc_visibility_complete = self.cdc_column.is_some();
+        split.cdc_change_column = self.cdc_column.clone();
         info!(
             index_prefix,
             docs = split.num_docs,
@@ -199,6 +224,40 @@ impl TextShardIndexBuilder {
             header,
             new_splits: vec![split],
         })
+    }
+
+    /// Publish an empty split for a CDC full rebuild whose visible rows have
+    /// no indexable text.
+    ///
+    /// The split still records the complete active file set and the CDC proof
+    /// identity, so exact-cover checks stop treating the shard as pending and
+    /// the fast path can answer with an empty result. Without this, an
+    /// all-delete shard has no split to cover its active tombstone files and
+    /// deferred maintenance would rebuild it on every cycle. Non-CDC builds
+    /// keep the historical "no split for no documents" behaviour, which their
+    /// delta/compaction accounting operates on.
+    async fn build_empty_split(
+        &self,
+        index_prefix: &str,
+    ) -> Result<Option<TextSplitEntry>> {
+        if self.cdc_column.is_none() || self.file_paths.is_empty() {
+            return Ok(None);
+        }
+        let writer = TextSplitWriter::new(
+            &self.config,
+            DEFAULT_WRITER_MEMORY_BUDGET,
+            TextSplitMode::StrictlyIncreasing,
+        )
+        .map_err(|error| report!("failed to create text split writer: {error}"))?;
+        let split = writer
+            .finish(&self.store, index_prefix)
+            .await
+            .map_err(|error| {
+                report!(
+                    "failed to finish empty CDC text index split at '{index_prefix}': {error}"
+                )
+            })?;
+        Ok(Some(split))
     }
 
     /// Stream the shard's merge-on-read output into a split.
