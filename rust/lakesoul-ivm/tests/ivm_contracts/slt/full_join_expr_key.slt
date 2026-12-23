@@ -19,7 +19,7 @@ SELECT __ivm_key_0, left_value, right_value, "__left_pk_id", "__right_pk_rk" FRO
 10 L2 R100 2 8
 101 L3 NULL 3 NULL
 5 L1 R50 1 7
-77 NULL R77 NULL 9
+NULL NULL R77 NULL 9
 
 # A fact whose computed key moves takes the previously unmatched dimension
 # row and leaves its old one unmatched.
@@ -37,8 +37,8 @@ SELECT __ivm_key_0, left_value, right_value, "__left_pk_id", "__right_pk_rk" FRO
 ----
 10 L2 R100 2 8
 101 L3 NULL 3 NULL
-5 NULL R50 NULL 7
 77 L1 R77 1 9
+NULL NULL R50 NULL 7
 
 # A dimension delete keeps the fact row with a NULL match.
 statement ok
@@ -55,5 +55,5 @@ SELECT __ivm_key_0, left_value, right_value, "__left_pk_id", "__right_pk_rk" FRO
 ----
 10 L2 R100 2 8
 101 L3 NULL 3 NULL
-5 NULL R50 NULL 7
 77 L1 NULL 1 NULL
+NULL NULL R50 NULL 7

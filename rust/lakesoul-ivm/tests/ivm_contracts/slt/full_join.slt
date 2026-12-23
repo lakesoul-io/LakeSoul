@@ -17,7 +17,7 @@ SELECT "__left_pk_id", "__right_pk_rid", jk, left_value, right_value FROM __MV__
 ----
 1 10 a L1 100
 2 NULL b L2 NULL
-NULL 11 c NULL 101
+NULL 11 NULL NULL 101
 
 # A right delete leaves its left partner unmatched.
 statement ok
@@ -34,7 +34,7 @@ SELECT "__left_pk_id", "__right_pk_rid", jk, left_value, right_value FROM __MV__
 ----
 1 NULL a L1 NULL
 2 NULL b L2 NULL
-NULL 11 c NULL 101
+NULL 11 NULL NULL 101
 
 # A left insert matches the previously unmatched right row.
 statement ok

@@ -182,7 +182,7 @@ pub fn row_expr_mv_schema_for(
         }
         let mut fields = Vec::with_capacity(columns.len());
         for (column, expression) in columns.iter().zip(&exprs) {
-            let (data_type, nullable) = expression_type(source_schema, expression)?;
+            let (data_type, nullable) = key_expression_type(source_schema, expression)?;
             fields.push(Arc::new(Field::new(column, data_type, nullable)));
         }
         fields
@@ -525,14 +525,8 @@ fn scalar_context(view: &RowView) -> Result<SessionContext> {
                     table.schema.clone(),
                     vec![vec![]],
                 )?);
-            context
-                .register_table(name.as_str(), provider)
-                .map_err(|error| {
-                    report!(
-                        "row view {}: cannot register scalar table {name}: {error}",
-                        view.view_id
-                    )
-                })?;
+            super::register_relation(&context, name, provider)
+                .map_err(|error| report!("row view {}: {error}", view.view_id))?;
         }
     }
     Ok(context)
@@ -559,14 +553,8 @@ impl IvmRuntime {
                 self.current_table_frame(&context, table)?,
                 change_column(table),
             )?;
-            context
-                .register_table(name.as_str(), frame.into_view())
-                .map_err(|error| {
-                    report!(
-                        "row view {}: cannot register scalar table {name}: {error}",
-                        view.view_id
-                    )
-                })?;
+            super::register_relation(&context, name, frame.into_view())
+                .map_err(|error| report!("row view {}: {error}", view.view_id))?;
         }
         Ok(context)
     }

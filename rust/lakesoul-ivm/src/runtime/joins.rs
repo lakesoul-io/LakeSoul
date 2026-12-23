@@ -884,6 +884,12 @@ pub fn wide_full_join_view_schema_with_identity_and_keys(
         key_exprs,
         output_columns,
     )?;
+    // The common key carries the left key, which is NULL on a right-only row.
+    let base = if join_keys.is_empty() {
+        base
+    } else {
+        nullable_join_key_schema(&base, join_keys.len())
+    };
     let mut fields = base.fields().iter().map(Arc::clone).collect::<Vec<_>>();
     // The base ends with the kinds and epoch columns; insert the identity
     // before them.
@@ -2149,6 +2155,9 @@ fn validate_cross_join_view(view: &CrossJoinView) -> Result<()> {
             validate_wide_pair_filter(
                 &view.left,
                 &view.right,
+                &[],
+                &[],
+                &JoinKeyExprs::default(),
                 &view.output_columns,
                 filter,
             )?;
@@ -2668,15 +2677,32 @@ fn validate_pair_filter(
     Ok(())
 }
 
-/// Validate a pair filter over a wide join's output columns; the filter
-/// references the intermediate `__left_*` / `__right_*` names.
+/// Validate a pair filter over the joined frame: the join key aliases and the
+/// intermediate `__left_*` / `__right_*` payload names the filter references.
 fn validate_wide_pair_filter(
     left: &IvmTable,
     right: &IvmTable,
+    join_keys: &[String],
+    right_keys: &[String],
+    key_exprs: &JoinKeyExprs,
     output_columns: &[JoinOutputColumn],
     filter: &str,
 ) -> Result<()> {
-    let mut fields = Vec::with_capacity(output_columns.len());
+    let mut fields = Vec::with_capacity(join_keys.len() * 2 + output_columns.len());
+    for (index, key) in join_keys.iter().enumerate() {
+        let left_type = match key_exprs.left.get(index).filter(|expr| !expr.is_empty()) {
+            Some(expr) => expression_type(&left.schema, expr)?.0,
+            None => field_type(&left.schema, key)?,
+        };
+        fields.push(Field::new(key.clone(), left_type, true));
+        let right_key = right_keys.get(index).unwrap_or(key);
+        let right_type = match key_exprs.right.get(index).filter(|expr| !expr.is_empty())
+        {
+            Some(expr) => expression_type(&right.schema, expr)?.0,
+            None => field_type(&right.schema, right_key)?,
+        };
+        fields.push(Field::new(format!("__right_{key}"), right_type, true));
+    }
     for column in output_columns {
         let (schema, alias) = match column.side {
             JoinSide::Left => {
@@ -2886,6 +2912,9 @@ fn validate_join_view(view: &JoinView) -> Result<()> {
             validate_wide_pair_filter(
                 &view.left,
                 &view.right,
+                &view.join_keys,
+                right_keys,
+                &view.key_exprs,
                 &view.output_columns,
                 filter,
             )?;
@@ -3296,7 +3325,6 @@ fn keyed_join_projection(
     right: DataFrame,
     parts: &PairJoin<'_>,
     join_type: JoinType,
-    keys_from_right: bool,
 ) -> Result<DataFrame> {
     let wide = !parts.output_columns.is_empty();
     let mut left_columns = join_side_key_columns(
@@ -3407,20 +3435,13 @@ fn keyed_join_projection(
     };
     let joined = apply_pair_filter(joined, parts.pair_filter)?;
 
-    // An unmatched right row carries its join key on the right side.
-    let mut output = if keys_from_right {
-        parts
-            .join_keys
-            .iter()
-            .map(|key| col(format!("__right_{key}")).alias(key.as_str()))
-            .collect::<Vec<_>>()
-    } else {
-        parts
-            .join_keys
-            .iter()
-            .map(|key| col(key.as_str()))
-            .collect::<Vec<_>>()
-    };
+    // The common key column always carries the left input's key; a padded
+    // left side (a right-only FULL JOIN row) leaves it NULL.
+    let mut output = parts
+        .join_keys
+        .iter()
+        .map(|key| col(key.as_str()))
+        .collect::<Vec<_>>();
     if wide {
         for column in parts.output_columns {
             output.push(
@@ -5963,7 +5984,6 @@ impl IvmRuntime {
                         right_for_left,
                         &view.parts(),
                         JoinType::Inner,
-                        false,
                     )?
                     .union(keyed_join_projection(
                         &context,
@@ -5971,7 +5991,6 @@ impl IvmRuntime {
                         right_changed_rows,
                         &view.parts(),
                         JoinType::Inner,
-                        false,
                     )?)?
                     .distinct()?,
                 )
@@ -6124,7 +6143,6 @@ impl IvmRuntime {
                     right_now,
                     &view.parts(),
                     JoinType::Inner,
-                    false,
                 )?
                 .union(keyed_join_projection(
                     &context,
@@ -6132,7 +6150,6 @@ impl IvmRuntime {
                     right_rows,
                     &view.parts(),
                     JoinType::Inner,
-                    false,
                 )?)?
                 .distinct()?
             };
@@ -7916,7 +7933,6 @@ impl IvmRuntime {
             right_now,
             &view.parts(),
             JoinType::Left,
-            false,
         )?
         .select(keyed_join_output_columns(
             &view.parts(),
@@ -8101,7 +8117,6 @@ impl IvmRuntime {
             right_now,
             &view.parts(),
             JoinType::Left,
-            false,
         )?
         .select(keyed_join_output_columns(
             &view.parts(),
@@ -8668,7 +8683,6 @@ impl IvmRuntime {
                 unmatched,
                 &view.parts(),
                 JoinType::Right,
-                true,
             )?)
         } else {
             None
@@ -8858,7 +8872,6 @@ impl IvmRuntime {
             right_now.clone(),
             &view.parts(),
             JoinType::Left,
-            false,
         )?;
         let right_pairs = if both_sided_keyed {
             let delta_rows = right_now.clone().join(
@@ -8874,7 +8887,6 @@ impl IvmRuntime {
                 delta_rows,
                 &view.parts(),
                 JoinType::Right,
-                true,
             )?;
             Some(match both_sided_orphan {
                 Some(orphan) => delta_pairs.union(orphan)?.distinct()?,
@@ -8887,7 +8899,6 @@ impl IvmRuntime {
                 right_rows,
                 &view.parts(),
                 JoinType::Right,
-                true,
             )?)
         } else if one_sided_keyed && !right_changed {
             None
@@ -8898,7 +8909,6 @@ impl IvmRuntime {
                 right_rows,
                 &view.parts(),
                 JoinType::Right,
-                true,
             )?)
         };
         // The pair projection carries each side's encoded identity; compose
@@ -9102,7 +9112,6 @@ impl IvmRuntime {
             right_now.clone(),
             &view.parts(),
             JoinType::Left,
-            false,
         )?;
         let right_pairs = keyed_join_projection(
             &context,
@@ -9110,7 +9119,6 @@ impl IvmRuntime {
             right_now,
             &view.parts(),
             JoinType::Right,
-            true,
         )?;
         // The pair projection carries each side's encoded identity; compose
         // them here and drop the per-side columns on the way out.
@@ -9305,7 +9313,6 @@ impl IvmRuntime {
                 right_now.clone(),
                 &parts,
                 JoinType::Inner,
-                false,
             )?);
             deletes = Some(mv.clone().join(
                 changed_left,
@@ -9335,7 +9342,6 @@ impl IvmRuntime {
                 right_rows,
                 &parts,
                 JoinType::Inner,
-                false,
             )?;
             inserts = Some(match inserts {
                 Some(existing) => existing.union(term)?.distinct()?,
@@ -9485,7 +9491,6 @@ impl IvmRuntime {
             right_now,
             &parts,
             JoinType::Inner,
-            false,
         )?
         .select(keyed_join_output_columns(
             &parts,
@@ -9676,7 +9681,6 @@ impl IvmRuntime {
                     right,
                     &view.parts(),
                     JoinType::Inner,
-                    false,
                 )?
                 .with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
                 .with_column(IVM_EPOCH_COLUMN, lit(epoch))?

@@ -99,7 +99,7 @@ pub use self::sink::*;
 pub use self::unions::*;
 pub use self::windows::*;
 
-pub(crate) use self::joins::wide_pair_alias;
+pub(crate) use self::joins::{join_side_alias, wide_pair_alias};
 
 /// The `SUM` column of a [`sum_count_mv_schema`] materialized view.
 pub const IVM_SUM_COLUMN: &str = "sum_v";
@@ -443,6 +443,9 @@ pub enum ViewSpec {
         /// The non-equality pair conditions.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conditions: Vec<MultiJoinCondition>,
+        /// The residual predicates over the joined rows.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pair_filters: Vec<MultiJoinPairFilter>,
         /// Every key comparison matches NULL with NULL (`IS NOT DISTINCT
         /// FROM`); the optimizer keeps the marker uniform across a chain.
         #[serde(default)]
@@ -2392,25 +2395,91 @@ pub struct GroupingColumn {
     pub name: String,
 }
 
+/// The parsed expression, type and nullability of a stored scalar expression
+/// over a schema.
+fn expression_type_parsed(
+    source_schema: &Schema,
+    expression: &str,
+) -> Result<(Expr, DataType, bool)> {
+    let context = refresh_session();
+    let df_schema = DFSchema::try_from(source_schema.clone())
+        .map_err(|error| report!("invalid source schema: {error}"))?;
+    let parsed = context
+        .state()
+        .create_logical_expr(expression, &df_schema)
+        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    let data_type = parsed
+        .get_type(&df_schema)
+        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    let nullable = parsed
+        .nullable(&df_schema)
+        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    Ok((parsed, data_type, nullable))
+}
+
 /// The type and nullability of a stored scalar expression over a schema.
 pub(crate) fn expression_type(
     source_schema: &Schema,
     expression: &str,
 ) -> Result<(DataType, bool)> {
-    let context = refresh_session();
-    let df_schema = DFSchema::try_from(source_schema.clone())
-        .map_err(|error| report!("invalid source schema: {error}"))?;
-    let expression = context
-        .state()
-        .create_logical_expr(expression, &df_schema)
-        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
-    let data_type = expression
-        .get_type(&df_schema)
-        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
-    let nullable = expression
-        .nullable(&df_schema)
-        .map_err(|error| report!("invalid expression {expression:?}: {error}"))?;
+    let (_, data_type, nullable) = expression_type_parsed(source_schema, expression)?;
     Ok((data_type, nullable))
+}
+
+/// The type and nullability of a materialized key or row-projection
+/// expression.
+///
+/// [`expression_type`] reports every scalar function's result as nullable,
+/// even a strict one over NOT NULL inputs (`extract(year FROM d)` over a
+/// `NOT NULL` date).  A group key becomes a primary key, and a keyed table
+/// cannot hold a nullable key column, so tighten the nullability when the
+/// expression is provably strict: every referenced column is non-nullable
+/// and the tree contains only strict constructs (casts, binary operators,
+/// `LIKE`, `BETWEEN`, null-safe comparisons and `date_part`).
+pub(crate) fn key_expression_type(
+    source_schema: &Schema,
+    expression: &str,
+) -> Result<(DataType, bool)> {
+    let (parsed, data_type, nullable) =
+        expression_type_parsed(source_schema, expression)?;
+    if !nullable {
+        return Ok((data_type, nullable));
+    }
+    let mut strict = true;
+    let _ = parsed.apply(|node| {
+        use datafusion::prelude::Expr;
+        match node {
+            Expr::Column(column) => {
+                if !source_schema
+                    .field_with_name(&column.name)
+                    .is_ok_and(|field| !field.is_nullable())
+                {
+                    strict = false;
+                }
+            }
+            Expr::Literal(value, _) => {
+                if value.is_null() {
+                    strict = false;
+                }
+            }
+            Expr::Alias(_)
+            | Expr::Cast(_)
+            | Expr::BinaryExpr(_)
+            | Expr::Like(_)
+            | Expr::Negative(_)
+            | Expr::Between(_) => {}
+            Expr::ScalarFunction(function) => {
+                if function.func.name() != "date_part" {
+                    strict = false;
+                }
+            }
+            _ => {
+                strict = false;
+            }
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    Ok((data_type, nullable && !strict))
 }
 
 /// The non-nullable group key fields taken from the source schema.
@@ -2454,7 +2523,7 @@ fn group_key_fields(
             {
                 return Ok(Arc::new(field.clone()) as arrow_schema::FieldRef);
             }
-            let (data_type, nullable) = expression_type(source_schema, expression)?;
+            let (data_type, nullable) = key_expression_type(source_schema, expression)?;
             Ok(Arc::new(Field::new(key, data_type, nullable)) as arrow_schema::FieldRef)
         })
         .collect()
@@ -3394,6 +3463,44 @@ fn ensure_memory_default_catalog(context: &SessionContext) {
             std::sync::Arc::new(MemorySchemaProvider::new()),
         );
     }
+}
+
+/// Register a temporary relation under the name rendered SQL uses.  A plan
+/// produced from a PostgreSQL session can carry a search_path qualifier
+/// (`public.customer`), so create the catalog and schema first when the
+/// refresh session does not have them yet.
+pub(crate) fn register_relation(
+    context: &SessionContext,
+    name: &str,
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Result<()> {
+    let reference = datafusion::common::TableReference::from(name);
+    let config = context.copied_config();
+    let catalog_name = reference
+        .catalog()
+        .unwrap_or(config.options().catalog.default_catalog.as_str());
+    let schema_name = reference
+        .schema()
+        .unwrap_or(config.options().catalog.default_schema.as_str());
+    let catalog = match context.catalog(catalog_name) {
+        Some(catalog) => catalog,
+        None => {
+            let catalog = Arc::new(MemoryCatalogProvider::new());
+            context.register_catalog(catalog_name, catalog.clone());
+            catalog
+        }
+    };
+    if catalog.schema(schema_name).is_none() {
+        catalog
+            .register_schema(schema_name, Arc::new(MemorySchemaProvider::new()))
+            .map_err(|error| {
+                report!("cannot register relation schema {schema_name}: {error}")
+            })?;
+    }
+    context
+        .register_table(reference, provider)
+        .map_err(|error| report!("cannot register relation table {name}: {error}"))?;
+    Ok(())
 }
 
 /// A refresh session without the distributed planner, for keyed lookup
@@ -5196,6 +5303,7 @@ impl IvmRuntime {
                 keys,
                 columns,
                 conditions,
+                pair_filters,
                 null_safe,
             } => {
                 let mut tables = Vec::with_capacity(sources.len());
@@ -5210,6 +5318,7 @@ impl IvmRuntime {
                     keys: keys.clone(),
                     columns: columns.clone(),
                     conditions: conditions.clone(),
+                    pair_filters: pair_filters.clone(),
                     null_safe: *null_safe,
                 })
             }
@@ -7688,6 +7797,44 @@ mod type_encoding_tests {
         .unwrap();
         assert_eq!(fields[0].name(), "spec_name");
         assert_eq!(fields[0].data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn a_strict_key_expression_over_not_null_columns_is_not_nullable() {
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Date32, false),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let fields = group_key_fields(
+            &schema,
+            &["yr".to_string()],
+            &["extract(year FROM d)".to_string()],
+        )
+        .unwrap();
+        assert!(!fields[0].is_nullable(), "{fields:?}");
+
+        // A nullable input keeps the key nullable.
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Date32, true),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let fields = group_key_fields(
+            &schema,
+            &["yr".to_string()],
+            &["extract(year FROM d)".to_string()],
+        )
+        .unwrap();
+        assert!(fields[0].is_nullable(), "{fields:?}");
+
+        // A CASE can produce NULL, so it stays nullable even over NOT NULL
+        // inputs.
+        let fields = group_key_fields(
+            &schema,
+            &["k".to_string()],
+            &["CASE WHEN v > 0 THEN v END".to_string()],
+        )
+        .unwrap();
+        assert!(fields[0].is_nullable(), "{fields:?}");
     }
 }
 

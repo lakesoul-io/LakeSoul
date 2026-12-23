@@ -10,8 +10,8 @@ use crate::runtime::{
     SemiAntiCondition, UnionSourceSpec, VarianceKind, ViewSpec, WindowColumn,
     WindowFunction, WindowGroupSpec, approx_distinct_output_column,
     approx_percentile_output_column, bool_agg_output_column, encode_data_type,
-    join_condition_column_name, join_key_expression_name, string_agg_output_column,
-    union_output_schema_for, wide_pair_alias,
+    join_condition_column_name, join_key_expression_name, join_side_alias,
+    string_agg_output_column, union_output_schema_for, wide_pair_alias,
 };
 use crate::table::IvmTable;
 use arrow_schema::{DataType, Schema};
@@ -31,7 +31,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::SessionContext;
 use datafusion::sql::unparser::Unparser;
 use rootcause::report;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod aggregates;
@@ -77,6 +77,10 @@ pub struct AnalyzeRequest {
     /// keyed by their synthetic table id.  An external source can only be the
     /// right side of a `LEFT JOIN`; every other use is rejected.
     pub external_sources: HashMap<String, crate::external::ExternalSourceSpec>,
+    /// The columns of a derived step's output that its consumers reference,
+    /// as `(qualifier, name)`.  `None` means the statement is the outermost
+    /// plan, so every materialized join column is an explicit output.
+    pub referenced_columns: Option<HashSet<(Option<String>, String)>>,
 }
 impl AnalyzeRequest {
     fn state_table(&self) -> Result<String> {
@@ -1271,6 +1275,43 @@ pub(crate) fn unnest_unsupported() -> rootcause::Report {
     )
 }
 
+/// DataFusion 56 refuses any plan whose schema exposes the `__common_expr_N`
+/// aliases its optimizer introduces (`check_plan`).  A derived step can
+/// materialize such a hoisted column, and the refresh SQL then references
+/// it, so rename both the aliases and their references to an internal
+/// prefix before analysis.
+pub(crate) fn rename_reserved_columns(plan: &LogicalPlan) -> Result<LogicalPlan> {
+    let renamed = plan
+        .clone()
+        .transform_up_with_subqueries(|node| {
+            node.map_expressions(|expr| {
+                let renamed = expr.transform_up(|node| match node {
+                    Expr::Alias(alias) if alias.name.starts_with("__common_expr") => {
+                        Ok(Transformed::yes(Expr::Alias(Alias {
+                            name: sanitized_common_expr(&alias.name),
+                            ..alias
+                        })))
+                    }
+                    Expr::Column(column) if column.name.starts_with("__common_expr") => {
+                        Ok(Transformed::yes(Expr::Column(Column::new(
+                            column.relation.clone(),
+                            sanitized_common_expr(&column.name),
+                        ))))
+                    }
+                    _ => Ok(Transformed::no(node)),
+                })?;
+                Ok(renamed)
+            })
+        })
+        .map_err(|error| report!("rename reserved columns: {error}"))?
+        .data;
+    Ok(renamed)
+}
+
+fn sanitized_common_expr(name: &str) -> String {
+    name.replacen("__common_expr", "__ivm_common_expr", 1)
+}
+
 pub(crate) fn unsupported(what: impl std::fmt::Display) -> rootcause::Report {
     rootcause::report!("unsupported incremental view shape: {what}")
         .attach(UnsupportedShape)
@@ -1782,21 +1823,30 @@ mod tests {
         };
         assert_eq!(source_table_id, "table_b");
 
-        // A non-unique matched side keeps the outer join rejected.
-        assert!(
-            analyze_multi(
-                "select a.k, a.v from a left join b on a.v = b.v",
-                tables.clone(),
-            )
-            .await
-            .is_err()
-        );
-        // Selecting the padded side of the outer join stays rejected.
-        assert!(
-            analyze_multi("select b.k, b.v from a left join b on a.k = b.k", tables,)
+        // A pair-keyed outer join keeps the hidden identities of both sides,
+        // so a single-sided payload stays maintainable even when the matched
+        // side is not unique.
+        let analyzed = analyze_multi(
+            "select a.k, a.v from a left join b on a.v = b.v",
+            tables.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(analyzed.spec, ViewSpec::LeftJoin { .. }));
+        // Selecting the padded side's key materializes it as its own nullable
+        // column instead of reading the preserved key.
+        let analyzed =
+            analyze_multi("select b.k, b.v from a left join b on a.k = b.k", tables)
                 .await
-                .is_err()
-        );
+                .unwrap();
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(output_columns.len(), 2);
+        assert_eq!(output_columns[0].side, JoinSide::Right);
+        assert_eq!(output_columns[0].column, "k");
+        assert_eq!(output_columns[1].side, JoinSide::Right);
+        assert_eq!(output_columns[1].column, "v");
     }
 
     #[test]
@@ -2119,13 +2169,12 @@ mod tests {
                 .spec,
             ViewSpec::MultiAgg { .. }
         ));
-        // Joins and computed projections are later slices.
         assert!(analyze("select k + 1 from src").await.is_err());
-        assert!(
-            analyze("select * from src a join src b on a.k = b.k")
-                .await
-                .is_err()
-        );
+        // Same-named payloads from both sides get distinct physical columns.
+        let joined = analyze_optimized("select * from src a join src b on a.k = b.k")
+            .await
+            .unwrap();
+        assert!(matches!(joined.spec, ViewSpec::Join { .. }));
     }
 
     #[tokio::test]
@@ -2157,14 +2206,18 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsupported_join_and_union_shapes() {
-        // A single-sided outer join reads only the kept side, and only when
-        // the other side is keyed by the join keys; the padded side stays
-        // rejected.
-        assert!(
+        // A single-sided outer join selecting the padded side's key
+        // materializes that key as its own nullable output column.
+        let analyzed =
             analyze_optimized("select b.k from src a left join src b on a.k = b.k")
                 .await
-                .is_err()
-        );
+                .unwrap();
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(output_columns.len(), 1);
+        assert_eq!(output_columns[0].side, JoinSide::Right);
+        assert_eq!(output_columns[0].column, "k");
         // A null-safe join needs plain columns as its keys: a computed key
         // would be compared null-safely too.
         assert!(
@@ -2175,16 +2228,23 @@ mod tests {
             .await
             .is_err()
         );
-        // Inner joins take no extra conditions over columns the pair does
-        // not carry (payload comparisons are maintained, see
-        // `analyzes_theta_joins`).
-        assert!(
-            analyze_optimized(
-                "select a.k, a.v, b.v from src a join src b on a.k = b.k and a.g < b.g"
-            )
-            .await
-            .is_err()
-        );
+        // A cross-side residual materializes the columns it compares, even
+        // when the two sides share payload names.
+        let analyzed = analyze_optimized(
+            "select a.k, a.v, b.v from src a join src b on a.k = b.k and a.g < b.g",
+        )
+        .await
+        .unwrap();
+        let ViewSpec::Join {
+            pair_filter,
+            output_columns,
+            ..
+        } = analyzed.spec
+        else {
+            panic!("expected an inner join spec");
+        };
+        assert!(pair_filter.is_some());
+        assert_eq!(output_columns.len(), 4);
         // UNION ALL branches must keep the primary keys of keyed sources and
         // have matching output schemas.
         let left = source_table("a");

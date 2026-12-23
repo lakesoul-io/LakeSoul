@@ -55,6 +55,7 @@ pub(crate) fn request() -> AnalyzeRequest {
         state_table_id: Some("table_state".to_string()),
         derived: false,
         external_sources: HashMap::new(),
+        referenced_columns: None,
     }
 }
 

@@ -71,6 +71,17 @@ pub struct MultiJoinColumn {
     pub name: String,
 }
 
+/// A residual predicate over the joined rows of a multi-way join: rendered
+/// over the intermediate `__c{source}_{column}` aliases, with the columns
+/// it reads so the frame builder projects them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiJoinPairFilter {
+    /// The rendered predicate over the intermediate column aliases.
+    pub expr: String,
+    /// The `(source, column)` pairs the predicate reads.
+    pub columns: Vec<(usize, String)>,
+}
+
 /// One non-equality condition between two sources of a multi-way join.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiJoinCondition {
@@ -209,6 +220,8 @@ pub struct MultiJoinView {
     pub columns: Vec<MultiJoinColumn>,
     /// The non-equality pair conditions.
     pub conditions: Vec<MultiJoinCondition>,
+    /// The residual predicates over the joined rows.
+    pub pair_filters: Vec<MultiJoinPairFilter>,
     /// Every key comparison matches NULL with NULL.
     pub null_safe: bool,
 }
@@ -230,6 +243,7 @@ impl MultiJoinView {
             keys,
             columns,
             conditions: Vec::new(),
+            pair_filters: Vec::new(),
             null_safe: false,
         }
     }
@@ -243,6 +257,12 @@ impl MultiJoinView {
     /// The non-equality pair conditions.
     pub fn with_conditions(mut self, conditions: Vec<MultiJoinCondition>) -> Self {
         self.conditions = conditions;
+        self
+    }
+
+    /// The residual predicates over the joined rows.
+    pub fn with_pair_filters(mut self, pair_filters: Vec<MultiJoinPairFilter>) -> Self {
+        self.pair_filters = pair_filters;
         self
     }
 
@@ -267,31 +287,33 @@ impl MultiJoinView {
             keys: self.keys.clone(),
             columns: self.columns.clone(),
             conditions: self.conditions.clone(),
+            pair_filters: self.pair_filters.clone(),
             null_safe: self.null_safe,
         }
     }
 }
 
 /// The intermediate column name of a source column in a multi-way join.
-fn multi_join_column_alias(source: usize, column: &str) -> String {
+pub(crate) fn multi_join_column_alias(source: usize, column: &str) -> String {
     format!("__c{source}_{column}")
 }
 
 /// Join the source frames of a multi-way inner join, apply the pair
 /// conditions and project the output (and, when keyed, every source's row
 /// identity).
-#[allow(clippy::too_many_arguments)]
 fn multi_join_frame(
     context: &SessionContext,
     frames: Vec<DataFrame>,
     schemas: &[SchemaRef],
     primary_keys: &[Vec<String>],
-    keys: &[MultiJoinKey],
-    conditions: &[MultiJoinCondition],
-    columns: &[MultiJoinColumn],
+    view: &MultiJoinView,
     keyed: bool,
-    null_safe: bool,
 ) -> Result<DataFrame> {
+    let keys = &view.keys;
+    let conditions = &view.conditions;
+    let pair_filters = &view.pair_filters;
+    let columns = &view.columns;
+    let null_safe = view.null_safe;
     let source_count = schemas.len();
     let mut needed: Vec<Vec<String>> = vec![Vec::new(); source_count];
     let mut push = |source: usize, column: &str| {
@@ -307,6 +329,11 @@ fn multi_join_frame(
     for condition in conditions {
         push(condition.left_source, &condition.left_column);
         push(condition.right_source, &condition.right_column);
+    }
+    for filter in pair_filters {
+        for (source, column) in &filter.columns {
+            push(*source, column);
+        }
     }
     for column in columns {
         push(column.source, &column.column);
@@ -399,24 +426,25 @@ fn multi_join_frame(
         };
     }
 
-    if !conditions.is_empty() {
-        let clauses = conditions
-            .iter()
-            .map(|condition| {
-                format!(
-                    "{} {} {}",
-                    quote_ident(&multi_join_column_alias(
-                        condition.left_source,
-                        &condition.left_column
-                    )),
-                    crate::sql::compare_op_sql(condition.op),
-                    quote_ident(&multi_join_column_alias(
-                        condition.right_source,
-                        &condition.right_column
-                    ))
-                )
-            })
-            .collect::<Vec<_>>();
+    let mut clauses = conditions
+        .iter()
+        .map(|condition| {
+            format!(
+                "{} {} {}",
+                quote_ident(&multi_join_column_alias(
+                    condition.left_source,
+                    &condition.left_column
+                )),
+                crate::sql::compare_op_sql(condition.op),
+                quote_ident(&multi_join_column_alias(
+                    condition.right_source,
+                    &condition.right_column
+                ))
+            )
+        })
+        .collect::<Vec<_>>();
+    clauses.extend(pair_filters.iter().map(|filter| filter.expr.clone()));
+    if !clauses.is_empty() {
         current = apply_pair_filter(current, Some(&clauses.join(" AND ")))?;
     }
 
@@ -559,6 +587,27 @@ fn validate_multi_join_view(view: &MultiJoinView) -> Result<()> {
             {
                 return Err(report!(
                     "multi join view {}: condition column {column} is not in source {source}",
+                    view.view_id
+                ));
+            }
+        }
+    }
+    for filter in &view.pair_filters {
+        if filter.expr.trim().is_empty() {
+            return Err(report!(
+                "multi join view {}: a pair filter has no expression",
+                view.view_id
+            ));
+        }
+        for (source, column) in &filter.columns {
+            if *source >= source_count
+                || view.sources[*source]
+                    .schema
+                    .field_with_name(column)
+                    .is_err()
+            {
+                return Err(report!(
+                    "multi join view {}: pair filter column {column} is not in source {source}",
                     view.view_id
                 ));
             }
@@ -1111,17 +1160,8 @@ impl IvmRuntime {
                 frame.ok_or_else(|| report!("multi join source frame is missing"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let current_rows = multi_join_frame(
-            context,
-            frames,
-            schemas,
-            primary_keys,
-            &view.keys,
-            &view.conditions,
-            &view.columns,
-            true,
-            view.null_safe,
-        )?;
+        let current_rows =
+            multi_join_frame(context, frames, schemas, primary_keys, view, true)?;
         let mut affected_sources = vec![None; view.sources.len()];
         affected_sources[changed] = Some(affected);
         Ok(Some((current_rows, affected_sources)))
@@ -1466,11 +1506,8 @@ impl IvmRuntime {
                         frames,
                         &schemas,
                         &primary_keys,
-                        &view.keys,
-                        &view.conditions,
-                        &view.columns,
+                        view,
                         true,
-                        view.null_safe,
                     )?);
                 }
                 let mut current_rows = terms
@@ -1731,11 +1768,8 @@ impl IvmRuntime {
                     frames,
                     &schemas,
                     &primary_keys,
-                    &view.keys,
-                    &view.conditions,
-                    &view.columns,
+                    view,
                     false,
-                    view.null_safe,
                 )?);
             }
             if let Some(first) = terms.pop() {
@@ -1889,17 +1923,8 @@ impl IvmRuntime {
                     view.filters[index].as_deref(),
                 )?);
             }
-            let joined = multi_join_frame(
-                &context,
-                frames,
-                &schemas,
-                &primary_keys,
-                &view.keys,
-                &view.conditions,
-                &view.columns,
-                keyed,
-                view.null_safe,
-            )?;
+            let joined =
+                multi_join_frame(&context, frames, &schemas, &primary_keys, view, keyed)?;
             let joined = if keyed {
                 joined
                     .with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?

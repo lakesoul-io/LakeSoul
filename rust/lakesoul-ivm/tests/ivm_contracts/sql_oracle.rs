@@ -906,7 +906,7 @@ async fn oracle_null_safe_full_join_matches_full_recompute() {
         keyed_join_output_primary_keys(&keys, &keys),
         "SELECT a.v, a.k, b.k FROM __SRC__ a FULL JOIN __SRC1__ b \
          ON a.v IS NOT DISTINCT FROM b.v",
-        "SELECT coalesce(a.v, b.v) AS v, a.k, b.k, a.k AS lpk, b.k AS rpk \
+        "SELECT a.v AS v, a.k, b.k, a.k AS lpk, b.k AS rpk \
          FROM (SELECT * FROM __SRC__ WHERE op <> 'delete') a FULL JOIN \
          (SELECT * FROM __SRC1__ WHERE op <> 'delete') b \
          ON a.v IS NOT DISTINCT FROM b.v",

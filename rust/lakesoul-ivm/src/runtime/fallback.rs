@@ -658,11 +658,7 @@ impl IvmRuntime {
             } else {
                 Arc::new(self.table_provider(table))
             };
-            context.register_table(table.table_name.as_str(), provider.clone())?;
-            // The qualified name only resolves when the namespace schema is
-            // registered (the executor's session may not have it).
-            let qualified = format!("{}.{}", table.namespace, table.table_name);
-            let _ = context.register_table(qualified.as_str(), provider);
+            register_fallback_relation(&context, table, provider)?;
         }
         self.ensure_fallback_keys_sql(&context, view).await?;
 
@@ -909,9 +905,7 @@ impl IvmRuntime {
         for table in &view.tables {
             let provider: Arc<dyn datafusion::catalog::TableProvider> =
                 Arc::new(self.table_provider(table));
-            let _ = context.register_table(table.table_name.as_str(), provider.clone());
-            let qualified = format!("{}.{}", table.namespace, table.table_name);
-            let _ = context.register_table(qualified.as_str(), provider);
+            register_fallback_relation(&context, table, provider)?;
         }
         self.ensure_fallback_keys_sql(&context, view).await?;
         view.mv.truncate(&self.client).await?;
@@ -959,6 +953,45 @@ impl IvmRuntime {
         }
         Ok(())
     }
+}
+
+/// Register a fallback source under every name the statement may resolve it
+/// through: bare (`lineitem`), the PostgreSQL search_path schema
+/// (`public.lineitem`) and the metadata namespace
+/// (`<namespace>.lineitem`).
+fn register_fallback_relation(
+    context: &SessionContext,
+    table: &IvmTable,
+    provider: Arc<dyn datafusion::catalog::TableProvider>,
+) -> Result<()> {
+    let mut names = vec![
+        table.table_name.clone(),
+        format!("public.{}", table.table_name),
+        format!("{}.{}", table.namespace, table.table_name),
+    ];
+    names.sort();
+    names.dedup();
+    let default_schema = context
+        .copied_config()
+        .options()
+        .catalog
+        .default_schema
+        .clone();
+    let mut registered: Vec<(String, String)> = Vec::new();
+    for name in names {
+        let reference = TableReference::from(name.as_str());
+        let schema = reference
+            .schema()
+            .unwrap_or(default_schema.as_str())
+            .to_string();
+        let key = (schema, reference.table().to_string());
+        if registered.contains(&key) {
+            continue;
+        }
+        registered.push(key);
+        register_relation(context, &name, provider.clone())?;
+    }
+    Ok(())
 }
 
 /// The delete rows retracting the active rows of the recomputed partitions.
@@ -1270,5 +1303,108 @@ mod partition_scope_tests {
             "{}",
             analysis.note
         );
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use datafusion::datasource::memory::MemTable;
+    use datafusion::prelude::SessionConfig;
+    use lakesoul_io::file_format::PhysicalFormat;
+
+    fn dim_table(namespace: &str) -> IvmTable {
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        IvmTable {
+            table_id: "table_dim".to_string(),
+            table_name: "dim".to_string(),
+            namespace: namespace.to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
+            table_path: "file:///tmp/dim".to_string(),
+            schema: schema.clone(),
+            primary_keys: vec!["k".to_string()],
+            range_partition_columns: Vec::new(),
+            internal_columns: Vec::new(),
+            bucket_columns: Vec::new(),
+            hash_bucket_num: "1".to_string(),
+            cdc_column: None,
+            file_format: PhysicalFormat::Parquet,
+            allow_fallback: true,
+        }
+    }
+
+    async fn resolves(context: &SessionContext, name: &str) -> bool {
+        context
+            .sql(&format!("select count(*) from {name}"))
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn fallback_relation_registers_bare_public_and_namespace_names() {
+        // The default schema is `public` and the namespace is `analytics`:
+        // the bare and `public.` spellings share one registration while the
+        // metadata namespace gets its own.
+        let config =
+            SessionConfig::new().with_default_catalog_and_schema("datafusion", "public");
+        let context = SessionContext::new_with_config(config);
+        let table = dim_table("analytics");
+        let provider: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(MemTable::try_new(table.schema.clone(), vec![vec![]]).unwrap());
+        register_fallback_relation(&context, &table, provider).unwrap();
+        assert!(resolves(&context, "dim").await);
+        assert!(resolves(&context, "public.dim").await);
+        assert!(resolves(&context, "analytics.dim").await);
+        assert_eq!(
+            context
+                .catalog("datafusion")
+                .unwrap()
+                .schema("public")
+                .unwrap()
+                .table_names(),
+            vec!["dim".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_relation_deduplicates_when_namespace_is_public() {
+        // With the metadata namespace `public` and the default schema
+        // `public`, all three spellings resolve to one relation.
+        let config =
+            SessionConfig::new().with_default_catalog_and_schema("datafusion", "public");
+        let context = SessionContext::new_with_config(config);
+        let table = dim_table("public");
+        let provider: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(MemTable::try_new(table.schema.clone(), vec![vec![]]).unwrap());
+        register_fallback_relation(&context, &table, provider).unwrap();
+        assert!(resolves(&context, "dim").await);
+        assert!(resolves(&context, "public.dim").await);
+        assert_eq!(
+            context
+                .catalog("datafusion")
+                .unwrap()
+                .schema("public")
+                .unwrap()
+                .table_names(),
+            vec!["dim".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_relation_registers_namespace_public_under_custom_default() {
+        // A custom default schema still resolves the bare name, while the
+        // metadata namespace `public` resolves the `public.` spelling.
+        let config =
+            SessionConfig::new().with_default_catalog_and_schema("datafusion", "custom");
+        let context = SessionContext::new_with_config(config);
+        let table = dim_table("public");
+        let provider: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(MemTable::try_new(table.schema.clone(), vec![vec![]]).unwrap());
+        register_fallback_relation(&context, &table, provider).unwrap();
+        assert!(resolves(&context, "dim").await);
+        assert!(resolves(&context, "public.dim").await);
+        assert!(resolves(&context, "custom.dim").await);
     }
 }
