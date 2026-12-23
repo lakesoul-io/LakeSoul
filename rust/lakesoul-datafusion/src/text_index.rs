@@ -99,12 +99,18 @@ pub fn parse_text_index_from_table_properties(
 
 /// CDC change column from a table's raw properties JSON.
 ///
-/// Matches the native/vector visibility rules: `use_cdc=true` or an explicit
-/// `lakesoul_cdc_change_column` enables CDC, defaulting the column to
-/// `rowKinds` when only `use_cdc` is set.
+/// Only an explicit, non-empty `lakesoul_cdc_change_column` is treated as
+/// CDC visibility. This matches the query-side SQL/Python readers, which do
+/// not synthesize a default change column; using `use_cdc=true` alone must not
+/// produce a CDC-visible proof for rows the reader would not filter.
 pub fn cdc_column_from_table_properties(properties: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(properties).ok()?;
-    lakesoul_metadata::index_source::table_cdc_column(&value)
+    value
+        .get("lakesoul_cdc_change_column")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|column| !column.is_empty())
+        .map(str::to_string)
 }
 
 fn properties_with_text_configs(

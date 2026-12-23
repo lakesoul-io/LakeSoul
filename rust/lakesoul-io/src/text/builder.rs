@@ -106,7 +106,8 @@ impl TextShardIndexBuilder {
     /// merge-on-read and mark the split as CDC visibility complete.
     pub fn with_cdc_column(mut self, cdc_column: impl Into<String>) -> Self {
         let column = cdc_column.into();
-        self.cdc_column = (!column.is_empty()).then_some(column);
+        let column = column.trim();
+        self.cdc_column = (!column.is_empty()).then(|| column.to_string());
         self
     }
 

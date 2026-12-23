@@ -23,8 +23,8 @@ use lakesoul_metadata::MetaDataClient;
 use crate::cli::CoreArgs;
 use crate::lakesoul_table::LakeSoulTable;
 use crate::tests::{
-    create_cdc_table_with_text_index, create_table_with_text_index,
-    create_table_with_text_index_mode,
+    create_cdc_table_with_text_index, create_cdc_table_with_text_index_mode,
+    create_table_with_text_index, create_table_with_text_index_mode,
 };
 
 fn text_schema() -> SchemaRef {
@@ -85,6 +85,32 @@ fn cdc_batch(rows: &[(u64, &str, &str)]) -> RecordBatch {
             Arc::new(UInt64Array::from(ids)),
             Arc::new(StringArray::from(bodies)),
             Arc::new(StringArray::from(ops)),
+        ],
+    )
+    .unwrap()
+}
+
+fn cdc_text_partitioned_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("op", DataType::Utf8, true),
+        Field::new("dt", DataType::Utf8, false),
+    ]))
+}
+
+fn cdc_partitioned_batch(rows: &[(u64, &str, &str, &str)]) -> RecordBatch {
+    let ids: Vec<u64> = rows.iter().map(|(id, _, _, _)| *id).collect();
+    let bodies: Vec<&str> = rows.iter().map(|(_, body, _, _)| *body).collect();
+    let ops: Vec<&str> = rows.iter().map(|(_, _, op, _)| *op).collect();
+    let partitions: Vec<&str> = rows.iter().map(|(_, _, _, dt)| *dt).collect();
+    RecordBatch::try_new(
+        cdc_text_partitioned_schema(),
+        vec![
+            Arc::new(UInt64Array::from(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(ops)),
+            Arc::new(StringArray::from(partitions)),
         ],
     )
     .unwrap()
@@ -948,6 +974,329 @@ async fn sql_text_search_cdc_builds_visible_proof_across_multiple_files() {
         let mut expected_sorted = expected.clone();
         expected_sorted.sort_unstable();
         assert_eq!(ids, expected_sorted, "verified path mismatch for '{term}'");
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// Collect `(id, dt)` pairs preserving result order.
+async fn query_ids_and_partitions(
+    ctx: &Arc<SessionContext>,
+    sql: &str,
+) -> Vec<(u64, String)> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .expect("id column");
+        let partitions = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("dt column");
+        for row in 0..batch.num_rows() {
+            rows.push((ids.value(row), partitions.value(row).to_string()));
+        }
+    }
+    rows
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_text_search_cdc_partitioned_table_materializes_and_filters() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_sql_cdc_partitioned";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_partitioned_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_range_partitions(vec!["dt".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_partitioned_batch(&[
+            (1, "apple pie", "insert", "2026-01-01"),
+            (2, "banana bread", "insert", "2026-01-01"),
+            (3, "apple tart", "insert", "2026-01-02"),
+            (4, "cherry cake", "insert", "2026-01-02"),
+        ]))
+        .await
+        .unwrap();
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let search_sql = |term: &str, filter: &str| {
+        format!(
+            "select id, dt from {base} where {filter}text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+
+    // A partitioned text scan must materialise `dt` from the partition value
+    // instead of failing above the scan with "Unable to get field named dt".
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &search_sql("apple", "")).await,
+        vec![(1, "2026-01-01".to_string()), (3, "2026-01-02".to_string())]
+    );
+    // A partition predicate prunes to one partition and still returns `dt`.
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &search_sql("apple", "dt = '2026-01-02' and "),)
+            .await,
+        vec![(3, "2026-01-02".to_string())]
+    );
+    // Projecting only `id` must not require `dt` in the output, even though
+    // the partition predicate is evaluated above the scan.
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where dt = '2026-01-02' and \
+                 text_match(body, 'apple') \
+                 order by text_score(body, 'apple') desc limit 10"
+            ),
+        )
+        .await,
+        vec![3]
+    );
+
+    // Update in one partition, delete in the other, then move row 2 across
+    // partitions the way a CDC stream does (delete old partition + insert new).
+    table
+        .execute_upsert(cdc_partitioned_batch(&[(
+            1,
+            "banana split",
+            "update",
+            "2026-01-01",
+        )]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_partitioned_batch(&[(
+            3,
+            "apple tart",
+            "delete",
+            "2026-01-02",
+        )]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_partitioned_batch(&[(
+            2,
+            "banana bread",
+            "delete",
+            "2026-01-01",
+        )]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_partitioned_batch(&[(
+            2,
+            "apple strudel",
+            "insert",
+            "2026-01-02",
+        )]))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &search_sql("apple", "")).await,
+        vec![(2, "2026-01-02".to_string())]
+    );
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &search_sql("banana", "")).await,
+        vec![(1, "2026-01-01".to_string())]
+    );
+    assert!(
+        query_ids_and_partitions(&ctx, &search_sql("tart", ""))
+            .await
+            .is_empty(),
+        "deleted row 3 must disappear from its partition"
+    );
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &search_sql("banana", "dt = '2026-01-01' and "),)
+            .await,
+        vec![(1, "2026-01-01".to_string())]
+    );
+
+    // Delete every remaining row of partition 2026-01-02, then bring it back.
+    table
+        .execute_upsert(cdc_partitioned_batch(&[
+            (2, "apple strudel", "delete", "2026-01-02"),
+            (4, "cherry cake", "delete", "2026-01-02"),
+        ]))
+        .await
+        .unwrap();
+    assert!(
+        query_ids_and_partitions(&ctx, &search_sql("apple", ""))
+            .await
+            .is_empty(),
+        "an all-deleted partition must not serve stale text rows"
+    );
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &search_sql("banana", "")).await,
+        vec![(1, "2026-01-01".to_string())]
+    );
+    table
+        .execute_upsert(cdc_partitioned_batch(&[(
+            5,
+            "apple crumble",
+            "insert",
+            "2026-01-02",
+        )]))
+        .await
+        .unwrap();
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &search_sql("apple", "")).await,
+        vec![(5, "2026-01-02".to_string())]
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_deferred";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        0,
+        "deferred write must not build the CDC text index inline"
+    );
+
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(built > 0, "pending CDC shard was not built");
+    assert_eq!(split_count(table_name), 1);
+
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("text index commit");
+    assert_eq!(view.segments.len(), 1);
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert!(view.segments[0].covers_exactly(&files, true));
+
+    // Another maintenance pass sees the CDC proof and does no work.
+    let again = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, 0, "a CDC-covered shard must not be rebuilt again");
+
+    // Update/delete/insert while deferred: no inline index change.
+    table
+        .execute_upsert(cdc_batch(&[(1, "cherry tart", "update")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(2, "banana bread", "delete")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(3, "apple banana bread", "insert")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(built > 0, "pending CDC update was not rebuilt");
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(files.len() >= 4);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("text index commit");
+    assert_eq!(view.segments.len(), 1);
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert!(view.segments[0].covers_exactly(&files, true));
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    for (term, expected) in [("apple", vec![3]), ("cherry", vec![1]), ("pie", vec![])] {
+        let sql = format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        );
+        assert_eq!(
+            query_ids_in_order(&ctx, &sql).await,
+            expected,
+            "unexpected deferred CDC matches for '{term}'"
+        );
     }
 
     let _ = client.drop_table(table_name, "default").await;

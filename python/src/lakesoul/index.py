@@ -170,13 +170,15 @@ def extract_bucket_id(file_path: str) -> int:
     return int(match.group(1))
 
 
-def cdc_column_from_properties(properties: Any) -> str | None:
-    """CDC change column configured by table properties, if any.
+def text_cdc_column_from_properties(properties: Any) -> str | None:
+    """Explicit CDC change column for text-index visibility, if any.
 
-    Mirrors the native/vector visibility rules: either ``use_cdc=true`` or an
-    explicit ``lakesoul_cdc_change_column`` enables CDC, defaulting the column
-    to ``rowKinds`` when only ``use_cdc`` is set. Malformed properties yield
-    ``None`` here; the native metadata/proof layers reject them elsewhere.
+    Scope: text-search maintenance only. Only a non-empty
+    ``lakesoul_cdc_change_column`` enables the CDC-aware text build. Query-side
+    SQL/Python text readers do not synthesize a default change column, so
+    ``use_cdc=true`` without an explicit column must not produce a CDC-visible
+    text proof for rows the reader would not filter. Other index kinds keep
+    their existing CDC handling.
     """
     if isinstance(properties, str):
         try:
@@ -185,20 +187,10 @@ def cdc_column_from_properties(properties: Any) -> str | None:
             return None
     if not isinstance(properties, Mapping):
         return None
-    use_cdc = properties.get("use_cdc")
-    if isinstance(use_cdc, str):
-        cdc_enabled = use_cdc.strip().lower() == "true"
-    else:
-        cdc_enabled = bool(use_cdc)
     raw_column = properties.get("lakesoul_cdc_change_column")
-    change_column = (
-        raw_column.strip()
-        if isinstance(raw_column, str) and raw_column.strip()
-        else None
-    )
-    if not cdc_enabled and change_column is None:
-        return None
-    return change_column or "rowKinds"
+    if isinstance(raw_column, str) and raw_column.strip():
+        return raw_column.strip()
+    return None
 
 
 def group_files_by_shard(
@@ -363,6 +355,22 @@ def build_shard(
 ) -> str:
     """Build one index shard with the kind's native builder."""
     spec = index_kind_spec(kind)
+    if kind != "text":
+        # Non-text index builders keep their original call contract; the CDC
+        # parameter below is text-search-only.
+        try:
+            return spec.build_shard(
+                store_config,
+                list(file_paths),
+                list(pk_columns),
+                config,
+                rebuild,
+                table_id=table_id,
+            )
+        except TypeError:
+            return spec.build_shard(
+                store_config, list(file_paths), list(pk_columns), config, rebuild
+            )
     try:
         return spec.build_shard(
             store_config,
@@ -374,6 +382,11 @@ def build_shard(
             cdc_column=cdc_column,
         )
     except TypeError:
+        # Never drop the CDC column on a retry: a CDC text build that silently
+        # loses it would publish an index without the visibility proof.
+        if cdc_column is not None:
+            raise
+        # Compatibility for an older text extension without `cdc_column`.
         try:
             return spec.build_shard(
                 store_config,
@@ -426,7 +439,11 @@ def build_partition_index(
         )
     pk_columns = list(pk_cols)
     table_path = _s3_clean_table_path(table_info.table_path)
-    cdc_column = cdc_column_from_properties(table_info.properties)
+    cdc_column = (
+        text_cdc_column_from_properties(table_info.properties)
+        if kind == "text"
+        else None
+    )
     if kind == "text" and cdc_column:
         # A CDC text index must be a single CDC-visible split over all active
         # files; incremental delta builds cannot retract updated/deleted rows.
@@ -613,7 +630,11 @@ def incremental_build_index(
         )
     pk_columns = list(primary_keys)
     store_config = default_object_store_config(catalog=table.catalog, table=table)
-    cdc_column = cdc_column_from_properties(getattr(table, "properties", {}) or {})
+    cdc_column = (
+        text_cdc_column_from_properties(getattr(table, "properties", {}) or {})
+        if kind == "text"
+        else None
+    )
     if kind == "text" and cdc_column:
         # CDC writes mark any prior delta split stale (updates/deletes cannot
         # be retracted from old splits). Rebuild every touched partition's
@@ -716,7 +737,11 @@ def compact_index(
         return 0
     pk_columns = list(pk_cols)
     store_config = default_object_store_config(catalog=table.catalog, table=table)
-    cdc_column = cdc_column_from_properties(table_info.properties)
+    cdc_column = (
+        text_cdc_column_from_properties(table_info.properties)
+        if kind == "text"
+        else None
+    )
 
     compacted = 0
     for partition_desc in sorted(set(partitions)):

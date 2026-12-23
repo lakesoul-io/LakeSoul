@@ -1921,8 +1921,22 @@ class LakeSoulTable:
         """
         if kind != "text" or _index.find_index_kind_spec(kind) is None:
             return
+        cdc_column = _index.text_cdc_column_from_properties(
+            getattr(self, "properties", {}) or {}
+        )
         for config in _index.table_index_configs(self, kind):
             column = config["column"]
+            # A sparse CDC write may omit the text column while still
+            # updating/deleting rows (or changing active file coverage).
+            # Rebuild the touched partitions from all active files regardless
+            # of which columns this batch carried; the CDC-aware reader
+            # resolves current visible text. Non-CDC sparse writes keep the
+            # existing "only index files carrying the column" behavior.
+            if cdc_column:
+                _index.incremental_build_index(
+                    kind, table=self, file_infos=file_infos, column=column
+                )
+                continue
             # Sparse writes contribute only columns present in their files.
             column_files = [
                 file_info

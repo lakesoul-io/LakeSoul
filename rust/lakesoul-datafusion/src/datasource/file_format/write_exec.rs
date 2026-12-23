@@ -2111,15 +2111,19 @@ pub async fn maintain_indexes(
     }
 
     // Only the text index is maintained by the writer.  It still needs the
-    // active file list for its auto-rebuild policy; CDC tables always rebuild
-    // touched shards from the complete active snapshot.
-    let wants_text_rebuild = !text_configs.is_empty()
-        && !primary_keys.is_empty()
+    // active file list for its auto-rebuild policy; CDC text indexes always
+    // rebuild touched shards from the complete active snapshot. Tables without
+    // a configured text index are untouched, even when they use CDC.
+    let text_index_configured = !text_configs.is_empty() && !primary_keys.is_empty();
+    let wants_text_rebuild = text_index_configured
         && text_configs
             .iter()
             .any(|c| c.management.rebuild_mode.eq_ignore_ascii_case("auto"));
-    let cdc_column =
-        crate::text_index::cdc_column_from_table_properties(&fresh_info.properties);
+    let cdc_column = text_index_configured
+        .then(|| {
+            crate::text_index::cdc_column_from_table_properties(&fresh_info.properties)
+        })
+        .flatten();
     let needs_full_files = wants_text_rebuild || cdc_column.is_some();
     let active_files: Option<Vec<String>> = if needs_full_files {
         client

@@ -64,13 +64,8 @@ def _build_shard(
     rebuild: bool,
     *,
     table_id: str | None = None,
-    cdc_column: str | None = None,
 ) -> str:
-    """Build one vector index shard through the native PyO3 binding.
-
-    ``cdc_column`` is accepted for the generic index driver; vector builders
-    resolve CDC visibility from ``table_id`` metadata themselves.
-    """
+    """Build one vector index shard through the native PyO3 binding."""
     from ._lib.vector import build_shard_vector_index, rebuild_shard_vector_index
 
     builder = rebuild_shard_vector_index if rebuild else build_shard_vector_index

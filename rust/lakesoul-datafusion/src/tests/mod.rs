@@ -313,6 +313,26 @@ pub(crate) async fn create_cdc_table_with_text_index(
     config: LakeSoulIOConfig,
     text_index_configs: &[crate::text_index::TextIndexTableConfig],
 ) -> Result<()> {
+    create_cdc_table_with_text_index_mode(
+        client,
+        table_name,
+        config,
+        text_index_configs,
+        None,
+    )
+    .await
+}
+
+/// Like [`create_cdc_table_with_text_index`], with an explicit
+/// `index_maintenance` property (`deferred` skips inline text builds).
+#[allow(dead_code)] // used for test
+pub(crate) async fn create_cdc_table_with_text_index_mode(
+    client: MetaDataClientRef,
+    table_name: &str,
+    config: LakeSoulIOConfig,
+    text_index_configs: &[crate::text_index::TextIndexTableConfig],
+    index_maintenance: Option<&str>,
+) -> Result<()> {
     crate::text_index::validate_text_index_configs(
         text_index_configs,
         config.target_schema().as_ref(),
@@ -326,7 +346,7 @@ pub(crate) async fn create_cdc_table_with_text_index(
         config,
         None,
         Some(text_index_columns.unwrap_or_default()),
-        None,
+        index_maintenance.map(str::to_string),
         None,
         Some("op"),
     )
