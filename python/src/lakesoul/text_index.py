@@ -53,20 +53,40 @@ def _build_shard(
     pk_columns: list[str],
     config: Any,
     rebuild: bool,
+    *,
+    table_id: str | None = None,
+    cdc_column: str | None = None,
 ) -> str:
-    """Build one text index shard through the native PyO3 binding."""
+    """Build one text index shard through the native PyO3 binding.
+
+    CDC text index builds are always full shard rebuilds over all active
+    files: incremental splits cannot retract old versions or delete
+    tombstones, so the full CDC-visible split is the exact-cover proof.
+
+    ``cdc_column`` is only forwarded when set. Earlier native extensions did
+    not accept that keyword; omitting it on the non-CDC path keeps those
+    installations working and avoids the dead fallback that previously
+    passed ``cdc_column=None`` unconditionally.
+    """
     from ._lib.text import build_shard_text_index, rebuild_shard_text_index
 
+    if cdc_column is not None:
+        cdc_column = cdc_column.strip() or None
+    if cdc_column:
+        rebuild = True
     builder = rebuild_shard_text_index if rebuild else build_shard_text_index
-    return builder(
-        store_config=store_config,
-        file_paths=list(file_paths),
-        pk_column=pk_columns[0],
-        text_column=config["column"],
-        tokenizer=config.get("tokenizer", "jieba"),
-        with_positions=config.get("with_positions", True),
-        stored=config.get("stored", False),
-    )
+    kwargs: dict[str, Any] = {
+        "store_config": store_config,
+        "file_paths": list(file_paths),
+        "pk_column": pk_columns[0],
+        "text_column": config["column"],
+        "tokenizer": config.get("tokenizer", "jieba"),
+        "with_positions": config.get("with_positions", True),
+        "stored": config.get("stored", False),
+    }
+    if cdc_column is not None:
+        kwargs["cdc_column"] = cdc_column
+    return builder(**kwargs)
 
 
 def _validate(

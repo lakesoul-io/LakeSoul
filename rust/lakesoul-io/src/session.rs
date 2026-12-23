@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::iter::zip;
 use std::sync::{Arc, LazyLock};
 
-use arrow_schema::{Schema, SchemaBuilder, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaBuilder, SchemaRef};
 use datafusion::config::SpillCompression;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::QueryPlanner;
@@ -40,7 +40,7 @@ use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::registry::{ExtensionTypeRegistryRef, MemoryExtensionTypeRegistry};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
-    AggregateUDF, Expr, HigherOrderUDF, LogicalPlan, Operator, ScalarUDF,
+    AggregateUDF, Cast, Expr, HigherOrderUDF, LogicalPlan, Operator, ScalarUDF,
     TableProviderFilterPushDown, WindowUDF, binary_expr,
 };
 use datafusion_physical_expr::PhysicalExpr;
@@ -1461,13 +1461,21 @@ impl From<&LakeSoulIOSession> for TaskContext {
 /// `cdc_column != 'delete'`, applied after the merge-on-read merge so that
 /// CDC delete tombstones are dropped without leaving the merge.
 ///
+/// The column is cast to `Utf8` before comparison: inferred scans (for example
+/// Vortex files, which infer text as `Utf8View`, or `LargeUtf8` columns) would
+/// otherwise compare `Utf8View != Utf8` and fail at execution time.
+///
 /// Returns `None` when the table has no CDC change column.
 fn cdc_delete_predicate(cdc_column: String) -> Option<Expr> {
     if cdc_column.is_empty() {
         return None;
     }
+    let change_column = Expr::Cast(Cast::new(
+        Box::new(Expr::Column(Column::new_unqualified(cdc_column))),
+        DataType::Utf8,
+    ));
     Some(binary_expr(
-        Expr::Column(Column::new_unqualified(cdc_column)),
+        change_column,
         Operator::NotEq,
         Expr::Literal(ScalarValue::Utf8(Some("delete".to_string())), None),
     ))

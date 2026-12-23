@@ -1245,9 +1245,10 @@ impl Iterator for SyncSendableMutableLakeSoulReader {
 }
 
 /// Return PK/score candidates directly from the index when a bucket has one
-/// immutable split built from its only active data file, the index header
-/// matches the caller's analyzer, and the query is an ordered, unfiltered
-/// PK/score projection. Any deviation falls back to verified row reading.
+/// immutable split covering every active data file, for CDC tables built from
+/// CDC-visible rows, the index header matches the caller's analyzer, and the
+/// query is an ordered, unfiltered PK/score projection. Any deviation falls
+/// back to verified row reading.
 #[allow(clippy::too_many_arguments)]
 fn text_index_only_stream(
     io_config: &LakeSoulIOConfig,
@@ -1272,12 +1273,11 @@ fn text_index_only_stream(
         || vector_pins_present
         || vector_distances_present
         || !request.with_scores
-        || !io_config.cdc_column().is_empty()
     {
         return Ok(None);
     }
     let primary_keys = io_config.primary_keys_slice();
-    if primary_keys.len() != 1 || io_config.files_slice().len() != 1 {
+    if primary_keys.len() != 1 {
         return Ok(None);
     }
     let pk_name = &primary_keys[0];
@@ -1311,9 +1311,14 @@ fn text_index_only_stream(
     let Ok(splits) = shards[0].segments_as::<lakesoul_text::TextSplitEntry>() else {
         return Ok(None);
     };
+    // Exact cover: the single split must have been built from every active
+    // file of this bucket, and its CDC visibility identity must match the
+    // reader's CDC mode/change column. Only then does the index row set equal
+    // the reader's visible snapshot.
+    let cdc_column = io_config.cdc_column();
+    let cdc_column = (!cdc_column.is_empty()).then_some(cdc_column.as_str());
     if splits.len() != 1
-        || splits[0].data_files.len() != 1
-        || splits[0].data_files[0] != io_config.files_slice()[0]
+        || !splits[0].covers_exactly_for(io_config.files_slice(), cdc_column)
     {
         return Ok(None);
     }

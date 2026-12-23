@@ -26,10 +26,12 @@ from daft import col, cls
 
 from lakesoul.index import (
     build_shard,
+    text_cdc_column_from_properties,
     compact_index,
     configured_index_kinds,
     default_object_store_config,
     find_index_kind_spec,
+    incremental_build_index,
     shard_build_rows,
     table_index_configs,
 )
@@ -81,6 +83,13 @@ def build_index_daft(
         return
     file_infos = list(result.files)
     if not file_infos:
+        return
+
+    if text_cdc_column_from_properties(getattr(table, "properties", {}) or {}):
+        # CDC writes require a full CDC-visible rebuild of each touched shard
+        # (delta splits cannot retract deletes/updates). The periodic path is
+        # already CDC-aware; run it instead of the distributed delta builders.
+        incremental_build_index("text", table=table, file_infos=file_infos)
         return
 
     store_config_json = json.dumps(

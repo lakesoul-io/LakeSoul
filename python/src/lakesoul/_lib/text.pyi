@@ -25,6 +25,7 @@ def build_shard_text_index(
     tokenizer: str = "jieba",
     with_positions: bool = True,
     stored: bool = False,
+    cdc_column: str | None = None,
 ) -> str: ...
 def rebuild_shard_text_index(
     store_config: Mapping[str, str],
@@ -34,4 +35,5 @@ def rebuild_shard_text_index(
     tokenizer: str = "jieba",
     with_positions: bool = True,
     stored: bool = False,
+    cdc_column: str | None = None,
 ) -> str: ...

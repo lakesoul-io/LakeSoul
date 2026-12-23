@@ -40,11 +40,16 @@ the index instead of a full scan.
   depend on Parquet, Vortex, or a particular object store.
 - **Exact verification and index-only fast path**: splits return BM25
   candidates, then current row text is checked exactly, so superseded or
-  deleted rows are not returned. For ordered PK/score queries on tables without
-  CDC, where one split fully covers the bucket's only active file and the index
-  analyzer matches the table configuration, candidates and scores can be
-  returned directly from the index without row reads. Updates, appends,
-  compaction, CDC, payload projections and extra filters fall back to exact
+  deleted rows are not returned. For ordered PK/score queries, when one split
+  covers every active file of the bucket, the analyzer matches the table
+  configuration, and there are no pending mutations, candidates and scores can
+  be returned directly from the index without row reads. CDC tables qualify
+  when the split was built from CDC-visible rows (delete tombstones filtered
+  after merge-on-read) with a matching recorded change column; CDC writes
+  rebuild the touched shard from the complete active snapshot into one such
+  split, including a covered empty split when no rows remain. Legacy/delta/
+  multi-split indexes, CDC splits built with another change column, lagging
+  builds, payload projections and extra filters fall back to exact
   verification. Stale candidates can still consume candidate budget; compact
   after heavy updates.
 

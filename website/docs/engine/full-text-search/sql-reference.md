@@ -79,10 +79,21 @@ but do not use the top-k index path.
   ordinary text; only explicit syntax (quoted phrases, standalone
   `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, `text:` field prefix,
   prefix/suffix wildcards, `~`/`^`) uses the query parser.
-- Exact-cover queries (no CDC, one active file, one split, matching analyzer,
-  PK/score-only projection) use the index-only fast path. Queries with extra
-  predicates (for example `AND id > 0`) or payload projections still read and
-  verify rows; extra predicates are evaluated after `LIMIT`.
+- Exact-cover queries (one split covering every active file of the bucket,
+  matching analyzer, PK/score-only projection, no pending mutations; CDC tables
+  also need a CDC-visible split built by a full rebuild whose recorded change
+  column matches the table property) use the index-only fast path. In SQL,
+  projecting `text_score(...)` keeps the text column in the scan projection, so
+  score-projecting SQL queries are served by the verified path; Python ordered
+  scans projecting only the PK and `__lakesoul_text_score` use the fast path.
+  CDC writes rebuild the touched shard from all active files; an all-delete
+  rebuild publishes a covered empty split, and the fast path returns no rows.
+  Queries with extra predicates (for example `AND id > 0`) or payload
+  projections still read and verify rows; extra predicates are evaluated after
+  `LIMIT`. On partitioned tables the SQL scan materialises the partition
+  columns and honours the projection, but SQL partitioned text queries
+  currently stay on the verified path; Python ordered scans can still use the
+  per-partition exact-cover fast path.
 
 ## Tokenizers
 

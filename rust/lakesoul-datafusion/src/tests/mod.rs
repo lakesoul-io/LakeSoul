@@ -161,7 +161,7 @@ pub(crate) async fn create_table(
     table_name: &str,
     config: LakeSoulIOConfig,
 ) -> Result<()> {
-    create_table_inner(client, table_name, config, None, None, None, None).await
+    create_table_inner(client, table_name, config, None, None, None, None, None).await
 }
 
 /// Create a LakeSoul table pinned to a physical format through the
@@ -184,6 +184,7 @@ pub(crate) async fn create_table_with_file_format(
         None,
         None,
         Some(file_format),
+        None,
     )
     .await
 }
@@ -219,6 +220,7 @@ pub(crate) async fn create_table_with_vector_index_mode(
         None,
         index_maintenance.map(str::to_string),
         None,
+        None,
     )
     .await
 }
@@ -242,6 +244,7 @@ pub(crate) async fn create_table_with_vector_index(
         table_name,
         config,
         vector_index_columns,
+        None,
         None,
         None,
         None,
@@ -295,6 +298,57 @@ pub(crate) async fn create_table_with_text_index_mode(
         text_index_columns,
         index_maintenance.map(str::to_string),
         None,
+        None,
+    )
+    .await
+}
+
+/// Create a CDC-enabled table that declares a text index.
+///
+/// The change column is `op`; writes auto-build the CDC-visible text index.
+#[allow(dead_code)] // used for test
+pub(crate) async fn create_cdc_table_with_text_index(
+    client: MetaDataClientRef,
+    table_name: &str,
+    config: LakeSoulIOConfig,
+    text_index_configs: &[crate::text_index::TextIndexTableConfig],
+) -> Result<()> {
+    create_cdc_table_with_text_index_mode(
+        client,
+        table_name,
+        config,
+        text_index_configs,
+        None,
+    )
+    .await
+}
+
+/// Like [`create_cdc_table_with_text_index`], with an explicit
+/// `index_maintenance` property (`deferred` skips inline text builds).
+#[allow(dead_code)] // used for test
+pub(crate) async fn create_cdc_table_with_text_index_mode(
+    client: MetaDataClientRef,
+    table_name: &str,
+    config: LakeSoulIOConfig,
+    text_index_configs: &[crate::text_index::TextIndexTableConfig],
+    index_maintenance: Option<&str>,
+) -> Result<()> {
+    crate::text_index::validate_text_index_configs(
+        text_index_configs,
+        config.target_schema().as_ref(),
+        config.primary_keys_slice(),
+    )?;
+    let text_index_columns = (!text_index_configs.is_empty())
+        .then(|| crate::text_index::text_index_columns_to_json(text_index_configs));
+    create_table_inner(
+        client,
+        table_name,
+        config,
+        None,
+        Some(text_index_columns.unwrap_or_default()),
+        index_maintenance.map(str::to_string),
+        None,
+        Some("op"),
     )
     .await
 }
@@ -307,6 +361,7 @@ async fn create_table_inner(
     text_index_columns: Option<String>,
     index_maintenance: Option<String>,
     file_format: Option<PhysicalFormat>,
+    cdc_column: Option<&str>,
 ) -> Result<()> {
     debug!("create_table: {}", table_name);
     let target_schema = config.target_schema();
@@ -341,6 +396,8 @@ async fn create_table_inner(
                 text_index_columns,
                 index_maintenance,
                 file_format: file_format.map(|format| format.name().to_string()),
+                cdc_change_column: cdc_column.map(str::to_string),
+                use_cdc: cdc_column.map(|_| "true".to_string()),
                 ..Default::default()
             })?,
             partitions: format!(

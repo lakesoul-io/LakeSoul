@@ -2748,17 +2748,13 @@ impl LakeSoulTableProvider {
         let catalog = self.client.index_catalog::<lakesoul_text::TextSplitEntry>(
             lakesoul_common::IndexKind::Text,
         );
-        // Honour the scan projection for non-partitioned tables. The reader
-        // still receives the full file schema so verification can read the
-        // text column; the executor projects its output to this schema.
-        // Partition columns keep the full schema for now because they are
-        // materialised by the reader path rather than stored in files.
-        let projected_schema = if self.table_partition_cols().is_empty() {
-            let projection_indices = self.scan_projection(projection)?;
-            project_schema(&self.scan_schema, projection_indices.as_ref())?
-        } else {
-            self.scan_schema.clone()
-        };
+        // Honour the scan projection for partitioned and non-partitioned
+        // tables alike. The reader still receives the full file schema (plus
+        // partition columns, which it materialises) so verification can read
+        // the text column; the executor projects its output to this schema.
+        let projection_indices = self.scan_projection(projection)?;
+        let projected_schema =
+            project_schema(&self.scan_schema, projection_indices.as_ref())?;
         let exec = crate::datasource::file_format::LakeSoulTextSearchExec::try_new(
             projected_schema,
             self.file_schema.clone(),

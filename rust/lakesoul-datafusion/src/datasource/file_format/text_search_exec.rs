@@ -60,7 +60,8 @@ use crate::udf::text_search_marker::TextSearchRequest;
 /// Execution plan for the text-index candidate scan.
 #[derive(Debug)]
 pub struct LakeSoulTextSearchExec {
-    /// Output schema: file columns followed by partition columns.
+    /// Output schema: the scan projection (may include materialised partition
+    /// columns).
     schema: SchemaRef,
     /// File columns (partition columns excluded).
     file_schema: SchemaRef,
@@ -157,18 +158,23 @@ impl LakeSoulTextSearchExec {
         // When the query asks only for the primary key and/or the internal
         // score, use the same narrowed reader schema for every bucket so
         // index-only and verified buckets produce concat-compatible batches.
-        let ordered_reader_schema =
-            if self.text_search.order_by || self.text_search.expose_score {
-                index_only_reader_schema(&self.schema, &self.primary_keys)
-            } else {
-                None
-            };
-        // Narrow, exact-cover fast path: only PK/score projections, no CDC
-        // column, and one split whose recorded data file is the only active
-        // file of this bucket may skip the row read and verification.
-        let mut index_only_eligible = self.text_search.order_by
-            && self.cdc_column.is_empty()
-            && file_uris.len() == 1
+        // The fast path only ever projects PK/score columns; partitioned scans
+        // may project partition columns that the reader materialises, so they
+        // stay on the verified path for now.
+        let ordered_reader_schema = if self.partition_cols.is_empty()
+            && (self.text_search.order_by || self.text_search.expose_score)
+        {
+            index_only_reader_schema(&self.schema, &self.primary_keys)
+        } else {
+            None
+        };
+        // Narrow, exact-cover fast path: only PK/score projections, one split
+        // covering every active file of this bucket, no pending mutations, and
+        // a CDC-visible build when the table has a CDC column. Then the index
+        // rows are exactly the visible rows at this file snapshot and the
+        // reader can skip row reads and verification.
+        let mut index_only_eligible = self.partition_cols.is_empty()
+            && self.text_search.order_by
             && self.primary_keys.len() == 1
             && ordered_reader_schema.is_some();
         for (index_prefix, _bucket) in index_prefixes {
@@ -194,14 +200,15 @@ impl LakeSoulTextSearchExec {
                 let same_config = serde_json::from_slice::<TextIndexConfig>(&view.header)
                     .ok()
                     .is_some_and(|header| header == self.config);
-                let exact_single_file = view.segments.len() == 1
-                    && view.segments[0].data_files.len() == 1
-                    && view.segments[0].data_files[0] == file_uris[0];
+                let cdc_column =
+                    (!self.cdc_column.is_empty()).then_some(self.cdc_column.as_str());
+                let exact_cover = view.segments.len() == 1
+                    && view.segments[0].covers_exactly_for(&file_uris, cdc_column);
                 // Text commits are split-based today, but keep the fast path
                 // conservative: mutation semantics require verification.
                 let no_mutations =
                     view.mutation_head.is_none() && view.mutation_records == 0;
-                index_only_eligible = same_config && exact_single_file && no_mutations;
+                index_only_eligible = same_config && exact_cover && no_mutations;
             }
             if !lakesoul_io::index::cache::is_loaded(
                 IndexKind::Text,
@@ -251,8 +258,29 @@ impl LakeSoulTextSearchExec {
         }
 
         index_only_eligible &= resolved_shards.len() == 1;
-        let reader_schema =
+        let mut reader_schema =
             ordered_reader_schema.unwrap_or_else(|| Arc::clone(&self.file_schema));
+        if !self.partition_cols.is_empty() {
+            // Partition columns are not stored in the data files. The native
+            // reader materialises them from `range_partitions` and
+            // `default_column_value`, so they must be part of the target
+            // schema it is handed. Without this, partitioned text queries
+            // failed above the scan with "Unable to get field named <column>".
+            let mut fields: Vec<Field> = reader_schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect();
+            for (name, data_type) in &self.partition_cols {
+                if reader_schema.field_with_name(name).is_err() {
+                    fields.push(Field::new(name, data_type.clone(), true));
+                }
+            }
+            reader_schema = Arc::new(Schema::new_with_metadata(
+                fields,
+                reader_schema.metadata().clone(),
+            ));
+        }
         let mut builder = LakeSoulIOConfigBuilder::default()
             .with_files(file_uris)
             .with_primary_keys(self.primary_keys.clone())
@@ -291,7 +319,20 @@ impl LakeSoulTextSearchExec {
                     })
                     .collect::<Vec<_>>(),
             ));
-            builder = builder.with_partition_schema(partition_schema);
+            // The native reader derives its partition schema from the
+            // range-partition list and then fills the values from
+            // `default_column_value`. Registering only the partition schema
+            // left that list empty, so the reader stripped the partition
+            // columns and partitioned text scans failed the projection with
+            // `Unable to get field named <partition>`.
+            builder = builder
+                .with_range_partitions(
+                    self.partition_cols
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                )
+                .with_partition_schema(partition_schema);
             for ((name, _), value) in self.partition_cols.iter().zip(partition_values) {
                 builder = builder
                     .with_default_column_value(name.clone(), scalar_to_string(value));

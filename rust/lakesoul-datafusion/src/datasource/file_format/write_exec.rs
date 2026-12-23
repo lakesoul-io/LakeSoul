@@ -2111,13 +2111,21 @@ pub async fn maintain_indexes(
     }
 
     // Only the text index is maintained by the writer.  It still needs the
-    // active file list for its auto-rebuild policy.
-    let wants_text_rebuild = !text_configs.is_empty()
-        && !primary_keys.is_empty()
+    // active file list for its auto-rebuild policy; CDC text indexes always
+    // rebuild touched shards from the complete active snapshot. Tables without
+    // a configured text index are untouched, even when they use CDC.
+    let text_index_configured = !text_configs.is_empty() && !primary_keys.is_empty();
+    let wants_text_rebuild = text_index_configured
         && text_configs
             .iter()
             .any(|c| c.management.rebuild_mode.eq_ignore_ascii_case("auto"));
-    let active_files: Option<Vec<String>> = if wants_text_rebuild {
+    let cdc_column = text_index_configured
+        .then(|| {
+            crate::text_index::cdc_column_from_table_properties(&fresh_info.properties)
+        })
+        .flatten();
+    let needs_full_files = wants_text_rebuild || cdc_column.is_some();
+    let active_files: Option<Vec<String>> = if needs_full_files {
         client
             .get_data_files_by_table_id(&fresh_info.table_id)
             .await
@@ -2131,15 +2139,12 @@ pub async fn maintain_indexes(
     let text_object_store_options = (*object_store_options).clone();
     let text_client = Arc::clone(client);
     let text_config_count = text_configs.len();
+    let cdc_column_for_build = cdc_column.clone();
     let text_build = async {
         if text_configs.is_empty() || text_primary_keys.is_empty() {
             return Ok(0usize);
         }
-        let active = if wants_text_rebuild {
-            active_files
-        } else {
-            None
-        };
+        let active = if needs_full_files { active_files } else { None };
         let started = std::time::Instant::now();
         let span = tracing::Span::current();
         let built = tokio::task::spawn_blocking(move || {
@@ -2151,6 +2156,7 @@ pub async fn maintain_indexes(
                     &text_object_store_options,
                     &text_index_files,
                     active.as_deref(),
+                    cdc_column_for_build.as_deref(),
                     &text_client.index_catalog::<lakesoul_text::TextSplitEntry>(
                         lakesoul_common::IndexKind::Text,
                     ),

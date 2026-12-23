@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul provides full-text search built on a **Tantivy** index. The index is stored on the same object store as the table data, is built incrementally as data is written, and is queried through the scan API, through Daft, or through the DataFusion SQL engine.
 
-Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score queries on tables without CDC, where one split fully covers a bucket's only active file and the analyzer configuration matches, the exact-cover fast path returns candidates and scores directly from the index; updates, appends, compaction, CDC, payload projections and extra filters still use verification.
+Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score queries where one split covers every active file of the bucket and the analyzer configuration matches, the exact-cover fast path returns candidates and scores directly from the index. CDC tables qualify when the split was built from CDC-visible rows (delete tombstones filtered after merge-on-read); CDC writes rebuild the shard from the complete active snapshot into one such split. Legacy/delta/multi-split indexes, payload projections and extra filters still use verification.
 
 The Python SDK supports:
 
@@ -297,6 +297,7 @@ Plain query text is analyzed into terms that are OR-combined (each term contribu
 - Multiple text columns require an explicit `text_search_column`/`column`.
 - Phrase queries require `with_positions=true` (the default); with positions disabled only term/boolean queries are available.
 - `write_ray` does not build or update secondary indexes; use `build_text_index()`.
+- CDC tables rebuild each touched shard from all active files on every write (Phase 1: full snapshot rebuild, no incremental delta/mutation chain). Legacy/delta/multi-split CDC indexes, time-travel snapshots whose active files differ from the current split coverage, and all-delete shards that produce no split fall back to verified row reads.
 - The index is currently reachable from the Python SDK/Daft and from the DataFusion SQL engine; Spark/Flink integration is not exposed yet.
 
 ## See also

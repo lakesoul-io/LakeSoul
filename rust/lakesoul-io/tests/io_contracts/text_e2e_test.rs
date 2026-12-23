@@ -99,6 +99,38 @@ async fn build_split(index_prefix: &str, files: Vec<String>) -> ResolvedIndex {
     }
 }
 
+#[tokio::test]
+async fn cdc_builder_rejects_base_incremental_commit() {
+    let base = ResolvedIndex {
+        kind: IndexKind::Text,
+        index_prefix: "idx/body".to_string(),
+        commit_id: 1,
+        generation: 1,
+        version: 1,
+        header: serde_json::to_vec(&config()).unwrap(),
+        segments: serde_json::json!([]),
+        mutation_head: None,
+        mutation_records: 0,
+    };
+    let error = TextShardIndexBuilder::new(
+        Arc::new(LocalFileSystem::new()),
+        config(),
+        vec!["data.parquet".to_string()],
+        "id".to_string(),
+        SecretMap::new(),
+        None,
+    )
+    .with_cdc_column("op")
+    .with_base(base)
+    .build()
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("full shard rebuilds"),
+        "unexpected error: {error}"
+    );
+}
+
 async fn read_ids(
     prefix: &str,
     files: Vec<String>,

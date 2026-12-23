@@ -23,6 +23,7 @@ stay thin: they only map configs onto their native builder.
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -167,6 +168,29 @@ def extract_bucket_id(file_path: str) -> int:
     if not match:
         raise ValueError(f"Cannot determine bucket id from file name {file_path}")
     return int(match.group(1))
+
+
+def text_cdc_column_from_properties(properties: Any) -> str | None:
+    """Explicit CDC change column for text-index visibility, if any.
+
+    Scope: text-search maintenance only. Only a non-empty
+    ``lakesoul_cdc_change_column`` enables the CDC-aware text build. Query-side
+    SQL/Python text readers do not synthesize a default change column, so
+    ``use_cdc=true`` without an explicit column must not produce a CDC-visible
+    text proof for rows the reader would not filter. Other index kinds keep
+    their existing CDC handling.
+    """
+    if isinstance(properties, str):
+        try:
+            properties = json.loads(properties)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(properties, Mapping):
+        return None
+    raw_column = properties.get("lakesoul_cdc_change_column")
+    if isinstance(raw_column, str) and raw_column.strip():
+        return raw_column.strip()
+    return None
 
 
 def group_files_by_shard(
@@ -327,9 +351,26 @@ def build_shard(
     *,
     rebuild: bool = False,
     table_id: str | None = None,
+    cdc_column: str | None = None,
 ) -> str:
     """Build one index shard with the kind's native builder."""
     spec = index_kind_spec(kind)
+    if kind != "text":
+        # Non-text index builders keep their original call contract; the CDC
+        # parameter below is text-search-only.
+        try:
+            return spec.build_shard(
+                store_config,
+                list(file_paths),
+                list(pk_columns),
+                config,
+                rebuild,
+                table_id=table_id,
+            )
+        except TypeError:
+            return spec.build_shard(
+                store_config, list(file_paths), list(pk_columns), config, rebuild
+            )
     try:
         return spec.build_shard(
             store_config,
@@ -338,11 +379,27 @@ def build_shard(
             config,
             rebuild,
             table_id=table_id,
+            cdc_column=cdc_column,
         )
     except TypeError:
-        return spec.build_shard(
-            store_config, list(file_paths), list(pk_columns), config, rebuild
-        )
+        # Never drop the CDC column on a retry: a CDC text build that silently
+        # loses it would publish an index without the visibility proof.
+        if cdc_column is not None:
+            raise
+        # Compatibility for an older text extension without `cdc_column`.
+        try:
+            return spec.build_shard(
+                store_config,
+                list(file_paths),
+                list(pk_columns),
+                config,
+                rebuild,
+                table_id=table_id,
+            )
+        except TypeError:
+            return spec.build_shard(
+                store_config, list(file_paths), list(pk_columns), config, rebuild
+            )
 
 
 def build_partition_index(
@@ -354,6 +411,7 @@ def build_partition_index(
     config: Mapping[str, Any],
     store_config: Mapping[str, str] | None = None,
     rebuild: bool = False,
+    bucket_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Build (or update, or rebuild) one partition's index shards.
 
@@ -366,6 +424,10 @@ def build_partition_index(
         store_config: Object-store credentials; ``None`` means local storage.
         rebuild: Rebuild every shard from scratch instead of appending a
             delta update.
+        bucket_ids: Restrict the build to these hash buckets of the partition;
+            ``None`` builds every bucket. The active file list of each selected
+            shard is still read in full, so a touched-shard rebuild does not
+            narrow the data snapshot.
 
     Returns:
         Summary dict with ``status``, ``shards_total``, ``shards_succeeded``,
@@ -382,8 +444,20 @@ def build_partition_index(
         )
     pk_columns = list(pk_cols)
     table_path = _s3_clean_table_path(table_info.table_path)
+    cdc_column = (
+        text_cdc_column_from_properties(table_info.properties)
+        if kind == "text"
+        else None
+    )
+    if kind == "text" and cdc_column:
+        # A CDC text index must be a single CDC-visible split over all active
+        # files; incremental delta builds cannot retract updated/deleted rows.
+        rebuild = True
 
     shards = group_files_by_shard(client, table_info.table_id, partition_desc, pk_cols)
+    if bucket_ids is not None:
+        wanted_buckets = set(bucket_ids)
+        shards = [shard for shard in shards if shard.bucket_id in wanted_buckets]
     if not shards:
         return {
             "status": "ok",
@@ -407,6 +481,7 @@ def build_partition_index(
                 config,
                 rebuild=rebuild,
                 table_id=table_info.table_id,
+                cdc_column=cdc_column,
             )
             if result == "ok":
                 succeeded += 1
@@ -563,6 +638,55 @@ def incremental_build_index(
         )
     pk_columns = list(primary_keys)
     store_config = default_object_store_config(catalog=table.catalog, table=table)
+    cdc_column = (
+        text_cdc_column_from_properties(getattr(table, "properties", {}) or {})
+        if kind == "text"
+        else None
+    )
+    if kind == "text" and cdc_column:
+        # CDC writes mark any prior delta split stale (updates/deletes cannot
+        # be retracted from old splits). Rebuild only the touched shards of
+        # each touched partition from the complete active file set through the
+        # CDC-aware builder, which publishes the exact-cover CDC proof. A
+        # failing config/partition must not prevent the remaining independent
+        # partitions or columns from being maintained; report all failures
+        # together after every attempt.
+        touched_shards: dict[str, set[int]] = collections.defaultdict(set)
+        for file_info in file_infos:
+            touched_shards[file_info.partition].add(extract_bucket_id(file_info.path))
+        succeeded = 0
+        failures: list[str] = []
+        for config in configs:
+            for partition_desc in sorted(touched_shards):
+                try:
+                    result = build_partition_index(
+                        kind,
+                        table_name=table.name,
+                        namespace=table.namespace,
+                        partition_desc=partition_desc,
+                        config=config,
+                        store_config=store_config,
+                        rebuild=True,
+                        bucket_ids=sorted(touched_shards[partition_desc]),
+                    )
+                    succeeded += int(result.get("shards_succeeded", 0))
+                except Exception as error:  # noqa: BLE001 - aggregate all failures
+                    failures.append(
+                        f"column '{config['column']}', partition "
+                        f"'{partition_desc}': {error}"
+                    )
+                    print(
+                        f"ERROR building CDC {kind} index for column "
+                        f"'{config['column']}' partition '{partition_desc}': "
+                        f"{error}"
+                    )
+        if failures:
+            raise RuntimeError(
+                "CDC text index build failed for "
+                f"{len(failures)} config/partition pair(s): " + "; ".join(failures)
+            )
+        return succeeded
+
     shards = group_file_infos_by_shard(file_infos)
 
     succeeded = 0
@@ -644,6 +768,11 @@ def compact_index(
         return 0
     pk_columns = list(pk_cols)
     store_config = default_object_store_config(catalog=table.catalog, table=table)
+    cdc_column = (
+        text_cdc_column_from_properties(table_info.properties)
+        if kind == "text"
+        else None
+    )
 
     compacted = 0
     for partition_desc in sorted(set(partitions)):
@@ -664,6 +793,7 @@ def compact_index(
                         config,
                         rebuild=True,
                         table_id=table_info.table_id,
+                        cdc_column=cdc_column,
                     )
                 except Exception as error:  # noqa: BLE001 - best effort
                     print(

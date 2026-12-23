@@ -25,7 +25,7 @@ LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索�
 - **准备好的查询路径**：每个不可变 split 的 reader snapshot 和主键 fast-field 列会被缓存，后续查询复用，避免在每个 top-k 命中上重开主键列。生产分片缓存保存的是 prepared split，而不是每次查询重建 reader。
 - **流式索引构建**：构建器从 merge-on-read 行流逐批写入 Tantivy，不需要先把整个 shard 的文本收集到内存。输入主键严格递增且唯一时跳过逐文档 `delete_term`；无法证明顺序或存在重复主键时回退通用 upsert 路径，保持“最后一条胜出”语义。
 - **流式 bundle 上传**：索引打包使用 `LSTX v1` 格式，按文件流式计算 CRC，并通过通用 `object_store` API 分块上传；不依赖 Parquet、Vortex 或其他湖仓数据文件格式，也不依赖特定对象存储实现。
-- **精确校验与 index-only 快路径**：查询先由各 split 返回 BM25 top-k 候选，再结合当前行文本做精确校验，因此历史版本或已删除行不会作为结果返回。对于无 CDC、单活动文件、单 split 完整覆盖且索引 analyzer 与表配置一致的有序 PK/score 查询，可直接由索引返回候选和分数，跳过回表；其他场景（更新、追加、compaction、CDC、payload 投影、额外过滤）回退精确校验。跨 split 的陈旧候选仍可能占用候选预算，大量更新后应适时 compaction。
+- **精确校验与 index-only 快路径**：查询先由各 split 返回 BM25 top-k 候选，再结合当前行文本做精确校验，因此历史版本或已删除行不会作为结果返回。对于有序 PK/score 查询，若单个 split 完整覆盖当前 bucket 的全部活动文件、索引 analyzer 与表配置一致且无待应用 mutation，可直接由索引返回候选和分数，跳过回表。CDC 表在 split 由 CDC 可见行构建（merge-on-read 后过滤 delete 墓碑）且记录的 change column 与表属性一致时同样满足条件；CDC 写会使被写到的 shard 从完整活动快照重建为单个这样的 split，无剩余文档时发布覆盖空 split。旧格式/增量多 split、用其他 change column 构建的 CDC split、索引滞后、payload 投影与额外过滤仍回退精确校验。跨 split 的陈旧候选仍可能占用候选预算，大量更新后应适时 compaction。
 
 在 8.84M 文档全量 MS MARCO（真实 MinIO）上，需要区分两层口径：
 

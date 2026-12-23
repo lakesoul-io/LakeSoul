@@ -84,6 +84,79 @@ pub struct TextSplitEntry {
     /// before coverage tracking.
     #[serde(default)]
     pub data_files: Vec<String>,
+    /// True when this split was built from CDC-visible rows (delete
+    /// tombstones filtered after merge-on-read).  Only a full rebuild over
+    /// all active files may set this; CDC readers require it before trusting
+    /// the split as an exact-cover index.
+    #[serde(default)]
+    pub cdc_visibility_complete: bool,
+    /// Exact CDC change column used for the build when
+    /// `cdc_visibility_complete` is true.  `None` for non-CDC builds and for
+    /// legacy CDC splits written before this field existed.  Both must not be
+    /// trusted for a CDC fast path: [`Self::covers_exactly_for`] requires the
+    /// table/query CDC identity to match, so a property change forces a
+    /// rebuild instead of reusing a stale CDC proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdc_change_column: Option<String>,
+}
+
+impl TextSplitEntry {
+    /// Whether this split's recorded data-file coverage is exactly
+    /// `active_files` and, for CDC tables, it was built from visible rows.
+    ///
+    /// Ordering is ignored, duplicates and partial coverage are rejected.
+    pub fn covers_exactly(&self, active_files: &[String], cdc_required: bool) -> bool {
+        if self.data_files.is_empty() || self.data_files.len() != active_files.len() {
+            return false;
+        }
+        if cdc_required && !self.cdc_visibility_complete {
+            return false;
+        }
+        let mut covered = std::collections::HashSet::with_capacity(self.data_files.len());
+        if !self
+            .data_files
+            .iter()
+            .all(|file| covered.insert(file.as_str()))
+        {
+            return false;
+        }
+        let mut active = std::collections::HashSet::with_capacity(active_files.len());
+        if !active_files.iter().all(|file| active.insert(file.as_str())) {
+            return false;
+        }
+        covered == active
+    }
+
+    /// Whether this split's CDC proof identity matches the current view.
+    ///
+    /// A non-CDC split must not satisfy a CDC query (it may contain delete
+    /// tombstones as documents), while a CDC split must record the exact
+    /// change column it was built with.  Legacy CDC splits without the column
+    /// identity intentionally fail this check and are rebuilt instead of
+    /// being trusted.
+    pub fn matches_cdc_column(&self, cdc_column: Option<&str>) -> bool {
+        match cdc_column {
+            Some(column) => {
+                self.cdc_visibility_complete
+                    && self.cdc_change_column.as_deref() == Some(column)
+            }
+            None => !self.cdc_visibility_complete && self.cdc_change_column.is_none(),
+        }
+    }
+
+    /// Exact-cover proof for a specific build/query view: the split must cover
+    /// every active file and its CDC identity must match `cdc_column`.
+    ///
+    /// Callers that know the table/query CDC mode should use this instead of
+    /// [`Self::covers_exactly`] alone.
+    pub fn covers_exactly_for(
+        &self,
+        active_files: &[String],
+        cdc_column: Option<&str>,
+    ) -> bool {
+        self.covers_exactly(active_files, cdc_column.is_some())
+            && self.matches_cdc_column(cdc_column)
+    }
 }
 
 impl CatalogSegment for TextSplitEntry {
@@ -349,6 +422,8 @@ impl TextSplitWriter {
             // The caller records which data files the split covers; a bare
             // writer call has no input file list.
             data_files: Vec::new(),
+            cdc_visibility_complete: false,
+            cdc_change_column: None,
         })
     }
 }
@@ -738,6 +813,94 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn empty_split_bundle_opens_and_searches_empty() {
+        use crate::search::PreparedTextIndex;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let config = TextIndexConfig {
+            column_name: "body".to_string(),
+            tokenizer: "default".to_string(),
+            with_positions: true,
+            stored: false,
+        };
+        let writer = TextSplitWriter::new(
+            &config,
+            DEFAULT_WRITER_MEMORY_BUDGET,
+            TextSplitMode::StrictlyIncreasing,
+        )
+        .unwrap();
+        let entry = writer.finish(&store, "idx/body").await.unwrap();
+        assert_eq!(entry.num_docs, 0);
+        assert!(entry.file_size > 0, "empty split must still carry an index");
+
+        let cache_root = tempfile::tempdir().unwrap();
+        let cache = SplitCache::new(cache_root.path());
+        let index = cache.open(&store, "idx/body", &entry).await.unwrap();
+        let prepared = PreparedTextIndex::open(&index).unwrap();
+        assert!(prepared.search("apple", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn split_coverage_requires_exact_files_and_cdc_proof() {
+        let entry = TextSplitEntry {
+            split_id: "abc".to_string(),
+            filename: "abc.split".to_string(),
+            num_docs: 1,
+            file_size: 2,
+            format_version: SPLIT_FORMAT_VERSION,
+            data_files: vec!["a".to_string(), "b".to_string()],
+            cdc_visibility_complete: false,
+            cdc_change_column: None,
+        };
+        let active = vec!["b".to_string(), "a".to_string()];
+        assert!(entry.covers_exactly(&active, false));
+        assert!(!entry.covers_exactly(&active, true));
+        assert!(!entry.covers_exactly(&["a".to_string()], false));
+        assert!(!entry.covers_exactly(&["a".to_string(), "c".to_string()], false));
+        let cdc_entry = TextSplitEntry {
+            cdc_visibility_complete: true,
+            cdc_change_column: Some("op".to_string()),
+            ..entry
+        };
+        assert!(cdc_entry.covers_exactly(&active, true));
+    }
+
+    #[test]
+    fn exact_cover_also_requires_matching_cdc_identity() {
+        let active = vec!["b".to_string(), "a".to_string()];
+        let cdc_entry = TextSplitEntry {
+            split_id: "abc".to_string(),
+            filename: "abc.split".to_string(),
+            num_docs: 1,
+            file_size: 2,
+            format_version: SPLIT_FORMAT_VERSION,
+            data_files: active.clone(),
+            cdc_visibility_complete: true,
+            cdc_change_column: Some("op".to_string()),
+        };
+        assert!(cdc_entry.covers_exactly_for(&active, Some("op")));
+        assert!(!cdc_entry.covers_exactly_for(&active, Some("rowKinds")));
+        assert!(!cdc_entry.covers_exactly_for(&active, None));
+
+        // A legacy CDC split has the bool but no column identity; it must be
+        // rebuilt rather than trusted by a CDC query.
+        let legacy = TextSplitEntry {
+            cdc_change_column: None,
+            ..cdc_entry.clone()
+        };
+        assert!(!legacy.covers_exactly_for(&active, Some("op")));
+
+        let non_cdc = TextSplitEntry {
+            data_files: active.clone(),
+            cdc_visibility_complete: false,
+            cdc_change_column: None,
+            ..cdc_entry
+        };
+        assert!(non_cdc.covers_exactly_for(&active, None));
+        assert!(!non_cdc.covers_exactly_for(&active, Some("op")));
+    }
+
     #[test]
     fn corrupted_bundle_is_rejected() {
         let mut bundle = build_bundle(&files(), 1).unwrap();
@@ -761,6 +924,8 @@ mod tests {
     fn split_entry_uses_the_bundle_name() {
         let entry = TextSplitEntry {
             data_files: Vec::new(),
+            cdc_visibility_complete: false,
+            cdc_change_column: None,
             split_id: "abc".to_string(),
             filename: "abc.split".to_string(),
             num_docs: 1,

@@ -28,7 +28,7 @@ property. Each entry is a JSON object:
 | `tokenizer` | `jieba` | `jieba`, `default`, `en_stem`, `whitespace`, or `raw` |
 | `with_positions` | `true` | Index term positions for phrase queries; disabling shrinks the index but removes phrase support |
 | `stored` | `false` | Store original text in the index; not needed for search unless reading text directly from the index |
-| `rebuild_mode` | `auto` | `auto`: rebuild a shard from active files when delta exceeds the threshold; `none`: append deltas only |
+| `rebuild_mode` | `auto` | `auto`: rebuild a shard from active files when delta exceeds the threshold; `none`: append deltas only. CDC tables always rebuild the touched `(partition, bucket)` shards from their active files regardless of this setting |
 | `max_delta_ratio` | `1.0` | Text compaction threshold: rebuild when `delta_docs / base_docs > max_delta_ratio`; must be > 0 |
 | `shard_max_delta_ratio` | `0.1` | Shared index field; **the text auto-build path currently uses only `max_delta_ratio`** |
 | `gc_enabled` | `true` | Best-effort old-split GC after a successful write-path commit |
@@ -41,6 +41,13 @@ property. Each entry is a JSON object:
 > appends therefore accumulate delta too, and a later write triggers a full
 > rebuild once the threshold is exceeded. `rebuild_mode=none` suits append-only
 > tables where compaction is run manually.
+
+> **CDC text indexes** are enabled only by the canonical
+> `lakesoul_cdc_change_column` table property; the legacy `cdc_change_column`
+> read alias is not honoured for text. The built split records that column as
+> part of its CDC proof, so changing the property (or switching CDC on/off)
+> invalidates the old proof: queries fall back to verification and maintenance
+> rebuilds the shard. Run an explicit rebuild after changing the change column.
 
 ### 1.1 Tokenizers
 
@@ -196,9 +203,22 @@ retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
 ### 4.3 SQL
 
 - Query syntax and limits: [Text SQL reference](sql-reference.md).
-- The index top-k path requires a finite `LIMIT`; exact-cover ordered PK/score queries (no CDC, one file, one split, matching analyzer, no extra filter) use the index-only fast path, while other queries fall back to verification. The SQL candidate budget per
-  bucket is `max(10 × LIMIT, 100)`, and the residual `text_match` predicate or
-  I/O exact verification removes stale candidates.
+- The index top-k path requires a finite `LIMIT`; exact-cover ordered PK/score
+  queries (one split covering every active file, matching analyzer, no pending
+  mutations, no extra filter; CDC tables need a CDC-visible full rebuild whose
+  recorded change column matches the table property) use the index-only fast
+  path, while other queries fall back to verification. In SQL, projecting
+  `text_score(...)` also puts the text column in the scan projection, so
+  score-projecting SQL queries stay on verification; the Python ordered scan
+  with a PK + `__lakesoul_text_score` projection uses the fast path. CDC writes
+  rebuild the touched shard from the complete active file set; an all-delete
+  rebuild publishes a covered empty split and the fast path returns an empty
+  result. Partitioned tables materialise partition columns and honour SQL
+  projection, but SQL partitioned text queries currently use the verified path
+  (Python ordered scans can still take the per-partition exact-cover fast
+  path). The SQL candidate budget per bucket is `max(10 × LIMIT, 100)`, and
+  the residual `text_match` predicate or I/O exact verification removes stale
+  candidates.
 - `ORDER BY text_score(...) DESC` defines relevance ordering; `text_score` is
   projectable and alias ordering is supported.
 
@@ -251,7 +271,8 @@ Notes:
 | First query is slow | Split not materialized or reader not prepared | Warm up queries; ensure `LAKESOUL_TEXT_SPLIT_CACHE_DIR` is writable and on suitable disk |
 | Every query is slow | In-process cache disabled or commit changes every query | Check `LAKESOUL_CACHE=0` and write frequency causing reloads |
 | High disk usage | Accumulated local `SplitCache` or old generations inside GC grace | Inspect `LAKESOUL_TEXT_SPLIT_CACHE_DIR` and GC settings; follow maintenance procedures |
-| Write returns an index error but data is committed | Index maintenance runs after the data commit | Retry `build_text_index()`/`rebuild=True`, or switch to `deferred` background maintenance |
+| Write returns an index error but data is committed | Index maintenance runs after the data commit; CDC maintenance reports all failed partitions/configs together after attempting the rest | Retry `build_text_index()`/`rebuild=True`, or switch to `deferred` background maintenance |
+| CDC deletes still match or the fast path is not used | Table uses legacy `cdc_change_column`, or the index was built with another CDC change column | Use `lakesoul_cdc_change_column`; run `build_text_index(rebuild=True)` after changing it |
 
 ## Next
 

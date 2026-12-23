@@ -1921,8 +1921,22 @@ class LakeSoulTable:
         """
         if kind != "text" or _index.find_index_kind_spec(kind) is None:
             return
+        cdc_column = _index.text_cdc_column_from_properties(
+            getattr(self, "properties", {}) or {}
+        )
         for config in _index.table_index_configs(self, kind):
             column = config["column"]
+            # A sparse CDC write may omit the text column while still
+            # updating/deleting rows (or changing active file coverage).
+            # Rebuild the touched partitions from all active files regardless
+            # of which columns this batch carried; the CDC-aware reader
+            # resolves current visible text. Non-CDC sparse writes keep the
+            # existing "only index files carrying the column" behavior.
+            if cdc_column:
+                _index.incremental_build_index(
+                    kind, table=self, file_infos=file_infos, column=column
+                )
+                continue
             # Sparse writes contribute only columns present in their files.
             column_files = [
                 file_info
@@ -3009,13 +3023,13 @@ class LakeSoulScan:
         """
         reader_options = dict(self._reader_options)
         # CDC tables: the native reader drops delete tombstones after the
-        # merge-on-read merge, so forward the configured change column.
-        properties = dict(self._table.properties)
-        cdc_column = properties.get("lakesoul_cdc_change_column") or properties.get(
-            "cdc_change_column"
-        )
+        # merge-on-read merge, so forward the configured change column. Use
+        # the same canonical property parser as write/maintenance/SQL so the
+        # reader's CDC proof identity cannot drift from the builder's; legacy
+        # `cdc_change_column` is intentionally not honoured.
+        cdc_column = _index.text_cdc_column_from_properties(self._table.properties)
         if cdc_column:
-            reader_options.setdefault("cdc_column", str(cdc_column))
+            reader_options.setdefault("cdc_column", cdc_column)
         # Blob columns are materialized by the native reader; forward the
         # table's property unless the caller overrides it.
         blob_columns = self._table._blob_columns_option()
