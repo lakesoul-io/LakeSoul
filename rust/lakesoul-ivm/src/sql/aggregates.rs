@@ -3232,53 +3232,69 @@ fn combine_filters(previous: Option<String>, pushed: Option<String>) -> Option<S
 /// Build the maintained view of a grouped statement whose `HAVING` compares
 /// an aggregate against a scalar subquery over another source.
 #[allow(clippy::too_many_arguments)]
-/// Direction of a value expression as the lookup column grows: +1 grows,
-/// -1 shrinks, 0 does not depend on it.  The bool marks a compile-time
-/// constant (whose sign the direction already carries).  `None` is
+/// How an expression's value depends on the lookup column as it grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueDirection {
+    /// Independent of the lookup with a known sign (-1, 0 or +1).
+    Constant(i8),
+    /// Independent of the lookup, but its sign is unknown.
+    ConstantUnknown,
+    /// Monotonic in the lookup: +1 grows as the lookup grows, -1 shrinks.
+    Lookup(i8),
+}
+
+impl ValueDirection {
+    fn lookup_direction(self) -> i8 {
+        match self {
+            Self::Lookup(direction) => direction,
+            Self::Constant(_) | Self::ConstantUnknown => 0,
+        }
+    }
+
+    fn depends_on_lookup(self) -> bool {
+        matches!(self, Self::Lookup(_))
+    }
+
+    fn negate(self) -> Self {
+        match self {
+            Self::Constant(sign) => Self::Constant(-sign),
+            Self::ConstantUnknown => Self::ConstantUnknown,
+            Self::Lookup(direction) => Self::Lookup(-direction),
+        }
+    }
+}
+
+/// Direction of a value expression as the lookup column grows.  `None` is
 /// anything not provably monotonic (products of two varying expressions,
-/// function calls over the lookup, ...).
-fn lookup_value_direction(expr: &Expr, lookup_column: &str) -> Option<(i8, bool)> {
+/// unknown constant signs multiplied/divided by the lookup, function calls
+/// over the lookup, ...).
+fn lookup_value_direction(expr: &Expr, lookup_column: &str) -> Option<ValueDirection> {
     match expr {
         Expr::Column(column) => {
             if column.name == lookup_column {
-                Some((1, false))
+                Some(ValueDirection::Lookup(1))
             } else {
-                Some((0, false))
+                Some(ValueDirection::ConstantUnknown)
             }
         }
-        Expr::Literal(scalar, _) => Some((scalar_sign(scalar), true)),
+        Expr::Literal(scalar, _) => Some(
+            scalar_sign(scalar)
+                .map_or(ValueDirection::ConstantUnknown, ValueDirection::Constant),
+        ),
         Expr::Cast(cast) => lookup_value_direction(&cast.expr, lookup_column),
         Expr::BinaryExpr(binary) => {
             let left = lookup_value_direction(&binary.left, lookup_column)?;
             let right = lookup_value_direction(&binary.right, lookup_column)?;
             match binary.op {
                 Operator::Plus => combine_add(left, right),
-                Operator::Minus => combine_add(left, (-right.0, right.1)),
-                Operator::Multiply => {
-                    if left.1 && right.1 {
-                        Some((0, true))
-                    } else if left.1 || right.1 {
-                        Some((left.0 * right.0, false))
-                    } else {
-                        None
-                    }
-                }
-                Operator::Divide => {
-                    if right.1 && right.0 > 0 {
-                        Some((left.0, false))
-                    } else if right.1 && right.0 < 0 {
-                        Some((-left.0, false))
-                    } else if left.1 && left.0 == 0 {
-                        Some((0, true))
-                    } else {
-                        None
-                    }
-                }
+                Operator::Minus => combine_add(left, right.negate()),
+                Operator::Multiply => multiply_direction(left, right),
+                Operator::Divide => divide_direction(left, right),
                 _ => {
                     if contains_lookup_column(expr, lookup_column) {
                         None
                     } else {
-                        Some((0, false))
+                        Some(ValueDirection::ConstantUnknown)
                     }
                 }
             }
@@ -3287,69 +3303,136 @@ fn lookup_value_direction(expr: &Expr, lookup_column: &str) -> Option<(i8, bool)
             if contains_lookup_column(expr, lookup_column) {
                 None
             } else {
-                Some((0, false))
+                Some(ValueDirection::ConstantUnknown)
             }
         }
     }
 }
 
-fn combine_add(left: (i8, bool), right: (i8, bool)) -> Option<(i8, bool)> {
-    if left.1 && right.1 {
-        // Both constant: the sum's sign is not tracked, but the combined
-        // expression is constant and independent of the lookup.
-        Some((0, true))
-    } else if left.0 == 0 {
-        Some(right)
-    } else if right.0 == 0 {
-        Some(left)
-    } else if left.0 == right.0 {
-        Some((left.0, false))
-    } else {
-        None
+fn combine_add(left: ValueDirection, right: ValueDirection) -> Option<ValueDirection> {
+    match (left, right) {
+        (ValueDirection::Lookup(a), ValueDirection::Lookup(b)) => {
+            // Opposite varying terms may cancel or reverse; not provable.
+            (a == b).then_some(ValueDirection::Lookup(a))
+        }
+        (ValueDirection::Lookup(direction), _)
+        | (_, ValueDirection::Lookup(direction)) => {
+            Some(ValueDirection::Lookup(direction))
+        }
+        (ValueDirection::Constant(a), ValueDirection::Constant(b)) => {
+            Some(match (a, b) {
+                (1, 1) => ValueDirection::Constant(1),
+                (-1, -1) => ValueDirection::Constant(-1),
+                (0, 0) => ValueDirection::Constant(0),
+                (0, other) | (other, 0) => ValueDirection::Constant(other),
+                _ => ValueDirection::ConstantUnknown,
+            })
+        }
+        _ => Some(ValueDirection::ConstantUnknown),
     }
 }
 
-fn scalar_sign(scalar: &datafusion::scalar::ScalarValue) -> i8 {
+fn multiply_direction(
+    left: ValueDirection,
+    right: ValueDirection,
+) -> Option<ValueDirection> {
+    use ValueDirection::{Constant, ConstantUnknown, Lookup};
+    match (left, right) {
+        (Lookup(_), Lookup(_)) => None,
+        (Lookup(direction), Constant(sign)) | (Constant(sign), Lookup(direction)) => {
+            match sign {
+                0 => Some(Constant(0)),
+                1 => Some(Lookup(direction)),
+                -1 => Some(Lookup(-direction)),
+                _ => None,
+            }
+        }
+        (Lookup(_), ConstantUnknown) | (ConstantUnknown, Lookup(_)) => None,
+        (Constant(a), Constant(b)) => Some(match (a, b) {
+            (0, _) | (_, 0) => Constant(0),
+            (1, 1) | (-1, -1) => Constant(1),
+            (1, -1) | (-1, 1) => Constant(-1),
+            _ => ConstantUnknown,
+        }),
+        (Constant(sign), ConstantUnknown) | (ConstantUnknown, Constant(sign)) => {
+            Some(if sign == 0 {
+                Constant(0)
+            } else {
+                ConstantUnknown
+            })
+        }
+        (ConstantUnknown, ConstantUnknown) => Some(ConstantUnknown),
+    }
+}
+
+fn divide_direction(
+    left: ValueDirection,
+    right: ValueDirection,
+) -> Option<ValueDirection> {
+    use ValueDirection::{Constant, ConstantUnknown, Lookup};
+    match right {
+        Constant(0) => None,
+        Constant(sign) => Some(match left {
+            Lookup(direction) => Lookup(direction * sign),
+            Constant(a) => {
+                if a == 0 {
+                    Constant(0)
+                } else {
+                    Constant(a * sign)
+                }
+            }
+            ConstantUnknown => ConstantUnknown,
+        }),
+        ConstantUnknown => None,
+        Lookup(_) => {
+            // A zero numerator is constant zero wherever the division is
+            // defined; any other numerator over a varying denominator is not
+            // monotonic across the domain.
+            if matches!(left, Constant(0)) {
+                Some(Constant(0))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn scalar_sign(scalar: &datafusion::scalar::ScalarValue) -> Option<i8> {
     use datafusion::scalar::ScalarValue;
     let order = |value: i128| match value.cmp(&0) {
-        std::cmp::Ordering::Greater => 1i8,
-        std::cmp::Ordering::Less => -1i8,
-        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => Some(1i8),
+        std::cmp::Ordering::Less => Some(-1i8),
+        std::cmp::Ordering::Equal => Some(0i8),
     };
-    let sign = match scalar {
+    match scalar {
         ScalarValue::Int8(Some(v)) => order(i128::from(*v)),
         ScalarValue::Int16(Some(v)) => order(i128::from(*v)),
         ScalarValue::Int32(Some(v)) => order(i128::from(*v)),
         ScalarValue::Int64(Some(v)) => order(*v as i128),
         ScalarValue::Float32(Some(v)) => {
             if v.is_nan() {
-                0
+                None
             } else if *v > 0.0 {
-                1
+                Some(1)
             } else if *v < 0.0 {
-                -1
+                Some(-1)
             } else {
-                0
+                Some(0)
             }
         }
         ScalarValue::Float64(Some(v)) => {
             if v.is_nan() {
-                0
+                None
             } else if *v > 0.0 {
-                1
+                Some(1)
             } else if *v < 0.0 {
-                -1
+                Some(-1)
             } else {
-                0
+                Some(0)
             }
         }
         ScalarValue::Decimal128(Some(v), _, _) => order(*v),
-        _ => 0,
-    };
-    match sign {
-        -1 => -1,
-        1 => 1,
-        _ => 0,
+        _ => None,
     }
 }
 
@@ -3396,7 +3479,7 @@ fn predicate_lookup_direction(
                 Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {
                     let left = lookup_value_direction(&binary.left, lookup_column)?;
                     let right = lookup_value_direction(&binary.right, lookup_column)?;
-                    let relative = left.0 - right.0;
+                    let relative = left.lookup_direction() - right.lookup_direction();
                     let truth = match binary.op {
                         Operator::Gt | Operator::GtEq => relative,
                         _ => -relative,
@@ -3405,7 +3488,7 @@ fn predicate_lookup_direction(
                         1 => Some(Increasing),
                         -1 => Some(Decreasing),
                         _ => {
-                            if left.1 && right.1 {
+                            if !left.depends_on_lookup() && !right.depends_on_lookup() {
                                 Some(Constant)
                             } else {
                                 None

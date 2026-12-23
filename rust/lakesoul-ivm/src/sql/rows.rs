@@ -100,6 +100,36 @@ pub(super) fn analyze_row(
             }
         }
     }
+    // Record which bound inputs the MV carries unchanged under their source
+    // names; only those may be evaluated directly against MV rows.
+    for value in &mut scalar_values {
+        let Some(comparison) = value.comparison.as_mut() else {
+            continue;
+        };
+        let unchanged = comparison
+            .columns
+            .iter()
+            .filter(|column| {
+                if output_columns.is_empty() {
+                    return source.schema.field_with_name(column).is_ok();
+                }
+                let Some(index) = output_columns
+                    .iter()
+                    .position(|candidate| candidate == *column)
+                else {
+                    return false;
+                };
+                if output_exprs.is_empty() {
+                    return true;
+                }
+                output_exprs
+                    .get(index)
+                    .is_some_and(|expression| expression == *column)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        comparison.unchanged_columns = unchanged;
+    }
     Ok(ViewSpec::Row {
         view_id: request.view_id.clone(),
         source_table_id: source.table_id.clone(),
@@ -337,12 +367,13 @@ fn render_scalar_term(
     // The passing set's direction as the scalar grows: `other > subq`
     // shrinks it, `subq > other` grows it; equality is not monotonic and
     // poisons the direction for the whole filter.
-    let (decreasing, rendered, sql, aggregate, comparison) =
+    let (decreasing, rendered, sql, aggregate, comparison, result) =
         match (binary.left.as_ref(), binary.right.as_ref()) {
             (Expr::ScalarSubquery(subquery), other)
                 if !contains_scalar_subquery(other) =>
             {
-                let (sql, aggregate) = render_scalar_subquery(subquery, tables, scalars)?;
+                let (sql, aggregate, result) =
+                    render_scalar_subquery(subquery, tables, scalars)?;
                 let decreasing = match binary.op {
                     Operator::Gt | Operator::GtEq => Some(false),
                     Operator::Lt | Operator::LtEq => Some(true),
@@ -355,12 +386,14 @@ fn render_scalar_term(
                     sql,
                     aggregate,
                     comparison,
+                    result,
                 )
             }
             (other, Expr::ScalarSubquery(subquery))
                 if !contains_scalar_subquery(other) =>
             {
-                let (sql, aggregate) = render_scalar_subquery(subquery, tables, scalars)?;
+                let (sql, aggregate, result) =
+                    render_scalar_subquery(subquery, tables, scalars)?;
                 let decreasing = match binary.op {
                     Operator::Gt | Operator::GtEq => Some(true),
                     Operator::Lt | Operator::LtEq => Some(false),
@@ -373,6 +406,7 @@ fn render_scalar_term(
                     sql,
                     aggregate,
                     comparison,
+                    result,
                 )
             }
             _ => {
@@ -401,6 +435,7 @@ fn render_scalar_term(
                 decreasing,
                 aggregate,
                 comparison,
+                result,
             }),
         },
     }
@@ -437,6 +472,7 @@ fn plain_column_comparison(
     Some(RowScalarComparison {
         expr: render_filter(expr).ok()?,
         columns,
+        unchanged_columns: Vec::new(),
         operator: operator.to_string(),
     })
 }
@@ -461,7 +497,7 @@ fn render_scalar_subquery(
     subquery: &Subquery,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
-) -> Result<(String, Option<RowScalarAggregateSpec>)> {
+) -> Result<(String, Option<RowScalarAggregateSpec>, String)> {
     if !subquery.outer_ref_columns.is_empty() {
         return Err(unsupported("a correlated scalar subquery"));
     }
@@ -499,11 +535,13 @@ fn render_scalar_subquery(
     }
     let statement = datafusion::sql::unparser::plan_to_sql(&subquery.subquery)
         .map_err(|error| unsupported(format!("a scalar subquery {error}")))?;
+    let result =
+        encode_data_type(aggregate.schema.field(0).data_type()).unwrap_or_default();
     // Recognize the incremental aggregate shape without making analysis fail
     // for other scalar subqueries: unsupported shapes simply omit it and the
     // refresh keeps evaluating the SQL.
     let aggregate_spec = scalar_aggregate_spec(aggregate, tables).ok().flatten();
-    Ok((statement.to_string(), aggregate_spec))
+    Ok((statement.to_string(), aggregate_spec, result))
 }
 
 /// The incremental description of a scalar subquery's global aggregate, when

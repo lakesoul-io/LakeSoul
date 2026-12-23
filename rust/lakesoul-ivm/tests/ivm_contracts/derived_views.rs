@@ -10999,3 +10999,363 @@ async fn row_scalar_direction_re_evaluates_only_shrinking_rows() {
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(read_q22r_mv(runtime, &mv).await, vec![(3, 30), (4, 100)]);
 }
+
+/// A scalar filter whose literal text contains the subquery's SQL must bind
+/// the parsed scalar node, not replace substrings in the rendered SQL.
+#[test_log::test(tokio::test)]
+async fn row_scalar_literal_rewrite_ignores_sql_text_literals() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = create_source(&runtime, &dir, &format!("ivm_sqlit_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_sqlit_dim_{suffix}")).await;
+    let output_columns = vec!["k".to_string(), "v".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_sqlit_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let literal = format!("(SELECT avg(v) FROM {})", dim.table_name);
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE g <> '{literal}' AND v > (SELECT avg(v) FROM {})",
+        mv.table_name, source.table_name, dim.table_name
+    );
+    dim.append_batch(runtime.client(), source_batch(&[(1, "d", 20, "insert")]))
+        .await
+        .unwrap();
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, literal.as_str(), 30, "insert"), (2, "ok", 30, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(2, 30)]);
+}
+
+/// A source column renamed to a computed projection is not the bound input:
+/// a shrinking scalar bound must retract through the source-key path.
+#[test_log::test(tokio::test)]
+async fn row_scalar_projection_alias_uses_source_lookup_on_shrink() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = create_source(&runtime, &dir, &format!("ivm_proj_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_proj_dim_{suffix}")).await;
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_proj_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v * 2 AS v FROM {} WHERE v > (SELECT avg(v) FROM {})",
+        mv.table_name, source.table_name, dim.table_name
+    );
+    dim.append_batch(runtime.client(), source_batch(&[(1, "d", 10, "insert")]))
+        .await
+        .unwrap();
+    source
+        .append_batch(runtime.client(), source_batch(&[(1, "a", 15, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(1, 30)]);
+
+    // avg rises to 20: source v=15 fails, so the MV row must be retracted even
+    // though the MV also has a column named v (holding 30).
+    dim.append_batch(runtime.client(), source_batch(&[(2, "d", 30, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+}
+
+/// Exact comparison of the maintained AVG threshold: a one-unit rise at
+/// 1e9 must retract a row even though a relative tolerance would call it
+/// unchanged.
+#[test_log::test(tokio::test)]
+async fn row_scalar_exact_avg_threshold_retracts_on_one_unit_rise() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let items = create_source(&runtime, &dir, &format!("ivm_exact_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_exact_dim_{suffix}")).await;
+    let output_columns = vec!["k".to_string(), "v".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_exact_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE v > (SELECT avg(v) FROM {})",
+        mv.table_name, items.table_name, dim.table_name
+    );
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "d", 1_000_000_000, "insert")]),
+    )
+    .await
+    .unwrap();
+    items
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, "a", 1_000_000_001, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(1, 1_000_000_001)]);
+
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(2, "d", 1_000_000_002, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+}
+
+/// SUM over zero non-NULL inputs is SQL NULL, not zero: a filter against it
+/// matches no rows until a non-NULL value enters the aggregate.
+#[test_log::test(tokio::test)]
+async fn row_scalar_sum_over_no_non_null_inputs_is_null() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let items = create_source(&runtime, &dir, &format!("ivm_nullsum_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_nullsum_dim_{suffix}")).await;
+    let output_columns = vec!["k".to_string(), "v".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_nullsum_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE v > (SELECT sum(CAST(v AS DOUBLE)) FROM {} WHERE v > 100)",
+        mv.table_name, items.table_name, dim.table_name
+    );
+    dim.append_batch(runtime.client(), source_batch(&[(1, "d", 50, "insert")]))
+        .await
+        .unwrap();
+    items
+        .append_batch(runtime.client(), source_batch(&[(1, "a", 10, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+
+    dim.append_batch(runtime.client(), source_batch(&[(2, "d", 200, "insert")]))
+        .await
+        .unwrap();
+    items
+        .append_batch(runtime.client(), source_batch(&[(2, "a", 300, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(2, 300)]);
+}
+
+/// A rebuilt global HAVING lookup seeds its accumulator from the rebuild
+/// snapshot and advances the lookup cursor; toggling the lookup between
+/// empty and non-empty keeps using the precomputed frame without registering
+/// `lookup` twice.
+#[test_log::test(tokio::test)]
+async fn having_lookup_rebuild_advances_cursor_and_toggles_empty() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let schema = q11_simple_schema(&[
+        ("id", DataType::Int64),
+        ("grp", DataType::Int64),
+        ("val", DataType::Int64),
+    ]);
+    let batch = |rows: &[(i64, i64, i64, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap()
+    };
+    let items = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_hcur_items_{suffix}"),
+                table_path(&dir, "items"),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let lookup = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_hcur_lookup_{suffix}"),
+                table_path(&dir, "lookup"),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_hcur_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["grp".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT grp, SUM(val) AS total FROM {} GROUP BY grp \
+         HAVING SUM(val) > (SELECT SUM(val) FROM {})",
+        mv.table_name, items.table_name, lookup.table_name
+    );
+    let read = || async {
+        let context = SessionContext::new();
+        context
+            .register_table("mv", Arc::new(runtime.table_provider(&mv)))
+            .unwrap();
+        let batches = context
+            .sql("select grp, total from mv order by grp")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let grps = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let totals = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((grps.value(row), totals.value(row)));
+            }
+        }
+        rows
+    };
+    lookup
+        .append_batch(runtime.client(), batch(&[(1, 0, 100, "insert")]))
+        .await
+        .unwrap();
+    items
+        .append_batch(runtime.client(), batch(&[(1, 1, 150, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read().await, vec![(1, 150)]);
+
+    // First incremental lookup change after rebuild: the historical 100 must
+    // not be replayed into the accumulator (threshold 110, not 210).
+    lookup
+        .append_batch(runtime.client(), batch(&[(2, 0, 10, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read().await, vec![(1, 150)]);
+
+    // Emptying the lookup yields SQL NULL: the group drops, and the refresh
+    // must not fall back and re-register the already registered lookup frame.
+    lookup
+        .append_batch(
+            runtime.client(),
+            batch(&[(1, 0, 100, "delete"), (2, 0, 10, "delete")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read().await.is_empty());
+
+    lookup
+        .append_batch(runtime.client(), batch(&[(3, 0, 100, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read().await, vec![(1, 150)]);
+}
