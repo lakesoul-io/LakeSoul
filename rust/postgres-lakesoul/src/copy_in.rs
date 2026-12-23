@@ -253,6 +253,7 @@ pub(crate) fn open_empty_copy(
     };
     let mut state = CopyInState::new(
         ObjectName(Vec::new()),
+        None,
         Vec::new(),
         Vec::new(),
         &options,
@@ -274,6 +275,10 @@ pub(crate) fn open_empty_copy(
 /// The connection-local state of one copy-in.
 struct CopyInState {
     table: ObjectName,
+    /// LakeSoul `table_id` resolved when the COPY started, or `None` for a
+    /// foreign or external-file table. The write looks the name up again and
+    /// must find the same table.
+    table_id: Option<String>,
     /// Resolved target column names (empty means the whole table).
     target_columns: Vec<String>,
     columns: Vec<CopyColumn>,
@@ -299,6 +304,7 @@ struct CopyInState {
 impl CopyInState {
     fn new(
         table: ObjectName,
+        table_id: Option<String>,
         target_columns: Vec<String>,
         columns: Vec<CopyColumn>,
         options: &CopyOptions,
@@ -321,6 +327,7 @@ impl CopyInState {
             .collect::<Vec<_>>();
         Self {
             table,
+            table_id,
             target_columns,
             columns,
             schema,
@@ -457,6 +464,7 @@ impl CopyInState {
             )?,
         );
         let table = self.table.clone();
+        let table_id = self.table_id.clone();
         let target_columns = self.target_columns.clone();
         let context = Arc::clone(&connection.session.context);
         let status = self.status;
@@ -467,6 +475,7 @@ impl CopyInState {
                 &execution,
                 crate::insert::execute_copy_write(
                     &table,
+                    table_id.as_deref(),
                     &target_columns,
                     source,
                     &context,
@@ -784,6 +793,7 @@ where
     };
     Ok(CopyInState::new(
         request.table,
+        crate::insert::provider_table_id(provider.as_ref()),
         target_columns,
         columns,
         options,

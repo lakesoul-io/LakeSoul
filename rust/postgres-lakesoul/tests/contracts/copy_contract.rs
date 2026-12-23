@@ -22,7 +22,7 @@ use crate::support;
 
 use std::pin::pin;
 
-use crate::support::Harness;
+use crate::support::{Harness, IdentityRows};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -132,6 +132,7 @@ async fn copy_scenarios(h: &Harness) -> Result<()> {
     empty_copy_writes_nothing(h).await?;
     transaction_rollback(h).await?;
     failed_copy_leaves_no_rows(h).await?;
+    copy_stays_bound_to_its_table(h).await?;
     copy_out_round_trip(h).await?;
     refusal_matrix_changes_nothing(h).await?;
     Ok(())
@@ -1572,6 +1573,84 @@ async fn refusal_matrix_changes_nothing(h: &Harness) -> Result<()> {
         "refused COPY statements changed metadata or the warehouse"
     );
     eprintln!("PASS case=copy-refusals binary-options=ok snapshot=unchanged");
+    Ok(())
+}
+
+/// A COPY belongs to the table it started on. When a peer drops that table, or
+/// drops and recreates it with the same definition, before the rows are written,
+/// the COPY fails with `42P01` and the replacement stays untouched.
+async fn copy_stays_bound_to_its_table(h: &Harness) -> Result<()> {
+    let peer = h.connect_lake().await?;
+    for (table, recreate) in [("copy_replaced", true), ("copy_dropped", false)] {
+        let create = format!("CREATE TABLE {table} (id BIGINT, label TEXT)");
+        h.lake
+            .batch_execute(&create)
+            .await
+            .with_context(|| format!("create {table}"))?;
+        let old = h.table_identity(table).await?;
+
+        // `copy_in` returns once the server has sent CopyInResponse, so the
+        // COPY has resolved its target before the peer touches it.
+        let mut sink = pin!(
+            h.lake
+                .copy_in(&format!("COPY {table} FROM STDIN"))
+                .await
+                .with_context(|| format!("start COPY {table}"))?
+        );
+        peer.batch_execute(&format!("DROP TABLE {table}"))
+            .await
+            .with_context(|| format!("peer drops {table}"))?;
+        if recreate {
+            peer.batch_execute(&create)
+                .await
+                .with_context(|| format!("peer recreates {table}"))?;
+        }
+        sink.send(Bytes::from_static(b"1\tfirst\n2\tsecond\n"))
+            .await
+            .with_context(|| format!("send rows to {table}"))?;
+        let error = match sink.finish().await {
+            Ok(rows) => {
+                let count: i64 = h
+                    .lake
+                    .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                    .await?
+                    .get(0);
+                bail!(
+                    "COPY into a replaced {table} reported {rows} rows; \
+                     the replacement now holds {count}"
+                )
+            }
+            Err(error) => error,
+        };
+        ensure_sqlstate(&error, "42P01", table)?;
+
+        // The connection that ran the COPY is still usable.
+        h.lake
+            .query_one("SELECT 1", &[])
+            .await
+            .with_context(|| format!("query after the refused COPY {table}"))?;
+        h.assert_dropped(&old).await?;
+        if recreate {
+            let new = h.table_identity(table).await?;
+            ensure!(new.table_id != old.table_id, "the peer replaced the table");
+            ensure_eq!(
+                h.identity_rows(&new).await?,
+                IdentityRows::REGISTERED,
+                "the replacement has no partition or commit row"
+            );
+            let count: i64 = h
+                .lake
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure_eq!(count, 0, "the replacement has no row");
+        }
+        ensure!(
+            h.table_file_bytes(table).await?.is_empty(),
+            "the refused COPY left files under {table}"
+        );
+    }
+    eprintln!("PASS case=copy-bound-to-table replaced=42P01 dropped=42P01");
     Ok(())
 }
 
