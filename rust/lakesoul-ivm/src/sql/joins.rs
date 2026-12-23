@@ -368,6 +368,7 @@ pub(super) fn analyze_join(
                     &join_keys,
                     &right_keys,
                     false,
+                    false,
                     &key_names,
                 )?,
                 // The optimizer drops the projection when the pruned join
@@ -380,6 +381,7 @@ pub(super) fn analyze_join(
                     right,
                     &join_keys,
                     &right_keys,
+                    false,
                     false,
                     None,
                     &key_names,
@@ -718,6 +720,7 @@ pub(super) fn analyze_join(
                     &join_keys,
                     right_key_list,
                     true,
+                    true,
                     &key_names,
                 )?,
                 None => join_payloads_from_fields(
@@ -728,6 +731,7 @@ pub(super) fn analyze_join(
                     right,
                     &join_keys,
                     right_key_list,
+                    true,
                     true,
                     request.referenced_columns.as_ref(),
                     &key_names,
@@ -1886,6 +1890,7 @@ fn analyze_cross_join(
             &[],
             &[],
             false,
+            false,
             &[],
         )?,
         None => {
@@ -2031,6 +2036,7 @@ fn analyze_external_join(
             &join_keys,
             &right_keys,
             false,
+            false,
             &[],
         )?,
         None => join_payloads_from_fields(
@@ -2041,6 +2047,7 @@ fn analyze_external_join(
             right,
             &join_keys,
             &right_keys,
+            false,
             false,
             None,
             &[],
@@ -2183,6 +2190,7 @@ fn analyze_outer_join(
             right,
             &join_keys,
             &effective_right_keys,
+            false,
             true,
             &key_names,
         )?,
@@ -2194,6 +2202,7 @@ fn analyze_outer_join(
             right,
             &join_keys,
             &effective_right_keys,
+            false,
             true,
             request.referenced_columns.as_ref(),
             &key_names,
@@ -2770,6 +2779,10 @@ struct JoinPayloads {
     /// own nullable payload (an outer join needs the key distinct from the
     /// preserved side's key column).
     materialized_right_key: bool,
+    /// Whether the left join key was selected and materialized as its own
+    /// nullable payload (a FULL JOIN pads either side, so the common key
+    /// cannot represent the original left column).
+    materialized_left_key: bool,
 }
 
 impl JoinPayloads {
@@ -2821,6 +2834,25 @@ impl JoinPayloads {
             }
             suffix += 1;
         }
+    }
+
+    /// Materialize the left key as its own nullable payload.  A FULL JOIN can
+    /// pad either side, so its common key cannot stand in for the original
+    /// left column on a right-only row.
+    fn push_left_key(&mut self, column: String, preferred: &str, reserved: &[String]) {
+        let name = if reserved.iter().any(|key| key == preferred)
+            || self
+                .output_columns
+                .iter()
+                .any(|column| column.name == preferred)
+        {
+            let base = format!("__ivm_left_key_{column}");
+            self.unique_name(&base, reserved)
+        } else {
+            preferred.to_string()
+        };
+        self.materialized_left_key = true;
+        self.push(Side::Left, column, name);
     }
 
     /// Materialize a padded-side right key as a nullable payload.  The
@@ -2881,6 +2913,7 @@ fn join_payloads(
     right: &IvmTable,
     left_keys: &[String],
     right_keys: &[String],
+    keep_left_keys: bool,
     keep_right_keys: bool,
     reserved: &[String],
 ) -> Result<JoinPayloads> {
@@ -2910,10 +2943,16 @@ fn join_payloads(
             Side::Right => right_keys,
         };
         if keys.contains(&column.name) {
-            if side == Side::Right && keep_right_keys {
-                // On an outer join the right key is NULL on padded rows, so
-                // the preserved left key cannot stand in for it.
-                payloads.push_right_key(column.name.clone(), &name, reserved);
+            match side {
+                Side::Left if keep_left_keys => {
+                    payloads.push_left_key(column.name.clone(), &name, reserved);
+                }
+                Side::Right if keep_right_keys => {
+                    // On an outer join the right key is NULL on padded rows,
+                    // so the preserved left key cannot stand in for it.
+                    payloads.push_right_key(column.name.clone(), &name, reserved);
+                }
+                _ => {}
             }
             continue;
         }
@@ -2924,6 +2963,7 @@ fn join_payloads(
 
 /// Classify a pruned join schema whose projection the optimizer removed:
 /// every field outside the join keys is a payload named after the field.
+#[allow(clippy::too_many_arguments)]
 fn join_payloads_from_fields(
     schema: &datafusion::common::DFSchema,
     left_alias: Option<&str>,
@@ -2932,6 +2972,7 @@ fn join_payloads_from_fields(
     right: &IvmTable,
     left_keys: &[String],
     right_keys: &[String],
+    keep_left_keys: bool,
     keep_right_keys: bool,
     referenced: Option<&HashSet<(Option<String>, String)>>,
     reserved: &[String],
@@ -2952,7 +2993,17 @@ fn join_payloads_from_fields(
                 ))
             })?;
         match side {
-            Side::Left if left_keys.contains(field.name()) => continue,
+            Side::Left if left_keys.contains(field.name()) => {
+                let referenced = referenced.is_none_or(|columns| {
+                    let qualifier = qualifier.map(|q| q.to_string());
+                    columns.contains(&(qualifier, field.name().clone()))
+                        || columns.contains(&(None, field.name().clone()))
+                });
+                if keep_left_keys && referenced {
+                    payloads.push_left_key(field.name().clone(), field.name(), reserved);
+                }
+                continue;
+            }
             Side::Right if right_keys.contains(field.name()) => {
                 let referenced = referenced.is_none_or(|columns| {
                     let qualifier = qualifier.map(|q| q.to_string());
@@ -2978,7 +3029,8 @@ fn compact_or_wide(
     key_names: &[String],
     shape: &str,
 ) -> Result<(String, String, Vec<JoinOutputColumn>, Vec<String>)> {
-    if !payloads.materialized_right_key
+    if !payloads.materialized_left_key
+        && !payloads.materialized_right_key
         && payloads.left_count == 1
         && payloads.right_count == 1
     {
@@ -3776,7 +3828,7 @@ mod tests {
 
         // A FULL JOIN keeps the flag too.
         let analyzed = analyze_multi(
-            "select a.k, a.v, b.k from a full join b \
+            "select a.k, a.v, b.k as bk from a full join b \
              on a.v is not distinct from b.v",
             vec![nullable_key_source("a"), nullable_key_source("b")],
         )
@@ -3925,7 +3977,8 @@ mod tests {
         let ViewSpec::FullJoin { output_columns, .. } = analyzed.spec else {
             panic!("expected a full join spec");
         };
-        assert_eq!(output_columns.len(), 4);
+        assert_eq!(output_columns.len(), 5);
+        assert_eq!(output_columns[0].name, "__ivm_left_key_k");
 
         // A pair-keyed wide left join (the right side keyed by another
         // column).
@@ -5297,7 +5350,7 @@ mod tests {
     #[tokio::test]
     async fn analyzes_full_join() {
         let analyzed = analyze_optimized(
-            "select a.k, a.v, b.v from src a full join src b on a.k = b.k",
+            "select a.k, a.v, b.v as bv from src a full join src b on a.k = b.k",
         )
         .await
         .unwrap();
@@ -5312,9 +5365,25 @@ mod tests {
                 join_keys: vec!["k".to_string()],
                 right_keys: Vec::new(),
                 key_exprs: JoinKeyExprs::default(),
-                left_value: "v".to_string(),
+                left_value: "k".to_string(),
                 right_value: "v".to_string(),
-                output_columns: Vec::new(),
+                output_columns: vec![
+                    JoinOutputColumn {
+                        side: JoinSide::Left,
+                        column: "k".to_string(),
+                        name: "__ivm_left_key_k".to_string(),
+                    },
+                    JoinOutputColumn {
+                        side: JoinSide::Left,
+                        column: "v".to_string(),
+                        name: "v".to_string(),
+                    },
+                    JoinOutputColumn {
+                        side: JoinSide::Right,
+                        column: "v".to_string(),
+                        name: "bv".to_string(),
+                    },
+                ],
                 payload_names: Vec::new(),
                 left_filter: None,
                 right_filter: None,
@@ -5340,7 +5409,7 @@ mod tests {
         assert_eq!(join_keys, vec!["k".to_string()]);
         assert_eq!(right_keys, vec!["v".to_string()]);
         let analyzed = analyze_multi(
-            "select a.k, a.v, b.v from (select * from src where v > 1) a \
+            "select a.k, a.v, b.v as bv from (select * from src where v > 1) a \
              full join (select * from dim where v < 9) b on a.k = b.k",
             vec![source_table("src"), source_table("dim")],
         )

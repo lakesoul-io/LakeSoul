@@ -1022,20 +1022,60 @@ fn normalize_output_name(name: &str) -> String {
     out
 }
 
-/// The materialized left key of a matched right join key.  A same-named key
-/// already materializes under the left name, so it needs no mapping.
+/// The materialized left key of a matched right join key.  The index in
+/// `right_keys` selects the corresponding `join_keys` entry, so swapped
+/// composite keys map by position rather than by bare-name membership.
 fn matched_right_key_column(
     join_keys: &[String],
     right_keys: &[String],
     name: &str,
 ) -> Option<String> {
-    if right_keys.is_empty() || join_keys.iter().any(|key| key == name) {
+    if right_keys.is_empty() {
         return None;
     }
     right_keys
         .iter()
         .position(|right| right == name)
         .and_then(|index| join_keys.get(index).cloned())
+}
+
+/// One subplan output field and the maintenance-state column it reads.
+#[derive(Debug, Clone)]
+struct DerivedFieldMapping {
+    qualifier: Option<TableReference>,
+    name: String,
+    column: Option<String>,
+}
+
+/// A derived step's output mapping: the rename entries for the rewritten plan
+/// and the state column for each subplan output field in schema order.
+#[derive(Debug, Clone)]
+struct DerivedOutputMapping {
+    rename: Vec<(String, String)>,
+    positional: Vec<Option<String>>,
+}
+
+impl DerivedOutputMapping {
+    fn from_fields(fields: Vec<DerivedFieldMapping>) -> Self {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for field in &fields {
+            *counts.entry(field.name.clone()).or_default() += 1;
+        }
+        let mut rename = Vec::new();
+        let mut positional = Vec::with_capacity(fields.len());
+        for field in fields {
+            if let Some(column) = &field.column {
+                if let Some(qualifier) = &field.qualifier {
+                    rename.push((format!("{qualifier}.{}", field.name), column.clone()));
+                }
+                if counts.get(&field.name) == Some(&1) || field.qualifier.is_none() {
+                    rename.push((field.name.clone(), column.clone()));
+                }
+            }
+            positional.push(field.column);
+        }
+        Self { rename, positional }
+    }
 }
 
 /// The join node a derived join step analyzes: the join itself or the plain
@@ -1188,16 +1228,15 @@ fn join_field_side(
 /// Map the fields of a derived join step by source side and column, not by
 /// bare name: two sides can carry the same column name (`a.v` vs `b.v`).
 #[allow(clippy::too_many_arguments)]
-fn join_output_mapping(
+fn join_output_mapping_fields(
     join_keys: &[String],
     right_keys: &[String],
     key_exprs: &JoinKeyExprs,
     output_columns: &[JoinOutputColumn],
-    left_value: &str,
-    right_value: &str,
     inner: bool,
+    full_join: bool,
     subplan: &LogicalPlan,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<DerivedFieldMapping>> {
     let fields = join_mapping_fields(subplan);
     let join = mapping_join(subplan);
     let effective_right_keys: Vec<String> = if right_keys.is_empty() {
@@ -1227,11 +1266,7 @@ fn join_output_mapping(
             })
             .map(|column| column.name.clone())
     };
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for field in &fields {
-        *counts.entry(field.output.as_str()).or_default() += 1;
-    }
-    let mut mapping = Vec::with_capacity(fields.len() * 2);
+    let mut mapping = Vec::with_capacity(fields.len());
     for field in &fields {
         let side = join.and_then(|join| {
             join_field_side(
@@ -1247,63 +1282,221 @@ fn join_output_mapping(
             Some(JoinSide::Left) => {
                 if let Some(index) = plain_key(join_keys, &key_exprs.left, &field.source)
                 {
-                    join_keys[index].clone()
+                    if full_join {
+                        // A FULL JOIN can pad the left side, so the common key
+                        // is not the original left column on right-only rows.
+                        find_output(JoinSide::Left, &field.source, &field.output)
+                    } else {
+                        Some(join_keys[index].clone())
+                    }
                 } else if output_columns.is_empty() {
-                    left_value.to_string()
+                    // The compact state names its two payloads left_value and
+                    // right_value; the source column only identifies which
+                    // payload it is.
+                    Some("left_value".to_string())
                 } else {
-                    find_output(JoinSide::Left, &field.source, &field.output)
-                        .unwrap_or_else(|| field.output.clone())
+                    Some(
+                        find_output(JoinSide::Left, &field.source, &field.output)
+                            .unwrap_or_else(|| field.output.clone()),
+                    )
                 }
             }
             Some(JoinSide::Right) => {
-                if plain_key(&effective_right_keys, &key_exprs.right, &field.source)
-                    .is_some()
+                if let Some(index) =
+                    plain_key(&effective_right_keys, &key_exprs.right, &field.source)
                 {
                     if inner {
-                        matched_right_key_column(
-                            join_keys,
-                            &effective_right_keys,
-                            &field.source,
+                        // A matched right key equals its left join key at the
+                        // same position; swapped composite keys map by index.
+                        Some(
+                            join_keys
+                                .get(index)
+                                .cloned()
+                                .unwrap_or_else(|| field.source.clone()),
                         )
-                        .unwrap_or_else(|| field.source.clone())
-                    } else if let Some(column) = output_columns.iter().find(|column| {
-                        column.side == JoinSide::Right && column.column == field.source
-                    }) {
-                        column.name.clone()
                     } else {
-                        // The consumer does not reference this padded-side
-                        // key, so the join did not materialize it; leave it
-                        // unmapped rather than substituting the preserved key.
-                        continue;
+                        // On an outer join the right key is NULL on padded
+                        // rows and only materialized when selected.
+                        find_output(JoinSide::Right, &field.source, &field.output)
                     }
                 } else if output_columns.is_empty() {
-                    right_value.to_string()
+                    Some("right_value".to_string())
                 } else {
-                    find_output(JoinSide::Right, &field.source, &field.output)
-                        .unwrap_or_else(|| field.output.clone())
+                    Some(
+                        find_output(JoinSide::Right, &field.source, &field.output)
+                            .unwrap_or_else(|| field.output.clone()),
+                    )
                 }
             }
-            None => matched_right_key_column(join_keys, right_keys, &field.output)
-                .unwrap_or_else(|| field.output.clone()),
+            None => {
+                matched_right_key_column(join_keys, &effective_right_keys, &field.output)
+                    .or_else(|| Some(field.output.clone()))
+            }
         };
-        if let Some(qualifier) = &field.field_qualifier {
-            mapping.push((format!("{qualifier}.{}", field.output), column.clone()));
-        }
-        if counts.get(field.output.as_str()) == Some(&1)
-            || field.field_qualifier.is_none()
-        {
-            mapping.push((field.output.clone(), column));
-        }
+        mapping.push(DerivedFieldMapping {
+            qualifier: field.field_qualifier.clone(),
+            name: field.output.clone(),
+            column,
+        });
     }
     Ok(mapping)
 }
 
+/// The left key matched by a right-side column of a semi/anti join.
+fn semi_anti_matched_left_key(
+    join: &Join,
+    right_name: &str,
+    qualifier: Option<&TableReference>,
+) -> Option<String> {
+    let mut fallback = None;
+    for (left_expr, right_expr) in &join.on {
+        let Some(right_column) = mapping_column(right_expr) else {
+            continue;
+        };
+        if right_column.name != right_name {
+            continue;
+        }
+        let Some(left_column) = mapping_column(left_expr) else {
+            continue;
+        };
+        if qualifier.is_none()
+            || right_column.relation.as_ref() == qualifier
+            || right_column.relation.is_none()
+        {
+            return Some(left_column.name.clone());
+        }
+        fallback.get_or_insert(left_column.name.clone());
+    }
+    fallback
+}
+
+/// Map the output fields of a semi/anti step by their projection source side:
+/// a left field keeps its left column name, and a matched right key maps to
+/// the left key at the same join position.  The projection alias is only the
+/// logical output name, never the physical state column.
+fn semi_anti_output_mapping(
+    join_keys: &[String],
+    right_keys: &[String],
+    right_aggregate: Option<&str>,
+    output_columns: &[String],
+    subplan: &LogicalPlan,
+) -> Result<DerivedOutputMapping> {
+    let plan = peel(subplan);
+    let projection = match plan {
+        LogicalPlan::Projection(projection) => Some(projection),
+        _ => None,
+    };
+    let join_node = match projection {
+        Some(projection) => peel(&projection.input),
+        None => plan,
+    };
+    let join = match join_node {
+        LogicalPlan::Join(join) => Some(join),
+        _ => None,
+    };
+    let simple_column = |expr: &Expr| -> Option<String> {
+        let mut value = expr;
+        while let Expr::Alias(alias) = value {
+            value = &alias.expr;
+        }
+        match value {
+            Expr::Column(column) => Some(column.name.clone()),
+            _ => None,
+        }
+    };
+    let mut key_aliases: HashMap<String, String> = HashMap::new();
+    if right_aggregate.is_some()
+        && let Some(join) = join
+    {
+        let mut key_index = 0;
+        for (left_expr, right_expr) in &join.on {
+            let Some(right_name) = simple_column(right_expr) else {
+                continue;
+            };
+            if !right_keys.contains(&right_name) {
+                continue;
+            }
+            if let (Some(left_name), Some(new_left)) =
+                (simple_column(left_expr), join_keys.get(key_index))
+                && &left_name != new_left
+            {
+                key_aliases.insert(left_name, new_left.clone());
+            }
+            key_index += 1;
+        }
+    }
+    let map_left = |name: &str| {
+        key_aliases
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    };
+    let effective_right_keys: &[String] = if right_keys.is_empty() {
+        join_keys
+    } else {
+        right_keys
+    };
+    let mut fields = Vec::with_capacity(subplan.schema().fields().len());
+    for (index, (field_qualifier, field)) in subplan.schema().iter().enumerate() {
+        let field_name = field.name().clone();
+        let (source, source_qualifier) = if let Some(projection) = projection {
+            match projection.expr.get(index).and_then(mapping_column) {
+                Some(column) => (
+                    Some(column.name.clone()),
+                    column.relation.clone().or_else(|| field_qualifier.cloned()),
+                ),
+                None => (None, field_qualifier.cloned()),
+            }
+        } else {
+            (Some(field_name.clone()), field_qualifier.cloned())
+        };
+        let column = match (source, join) {
+            (Some(source), Some(join)) => {
+                match join_field_side(join, source_qualifier.as_ref(), &source) {
+                    Some(JoinSide::Left) => Some(map_left(&source)),
+                    Some(JoinSide::Right) => semi_anti_matched_left_key(
+                        join,
+                        &source,
+                        source_qualifier.as_ref(),
+                    )
+                    .or_else(|| {
+                        matched_right_key_column(join_keys, effective_right_keys, &source)
+                    })
+                    .map(|left| map_left(&left)),
+                    None if right_aggregate.is_some() => Some(map_left(&source)),
+                    None => None,
+                }
+            }
+            (Some(source), None) => {
+                if right_aggregate.is_some() {
+                    Some(map_left(&source))
+                } else {
+                    matched_right_key_column(join_keys, effective_right_keys, &source)
+                        .or_else(|| {
+                            (output_columns.is_empty()
+                                || output_columns.contains(&source))
+                            .then(|| map_left(&source))
+                        })
+                }
+            }
+            (None, _) => None,
+        };
+        fields.push(DerivedFieldMapping {
+            qualifier: field_qualifier.cloned(),
+            name: field_name,
+            column,
+        });
+    }
+    Ok(DerivedOutputMapping::from_fields(fields))
+}
+
 /// The rename mapping of a derived step: every subplan output field and the
-/// MV column that materializes it.
+/// MV column that materializes it, plus the state column for each subplan
+/// output field in schema order.
 fn derived_output_mapping(
     spec: &ViewSpec,
     subplan: &LogicalPlan,
-) -> Result<Vec<(String, String)>> {
+) -> Result<DerivedOutputMapping> {
     let fields = subplan.schema().fields();
     if matches!(spec, ViewSpec::SumCount { .. }) {
         // The optimizer may prune a group key above the aggregate while the
@@ -1344,7 +1537,8 @@ fn derived_output_mapping(
                 break;
             }
         }
-        let mut mapping = Vec::with_capacity(fields.len());
+        let mut rename = Vec::with_capacity(fields.len());
+        let mut positional = Vec::with_capacity(fields.len());
         for (index, field) in fields.iter().enumerate() {
             let source =
                 match projection.and_then(|projection| projection.expr.get(index)) {
@@ -1377,9 +1571,10 @@ fn derived_output_mapping(
                         .map(|(_, value)| value.clone())
                 })
                 .unwrap_or_else(|| source.clone());
-            mapping.push((field.name().clone(), column));
+            rename.push((field.name().clone(), column.clone()));
+            positional.push(Some(column));
         }
-        return Ok(mapping);
+        return Ok(DerivedOutputMapping { rename, positional });
     }
     if let ViewSpec::Window { columns, .. } = spec {
         // The trailing subplan fields are the window outputs; the leading
@@ -1387,18 +1582,25 @@ fn derived_output_mapping(
         // naturally when a consumer references them.
         let outputs = columns.len();
         let start = fields.len().saturating_sub(outputs);
-        let mut mapping = Vec::with_capacity(outputs);
+        let mut rename = Vec::with_capacity(outputs);
+        let mut positional = vec![None; fields.len()];
         for (index, field) in fields.iter().enumerate().skip(start) {
-            mapping.push((field.name().clone(), columns[index - start].column.clone()));
+            let Some(column) = columns.get(index - start).map(|c| c.column.clone())
+            else {
+                continue;
+            };
+            rename.push((field.name().clone(), column.clone()));
+            positional[index] = Some(column);
         }
-        return Ok(mapping);
+        return Ok(DerivedOutputMapping { rename, positional });
     }
     if let ViewSpec::MultiWindow { windows, .. } = spec {
         // The chain nodes are materialized top-down: the analyzer collected
         // them from the subplan's top window, and every node's trailing
         // outputs are that clause's window columns.  The leading input columns
         // the MV does not keep stay unmapped.
-        let mut mapping = Vec::new();
+        let mut rename = Vec::new();
+        let mut columns_by_name: HashMap<String, String> = HashMap::new();
         let mut node = peel(subplan);
         for group in windows {
             let LogicalPlan::Window(window) = node else {
@@ -1407,27 +1609,30 @@ fn derived_output_mapping(
                 )
                 .attach(UnsupportedShape));
             };
-            let fields = node.schema().fields();
+            let node_fields = node.schema().fields();
             let outputs = group.columns.len();
-            if fields.len() < outputs {
+            if node_fields.len() < outputs {
                 return Err(rootcause::report!(
                     "a derived multi-window view does not expose its columns"
                 )
                 .attach(UnsupportedShape));
             }
-            let start = fields.len() - outputs;
-            for (index, field) in fields.iter().enumerate().skip(start) {
-                mapping.push((
-                    field.name().clone(),
-                    group.columns[index - start].column.clone(),
-                ));
+            let start = node_fields.len() - outputs;
+            for (index, field) in node_fields.iter().enumerate().skip(start) {
+                let column = group.columns[index - start].column.clone();
+                rename.push((field.name().clone(), column.clone()));
+                columns_by_name.insert(field.name().clone(), column);
             }
             node = match peel(&window.input) {
                 LogicalPlan::Projection(projection) => peel(&projection.input),
                 other => other,
             };
         }
-        return Ok(mapping);
+        let positional = fields
+            .iter()
+            .map(|field| columns_by_name.get(field.name()).cloned())
+            .collect();
+        return Ok(DerivedOutputMapping { rename, positional });
     }
     if let ViewSpec::MultiAgg {
         group_keys,
@@ -1439,7 +1644,8 @@ fn derived_output_mapping(
         // one column per aggregate.  A computed select list may drop a group
         // key or put a computed output before a raw aggregate, so resolve by
         // name first and use the positional layout only as a fallback.
-        let mut mapping = Vec::with_capacity(fields.len());
+        let mut rename = Vec::with_capacity(fields.len());
+        let mut positional = Vec::with_capacity(fields.len());
         for (index, field) in fields.iter().enumerate() {
             let name = field.name();
             let column = if group_keys.contains(name) {
@@ -1465,9 +1671,10 @@ fn derived_output_mapping(
                         .unwrap_or_else(|| name.clone()),
                 }
             };
-            mapping.push((name.clone(), column));
+            rename.push((name.clone(), column.clone()));
+            positional.push(Some(column));
         }
-        return Ok(mapping);
+        return Ok(DerivedOutputMapping { rename, positional });
     }
     if let ViewSpec::MinMax { group_keys, .. }
     | ViewSpec::DistinctAgg { group_keys, .. } = spec
@@ -1475,120 +1682,80 @@ fn derived_output_mapping(
         // The value-count layouts materialize the single aggregate under
         // `value`; the group keys keep their names.  The distinct rewrite's
         // internal dedup key is neither and stays unmapped.
-        let mut mapping = Vec::with_capacity(fields.len());
+        let mut rename = Vec::with_capacity(fields.len());
+        let mut positional = vec![None; fields.len()];
         let last = fields.len().saturating_sub(1);
         for (index, field) in fields.iter().enumerate() {
             if index == last {
-                mapping.push((field.name().clone(), IVM_VALUE_COLUMN.to_string()));
+                let column = IVM_VALUE_COLUMN.to_string();
+                rename.push((field.name().clone(), column.clone()));
+                positional[index] = Some(column);
             } else if group_keys.contains(field.name()) {
-                mapping.push((field.name().clone(), field.name().clone()));
+                rename.push((field.name().clone(), field.name().clone()));
+                positional[index] = Some(field.name().clone());
             }
         }
-        return Ok(mapping);
+        return Ok(DerivedOutputMapping { rename, positional });
     }
     if let ViewSpec::SemiAnti {
         join_keys,
         right_keys,
         right_aggregate,
+        output_columns,
         ..
     } = spec
     {
-        // A semi/anti join analyzed after its left side (or inner join) was
-        // rewritten as a derived step keeps the original subplan's field
-        // names.  Map the old left key spelling onto the rewritten key, and
-        // map a matched right key onto the materialized left key.
-        let mut key_aliases: HashMap<String, String> = HashMap::new();
-        if right_aggregate.is_some()
-            && let LogicalPlan::Join(join) = peel(subplan)
-        {
-            let simple_column = |expr: &Expr| -> Option<String> {
-                let mut value = expr;
-                while let Expr::Alias(alias) = value {
-                    value = &alias.expr;
-                }
-                match value {
-                    Expr::Column(column) => Some(column.name.clone()),
-                    _ => None,
-                }
-            };
-            let mut key_index = 0;
-            for (left_expr, right_expr) in &join.on {
-                let Some(right_name) = simple_column(right_expr) else {
-                    continue;
-                };
-                if !right_keys.contains(&right_name) {
-                    continue;
-                }
-                if let (Some(left_name), Some(new_left)) =
-                    (simple_column(left_expr), join_keys.get(key_index))
-                    && &left_name != new_left
-                {
-                    key_aliases.insert(left_name, new_left.clone());
-                }
-                key_index += 1;
-            }
-        }
-        let mut mapping = Vec::with_capacity(fields.len() * 2);
-        let mut counts: HashMap<&str, usize> = HashMap::new();
-        for (_, field) in subplan.schema().iter() {
-            *counts.entry(field.name().as_str()).or_default() += 1;
-        }
-        for (qualifier, field) in subplan.schema().iter() {
-            let name = field.name();
-            let column = if let Some(renamed) = key_aliases.get(name) {
-                renamed.clone()
-            } else if right_aggregate.is_none() {
-                matched_right_key_column(join_keys, right_keys, name)
-                    .unwrap_or_else(|| name.clone())
-            } else {
-                name.clone()
-            };
-            if let Some(qualifier) = qualifier {
-                mapping.push((format!("{qualifier}.{name}"), column.clone()));
-            }
-            if counts.get(name.as_str()) == Some(&1) || qualifier.is_none() {
-                mapping.push((name.clone(), column));
-            }
-        }
-        return Ok(mapping);
+        return semi_anti_output_mapping(
+            join_keys,
+            right_keys,
+            right_aggregate.as_deref(),
+            output_columns,
+            subplan,
+        );
     }
     if let ViewSpec::Join {
         join_keys,
         right_keys,
         key_exprs,
         output_columns,
-        left_value,
-        right_value,
         ..
     } = spec
     {
-        return join_output_mapping(
+        let fields = join_output_mapping_fields(
             join_keys,
             right_keys,
             key_exprs,
             output_columns,
-            left_value,
-            right_value,
+            true,
+            false,
+            subplan,
+        )?;
+        return Ok(DerivedOutputMapping::from_fields(fields));
+    }
+    if let ViewSpec::FullJoin {
+        join_keys,
+        right_keys,
+        key_exprs,
+        output_columns,
+        ..
+    } = spec
+    {
+        let fields = join_output_mapping_fields(
+            join_keys,
+            right_keys,
+            key_exprs,
+            output_columns,
+            false,
             true,
             subplan,
-        );
+        )?;
+        return Ok(DerivedOutputMapping::from_fields(fields));
     }
     if let ViewSpec::LeftJoin {
         join_keys,
         right_keys,
         key_exprs,
         output_columns,
-        left_value,
-        right_value,
-        ..
-    }
-    | ViewSpec::FullJoin {
-        join_keys,
-        right_keys,
-        key_exprs,
-        output_columns,
-        left_value,
-        right_value,
         ..
     }
     | ViewSpec::LookupJoin {
@@ -1596,21 +1763,19 @@ fn derived_output_mapping(
         right_keys,
         key_exprs,
         output_columns,
-        left_value,
-        right_value,
         ..
     } = spec
     {
-        return join_output_mapping(
+        let fields = join_output_mapping_fields(
             join_keys,
             right_keys,
             key_exprs,
             output_columns,
-            left_value,
-            right_value,
+            false,
             false,
             subplan,
-        );
+        )?;
+        return Ok(DerivedOutputMapping::from_fields(fields));
     }
     if let ViewSpec::MultiJoin { columns, .. } = spec {
         // The multi-join materializes the join's fields in order; the
@@ -1644,7 +1809,7 @@ fn derived_output_mapping(
                 for (_, field) in schema.iter() {
                     *counts.entry(field.name().clone()).or_default() += 1;
                 }
-                return Ok(schema
+                let rename = schema
                     .iter()
                     .zip(columns)
                     .map(|((qualifier, field), column)| {
@@ -1657,7 +1822,32 @@ fn derived_output_mapping(
                         };
                         (name, column.name.clone())
                     })
-                    .collect());
+                    .collect();
+                let aligned_top =
+                    schema.fields().len() == fields.len()
+                        && schema.fields().iter().zip(fields).all(
+                            |(schema_field, field)| schema_field.name() == field.name(),
+                        );
+                let positional = if aligned_top {
+                    columns
+                        .iter()
+                        .map(|column| Some(column.name.clone()))
+                        .collect()
+                } else {
+                    fields
+                        .iter()
+                        .map(|field| {
+                            columns
+                                .iter()
+                                .find(|column| {
+                                    column.name == *field.name()
+                                        || column.column == *field.name()
+                                })
+                                .map(|column| column.name.clone())
+                        })
+                        .collect()
+                };
+                return Ok(DerivedOutputMapping { rename, positional });
             }
         }
     }
@@ -1666,16 +1856,26 @@ fn derived_output_mapping(
     {
         // The chain materializes the projection in order, so a column whose
         // layout name was uniquified still maps from the subplan's field.
-        return Ok(fields
+        let rename = fields
             .iter()
             .zip(output_columns)
             .map(|(field, column)| (field.name().clone(), column.name.clone()))
-            .collect());
+            .collect();
+        let positional = output_columns
+            .iter()
+            .map(|column| Some(column.name.clone()))
+            .collect();
+        return Ok(DerivedOutputMapping { rename, positional });
     }
-    Ok(fields
+    let rename = fields
         .iter()
         .map(|field| (field.name().clone(), field.name().clone()))
-        .collect())
+        .collect();
+    let positional = fields
+        .iter()
+        .map(|field| Some(field.name().clone()))
+        .collect();
+    Ok(DerivedOutputMapping { rename, positional })
 }
 
 /// A final projection folded into a sink: the sink reads the row's derived
@@ -2544,11 +2744,11 @@ impl IvmSqlExecutor {
                     .collect::<Vec<_>>()
             ));
         }
-        let state_map = derived_output_mapping(&state_spec, &plan)?
-            .into_iter()
-            .collect::<HashMap<_, _>>();
+        let state_mapping = derived_output_mapping(&state_spec, &plan)?;
         let mut positional = HashMap::new();
-        for (target, select) in target_fields.iter().zip(select_fields) {
+        for (index, (target, select)) in
+            target_fields.iter().zip(select_fields).enumerate()
+        {
             if crate::table::normalize_data_type(target.data_type())
                 != crate::table::normalize_data_type(select.data_type())
             {
@@ -2561,10 +2761,20 @@ impl IvmSqlExecutor {
                     select.data_type()
                 ));
             }
-            let source = state_map
-                .get(select.name())
+            // The sink maps target columns by position, so the state column
+            // comes from the select field at the same position, never from a
+            // bare-name lookup that duplicate output names could mislead.
+            let source = state_mapping
+                .positional
+                .get(index)
                 .cloned()
-                .unwrap_or_else(|| select.name().clone());
+                .flatten()
+                .ok_or_else(|| {
+                    rootcause::report!(
+                        "the maintenance state does not materialize select column {}",
+                        select.name()
+                    )
+                })?;
             if expected.field_with_name(&source).is_err() {
                 return Err(rootcause::report!(
                     "the maintenance state does not materialize select column {}",
@@ -3410,12 +3620,12 @@ impl IvmSqlExecutor {
         // skip creating a new one).
         let spec_key = format!("spec:{}", definition_hash(&spec)?);
         if let Some(step) = caches.derived.get(&spec_key).cloned() {
-            let mapping = derived_output_mapping(&spec, subplan)?;
+            let mapping = derived_output_mapping(&spec, subplan)?.rename;
             return Ok((step.table, step.view_id, mapping));
         }
         // The materialized columns must cover every subplan output field
         // (the replacement projection renames them back).
-        let mapping = derived_output_mapping(&spec, subplan)?;
+        let mapping = derived_output_mapping(&spec, subplan)?.rename;
         let schema = expected_mv_schema(&spec, tables)?;
         for (_, column) in &mapping {
             if schema.field_with_name(column).is_err() {
