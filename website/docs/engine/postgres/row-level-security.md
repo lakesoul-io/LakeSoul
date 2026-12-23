@@ -210,6 +210,21 @@ is still governed by the command policies, and the returned rows are filtered
 by the `SELECT` policies and require `SELECT` on every returned column.
 `DELETE ... RETURNING` passes through the `SELECT` policies too.
 
+:::caution[Primary key conflicts can reveal hidden rows]
+
+Primary key checks include rows that `SELECT` policies hide from the writer.
+If the proposed row passes `INSERT` checks but conflicts with a hidden row,
+a plain `INSERT` reports `23505` (duplicate key). With `ON CONFLICT DO NOTHING`,
+the affected row count can reveal that the key already exists, even though
+the writer cannot read the conflicting row.
+
+If IDs are unique within each tenant, use a composite primary key such as
+`(tenant_id, id)` and enforce the writer's tenant with `WITH CHECK` on
+`INSERT` and `UPDATE`. This keeps the same ID in different tenants from
+causing a conflict.
+
+:::
+
 ### Policy expressions
 
 A policy expression is a boolean SQL expression over the table's own columns
