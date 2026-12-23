@@ -58,7 +58,7 @@ const config = {
           remarkPlugins: [
             [variableInjector, {
               replacements: {
-                VERSION: '4.0.0',
+                VERSION: '4.1.0',
                 CURRENT_YEAR: new Date().getFullYear()
               }
             }]
