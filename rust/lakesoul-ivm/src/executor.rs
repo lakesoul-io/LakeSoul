@@ -335,6 +335,79 @@ fn rewrite_filter_columns(filter: &str, mapping: &HashMap<String, String>) -> St
     out
 }
 
+/// Structural identity of a derived join step ignoring which of its output
+/// columns this consumer needs.  The same join analyzed for an outer query
+/// and for a subquery over it (Q11's aggregate source and HAVING lookup)
+/// prunes different payload columns, so their specs differ only in the
+/// output column set; the wider step's table then serves both consumers
+/// (reuse re-checks that the cached schema exposes the mapped columns).
+/// Returns `None` for shapes whose output set is part of their identity.
+fn spec_dedup_key(spec: &ViewSpec) -> Option<String> {
+    let mut normalized = spec.clone();
+    let supported = match &mut normalized {
+        ViewSpec::Join {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::LookupJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::CrossJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::LeftJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        }
+        | ViewSpec::FullJoin {
+            output_columns,
+            left_value,
+            right_value,
+            payload_names,
+            ..
+        } => {
+            output_columns.clear();
+            left_value.clear();
+            right_value.clear();
+            payload_names.clear();
+            true
+        }
+        ViewSpec::MultiJoin { columns, .. } => {
+            columns.clear();
+            true
+        }
+        ViewSpec::MultiLookupJoin { output_columns, .. } => {
+            output_columns.clear();
+            true
+        }
+        ViewSpec::SemiAnti { output_columns, .. } => {
+            output_columns.clear();
+            true
+        }
+        _ => false,
+    };
+    if !supported {
+        return None;
+    }
+    definition_hash(&normalized)
+        .ok()
+        .map(|hash| format!("specdup:{hash}"))
+}
+
 fn plan_key(plan: &LogicalPlan) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in format!("{plan:?}").bytes() {
@@ -1508,24 +1581,41 @@ fn derived_output_mapping(
     tables: &HashMap<String, IvmTable>,
 ) -> Result<DerivedOutputMapping> {
     let fields = subplan.schema().fields();
-    if matches!(spec, ViewSpec::SumCount { .. }) {
+    if let ViewSpec::SumCount { group_keys, .. } = spec {
         // The optimizer may prune a group key above the aggregate while the
         // MV still materializes it; peel plain projections and map fields by
         // their aggregate output name.
         let mut node = peel(subplan);
         let mut projection: Option<&datafusion::logical_expr::Projection> = None;
-        while let LogicalPlan::Projection(inner) = node {
-            if !inner.expr.iter().all(|expr| {
-                let mut value = expr;
-                while let Expr::Alias(alias) = value {
-                    value = &alias.expr;
+        loop {
+            match node {
+                LogicalPlan::Projection(inner) => {
+                    if !inner.expr.iter().all(|expr| {
+                        let mut value = expr;
+                        while let Expr::Alias(alias) = value {
+                            value = &alias.expr;
+                        }
+                        matches!(value, Expr::Column(_))
+                    }) {
+                        // An aliased aggregate-output projection between
+                        // the filter and the aggregate: record it for
+                        // source resolution and peel to the aggregate.
+                        if matches!(peel(&inner.input), LogicalPlan::Aggregate(_)) {
+                            projection = Some(inner);
+                            node = peel(&inner.input);
+                            continue;
+                        }
+                        break;
+                    }
+                    projection = Some(inner);
+                    node = peel(&inner.input);
                 }
-                matches!(value, Expr::Column(_))
-            }) {
-                break;
+                // A HAVING clause plans as a Filter over the aggregate.
+                LogicalPlan::Filter(filter) => {
+                    node = peel(&filter.input);
+                }
+                _ => break,
             }
-            projection = Some(inner);
-            node = peel(&inner.input);
         }
         let LogicalPlan::Aggregate(aggregate) = node else {
             return Err(rootcause::report!(
@@ -1535,8 +1625,15 @@ fn derived_output_mapping(
         };
         let groups = aggregate.group_expr.len();
         let mut targets = HashMap::new();
-        for field in aggregate.schema.fields().iter().take(groups) {
-            targets.insert(field.name().clone(), field.name().clone());
+        for (index, field) in aggregate.schema.fields().iter().take(groups).enumerate() {
+            // The materialized key column carries the spec's group key
+            // name, which may be a synthesized identifier when the
+            // aggregate output field is named by its expression text.
+            let column = group_keys
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| field.name().clone());
+            targets.insert(field.name().clone(), column);
         }
         for (index, expr) in aggregate.aggr_expr.iter().enumerate() {
             targets.insert(
@@ -1559,6 +1656,10 @@ fn derived_output_mapping(
                         }
                         match value {
                             Expr::Column(column) => column.name.clone(),
+                            // An aliased aggregate output resolves by its
+                            // aggregate schema name, which is how the
+                            // targets map above is keyed.
+                            Expr::AggregateFunction(_) => value.schema_name().to_string(),
                             _ => field.name().clone(),
                         }
                     }
@@ -2005,9 +2106,13 @@ fn replace_plan(
     target: &LogicalPlan,
     replacement: &LogicalPlan,
 ) -> Result<LogicalPlan> {
+    // A derived source inside a scalar subquery (a HAVING/WHERE comparison)
+    // lives in an expression, not in the plan tree `transform_up` walks;
+    // descend into subquery plans as well or the replacement silently
+    // no-ops and the retry loop spins on the same error forever.
     let transformed = plan
         .clone()
-        .transform_up(|node| {
+        .transform_up_with_subqueries(|node| {
             if &node == target {
                 // A marker may cover a subquery alias (`(SELECT ...) x`);
                 // keep the alias around the replacement so the parent's
@@ -3706,11 +3811,28 @@ impl IvmSqlExecutor {
         }
         // Two occurrences of the same CTE may differ only in relation aliases;
         // their normalized specs are identical, so reuse the step table (and
-        // skip creating a new one).
+        // skip creating a new one).  The structural key additionally ignores
+        // the output column set: the same join analyzed for the outer query
+        // and for a HAVING/IN subquery over it (Q11) prunes different payload
+        // columns, but the wider step's table serves both — reuse is gated
+        // on the cached schema exposing every column this context maps to.
         let spec_key = format!("spec:{}", definition_hash(&spec)?);
-        if let Some(step) = caches.derived.get(&spec_key).cloned() {
+        let dedup_key = spec_dedup_key(&spec);
+        let cached = caches.derived.get(&spec_key).cloned().or_else(|| {
+            dedup_key
+                .as_ref()
+                .and_then(|key| caches.derived.get(key).cloned())
+        });
+        if let Some(step) = cached {
             let mapping = derived_output_mapping(&spec, subplan, tables)?.rename;
-            return Ok((step.table, step.view_id, mapping));
+            if mapping
+                .iter()
+                .all(|(_, column)| step.table.schema.field_with_name(column).is_ok())
+            {
+                return Ok((step.table, step.view_id, mapping));
+            }
+            // The cached step does not expose this context's columns;
+            // fall through and materialize a dedicated one.
         }
         // The materialized columns must cover every subplan output field
         // (the replacement projection renames them back).
@@ -3872,6 +3994,13 @@ impl IvmSqlExecutor {
                 mapping: mapping.clone(),
             },
         );
+        if let Some(key) = &dedup_key {
+            caches.derived.entry(key.clone()).or_insert(CachedDerived {
+                table: table.clone(),
+                view_id: view_id.clone(),
+                mapping: mapping.clone(),
+            });
+        }
         Ok((table, view_id, mapping))
     }
 

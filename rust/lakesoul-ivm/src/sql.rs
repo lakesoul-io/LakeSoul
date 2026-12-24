@@ -6,7 +6,8 @@ use crate::runtime::{
     IVM_NONNULL_COUNT_COLUMN, IVM_RIGHT_AGG_COLUMN, IVM_SUM_COLUMN, IVM_VALUE_COLUMN,
     JoinKeyExprs, JoinOutputColumn, JoinSide, LeftAggregateOutput, LookupChainColumn,
     LookupChainSource, LookupChainStep, MinMaxKind, MultiAggSpec, MultiJoinColumn,
-    MultiJoinCondition, MultiJoinKey, MultiJoinSource, RowScalarSpec, ScalarTableSpec,
+    MultiJoinCondition, MultiJoinKey, MultiJoinSource, RowScalarAggregateSpec,
+    RowScalarComparison, RowScalarSpec, RowScalarValueSpec, ScalarTableSpec,
     SemiAntiCondition, UnionSourceSpec, VarianceKind, ViewSpec, WindowColumn,
     WindowFunction, WindowGroupSpec, approx_distinct_output_column,
     approx_percentile_output_column, bool_agg_output_column, encode_data_type,
@@ -245,7 +246,7 @@ pub fn analyze_select(
                     try_analyze_guarded_count(Some(projection), filter, tables, request)?
                 {
                     spec
-                } else if let Some((aggregate, having)) =
+                } else if let Some((aggregate, having, _)) =
                     having_aggregate(&projection.input)
                 {
                     analyze_aggregate(
@@ -277,8 +278,9 @@ pub fn analyze_select(
             if let Some(spec) = try_analyze_guarded_count(None, filter, tables, request)?
             {
                 spec
-            } else if let Some((aggregate, having)) = having_aggregate(plan) {
-                analyze_aggregate(aggregate, None, &having, tables, request)?
+            } else if let Some((aggregate, having, intermediate)) = having_aggregate(plan)
+            {
+                analyze_aggregate(aggregate, intermediate, &having, tables, request)?
             } else {
                 analyze_row(plan, tables, request)?
             }
@@ -333,23 +335,29 @@ pub fn analyze_select(
 }
 /// The aggregate under one or more filters (a `HAVING` clause) together with
 /// the predicates, when the plan has that shape.
-fn having_aggregate(plan: &LogicalPlan) -> Option<(&Aggregate, Vec<Expr>)> {
+fn having_aggregate(
+    plan: &LogicalPlan,
+) -> Option<(&Aggregate, Vec<Expr>, Option<&Projection>)> {
     let mut node = peel(plan);
     let mut conjuncts = Vec::new();
     while let LogicalPlan::Filter(filter) = node {
         conjuncts.extend(split_conjunction(&filter.predicate).into_iter().cloned());
         node = peel(&filter.input);
     }
-    // The optimizer may keep a plain projection between the filter and the
-    // aggregate (the projection only reorders the materialized columns).
+    // The optimizer may keep a projection between the filter and the
+    // aggregate (renaming or reordering the materialized columns); it is
+    // the projection `analyze_aggregate` should name outputs by when
+    // there is no projection above the filter.
+    let mut intermediate = None;
     if let LogicalPlan::Projection(projection) = node
-        && is_plain_projection(projection)
+        && matches!(peel(&projection.input), LogicalPlan::Aggregate(_))
     {
+        intermediate = Some(projection);
         node = peel(&projection.input);
     }
     match node {
         LogicalPlan::Aggregate(aggregate) if !conjuncts.is_empty() => {
-            Some((aggregate, conjuncts))
+            Some((aggregate, conjuncts, intermediate))
         }
         _ => None,
     }
@@ -767,9 +775,14 @@ fn projection_alias(projection: &Projection, target: &Expr) -> Option<String> {
             inner = &alias.expr;
         }
         // The optimized plan references the window node's output by a column
-        // named after the window expression.
+        // named after the window expression.  Relations may differ between
+        // the projection and the grouping expression after a derived step
+        // replaced a source (the step scan's columns are unqualified), so
+        // also compare with relations stripped.
         let matches = inner == target
-            || matches!(inner, Expr::Column(column) if column.name == target_display);
+            || matches!(inner, Expr::Column(column) if column.name == target_display)
+            || (strip_relations(inner.clone()).ok().as_ref() == Some(target)
+                || strip_relations(target.clone()).ok().as_ref() == Some(inner));
         if matches {
             // Ignore the alias DataFusion generates from the expression text
             // when the user did not name the column.

@@ -52,8 +52,15 @@ pub(super) fn analyze_row(
     request: &AnalyzeRequest,
 ) -> Result<ViewSpec> {
     let mut scalars = Vec::new();
-    let (source, output_columns, output_exprs, filter) =
-        collect_row(plan, tables, &mut scalars)?;
+    let mut scalar_values = Vec::new();
+    let mut direction_poisoned = false;
+    let (source, output_columns, output_exprs, filter) = collect_row(
+        plan,
+        tables,
+        &mut scalars,
+        &mut scalar_values,
+        &mut direction_poisoned,
+    )?;
     if !scalars.is_empty() && source.primary_keys.is_empty() {
         return Err(unsupported(
             "a scalar subquery in a filter needs a keyed source",
@@ -93,6 +100,36 @@ pub(super) fn analyze_row(
             }
         }
     }
+    // Record which bound inputs the MV carries unchanged under their source
+    // names; only those may be evaluated directly against MV rows.
+    for value in &mut scalar_values {
+        let Some(comparison) = value.comparison.as_mut() else {
+            continue;
+        };
+        let unchanged = comparison
+            .columns
+            .iter()
+            .filter(|column| {
+                if output_columns.is_empty() {
+                    return source.schema.field_with_name(column).is_ok();
+                }
+                let Some(index) = output_columns
+                    .iter()
+                    .position(|candidate| candidate == *column)
+                else {
+                    return false;
+                };
+                if output_exprs.is_empty() {
+                    return true;
+                }
+                output_exprs
+                    .get(index)
+                    .is_some_and(|expression| expression == *column)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        comparison.unchanged_columns = unchanged;
+    }
     Ok(ViewSpec::Row {
         view_id: request.view_id.clone(),
         source_table_id: source.table_id.clone(),
@@ -103,7 +140,14 @@ pub(super) fn analyze_row(
         scalar: if scalars.is_empty() {
             None
         } else {
-            Some(RowScalarSpec { tables: scalars })
+            Some(RowScalarSpec {
+                tables: scalars,
+                values: if direction_poisoned {
+                    Vec::new()
+                } else {
+                    scalar_values
+                },
+            })
         },
     })
 }
@@ -112,10 +156,18 @@ pub(super) fn collect_row(
     plan: &LogicalPlan,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<RowParts> {
     match peel(plan) {
         LogicalPlan::Projection(projection) => {
-            let (source, _, _, filter) = collect_row(&projection.input, tables, scalars)?;
+            let (source, _, _, filter) = collect_row(
+                &projection.input,
+                tables,
+                scalars,
+                scalar_values,
+                direction_poisoned,
+            )?;
             let mut names = Vec::with_capacity(projection.expr.len());
             let mut exprs = Vec::with_capacity(projection.expr.len());
             for expr in &projection.expr {
@@ -166,11 +218,22 @@ pub(super) fn collect_row(
             Ok((source, Some(names), exprs, filter))
         }
         LogicalPlan::Filter(filter) => {
-            let (source, output_columns, output_exprs, previous) =
-                collect_row(&filter.input, tables, scalars)?;
+            let (source, output_columns, output_exprs, previous) = collect_row(
+                &filter.input,
+                tables,
+                scalars,
+                scalar_values,
+                direction_poisoned,
+            )?;
             let filter = Some(combine_filter(
                 previous,
-                render_scalar_filter(&filter.predicate, tables, scalars)?,
+                render_scalar_filter(
+                    &filter.predicate,
+                    tables,
+                    scalars,
+                    scalar_values,
+                    direction_poisoned,
+                )?,
             ));
             Ok((source, output_columns, output_exprs, filter))
         }
@@ -189,7 +252,13 @@ pub(super) fn collect_row(
                 source,
                 output_columns,
                 Vec::new(),
-                scalar_scan_filter(&scan.filters, tables, scalars)?,
+                scalar_scan_filter(
+                    &scan.filters,
+                    tables,
+                    scalars,
+                    scalar_values,
+                    direction_poisoned,
+                )?,
             ))
         }
         other if derived_sourceable(other) => {
@@ -224,12 +293,20 @@ fn scalar_scan_filter(
     filters: &[Expr],
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<Option<String>> {
     let mut filter: Option<String> = None;
     for predicate in filters {
         filter = Some(combine_filter(
             filter,
-            render_scalar_filter(predicate, tables, scalars)?,
+            render_scalar_filter(
+                predicate,
+                tables,
+                scalars,
+                scalar_values,
+                direction_poisoned,
+            )?,
         ));
     }
     Ok(filter)
@@ -241,10 +318,18 @@ fn render_scalar_filter(
     expr: &Expr,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<String> {
     let mut terms = Vec::new();
     for conjunct in split_conjunction(expr) {
-        terms.push(render_scalar_term(conjunct, tables, scalars)?);
+        terms.push(render_scalar_term(
+            conjunct,
+            tables,
+            scalars,
+            scalar_values,
+            direction_poisoned,
+        )?);
     }
     Ok(terms.join(" AND "))
 }
@@ -255,6 +340,8 @@ fn render_scalar_term(
     expr: &Expr,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
+    scalar_values: &mut Vec<RowScalarValueSpec>,
+    direction_poisoned: &mut bool,
 ) -> Result<String> {
     if !contains_scalar_subquery(expr) {
         return render_filter(expr);
@@ -277,34 +364,140 @@ fn render_scalar_term(
             ));
         }
     };
-    match (binary.left.as_ref(), binary.right.as_ref()) {
-        (Expr::ScalarSubquery(subquery), other) if !contains_scalar_subquery(other) => {
-            Ok(format!(
-                "({}) {operator} {}",
-                render_scalar_subquery(subquery, tables, scalars)?,
-                render_filter(other)?
-            ))
+    // The passing set's direction as the scalar grows: `other > subq`
+    // shrinks it, `subq > other` grows it; equality is not monotonic and
+    // poisons the direction for the whole filter.
+    let (decreasing, rendered, sql, aggregate, comparison, result) =
+        match (binary.left.as_ref(), binary.right.as_ref()) {
+            (Expr::ScalarSubquery(subquery), other)
+                if !contains_scalar_subquery(other) =>
+            {
+                let (sql, aggregate, result) =
+                    render_scalar_subquery(subquery, tables, scalars)?;
+                let decreasing = match binary.op {
+                    Operator::Gt | Operator::GtEq => Some(false),
+                    Operator::Lt | Operator::LtEq => Some(true),
+                    _ => None,
+                };
+                let comparison = plain_column_comparison(other, flip_operator(binary.op));
+                (
+                    decreasing,
+                    format!("({sql}) {operator} {}", render_filter(other)?),
+                    sql,
+                    aggregate,
+                    comparison,
+                    result,
+                )
+            }
+            (other, Expr::ScalarSubquery(subquery))
+                if !contains_scalar_subquery(other) =>
+            {
+                let (sql, aggregate, result) =
+                    render_scalar_subquery(subquery, tables, scalars)?;
+                let decreasing = match binary.op {
+                    Operator::Gt | Operator::GtEq => Some(true),
+                    Operator::Lt | Operator::LtEq => Some(false),
+                    _ => None,
+                };
+                let comparison = plain_column_comparison(other, binary.op);
+                (
+                    decreasing,
+                    format!("{} {operator} ({sql})", render_filter(other)?),
+                    sql,
+                    aggregate,
+                    comparison,
+                    result,
+                )
+            }
+            _ => {
+                return Err(unsupported(
+                    "a scalar subquery is only maintained standalone in a comparison",
+                ));
+            }
+        };
+    match decreasing {
+        None => *direction_poisoned = true,
+        Some(decreasing) => match scalar_values.iter_mut().find(|value| value.sql == sql)
+        {
+            Some(existing) if existing.decreasing != decreasing => {
+                *direction_poisoned = true;
+            }
+            Some(existing) => {
+                if existing.aggregate.is_none() {
+                    existing.aggregate = aggregate;
+                }
+                if existing.comparison.is_none() {
+                    existing.comparison = comparison;
+                }
+            }
+            None => scalar_values.push(RowScalarValueSpec {
+                sql,
+                decreasing,
+                aggregate,
+                comparison,
+                result,
+            }),
+        },
+    }
+    Ok(rendered)
+}
+
+/// Normalize a plain-column comparison to have the column expression on the
+/// left.  The optimizer may coerce the column to the scalar's type with a
+/// CAST, which is part of the rendered expression.
+fn plain_column_comparison(
+    expr: &Expr,
+    operator: Operator,
+) -> Option<RowScalarComparison> {
+    let operator = match operator {
+        Operator::Gt => ">",
+        Operator::GtEq => ">=",
+        Operator::Lt => "<",
+        Operator::LtEq => "<=",
+        _ => return None,
+    };
+    let mut columns = Vec::new();
+    expr.apply(|node| {
+        if let Expr::Column(column) = node
+            && !columns.contains(&column.name)
+        {
+            columns.push(column.name.clone());
         }
-        (other, Expr::ScalarSubquery(subquery)) if !contains_scalar_subquery(other) => {
-            Ok(format!(
-                "{} {operator} ({})",
-                render_filter(other)?,
-                render_scalar_subquery(subquery, tables, scalars)?
-            ))
-        }
-        _ => Err(unsupported(
-            "a scalar subquery is only maintained standalone in a comparison",
-        )),
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+    if columns.is_empty() {
+        return None;
+    }
+    Some(RowScalarComparison {
+        expr: render_filter(expr).ok()?,
+        columns,
+        unchanged_columns: Vec::new(),
+        operator: operator.to_string(),
+    })
+}
+
+/// Reverse a comparison operator when moving the scalar subquery from the
+/// left side to the right side (`scalar < col` is `col > scalar`).
+fn flip_operator(operator: Operator) -> Operator {
+    match operator {
+        Operator::Gt => Operator::Lt,
+        Operator::GtEq => Operator::LtEq,
+        Operator::Lt => Operator::Gt,
+        Operator::LtEq => Operator::GtEq,
+        other => other,
     }
 }
 
 /// Render one scalar subquery to self-contained SQL over its tables, which the
-/// refresh registers under the names the SQL refers to.
+/// refresh registers under the names the SQL refers to.  When the subquery is
+/// a decomposable global aggregate over one filtered table, its incremental
+/// description is returned alongside the SQL.
 fn render_scalar_subquery(
     subquery: &Subquery,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
-) -> Result<String> {
+) -> Result<(String, Option<RowScalarAggregateSpec>, String)> {
     if !subquery.outer_ref_columns.is_empty() {
         return Err(unsupported("a correlated scalar subquery"));
     }
@@ -342,7 +535,56 @@ fn render_scalar_subquery(
     }
     let statement = datafusion::sql::unparser::plan_to_sql(&subquery.subquery)
         .map_err(|error| unsupported(format!("a scalar subquery {error}")))?;
-    Ok(statement.to_string())
+    let result =
+        encode_data_type(aggregate.schema.field(0).data_type()).unwrap_or_default();
+    // Recognize the incremental aggregate shape without making analysis fail
+    // for other scalar subqueries: unsupported shapes simply omit it and the
+    // refresh keeps evaluating the SQL.
+    let aggregate_spec = scalar_aggregate_spec(aggregate, tables).ok().flatten();
+    Ok((statement.to_string(), aggregate_spec, result))
+}
+
+/// The incremental description of a scalar subquery's global aggregate, when
+/// it is a single non-distinct `AVG`/`SUM` over one filtered table whose
+/// result is a double (the filter comparison can then use the maintained
+/// value rendered as a literal of that result type).  Decimal aggregates use
+/// the typed scalar evaluation path instead of the floating-point accumulator.
+fn scalar_aggregate_spec(
+    aggregate: &Aggregate,
+    tables: &HashMap<String, IvmTable>,
+) -> Result<Option<RowScalarAggregateSpec>> {
+    if !aggregate.group_expr.is_empty() || aggregate.aggr_expr.len() != 1 {
+        return Ok(None);
+    }
+    let result_type = aggregate.schema.field(0).data_type().clone();
+    if !matches!(result_type, DataType::Float64) {
+        return Ok(None);
+    }
+    let Expr::AggregateFunction(function) = &aggregate.aggr_expr[0] else {
+        return Ok(None);
+    };
+    let function_name = function.func.name().to_ascii_lowercase();
+    if !matches!(function_name.as_str(), "avg" | "sum") {
+        return Ok(None);
+    }
+    if function.params.distinct || function.params.filter.is_some() {
+        return Ok(None);
+    }
+    if function.params.args.len() != 1 {
+        return Ok(None);
+    }
+    let (source, filter) =
+        collect_filtered_source(&aggregate.input, tables, "a scalar subquery")?;
+    let Ok(argument) = render_expression(&function.params.args[0]) else {
+        return Ok(None);
+    };
+    Ok(Some(RowScalarAggregateSpec {
+        table_id: source.table_id.clone(),
+        function: function_name,
+        argument: Some(argument),
+        filter,
+        result: encode_data_type(&result_type)?,
+    }))
 }
 
 /// The aggregate family: SUM/COUNT, MIN/MAX and COUNT(DISTINCT)/SUM(DISTINCT).

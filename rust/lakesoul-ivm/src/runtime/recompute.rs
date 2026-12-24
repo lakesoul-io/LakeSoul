@@ -9,8 +9,9 @@
 use super::*;
 
 use arrow::array::{ArrayRef, Int64Array, StringArray};
-use datafusion::common::ScalarValue;
+use datafusion::common::{Column, ScalarValue};
 use datafusion::prelude::{col, lit};
+use datafusion::sql::unparser::Unparser;
 
 use crate::metadata::{PartitionVersion, StateRole};
 use crate::table::{
@@ -204,18 +205,6 @@ fn call_inner(call: &str) -> Option<&str> {
     let open = call.find('(')?;
     let close = call.rfind(')')?;
     (close == call.len() - 1 && close > open).then(|| &call[open + 1..close])
-}
-
-/// A weight alias that cannot collide with a source column, so a source
-/// column literally named `w` does not make the signed contribution ambiguous.
-fn unique_weight_alias(schema: &Schema) -> String {
-    let mut alias = "__ivm_w".to_string();
-    let mut suffix = 0usize;
-    while schema.field_with_name(&alias).is_ok() {
-        suffix += 1;
-        alias = format!("__ivm_w_{suffix}");
-    }
-    alias
 }
 
 /// The rendered argument of the SUM measure with this output column.
@@ -967,6 +956,8 @@ pub struct HavingLookup {
     pub column: String,
     /// An optional filter the lookup rows must satisfy.
     pub filter: Option<String>,
+    /// Whether the passing set shrinks as the lookup value grows.
+    pub decreasing: bool,
 }
 
 impl MultiAggView {
@@ -1056,6 +1047,7 @@ impl MultiAggView {
                     right_keys: lookup.right_keys.clone(),
                     column: lookup.column.clone(),
                     filter: lookup.filter.clone(),
+                    decreasing: lookup.decreasing,
                 }
             }),
             state_table_id: self.state.as_ref().map(|state| state.table_id.clone()),
@@ -1090,6 +1082,8 @@ impl MultiAggView {
                 right_keys: lookup.right_keys.as_slice(),
                 column: lookup.column.as_str(),
                 filter: lookup.filter.as_deref(),
+                decreasing: lookup.decreasing,
+                precomputed: false,
             }),
             filter: self.filter.as_deref(),
             having: self.having.as_deref(),
@@ -2278,6 +2272,12 @@ pub(super) struct RecomputeLookup<'a> {
     pub(super) column: &'a str,
     /// An optional filter the lookup rows must satisfy.
     pub(super) filter: Option<&'a str>,
+    /// Whether the passing set shrinks as the lookup value grows.
+    pub(super) decreasing: bool,
+    /// The registered `lookup` frame already carries the aggregate value
+    /// (an incrementally maintained global total) under [`Self::column`],
+    /// so the join clause reads that column instead of re-aggregating.
+    pub(super) precomputed: bool,
 }
 
 pub(super) struct RecomputeParts<'a> {
@@ -2916,6 +2916,21 @@ fn validate_multi_agg_view(view: &MultiAggView) -> Result<()> {
 /// non-NULL tuples of a deduplicated subquery instead.
 /// Project the lookup delta onto the joined group key names, so it can take
 /// part in the affected-group union.
+/// Materialize `batches` while preserving `schema` when the result has no
+/// rows.  DataFusion's `read_batches` derives the schema from the first batch
+/// and otherwise produces a zero-field frame.
+fn materialize_batches(
+    context: &SessionContext,
+    batches: Vec<RecordBatch>,
+    schema: &SchemaRef,
+) -> Result<DataFrame> {
+    if batches.is_empty() {
+        dataframe(context, Vec::new(), schema)
+    } else {
+        Ok(context.read_batches(batches)?)
+    }
+}
+
 fn project_lookup_keys(
     frame: DataFrame,
     lookup: &RecomputeLookup<'_>,
@@ -2948,6 +2963,9 @@ fn lookup_from(parts: &RecomputeParts<'_>) -> String {
         .lookup
         .as_ref()
         .expect("a lookup clause needs the lookup source");
+    if lookup.precomputed {
+        return "lookup".to_string();
+    }
     if !lookup.table.primary_keys.is_empty() {
         format!(
             "lookup where {}{}",
@@ -2969,11 +2987,13 @@ fn lookup_join(parts: &RecomputeParts<'_>, left_alias: Option<&str>) -> String {
     let from = lookup_from(parts);
     let column = quote_ident(lookup.column);
     let right_keys = quoted_list(lookup_right_keys(lookup));
+    let aggregate = if lookup.precomputed {
+        column.clone()
+    } else {
+        lookup.aggregate.to_string()
+    };
     if lookup.join_keys.is_empty() {
-        return format!(
-            " cross join (select {} as {column} from {from}) l",
-            lookup.aggregate
-        );
+        return format!(" cross join (select {aggregate} as {column} from {from}) l");
     }
     let frame = format!(
         "select {right_keys}, {} as {column} from {from} group by {right_keys}",
@@ -3036,6 +3056,44 @@ fn recompute_refresh_sql(
     epoch: i64,
     lookup_changed: bool,
 ) -> String {
+    recompute_refresh_sql_with_lookup(parts, epoch, lookup_changed, false)
+}
+
+fn recompute_refresh_sql_with_lookup(
+    parts: &RecomputeParts<'_>,
+    epoch: i64,
+    lookup_changed: bool,
+    precomputed_lookup: bool,
+) -> String {
+    let precomputed;
+    let parts = if precomputed_lookup && let Some(lookup) = parts.lookup.as_ref() {
+        precomputed = RecomputeParts {
+            view_id: parts.view_id,
+            source: parts.source,
+            mv: parts.mv,
+            group_keys: parts.group_keys,
+            group_exprs: parts.group_exprs,
+            aggregate_call: parts.aggregate_call.clone(),
+            column: parts.column.clone(),
+            extra_aggregates: parts.extra_aggregates.clone(),
+            distinct_columns: parts.distinct_columns,
+            lookup: Some(RecomputeLookup {
+                table: lookup.table,
+                aggregate: lookup.aggregate,
+                join_keys: lookup.join_keys,
+                right_keys: lookup.right_keys,
+                column: lookup.column,
+                filter: lookup.filter,
+                decreasing: lookup.decreasing,
+                precomputed: true,
+            }),
+            filter: parts.filter,
+            having: parts.having,
+        };
+        &precomputed
+    } else {
+        parts
+    };
     let keys = quoted_list(parts.group_keys);
     let columns = parts.aggregate_columns().join(", ");
     let agg = &parts.aggregate_call;
@@ -3060,6 +3118,27 @@ fn recompute_refresh_sql(
     };
     let active_match = key_join_condition_null_safe("a", "s", parts.group_keys);
     let already_match = key_join_condition_null_safe("a", "p", parts.group_keys);
+    // Groups whose recomputed aggregates equal the stored ones keep their
+    // MV row untouched (no delete + reinsert churn when a global lookup
+    // re-evaluates every group).  The lookup column is excluded from the
+    // comparison: it is refreshed from the lookup table on every pass and
+    // never read back from the MV.
+    let retained_keys_match = key_join_condition_null_safe("s", "p", parts.group_keys);
+    let lookup_column = parts.lookup.as_ref().map(|lookup| lookup.column);
+    let mut values_match = parts
+        .aggregate_columns()
+        .iter()
+        .filter(|column| Some(column.as_str()) != lookup_column)
+        .map(|column| format!("(s.{column} is not distinct from p.{column})"))
+        .collect::<Vec<_>>();
+    if let Some(having) = &parts.having {
+        values_match.push(format!("({having})"));
+    }
+    if values_match.is_empty() {
+        values_match.push("true".to_string());
+    }
+    let retained_match =
+        format!("{retained_keys_match} and {}", values_match.join(" and "));
     let having = parts
         .having
         .map(|having| format!(" and ({having})"))
@@ -3100,15 +3179,20 @@ fn recompute_refresh_sql(
          group_now as ({group_now}), \
          already as (select distinct {keys} from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
          active as (select * from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
+         retained as (select distinct {keys} from active s where exists (select 1 from group_now p where {retained_match})), \
          deletes as (select {keys}, {columns}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
                      from active s \
-                     where exists (select 1 from affected a where {active_match})), \
+                     where exists (select 1 from affected a where {active_match}) \
+                       and not exists (select 1 from retained r where {retained_s_match})), \
          inserts as (select {keys}, {columns}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
                      from group_now p \
-                     where not exists (select 1 from already a where {already_match}){having}) \
+                     where not exists (select 1 from already a where {already_match}) \
+                       and not exists (select 1 from retained r where {retained_p_match}){having}) \
          select * from deletes union all select * from inserts \
          order by {order}, \"rowKinds\"",
         order = quoted_list(&refresh_order_columns(parts.mv, parts.group_keys)),
+        retained_s_match = key_join_condition_null_safe("r", "s", parts.group_keys),
+        retained_p_match = key_join_condition_null_safe("r", "p", parts.group_keys),
     )
 }
 
@@ -3240,6 +3324,225 @@ fn lookup_type(
     })
 }
 
+/// One additive aggregate inside a global `HAVING` lookup expression.
+struct LookupAccumulatorAggregate {
+    /// The rendered argument expression over the lookup source columns.
+    argument: String,
+    /// The state column holding the running aggregate value.
+    value_column: String,
+    /// The state column holding the count of non-null arguments.
+    count_column: String,
+    /// The Arrow type of the aggregate value.
+    value_type: DataType,
+}
+
+/// A global `HAVING` lookup expression decomposable into additive aggregates.
+/// The lookup value is evaluated from the typed accumulator row instead of
+/// scanning the full lookup source on every refresh.
+struct LookupAccumulatorPlan {
+    aggregates: Vec<LookupAccumulatorAggregate>,
+    /// The rendered scalar expression over the accumulator value columns.
+    value_sql: String,
+    /// The SQL type of the lookup value expression.
+    value_type: DataType,
+}
+
+impl LookupAccumulatorPlan {
+    fn state_schema(&self) -> SchemaRef {
+        let mut fields = vec![Field::new("name", DataType::Utf8, false)];
+        for aggregate in &self.aggregates {
+            fields.push(Field::new(
+                &aggregate.value_column,
+                aggregate.value_type.clone(),
+                true,
+            ));
+            fields.push(Field::new(&aggregate.count_column, DataType::Int64, true));
+        }
+        fields.push(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false));
+        fields.push(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false));
+        Arc::new(Schema::new(fields))
+    }
+
+    fn state_columns(&self) -> Vec<String> {
+        let mut columns = vec!["name".to_string()];
+        for aggregate in &self.aggregates {
+            columns.push(aggregate.value_column.clone());
+            columns.push(aggregate.count_column.clone());
+        }
+        columns
+    }
+}
+
+/// How a refresh supplies the `lookup` frame of a `HAVING` view.
+enum LookupRefreshPlan {
+    /// The raw lookup rows are registered as `lookup`; the refresh SQL
+    /// aggregates them (full scan or keyed lookup).
+    FullScan { frame: DataFrame },
+    /// The accumulator already produced the one-row lookup frame; `value` is
+    /// its typed SQL value, which may be SQL NULL.
+    Precomputed {
+        frame: DataFrame,
+        value: ScalarValue,
+        commit_ids: Vec<String>,
+    },
+    /// A shrinking global lookup: the precomputed lookup frame plus the MV
+    /// frame restricted to the affected and newly failing groups.
+    Restricted {
+        frame: DataFrame,
+        value: ScalarValue,
+        commit_ids: Vec<String>,
+        mv_frame: DataFrame,
+    },
+}
+
+impl LookupRefreshPlan {
+    fn frame(&self) -> &DataFrame {
+        match self {
+            Self::FullScan { frame }
+            | Self::Precomputed { frame, .. }
+            | Self::Restricted { frame, .. } => frame,
+        }
+    }
+
+    fn commit_ids(&self) -> &[String] {
+        match self {
+            Self::FullScan { .. } => &[],
+            Self::Precomputed { commit_ids, .. }
+            | Self::Restricted { commit_ids, .. } => commit_ids,
+        }
+    }
+
+    fn precomputed(&self) -> bool {
+        matches!(self, Self::Precomputed { .. } | Self::Restricted { .. })
+    }
+
+    fn restricted_mv_frame(&self) -> Option<&DataFrame> {
+        match self {
+            Self::Restricted { mv_frame, .. } => Some(mv_frame),
+            _ => None,
+        }
+    }
+
+    fn value(&self) -> Option<&ScalarValue> {
+        match self {
+            Self::Precomputed { value, .. } | Self::Restricted { value, .. } => {
+                Some(value)
+            }
+            Self::FullScan { .. } => None,
+        }
+    }
+}
+
+fn lookup_accumulator_sql_type(data_type: &DataType) -> Option<String> {
+    match data_type {
+        DataType::Decimal128(precision, scale) => {
+            Some(format!("DECIMAL({precision},{scale})"))
+        }
+        DataType::Int64 => Some("BIGINT".to_string()),
+        DataType::Float64 => Some("DOUBLE".to_string()),
+        _ => None,
+    }
+}
+
+fn render_lookup_expr(expr: &Expr) -> Result<String> {
+    let stripped = expr
+        .clone()
+        .transform_down(|node| match node {
+            Expr::Column(column) if column.relation.is_some() => Ok(Transformed::yes(
+                Expr::Column(Column::from_name(column.name.clone())),
+            )),
+            other => Ok(Transformed::no(other)),
+        })
+        .map_err(|error| report!("lookup expression: {error}"))?
+        .data;
+    let ast = Unparser::default()
+        .expr_to_sql(&stripped)
+        .map_err(|error| report!("lookup expression {error}"))?;
+    Ok(ast.to_string())
+}
+
+/// Decompose a global lookup aggregate expression into additive `SUM`s.
+/// Returns `None` for shapes that cannot be maintained incrementally; the
+/// caller then keeps the existing full lookup evaluation path.
+fn lookup_accumulator_plan(
+    lookup: &RecomputeLookup<'_>,
+) -> Result<Option<LookupAccumulatorPlan>> {
+    let df_schema = DFSchema::try_from(lookup.table.schema.as_ref().clone())
+        .map_err(|error| report!("invalid lookup schema: {error}"))?;
+    let context = refresh_session_local();
+    let Ok(expression) = context
+        .state()
+        .create_logical_expr(lookup.aggregate, &df_schema)
+    else {
+        return Ok(None);
+    };
+    let value_type = match expression.get_type(&df_schema) {
+        Ok(data_type) => data_type,
+        Err(_) => return Ok(None),
+    };
+    if lookup_accumulator_sql_type(&value_type).is_none() {
+        return Ok(None);
+    }
+    let mut aggregates = Vec::new();
+    let mut unsupported = false;
+    let rewritten = match expression.clone().transform_down(|node| {
+        let original = node.clone();
+        match node {
+            Expr::AggregateFunction(function) => {
+                let name = function.func.name().to_ascii_lowercase();
+                if name != "sum"
+                    || function.params.distinct
+                    || function.params.filter.is_some()
+                    || function.params.args.len() != 1
+                {
+                    unsupported = true;
+                    return Ok(Transformed::yes(original));
+                }
+                let aggregate_expr = Expr::AggregateFunction(function.clone());
+                let Ok(data_type) = aggregate_expr.get_type(&df_schema) else {
+                    unsupported = true;
+                    return Ok(Transformed::yes(original));
+                };
+                if lookup_accumulator_sql_type(&data_type).is_none() {
+                    unsupported = true;
+                    return Ok(Transformed::yes(original));
+                }
+                let Ok(argument) = render_lookup_expr(&function.params.args[0]) else {
+                    unsupported = true;
+                    return Ok(Transformed::yes(original));
+                };
+                let index = aggregates.len();
+                let value_column = format!("__ivm_lookup_value_{index}");
+                let count_column = format!("__ivm_lookup_count_{index}");
+                aggregates.push(LookupAccumulatorAggregate {
+                    argument,
+                    value_column: value_column.clone(),
+                    count_column,
+                    value_type: data_type,
+                });
+                Ok(Transformed::yes(Expr::Column(Column::from_name(
+                    value_column,
+                ))))
+            }
+            _ => Ok(Transformed::no(original)),
+        }
+    }) {
+        Ok(transformed) => transformed.data,
+        Err(_) => return Ok(None),
+    };
+    if unsupported || aggregates.is_empty() {
+        return Ok(None);
+    }
+    let Ok(value_sql) = render_lookup_expr(&rewritten) else {
+        return Ok(None);
+    };
+    Ok(Some(LookupAccumulatorPlan {
+        aggregates,
+        value_sql,
+        value_type,
+    }))
+}
+
 struct StageGuard {
     dir: std::path::PathBuf,
 }
@@ -3297,6 +3600,285 @@ pub(super) fn recomputed_index_schema_for(
 }
 
 impl IvmRuntime {
+    /// Ensure the typed accumulator state of a decomposable global `HAVING`
+    /// lookup.  Missing state while the view is populated is not fatal: the
+    /// caller keeps the full lookup evaluation path and the next rebuild
+    /// recreates the state.
+    async fn ensure_lookup_accumulator_state(
+        &self,
+        parts: &RecomputeParts<'_>,
+        plan: &LookupAccumulatorPlan,
+        allow_populated: bool,
+    ) -> Result<Option<IvmTable>> {
+        let schema = plan.state_schema();
+        if let Some(existing) = self
+            .metadata
+            .get_state(parts.view_id, StateRole::LookupAggregateState)
+            .await?
+        {
+            let table = self.open_table_by_id(&existing.table_id).await?;
+            if table.schema == schema && table.primary_keys == ["name".to_string()] {
+                return Ok(Some(table));
+            }
+            self.metadata
+                .unregister_state(parts.view_id, StateRole::LookupAggregateState)
+                .await?;
+            let _ = self
+                .client
+                .drop_table(&table.table_name, &table.namespace)
+                .await;
+            if !allow_populated && !parts.mv.current_files(&self.client).await?.is_empty()
+            {
+                return Ok(None);
+            }
+        } else if !allow_populated
+            && !parts.mv.current_files(&self.client).await?.is_empty()
+        {
+            return Ok(None);
+        }
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let mut options = IvmTableOptions::new(
+            format!("{}__ivm_lookup_state_{suffix}", parts.mv.table_name),
+            format!("{}__ivm_lookup_state_{suffix}", parts.mv.table_path),
+            schema,
+        )
+        .with_namespace(parts.mv.namespace.clone())
+        .with_domain(parts.mv.domain.clone())
+        .with_creator(parts.mv.creator.clone())
+        .with_primary_keys(vec!["name".to_string()])
+        .with_cdc_column(IVM_ROW_KINDS_COLUMN)
+        .with_file_format(keyed_state_file_format());
+        options.hash_bucket_num = parts.mv.hash_bucket_num.clone();
+        let table = create_ivm_table(&self.client, options).await?;
+        self.metadata
+            .register_state(parts.view_id, StateRole::LookupAggregateState, &table)
+            .await?;
+        Ok(Some(table))
+    }
+
+    /// Seed the lookup accumulator state from the baseline lookup snapshot
+    /// during a rebuild, and return its initial typed scalar value.
+    async fn initialize_lookup_accumulator(
+        &self,
+        lookup: &RecomputeLookup<'_>,
+        plan: &LookupAccumulatorPlan,
+        state: &IvmTable,
+        groups: &[PartitionFiles],
+        epoch: i64,
+    ) -> Result<(Vec<String>, ScalarValue)> {
+        let context = refresh_session_local();
+        state.truncate(&self.client).await?;
+        context.register_table(
+            "__ivm_lookup_full_source",
+            Arc::new(self.table_provider_groups(lookup.table, groups.to_vec())),
+        )?;
+        let mut select = vec!["'lookup' AS name".to_string()];
+        for aggregate in &plan.aggregates {
+            let type_sql = lookup_accumulator_sql_type(&aggregate.value_type)
+                .ok_or_else(|| report!("unsupported lookup accumulator type"))?;
+            select.push(format!(
+                "CAST(SUM(({})) AS {type_sql}) AS {}",
+                aggregate.argument,
+                quote_ident(&aggregate.value_column)
+            ));
+            select.push(format!(
+                "CAST(COUNT(({})) AS BIGINT) AS {}",
+                aggregate.argument,
+                quote_ident(&aggregate.count_column)
+            ));
+        }
+        let base = context
+            .sql(&format!(
+                "SELECT {} FROM __ivm_lookup_full_source{}",
+                select.join(", "),
+                filter_where(lookup.filter)
+            ))
+            .await?;
+        let ops = base
+            .clone()
+            .with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
+            .with_column(IVM_EPOCH_COLUMN, lit(epoch))?
+            .sort_by(vec![column_expr("name")])?;
+        let outcome = append_dataframe(state, &self.client, ops).await?;
+        context.register_table("__ivm_lookup_value_src", base.into_view())?;
+        let (_frame, value) = self
+            .evaluate_lookup_value(&context, lookup, plan, "__ivm_lookup_value_src")
+            .await?;
+        Ok((outcome.commit_ids, value))
+    }
+
+    /// Evaluate the lookup expression over a registered one-row accumulator
+    /// frame, returning the one-row lookup frame and its typed (possibly NULL)
+    /// scalar value.  The frame is not registered here; the caller registers
+    /// the chosen lookup frame once.
+    async fn evaluate_lookup_value(
+        &self,
+        context: &SessionContext,
+        lookup: &RecomputeLookup<'_>,
+        plan: &LookupAccumulatorPlan,
+        source_table: &str,
+    ) -> Result<(DataFrame, ScalarValue)> {
+        let column = quote_ident(lookup.column);
+        let frame = context
+            .sql(&format!(
+                "SELECT ({}) AS {column} FROM {source_table}",
+                plan.value_sql
+            ))
+            .await?;
+        let schema = Arc::new(frame.schema().as_arrow().clone());
+        let batches = frame.collect().await?;
+        let mut value = ScalarValue::try_from(&plan.value_type)?;
+        for batch in &batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            value = ScalarValue::try_from_array(batch.column(0), 0)?;
+            break;
+        }
+        let frame = if batches.is_empty() {
+            dataframe(context, Vec::new(), &schema)?
+        } else {
+            context.read_batches(batches)?
+        };
+        Ok((frame, value))
+    }
+
+    /// Refresh a global lookup value from its typed accumulator row and the
+    /// lookup source window.  Returns `None` only when the accumulator state
+    /// is unavailable; an available SQL NULL is `Some` with a typed NULL
+    /// value.  The returned lookup frame is not registered.
+    async fn incremental_lookup_value(
+        &self,
+        context: &SessionContext,
+        lookup: &RecomputeLookup<'_>,
+        plan: &LookupAccumulatorPlan,
+        state: &IvmTable,
+        lookup_window: Option<&SourceWindow>,
+        epoch: i64,
+    ) -> Result<Option<(DataFrame, ScalarValue, Vec<String>)>> {
+        context.register_table(
+            "__ivm_lookup_acc_state",
+            Arc::new(self.table_provider(state)),
+        )?;
+        let old_batches = context
+            .sql("SELECT * FROM __ivm_lookup_acc_state WHERE name = 'lookup'")
+            .await?
+            .collect()
+            .await?;
+        if old_batches.iter().all(|batch| batch.num_rows() == 0) {
+            return Ok(None);
+        }
+        let old_epoch = old_batches.iter().find_map(|batch| {
+            let index = batch.schema().index_of(IVM_EPOCH_COLUMN).ok()?;
+            let epochs = batch.column(index).as_any().downcast_ref::<Int64Array>()?;
+            (!epochs.is_empty() && !epochs.is_null(0)).then(|| epochs.value(0))
+        });
+        let mut commit_ids = Vec::new();
+        let lookup_changed =
+            lookup_window.is_some_and(|window| !window.added_files.is_empty());
+        // Replaying a window whose additive state write already landed must
+        // not apply the delta a second time.
+        let already_applied = old_epoch.is_some_and(|old| old >= epoch);
+        if lookup_changed && !already_applied {
+            let window = lookup_window.expect("checked above");
+            let delta = super::signed_source_delta(
+                self,
+                context,
+                lookup.table,
+                window,
+                lookup.filter,
+            )
+            .await?;
+            let weight = quote_ident(&delta.weight_column);
+            context.register_table("__ivm_lookup_delta_rows", delta.frame.into_view())?;
+            let mut contributions = Vec::new();
+            for (index, aggregate) in plan.aggregates.iter().enumerate() {
+                let type_sql = lookup_accumulator_sql_type(&aggregate.value_type)
+                    .ok_or_else(|| report!("unsupported lookup accumulator type"))?;
+                let argument = &aggregate.argument;
+                contributions.push(format!(
+                    "CAST(COALESCE(SUM(CASE WHEN {weight} > 0 THEN ({argument}) END), CAST(0 AS {type_sql})) \
+                       - COALESCE(SUM(CASE WHEN {weight} < 0 THEN ({argument}) END), CAST(0 AS {type_sql})) AS {type_sql}) AS \"d_value_{index}\""
+                ));
+                contributions.push(format!(
+                    "CAST(COALESCE(SUM(CASE WHEN {weight} > 0 AND ({argument}) IS NOT NULL THEN 1 ELSE 0 END), 0) \
+                       - COALESCE(SUM(CASE WHEN {weight} < 0 AND ({argument}) IS NOT NULL THEN 1 ELSE 0 END), 0) AS BIGINT) AS \"d_count_{index}\""
+                ));
+            }
+            let delta = context
+                .sql(&format!(
+                    "SELECT {} FROM __ivm_lookup_delta_rows",
+                    contributions.join(", ")
+                ))
+                .await?;
+            context.register_table("__ivm_lookup_delta_contrib", delta.into_view())?;
+            let old_frame = context.read_batches(old_batches)?;
+            context.register_table("__ivm_lookup_state_row", old_frame.into_view())?;
+            let mut select = vec!["'lookup' AS name".to_string()];
+            for (index, aggregate) in plan.aggregates.iter().enumerate() {
+                let type_sql = lookup_accumulator_sql_type(&aggregate.value_type)
+                    .ok_or_else(|| report!("unsupported lookup accumulator type"))?;
+                let value_col = quote_ident(&aggregate.value_column);
+                let count_col = quote_ident(&aggregate.count_column);
+                let raw_count = format!(
+                    "CAST(COALESCE(s.{count_col}, 0) + COALESCE(d.\"d_count_{index}\", 0) AS BIGINT)"
+                );
+                let new_count = format!(
+                    "CASE WHEN ({raw_count}) < 0 THEN CAST(0 AS BIGINT) ELSE {raw_count} END"
+                );
+                let new_value = format!(
+                    "CASE WHEN ({new_count}) <= 0 THEN CAST(NULL AS {type_sql}) \
+                     ELSE CAST(COALESCE(s.{value_col}, CAST(0 AS {type_sql})) \
+                       + COALESCE(d.\"d_value_{index}\", CAST(0 AS {type_sql})) AS {type_sql}) END"
+                );
+                select.push(format!("{new_value} AS {value_col}"));
+                select.push(format!("{new_count} AS {count_col}"));
+            }
+            let new_row = context
+                .sql(&format!(
+                    "SELECT {} FROM __ivm_lookup_state_row s CROSS JOIN __ivm_lookup_delta_contrib d",
+                    select.join(", ")
+                ))
+                .await?;
+            let base = new_row.select(
+                plan.state_columns()
+                    .iter()
+                    .map(|column| column_expr(column))
+                    .collect::<Vec<_>>(),
+            )?;
+            let ops = base
+                .clone()
+                .with_column(IVM_ROW_KINDS_COLUMN, lit("delete"))?
+                .with_column(IVM_EPOCH_COLUMN, lit(epoch))?
+                .union(
+                    base.clone()
+                        .with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
+                        .with_column(IVM_EPOCH_COLUMN, lit(epoch))?,
+                )?
+                .sort_by(vec![
+                    column_expr("name"),
+                    column_expr(IVM_EPOCH_COLUMN),
+                    column_expr(IVM_ROW_KINDS_COLUMN),
+                ])?;
+            commit_ids
+                .extend(append_dataframe(state, &self.client, ops).await?.commit_ids);
+            context.register_table("__ivm_lookup_value_src", base.into_view())?;
+        } else {
+            let old_frame = context.read_batches(old_batches)?;
+            let selected = old_frame.select(
+                plan.state_columns()
+                    .iter()
+                    .map(|column| column_expr(column))
+                    .collect::<Vec<_>>(),
+            )?;
+            context.register_table("__ivm_lookup_value_src", selected.into_view())?;
+        }
+        let (frame, value) = self
+            .evaluate_lookup_value(context, lookup, plan, "__ivm_lookup_value_src")
+            .await?;
+        Ok(Some((frame, value, commit_ids)))
+    }
+
     /// Ensure a narrow `(projection keys, source primary key)` index for one
     /// group projection of a view.  A state that disappeared while the view
     /// was populated cannot be trusted: the caller must rebuild so the index
@@ -3336,7 +3918,7 @@ impl IvmRuntime {
         let range_partitions = state_range_partition_columns(source, &primary_keys);
         if let Some(existing) = self.metadata().get_state(view_id, role).await? {
             let table = self.open_table_by_id(&existing.table_id).await?;
-            if table.matches_state_layout(&schema, &primary_keys, &mv.hash_bucket_num) {
+            if table.schema == schema && table.primary_keys == primary_keys {
                 return Ok(Some(table));
             }
             self.metadata().unregister_state(view_id, role).await?;
@@ -3370,7 +3952,7 @@ impl IvmRuntime {
         if !range_partitions.is_empty() {
             options = options.with_range_partition_columns(range_partitions);
         }
-        options.hash_bucket_num = mv.hash_bucket_num.clone();
+        options.hash_bucket_num = source.hash_bucket_num.clone();
         let table = create_ivm_table(self.client(), options).await?;
         self.metadata()
             .register_state(view_id, role, &table)
@@ -3689,6 +4271,258 @@ impl IvmRuntime {
 
     /// Refresh a recomputed-aggregate view (variance family or median) by
     /// recomputing the affected groups from their current source rows.
+    /// One value of the global-lookup bookkeeping state (`lookup`: the
+    /// previous scalar value as `f64` text; `sum`: the running total of the
+    /// lookup aggregate argument).
+    async fn read_lookup_state_value(
+        &self,
+        view_id: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let Some(existing) = self
+            .metadata
+            .get_state(view_id, StateRole::RowScalarValues)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let state = self.open_table_by_id(&existing.table_id).await?;
+        let context = refresh_session();
+        context
+            .register_table("scalar_state", Arc::new(self.table_provider(&state)))
+            .map_err(|error| report!("cannot register lookup state table: {error}"))?;
+        let batches = context
+            .sql(&format!(
+                "SELECT value FROM scalar_state WHERE name = '{name}'"
+            ))
+            .await
+            .map_err(|error| report!("cannot read lookup state value: {error}"))?
+            .collect()
+            .await?;
+        for batch in &batches {
+            if let Some(values) = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+            {
+                for row in 0..values.len() {
+                    if !values.is_null(row) {
+                        return Ok(Some(values.value(row).to_string()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Persist lookup bookkeeping rows (`name` -> text value) with the
+    /// delete + insert pair a keyed state merge resolves, creating the state
+    /// table on first use.
+    async fn persist_lookup_state_rows(
+        &self,
+        view_id: &str,
+        mv: &IvmTable,
+        rows: &[(&str, Option<String>)],
+        epoch: i64,
+    ) -> Result<Vec<String>> {
+        let state = match self
+            .metadata
+            .get_state(view_id, StateRole::RowScalarValues)
+            .await?
+        {
+            Some(existing) => self.open_table_by_id(&existing.table_id).await?,
+            None => {
+                let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("name", DataType::Utf8, false),
+                    Field::new("value", DataType::Utf8, true),
+                    Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+                    Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+                ]));
+                let mut options = IvmTableOptions::new(
+                    format!("{}__ivm_lookup_scalar_{suffix}", mv.table_name),
+                    format!("{}__ivm_lookup_scalar_{suffix}", mv.table_path),
+                    schema,
+                )
+                .with_namespace(mv.namespace.clone())
+                .with_domain(mv.domain.clone())
+                .with_creator(mv.creator.clone())
+                .with_primary_keys(vec!["name".to_string()])
+                .with_cdc_column(IVM_ROW_KINDS_COLUMN)
+                .with_file_format(crate::table::keyed_state_file_format());
+                options.hash_bucket_num = mv.hash_bucket_num.clone();
+                let table = create_ivm_table(&self.client, options).await?;
+                self.metadata
+                    .register_state(view_id, StateRole::RowScalarValues, &table)
+                    .await?;
+                table
+            }
+        };
+        let context = refresh_session();
+        // Column order must match the state table schema (the writer casts
+        // batches positionally): name, value, rowKinds, __ivm_epoch.
+        let selects = rows
+            .iter()
+            .map(|(name, value)| match value {
+                Some(value) => format!(
+                    "SELECT {} AS name, {} AS value",
+                    super::sql_literal(name),
+                    super::sql_literal(value)
+                ),
+                None => {
+                    format!(
+                        "SELECT {} AS name, CAST(NULL AS VARCHAR) AS value",
+                        super::sql_literal(name)
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let base = context
+            .sql(&selects)
+            .await
+            .map_err(|error| report!("cannot build lookup state rows: {error}"))?;
+        let ops = base
+            .clone()
+            .with_column(IVM_ROW_KINDS_COLUMN, lit("delete"))?
+            .with_column(IVM_EPOCH_COLUMN, lit(epoch))?
+            .union(
+                base.with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
+                    .with_column(IVM_EPOCH_COLUMN, lit(epoch))?,
+            )?
+            .sort_by(vec![
+                column_expr("name"),
+                column_expr(IVM_EPOCH_COLUMN),
+                column_expr(IVM_ROW_KINDS_COLUMN),
+            ])?;
+        let outcome = append_dataframe(&state, &self.client, ops).await?;
+        Ok(outcome.commit_ids)
+    }
+
+    /// Read the persisted lookup value as a typed scalar (NULL/missing is
+    /// `None`).
+    async fn read_lookup_state_scalar(
+        &self,
+        view_id: &str,
+        name: &str,
+        data_type: &DataType,
+    ) -> Result<Option<ScalarValue>> {
+        let Some(text) = self.read_lookup_state_value(view_id, name).await? else {
+            return Ok(None);
+        };
+        Ok(decode_scalar_state_value(&text, data_type))
+    }
+
+    /// Evaluate a lookup aggregate over a raw lookup frame without
+    /// registering the `lookup` table.  Used to decide the shrinking
+    /// restricted plan for a full-scan lookup.
+    async fn evaluate_lookup_value_from_frame(
+        &self,
+        context: &SessionContext,
+        parts: &RecomputeParts<'_>,
+        frame: &DataFrame,
+    ) -> Result<Option<(DataFrame, ScalarValue)>> {
+        let Some(lookup) = &parts.lookup else {
+            return Ok(None);
+        };
+        context.register_table("__ivm_lookup_plan_src", frame.clone().into_view())?;
+        let from = if !lookup.table.primary_keys.is_empty() {
+            format!(
+                "__ivm_lookup_plan_src where {}{}",
+                source_delete_filter(
+                    "__ivm_lookup_plan_src",
+                    change_column(lookup.table)
+                ),
+                filter_clause(lookup.filter),
+            )
+        } else {
+            format!("__ivm_lookup_plan_src{}", filter_where(lookup.filter))
+        };
+        let sql = format!(
+            "SELECT ({}) AS {} FROM {from}",
+            lookup.aggregate,
+            quote_ident(lookup.column)
+        );
+        let result = async {
+            let frame = context.sql(&sql).await?;
+            let schema = Arc::new(frame.schema().as_arrow().clone());
+            let batches = frame.collect().await?;
+            let value = batches
+                .iter()
+                .find_map(|batch| {
+                    (batch.num_rows() > 0)
+                        .then(|| ScalarValue::try_from_array(batch.column(0), 0).ok())
+                        .flatten()
+                })
+                .unwrap_or(ScalarValue::try_from(schema.field(0).data_type())?);
+            let frame = if batches.is_empty() {
+                dataframe(context, Vec::new(), &schema)?
+            } else {
+                context.read_batches(batches)?
+            };
+            Ok::<_, rootcause::Report>((frame, value))
+        }
+        .await;
+        let _ = context.deregister_table("__ivm_lookup_plan_src");
+        result.map(Some)
+    }
+
+    /// Build the restricted MV frame and updated affected keys for a shrinking
+    /// global lookup.  The chosen `lookup` frame must already be registered.
+    async fn restricted_lookup_mv_frame(
+        &self,
+        context: &SessionContext,
+        parts: &RecomputeParts<'_>,
+        affected: &DataFrame,
+        key_exprs: &[Expr],
+    ) -> Result<(DataFrame, DataFrame)> {
+        let mv_now = self.current_table_frame(context, parts.mv)?;
+        let mut affected = affected.clone();
+        let mut narrowed = false;
+        let mut restricted_mv_frame = None;
+        if let Some(having) = parts.having {
+            context.register_table("__ivm_mv_scan", mv_now.clone().into_view())?;
+            context
+                .register_table("__ivm_affected_keys", affected.clone().into_view())?;
+            let key_condition = key_join_condition_null_safe("m", "a", parts.group_keys);
+            let sql = format!(
+                "SELECT m.*, CASE WHEN NOT COALESCE(({having}), false) THEN true ELSE false END AS \"__ivm_having_fails\" \
+                 FROM __ivm_mv_scan m CROSS JOIN lookup l \
+                 WHERE NOT COALESCE(({having}), false) OR EXISTS ( \
+                     SELECT 1 FROM __ivm_affected_keys a WHERE {key_condition})"
+            );
+            if let Ok(candidates) = context.sql(&sql).await {
+                let schema = Arc::new(candidates.schema().as_arrow().clone());
+                if let Ok(batches) = candidates.collect().await
+                    && let Ok(materialized) =
+                        materialize_batches(context, batches, &schema)
+                {
+                    let failing = materialized
+                        .clone()
+                        .filter(column_expr("__ivm_having_fails").eq(lit(true)))?
+                        .select(key_exprs.to_vec())?
+                        .distinct()?;
+                    affected = affected.union(failing)?.distinct()?;
+                    let mv_columns = parts
+                        .mv
+                        .schema
+                        .fields()
+                        .iter()
+                        .map(|field| column_expr(field.name()))
+                        .collect::<Vec<_>>();
+                    restricted_mv_frame = Some(materialized.select(mv_columns)?);
+                    narrowed = true;
+                }
+            }
+        }
+        if !narrowed {
+            let mv_keys = mv_now.clone().select(key_exprs.to_vec())?.distinct()?;
+            affected = affected.union(mv_keys)?.distinct()?;
+            restricted_mv_frame = Some(mv_now);
+        }
+        Ok((restricted_mv_frame.expect("restricted MV frame"), affected))
+    }
+
     pub(super) async fn refresh_recomputed(
         &self,
         parts: &RecomputeParts<'_>,
@@ -3706,6 +4540,11 @@ impl IvmRuntime {
         let lookup_changed = lookup_window
             .as_ref()
             .is_some_and(|window| !window.added_files.is_empty());
+        // A pending-epoch replay may already have persisted the new lookup
+        // threshold; do not use it as the pre-window value for restricted
+        // pruning.
+        let replaying =
+            window.barrier || lookup_window.as_ref().is_some_and(|window| window.barrier);
         if window.added_files.is_empty() && !lookup_changed {
             return Ok(None);
         }
@@ -3769,7 +4608,10 @@ impl IvmRuntime {
             parts.group_exprs,
         )?;
         let keyed = !parts.source.primary_keys.is_empty();
-        let old_frame = if keyed {
+        // The unprojected before image: the global lookup accumulator needs
+        // the aggregate argument columns, which the group-key projection
+        // below drops.
+        let old_raw = if keyed {
             // Read only the old rows of the changed primary keys instead of
             // the whole before image; the affected groups are exactly the
             // groups of these rows plus the delta.
@@ -3780,23 +4622,27 @@ impl IvmRuntime {
                 .map(|key| col(key.as_str()))
                 .collect::<Vec<_>>();
             let contribution = delta.clone().select(key_exprs)?.distinct()?;
-            let old = self
-                .lookup_source_before_by_pks(
+            Some(
+                self.lookup_source_before_by_pks(
                     &context,
                     parts.source,
                     &window,
                     contribution,
                 )
-                .await?;
-            project_group_keys_frame(
+                .await?,
+            )
+        } else {
+            None
+        };
+        let old_frame = match &old_raw {
+            Some(old) => project_group_keys_frame(
                 &context,
-                old,
+                old.clone(),
                 &parts.source.schema,
                 parts.group_keys,
                 parts.group_exprs,
-            )?
-        } else {
-            dataframe(&context, Vec::new(), &parts.source.schema)?
+            )?,
+            None => dataframe(&context, Vec::new(), &parts.source.schema)?,
         };
         if let Some(index) = &index {
             commit_ids.extend(
@@ -3839,45 +4685,174 @@ impl IvmRuntime {
                 .lookup
                 .as_ref()
                 .is_some_and(|lookup| lookup.join_keys.is_empty());
+        // Maintain the global lookup aggregate from its typed accumulator
+        // state when the shape is decomposable, avoiding a full scan of the
+        // lookup source on every refresh (and when only the source changed).
+        let mut shared_source_frame: Option<DataFrame> = None;
+        let mut lookup_plan: Option<LookupRefreshPlan> = None;
+        let mut lookup_new_value: Option<ScalarValue> = None;
+        let mut restricted_candidate = false;
         if let Some(lookup) = &parts.lookup {
-            let rows = if global_lookup_changed
-                || lookup.join_keys.is_empty()
-                || !lookup
-                    .join_keys
-                    .iter()
-                    .all(|key| parts.group_keys.contains(key))
+            let mut precomputed = None;
+            if lookup.join_keys.is_empty()
+                && let Some(plan) = lookup_accumulator_plan(lookup)?
+                && let Some(state) = self
+                    .ensure_lookup_accumulator_state(parts, &plan, false)
+                    .await?
+                && let Some((frame, value, ids)) = self
+                    .incremental_lookup_value(
+                        &context,
+                        lookup,
+                        &plan,
+                        &state,
+                        lookup_window.as_ref(),
+                        epoch,
+                    )
+                    .await?
             {
-                self.current_table_frame(&context, lookup.table)?
+                precomputed = Some((frame, value, ids));
+            }
+            let mut full_scan_frame: Option<DataFrame> = None;
+            if precomputed.is_none() {
+                let rows = if global_lookup_changed
+                    || lookup.join_keys.is_empty()
+                    || !lookup
+                        .join_keys
+                        .iter()
+                        .all(|key| parts.group_keys.contains(key))
+                {
+                    self.current_table_frame(&context, lookup.table)?
+                } else {
+                    let contribution = affected
+                        .clone()
+                        .select(
+                            lookup
+                                .join_keys
+                                .iter()
+                                .map(|key| col(key.as_str()))
+                                .collect::<Vec<_>>(),
+                        )?
+                        .distinct()?;
+                    self.lookup_source_by_join_keys(
+                        &context,
+                        lookup.table,
+                        contribution,
+                        lookup.join_keys,
+                        lookup_right_keys(lookup),
+                        true,
+                    )
+                    .await?
+                };
+                if lookup.table.table_id == parts.source.table_id {
+                    shared_source_frame = Some(rows.clone());
+                }
+                full_scan_frame = Some(rows);
+            }
+            let mut precomputed_frame = precomputed;
+            let mut observed_value: Option<ScalarValue> = precomputed_frame
+                .as_ref()
+                .map(|(_, value, _)| value.clone());
+            if !replaying
+                && global_lookup_changed
+                && parts.group_exprs.is_empty()
+                && index.is_some()
+                && lookup.decreasing
+            {
+                let evaluated = if let Some((frame, value, _)) = &precomputed_frame {
+                    Some((frame.clone(), value.clone()))
+                } else if let Some(frame) = &full_scan_frame {
+                    self.evaluate_lookup_value_from_frame(&context, parts, frame)
+                        .await?
+                } else {
+                    None
+                };
+                if let Some((value_frame, value)) = evaluated {
+                    observed_value = Some(value.clone());
+                    let value_type = value_frame.schema().field(0).data_type().clone();
+                    let old_value = self
+                        .read_lookup_state_scalar(parts.view_id, "lookup", &value_type)
+                        .await?;
+                    let shrinking = match (&old_value, &value) {
+                        (Some(old), new) if !new.is_null() => matches!(
+                            new.partial_cmp(old),
+                            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                        ),
+                        _ => false,
+                    };
+                    if shrinking {
+                        if precomputed_frame.is_none() {
+                            precomputed_frame = Some((value_frame, value, Vec::new()));
+                        }
+                        restricted_candidate = true;
+                    }
+                }
+            }
+            lookup_new_value = observed_value;
+            let plan = if let Some((frame, value, commit_ids)) = precomputed_frame {
+                LookupRefreshPlan::Precomputed {
+                    frame,
+                    value,
+                    commit_ids,
+                }
             } else {
-                let contribution = affected
-                    .clone()
-                    .select(
-                        lookup
-                            .join_keys
-                            .iter()
-                            .map(|key| col(key.as_str()))
-                            .collect::<Vec<_>>(),
-                    )?
-                    .distinct()?;
-                self.lookup_source_by_join_keys(
-                    &context,
-                    lookup.table,
-                    contribution,
-                    lookup.join_keys,
-                    lookup_right_keys(lookup),
-                    true,
-                )
-                .await?
+                LookupRefreshPlan::FullScan {
+                    frame: full_scan_frame.expect("lookup frame planned"),
+                }
             };
-            context.register_table("lookup", rows.into_view())?;
-            if let Some(frame) = lookup_delta {
-                context.register_table("lookup_delta", frame.into_view())?;
+            lookup_plan = Some(plan);
+        }
+        // Register the chosen lookup frame exactly once; later planning and
+        // execution read this registration.
+        if let Some(plan) = &lookup_plan {
+            context.register_table("lookup", plan.frame().clone().into_view())?;
+        }
+        if let Some(frame) = lookup_delta {
+            context.register_table("lookup_delta", frame.into_view())?;
+        }
+        if restricted_candidate && let Some(plan) = lookup_plan.take() {
+            match plan {
+                LookupRefreshPlan::Precomputed {
+                    frame,
+                    value,
+                    commit_ids: plan_ids,
+                } => {
+                    let (mv_frame, updated_affected) = self
+                        .restricted_lookup_mv_frame(
+                            &context, parts, &affected, &key_exprs,
+                        )
+                        .await?;
+                    affected = updated_affected;
+                    lookup_plan = Some(LookupRefreshPlan::Restricted {
+                        frame,
+                        value,
+                        commit_ids: plan_ids,
+                        mv_frame,
+                    });
+                }
+                other => lookup_plan = Some(other),
+            }
+        }
+        if let Some(plan) = &lookup_plan {
+            commit_ids.extend(plan.commit_ids().iter().cloned());
+            if let Some(value) = plan.value() {
+                lookup_new_value = Some(value.clone());
             }
         }
         if keyed {
             context.register_table("old", old_frame.clone().into_view())?;
         }
-        let src = if !parts.group_keys.is_empty() && !global_lookup_changed {
+        let precomputed_lookup = lookup_plan
+            .as_ref()
+            .is_some_and(LookupRefreshPlan::precomputed);
+        let restricted_mv_frame = lookup_plan
+            .as_ref()
+            .and_then(LookupRefreshPlan::restricted_mv_frame)
+            .cloned();
+        let restricted_source =
+            precomputed_lookup && restricted_mv_frame.is_some() && index.is_some();
+        let src = if !parts.group_keys.is_empty()
+            && (!global_lookup_changed || restricted_source)
+        {
             if let Some(index) = &index {
                 self.read_recomputed_index_groups(
                     &context,
@@ -3902,7 +4877,10 @@ impl IvmRuntime {
                 self.current_table_frame(&context, parts.source)?
             }
         } else {
-            self.current_table_frame(&context, parts.source)?
+            match shared_source_frame.take() {
+                Some(frame) => frame,
+                None => self.current_table_frame(&context, parts.source)?,
+            }
         };
         let src = project_group_keys_frame(
             &context,
@@ -3923,16 +4901,41 @@ impl IvmRuntime {
             )
             .await?
         } else {
-            self.current_table_frame(&context, parts.mv)?
+            match restricted_mv_frame {
+                Some(frame) => frame,
+                None => self.current_table_frame(&context, parts.mv)?,
+            }
         };
         context.register_table("mv", mv.into_view())?;
         let frame = context
-            .sql(&recompute_refresh_sql(parts, epoch, lookup_changed))
+            .sql(&recompute_refresh_sql_with_lookup(
+                parts,
+                epoch,
+                lookup_changed,
+                precomputed_lookup,
+            ))
             .await?;
         // The plan and its streaming readers are no longer needed: drop the
         // session before the metadata commit so no reader task/pooled
         // connection is still alive when we ask for a commit connection.
         drop(context);
+        if let Some(value) = lookup_new_value.as_ref()
+            && global_lookup_changed
+            && parts
+                .lookup
+                .as_ref()
+                .is_some_and(|lookup| lookup.decreasing)
+        {
+            commit_ids.extend(
+                self.persist_lookup_state_rows(
+                    parts.view_id,
+                    parts.mv,
+                    &[("lookup", encode_scalar_state_value(value))],
+                    epoch,
+                )
+                .await?,
+            );
+        }
         let outcome = append_dataframe(parts.mv, &self.client, frame).await?;
         commit_ids.extend(outcome.commit_ids);
 
@@ -3985,6 +4988,16 @@ impl IvmRuntime {
         let generation = self.metadata.bump_generation(parts.view_id).await?;
         self.metadata.delete_cursors(parts.view_id).await?;
         parts.mv.truncate(&self.client).await?;
+        // The persisted lookup value belongs to the previous definition;
+        // the next incremental refresh re-observes and stores a fresh one.
+        if let Some(existing) = self
+            .metadata
+            .get_state(parts.view_id, StateRole::RowScalarValues)
+            .await?
+        {
+            let state = self.open_table_by_id(&existing.table_id).await?;
+            state.truncate(&self.client).await?;
+        }
         let index = self.ensure_recomputed_index(parts, true).await?;
         if let Some(index) = &index {
             index.truncate(self.client()).await?;
@@ -3993,6 +5006,23 @@ impl IvmRuntime {
         let baseline = self
             .source_baseline_for_filter(parts.source, parts.filter)
             .await?;
+        // The lookup source is a watched input too: seed from its rebuild
+        // snapshot and advance its cursor with the main source, or the first
+        // incremental refresh replays the historical files and double-counts
+        // the additive lookup accumulator.
+        let lookup_baseline = match &parts.lookup {
+            Some(lookup) => Some(
+                self.source_baseline_for_filter(lookup.table, lookup.filter)
+                    .await?,
+            ),
+            None => None,
+        };
+        let mut to_versions = baseline.to_versions.clone();
+        let mut cursors = baseline.cursors.clone();
+        if let Some(lookup_baseline) = &lookup_baseline {
+            to_versions.extend(lookup_baseline.to_versions.iter().cloned());
+            cursors.extend(lookup_baseline.cursors.iter().cloned());
+        }
         let mv_versions_before =
             output_partition_versions(&self.client, parts.mv).await?;
         let record = match self
@@ -4000,14 +5030,13 @@ impl IvmRuntime {
             .begin_epoch(
                 parts.view_id,
                 &format!("rebuild:{generation}"),
-                &baseline.to_versions,
+                &to_versions,
                 &mv_versions_before,
             )
             .await?
         {
             BeginEpoch::Committed(record) => {
-                self.advance_cursors(parts.view_id, baseline.cursors)
-                    .await?;
+                self.advance_cursors(parts.view_id, cursors).await?;
                 self.metadata
                     .set_view_status(parts.view_id, "active")
                     .await?;
@@ -4029,9 +5058,13 @@ impl IvmRuntime {
                 ),
             )?;
             if let Some(lookup) = &parts.lookup {
+                let groups = lookup_baseline
+                    .as_ref()
+                    .map(|baseline| baseline.groups.clone())
+                    .unwrap_or_default();
                 context.register_table(
                     "lookup",
-                    Arc::new(self.table_provider(lookup.table)),
+                    Arc::new(self.table_provider_groups(lookup.table, groups)),
                 )?;
             }
             let sql = recompute_global_sql(parts, epoch);
@@ -4045,8 +5078,7 @@ impl IvmRuntime {
             let mv_versions = output_partition_versions(&self.client, parts.mv).await?;
             self.mark_epoch_committed(&record, &mv_versions, &commit_ids)
                 .await?;
-            self.advance_cursors(parts.view_id, baseline.cursors)
-                .await?;
+            self.advance_cursors(parts.view_id, cursors).await?;
             return Ok(epoch);
         }
 
@@ -4067,19 +5099,49 @@ impl IvmRuntime {
             );
         }
         context.register_table("src", frame.into_view())?;
+        let mut lookup_accumulator_initial_value: Option<ScalarValue> = None;
         if let Some(lookup) = &parts.lookup {
-            context
-                .register_table("lookup", Arc::new(self.table_provider(lookup.table)))?;
+            let groups = lookup_baseline
+                .as_ref()
+                .map(|baseline| baseline.groups.clone())
+                .unwrap_or_default();
+            context.register_table(
+                "lookup",
+                Arc::new(self.table_provider_groups(lookup.table, groups.clone())),
+            )?;
+            if lookup.join_keys.is_empty()
+                && let Some(plan) = lookup_accumulator_plan(lookup)?
+                && let Some(state) = self
+                    .ensure_lookup_accumulator_state(parts, &plan, true)
+                    .await?
+            {
+                let (ids, value) = self
+                    .initialize_lookup_accumulator(lookup, &plan, &state, &groups, epoch)
+                    .await?;
+                commit_ids.extend(ids);
+                lookup_accumulator_initial_value = Some(value);
+            }
         }
         let frame = context.sql(&recompute_rebuild_sql(parts, epoch)).await?;
+        drop(context);
+        if let Some(value) = lookup_accumulator_initial_value.as_ref() {
+            commit_ids.extend(
+                self.persist_lookup_state_rows(
+                    parts.view_id,
+                    parts.mv,
+                    &[("lookup", encode_scalar_state_value(value))],
+                    epoch,
+                )
+                .await?,
+            );
+        }
         let outcome = append_dataframe(parts.mv, &self.client, frame).await?;
         commit_ids.extend(outcome.commit_ids);
 
         let mv_versions = output_partition_versions(&self.client, parts.mv).await?;
         self.mark_epoch_committed(&record, &mv_versions, &commit_ids)
             .await?;
-        self.advance_cursors(parts.view_id, baseline.cursors)
-            .await?;
+        self.advance_cursors(parts.view_id, cursors).await?;
         self.metadata
             .set_view_status(parts.view_id, "active")
             .await?;

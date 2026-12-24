@@ -2024,6 +2024,12 @@ pub struct HavingLookupSpec {
     /// The name the joined lookup value carries in the recompute SQL; the
     /// rendered `having` references it.
     pub column: String,
+    /// Whether the HAVING predicate's passing set shrinks as the lookup
+    /// value grows (every comparison against the lookup column is
+    /// monotonic in the same direction).  Lets a global lookup change that
+    /// only raises the bar skip the full source re-evaluation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decreasing: bool,
     /// An optional filter the lookup rows must satisfy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<String>,
@@ -2967,6 +2973,93 @@ struct SourceBaselineMeta {
     to_versions: Vec<SourceVersionRange>,
 }
 
+/// A weight alias that cannot collide with a source column, so a source
+/// column literally named `w` does not make a signed contribution ambiguous.
+pub(crate) fn unique_weight_alias(schema: &Schema) -> String {
+    let mut alias = "__ivm_w".to_string();
+    let mut suffix = 0usize;
+    while schema.field_with_name(&alias).is_ok() {
+        suffix += 1;
+        alias = format!("__ivm_w_{suffix}");
+    }
+    alias
+}
+
+/// One signed source delta: the changed rows' old and new images under the
+/// subquery filter, each carrying `weight_column` -1 (old) or +1 (new).
+pub(super) struct SignedSourceDelta {
+    pub(super) frame: DataFrame,
+    pub(super) weight_column: String,
+}
+
+/// Build the signed before/after contribution of a source window for an
+/// additive aggregate.  Shared by row scalar filters and global HAVING
+/// lookups so both maintain the same before-image and weight invariants.
+pub(super) async fn signed_source_delta(
+    runtime: &IvmRuntime,
+    context: &SessionContext,
+    table: &IvmTable,
+    window: &SourceWindow,
+    filter: Option<&str>,
+) -> Result<SignedSourceDelta> {
+    let raw = runtime.groups_table_frame(context, table, window.added_files.clone())?;
+    let columns = table
+        .schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .filter(|name| name != IVM_ROW_KINDS_COLUMN && name != IVM_EPOCH_COLUMN)
+        .collect::<Vec<_>>();
+    let new_rows = filter_deletes(raw.clone(), change_column(table))?;
+    let new_rows = project_frame(new_rows, &columns)?;
+    let old_rows = if !table.primary_keys.is_empty() {
+        let key_exprs = table
+            .primary_keys
+            .iter()
+            .map(|key| column_expr(key))
+            .collect::<Vec<_>>();
+        let keys = raw.select(key_exprs)?.distinct()?;
+        let before = runtime
+            .lookup_source_before_by_pks(context, table, window, keys)
+            .await?;
+        let before = filter_deletes(before, change_column(table))?;
+        project_frame(before, &columns)?
+    } else {
+        let empty = dataframe(context, Vec::new(), &table.schema)?;
+        project_frame(empty, &columns)?
+    };
+    let (mut old_rows, mut new_rows) = (old_rows, new_rows);
+    if let Some(filter) = filter {
+        let predicate = parse_filter(context, &table.schema, filter)?;
+        old_rows = old_rows.filter(predicate.clone())?;
+        new_rows = new_rows.filter(predicate)?;
+    }
+    let weight_column = unique_weight_alias(&table.schema);
+    let old_rows = old_rows.with_column(&weight_column, lit(-1i64))?;
+    let new_rows = new_rows.with_column(&weight_column, lit(1i64))?;
+    let frame = old_rows.union(new_rows)?;
+    Ok(SignedSourceDelta {
+        frame,
+        weight_column,
+    })
+}
+
+/// Encode a typed scalar value for a small text state table.  SQL NULL is
+/// stored as a NULL state column (`None`).
+pub(crate) fn encode_scalar_state_value(value: &ScalarValue) -> Option<String> {
+    (!value.is_null()).then(|| value.to_string())
+}
+
+/// Decode a non-NULL typed scalar value from its state text.
+pub(crate) fn decode_scalar_state_value(
+    text: &str,
+    data_type: &DataType,
+) -> Option<ScalarValue> {
+    ScalarValue::try_from_string(text.to_string(), data_type)
+        .ok()
+        .filter(|value| !value.is_null())
+}
+
 /// The canonical identity of a refresh window.
 ///
 /// Entries are `(source_table_id, partition_desc, from_version, to_version)`
@@ -3373,7 +3466,41 @@ pub(crate) fn refresh_session() -> SessionContext {
             }
         }
     }
-    template_session(crate::config::template())
+    with_join_build_side_rule(template_session(crate::config::template()))
+}
+
+/// Ensure a refresh session has the generic LakeSoul join rule before
+/// DataFusion's `JoinSelection`.  Sessions created through the coordinator
+/// factory already install it; embedded refresh sessions add it here so
+/// composite join outputs still pick the smaller hash build side.
+fn with_join_build_side_rule(context: SessionContext) -> SessionContext {
+    let state = context.state();
+    let mut rules = state.physical_optimizers().to_vec();
+    if rules.iter().any(|rule| {
+        rule.name() == "lakesoul_join_selection" || rule.name() == "ivm_join_build_side"
+    }) {
+        return context;
+    }
+    let position = rules
+        .iter()
+        .position(|rule| rule.name() == "join_selection")
+        .unwrap_or(2.min(rules.len()));
+    let memory_limit = match context.runtime_env().memory_pool.memory_limit() {
+        datafusion::execution::memory_pool::MemoryLimit::Finite(bytes) => Some(bytes),
+        datafusion::execution::memory_pool::MemoryLimit::Infinite
+        | datafusion::execution::memory_pool::MemoryLimit::Unknown => None,
+    };
+    rules.insert(
+        position,
+        std::sync::Arc::new(
+            lakesoul_io::physical_plan::LakeSoulJoinRule::for_memory_limit(memory_limit)
+                .enforce_hash_budget(),
+        ),
+    );
+    let state = datafusion::execution::SessionStateBuilder::new_from_existing(state)
+        .with_physical_optimizer_rules(rules)
+        .build();
+    SessionContext::new_with_state(state)
 }
 
 /// A refresh session built from `config`'s template, for when no factory is
@@ -4944,6 +5071,157 @@ async fn row_filter_predicate(
     parse_scalar_filter(context, view, filter).await.map(Some)
 }
 
+/// A row filter whose scalar subqueries are replaced by their maintained
+/// values, so evaluating it no longer re-scans the scalar inputs.  The
+/// persisted filter is parsed and its scalar nodes are bound to typed
+/// literals in the logical expression; if any node cannot be matched the
+/// caller falls back to evaluating the original expression.
+async fn row_filter_predicate_with_values(
+    context: &SessionContext,
+    view: &RowView,
+    values: &[ScalarValue],
+) -> Result<Option<Expr>> {
+    let Some(filter) = view.filter.as_deref() else {
+        return Ok(None);
+    };
+    let Some(scalar) = &view.scalar else {
+        return Ok(None);
+    };
+    if scalar.values.is_empty() || scalar.values.len() != values.len() {
+        return Ok(None);
+    }
+    let predicate = parse_scalar_filter(context, view, filter).await?;
+    let mut complete = true;
+    let transformed = predicate.transform_down(|node| {
+        let Expr::ScalarSubquery(subquery) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let rendered = match datafusion::sql::unparser::plan_to_sql(&subquery.subquery) {
+            Ok(ast) => ast.to_string(),
+            Err(_) => {
+                complete = false;
+                return Ok(Transformed::no(node));
+            }
+        };
+        let index = scalar
+            .values
+            .iter()
+            .position(|spec| spec.sql == rendered)
+            .or_else(|| (scalar.values.len() == 1).then_some(0));
+        let Some(index) = index else {
+            complete = false;
+            return Ok(Transformed::no(node));
+        };
+        let Some(literal) =
+            row_scalar_literal_expr(&scalar.values[index], &values[index])
+        else {
+            complete = false;
+            return Ok(Transformed::no(node));
+        };
+        Ok(Transformed::yes(literal))
+    });
+    let Ok(transformed) = transformed else {
+        return Ok(None);
+    };
+    if !complete {
+        return Ok(None);
+    }
+    Ok(Some(transformed.data))
+}
+
+/// Bind a maintained scalar value as a typed literal expression of the
+/// subquery's SQL result type, preserving exact integers/decimals and typed
+/// SQL NULL.
+fn row_scalar_literal_expr(
+    spec: &RowScalarValueSpec,
+    value: &ScalarValue,
+) -> Option<Expr> {
+    let result_type = (!spec.result.is_empty())
+        .then(|| decode_data_type(&spec.result).ok())
+        .flatten();
+    let literal = match (value.is_null(), &result_type) {
+        (true, Some(data_type)) => ScalarValue::try_from(data_type).ok()?,
+        (true, None) => value.clone(),
+        (false, Some(data_type)) if value.data_type() != *data_type => {
+            value.cast_to(data_type).ok()?
+        }
+        (false, _) => value.clone(),
+    };
+    Some(Expr::Literal(literal, None))
+}
+
+/// Render a maintained typed scalar value as a SQL literal of the subquery's
+/// result type, so a rewritten filter compares in the same type as the
+/// subquery without lossy DOUBLE conversion.
+fn row_scalar_sql_literal(
+    spec: &RowScalarValueSpec,
+    value: &ScalarValue,
+) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let result_type = (!spec.result.is_empty())
+        .then(|| decode_data_type(&spec.result).ok())
+        .flatten();
+    Some(match value {
+        ScalarValue::Int64(Some(value)) => format!("CAST({value} AS BIGINT)"),
+        ScalarValue::Int32(Some(value)) => format!("CAST({value} AS INT)"),
+        ScalarValue::Float64(Some(value)) => format!("CAST({value} AS DOUBLE)"),
+        ScalarValue::Float32(Some(value)) => format!("CAST({value} AS FLOAT)"),
+        ScalarValue::Decimal128(Some(_), precision, scale) => {
+            format!("CAST({value} AS DECIMAL({precision},{scale}))")
+        }
+        _ => match result_type {
+            Some(DataType::Decimal128(precision, scale)) => {
+                format!("CAST({value} AS DECIMAL({precision},{scale}))")
+            }
+            Some(DataType::Float64) => format!("CAST({value} AS DOUBLE)"),
+            _ => return None,
+        },
+    })
+}
+
+/// The SQL predicate selecting the MV rows that fail the new scalar bounds.
+/// A shrinking scalar change can only retract rows in this set; `None` falls
+/// back to re-evaluating every MV row.  The MV may only be scanned when every
+/// column the bound reads is projected unchanged under the same name.
+fn row_scalar_failure_sql(
+    view: &RowView,
+    values: Option<&[ScalarValue]>,
+) -> Option<String> {
+    let (Some(scalar), Some(values)) = (&view.scalar, values) else {
+        return None;
+    };
+    if scalar.values.is_empty() || scalar.values.len() != values.len() {
+        return None;
+    }
+    let mut clauses = Vec::with_capacity(scalar.values.len());
+    for (spec, value) in scalar.values.iter().zip(values) {
+        let comparison = spec.comparison.as_ref()?;
+        if value.is_null() {
+            return None;
+        }
+        if comparison.columns.iter().any(|column| {
+            !comparison.unchanged_columns.contains(column)
+                || view.mv.schema.field_with_name(column).is_err()
+        }) {
+            return None;
+        }
+        let literal = row_scalar_sql_literal(spec, value)?;
+        clauses.push(format!(
+            "NOT (({}) {} {literal})",
+            comparison.expr, comparison.operator
+        ));
+    }
+    Some(
+        clauses
+            .iter()
+            .map(|clause| format!("({clause})"))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
+}
+
 /// Plan a row filter that contains scalar subqueries.
 ///
 /// The source is registered under a temporary name so the subquery tables
@@ -4959,6 +5237,7 @@ async fn parse_scalar_filter(
             view.source.schema.clone(),
             vec![vec![]],
         )?);
+    let _ = context.deregister_table(ROW_FILTER_SOURCE);
     context
         .register_table(ROW_FILTER_SOURCE, provider)
         .map_err(|error| report!("invalid filter {filter:?}: {error}"))?;
@@ -5287,6 +5566,7 @@ impl IvmRuntime {
                         right_keys: lookup.right_keys.clone(),
                         column: lookup.column.clone(),
                         filter: lookup.filter.clone(),
+                        decreasing: lookup.decreasing,
                     }),
                     None => None,
                 },
@@ -5897,7 +6177,10 @@ impl IvmRuntime {
                                 self.open_table_by_id(&table.table_id).await?,
                             ));
                         }
-                        Some(RowScalarView { tables })
+                        Some(RowScalarView {
+                            tables,
+                            values: spec.values.clone(),
+                        })
                     }
                     None => None,
                 };

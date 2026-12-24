@@ -500,7 +500,7 @@ pub(super) fn analyze_join(
                         // have one - the semi shape, which the semi/anti view
                         // already maintains.
                         if payloads.left_count > 0 && right_is_keyed {
-                            let output_columns = semi_anti_output_columns(
+                            let mut output_columns = semi_anti_output_columns(
                                 join,
                                 projection,
                                 left_alias,
@@ -508,6 +508,16 @@ pub(super) fn analyze_join(
                                 left,
                                 right,
                             )?;
+                            if request.derived {
+                                // As in the plain semi/anti path: the step
+                                // MV is keyed by the left primary key, which
+                                // a membership projection may not carry.
+                                for key in &left.primary_keys {
+                                    if !output_columns.contains(key) {
+                                        output_columns.push(key.clone());
+                                    }
+                                }
+                            }
                             return Ok(ViewSpec::SemiAnti {
                                 view_id: request.view_id.clone(),
                                 left_table_id: left.table_id.clone(),
@@ -768,17 +778,18 @@ pub(super) fn analyze_join(
                 left,
                 right,
             )?;
-            if request.derived {
-                // A `SELECT *` over a derived step also sees the step's
-                // internal bookkeeping columns; they are not user output.
-                output_columns.retain(|column| {
-                    column != crate::runtime::IVM_ROW_KINDS_COLUMN
-                        && column != crate::runtime::IVM_EPOCH_COLUMN
-                });
-                for key in &left.primary_keys {
-                    if !output_columns.contains(key) {
-                        output_columns.push(key.clone());
-                    }
+            // A `SELECT *` over a derived step also sees the step's
+            // internal bookkeeping columns; they are not user output.  The
+            // left keys are retained unconditionally: after the left side
+            // materializes as a step, its (aliased) keys are the MV's
+            // identity even when this semi join is the top-level view.
+            output_columns.retain(|column| {
+                column != crate::runtime::IVM_ROW_KINDS_COLUMN
+                    && column != crate::runtime::IVM_EPOCH_COLUMN
+            });
+            for key in &left.primary_keys {
+                if !output_columns.contains(key) {
+                    output_columns.push(key.clone());
                 }
             }
             Ok(ViewSpec::SemiAnti {
@@ -952,10 +963,6 @@ fn analyze_correlated_scalar(
     tables: &HashMap<String, IvmTable>,
     request: &AnalyzeRequest,
 ) -> Result<ViewSpec> {
-    let filter = join
-        .filter
-        .as_ref()
-        .ok_or_else(|| unsupported("a scalar subquery comparison needs a filter"))?;
     if subtree_has_distinct_aggregate(&join.right) {
         return Err(unsupported(
             "a correlated scalar subquery with a DISTINCT aggregate",
@@ -998,24 +1005,47 @@ fn analyze_correlated_scalar(
              maintained (a key without rows counts zero)",
         ));
     }
-    // The join pairs the correlated keys.
+    // The join pairs the correlated keys.  An equality against the
+    // aggregate value (Q02's `cost = min(cost)`) decorrelates into the ON
+    // clause instead of the residual filter; fold those into the match
+    // predicate.
     let mut join_keys = Vec::new();
     let mut on_right_keys = Vec::new();
     let mut right_qualifier = None;
+    let mut value_pairs: Vec<(Expr, Expr)> = Vec::new();
     for (left_expr, right_expr) in &join.on {
         let left_column = column_of(left_expr)
             .ok_or_else(|| unsupported("a scalar-subquery key must be a column"))?;
         let right_column = column_of(right_expr)
             .ok_or_else(|| unsupported("a scalar-subquery key must be a column"))?;
-        join_keys.push(left_column.name.clone());
-        on_right_keys.push(right_column.name.clone());
         if right_column.relation.is_some() {
             right_qualifier = right_column.relation.clone();
+        }
+        if right_keys.contains(&right_column.name) {
+            join_keys.push(left_column.name.clone());
+            on_right_keys.push(right_column.name.clone());
+        } else {
+            value_pairs.push((left_expr.clone(), right_expr.clone()));
         }
     }
     if join_keys.is_empty() {
         return Err(unsupported("a scalar subquery needs a correlated key"));
     }
+    let mut conjuncts: Vec<Expr> = Vec::new();
+    if let Some(filter) = &join.filter {
+        conjuncts.push(filter.clone());
+    }
+    for (left_expr, right_expr) in value_pairs {
+        conjuncts.push(Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(
+            Box::new(left_expr),
+            datafusion::logical_expr::Operator::Eq,
+            Box::new(right_expr),
+        )));
+    }
+    let filter = conjuncts
+        .into_iter()
+        .reduce(|left, right| left.and(right))
+        .ok_or_else(|| unsupported("a scalar subquery comparison needs a filter"))?;
     let mut sorted_group = right_keys.clone();
     sorted_group.sort();
     sorted_group.dedup();
@@ -1040,13 +1070,28 @@ fn analyze_correlated_scalar(
     // whole projection value, not just the raw aggregate call.
     let call = value_call;
     let predicate = render_match_predicate(
-        filter,
+        &filter,
         &aggregate_columns,
         right_qualifier.as_ref(),
         Some(&value_reference),
     )?;
-    let output_columns =
+    let mut output_columns =
         semi_anti_output_columns(join, projection, left_alias, right_alias, left, right)?;
+    // The MV is keyed by the left primary key; a decorrelated projection
+    // may not carry it (the outer aggregate reads only the measure
+    // columns), and after the left side materializes as a step its
+    // (aliased) keys are the identity even for a top-level semi view.
+    // Bookkeeping columns the left schema happens to carry are not output
+    // columns: the MV schema adds its own.
+    output_columns.retain(|column| {
+        column != crate::runtime::IVM_ROW_KINDS_COLUMN
+            && column != crate::runtime::IVM_EPOCH_COLUMN
+    });
+    for key in &left.primary_keys {
+        if !output_columns.contains(key) {
+            output_columns.push(key.clone());
+        }
+    }
     Ok(ViewSpec::SemiAnti {
         view_id: request.view_id.clone(),
         left_table_id: left.table_id.clone(),
@@ -1818,6 +1863,15 @@ pub(super) fn semi_anti_output_columns(
                     ))
                 })
                 .collect::<Vec<_>>();
+            // A correlated key keeps its left name in the output even when
+            // both sides carry it (the aggregate's group column has the
+            // same name); on matched semi rows the values are equal.
+            let left_key_names = join
+                .on
+                .iter()
+                .filter_map(|(left_expr, _)| column_of(left_expr))
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
             for expr in &projection.expr {
                 let column = column_of(expr).ok_or_else(|| {
                     unsupported("semi/anti output must be plain columns")
@@ -1836,7 +1890,9 @@ pub(super) fn semi_anti_output_columns(
                     .flatten();
                 let on_left = side == Some(Side::Left)
                     || (left.schema.field_with_name(&column.name).is_ok()
-                        && right.schema.field_with_name(&column.name).is_err());
+                        && right.schema.field_with_name(&column.name).is_err())
+                    || (left_key_names.contains(&column.name)
+                        && left.schema.field_with_name(&column.name).is_ok());
                 if !on_left && renamed_key.is_none() {
                     return Err(unsupported(format!(
                         "semi/anti join output column {} is not a left column",
@@ -2341,6 +2397,13 @@ pub(super) fn join_input<'a>(
                 node = &inner.input;
             }
             LogicalPlan::Filter(predicate) => {
+                // A HAVING-style filter over an aggregate carries its scalar
+                // subquery in the predicate; that is the aggregate step's
+                // own analysis (the having-lookup path), not a side filter
+                // this join can render.  Cut the whole side as a step.
+                if crate::sql::aggregates::has_scalar_subquery(&predicate.predicate) {
+                    return Err(derived_source_error("a join side", plan));
+                }
                 filter =
                     Some(combine_filter(filter, render_filter(&predicate.predicate)?));
                 node = &predicate.input;
