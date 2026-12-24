@@ -128,15 +128,15 @@ struct RowScalarAccumulator {
 
 /// The result of one incremental scalar-value update.
 struct RowScalarUpdate {
-    old_values: Vec<Option<f64>>,
-    values: Vec<Option<f64>>,
+    old_values: Vec<ScalarValue>,
+    values: Vec<ScalarValue>,
     accumulators: Vec<Option<RowScalarAccumulator>>,
 }
 
 fn classify_row_scalar_values(
     specs: &[RowScalarValueSpec],
-    old_values: Option<&[Option<f64>]>,
-    new_values: &[Option<f64>],
+    old_values: Option<&[ScalarValue]>,
+    new_values: &[ScalarValue],
 ) -> RowScalarMode {
     let Some(old_values) = old_values else {
         return RowScalarMode::Full;
@@ -147,24 +147,26 @@ fn classify_row_scalar_values(
     let mut changed = false;
     let mut shrinking = true;
     for ((old, new), spec) in old_values.iter().zip(new_values).zip(specs) {
-        match (old, new) {
-            (None, None) => {}
-            (Some(old), Some(new)) => {
-                if old != new {
-                    changed = true;
-                }
-                let monotonic = if spec.decreasing {
-                    *new >= *old
-                } else {
-                    *new <= *old
-                };
-                if !monotonic {
-                    shrinking = false;
-                }
-            }
-            // A NULL bound has SQL unknown comparison semantics; stay
-            // conservative instead of trying to classify its direction.
-            _ => return RowScalarMode::Full,
+        if old.is_null() && new.is_null() {
+            continue;
+        }
+        if old.is_null() || new.is_null() {
+            // SQL unknown comparison: stay conservative.
+            return RowScalarMode::Full;
+        }
+        let Some(order) = new.partial_cmp(old) else {
+            return RowScalarMode::Full;
+        };
+        if order != std::cmp::Ordering::Equal {
+            changed = true;
+        }
+        let monotonic = if spec.decreasing {
+            order != std::cmp::Ordering::Less
+        } else {
+            order != std::cmp::Ordering::Greater
+        };
+        if !monotonic {
+            shrinking = false;
         }
     }
     if !changed {
@@ -188,6 +190,39 @@ fn finalize_row_scalar_value(
         "avg" => Ok((count > 0).then_some(sum / count as f64)),
         other => Err(report!("unsupported scalar aggregate {other}")),
     }
+}
+
+/// Convert a finalized accumulator value to the scalar subquery's SQL type,
+/// preserving NULL as a typed NULL scalar.
+fn row_scalar_value_from_f64(
+    spec: &RowScalarValueSpec,
+    value: Option<f64>,
+) -> Result<ScalarValue> {
+    let data_type = if spec.result.is_empty() {
+        DataType::Float64
+    } else {
+        decode_data_type(&spec.result)
+            .map_err(|error| report!("invalid scalar result type: {error}"))?
+    };
+    let Some(value) = value else {
+        return ScalarValue::try_from(&data_type)
+            .map_err(|error| report!("cannot build scalar NULL: {error}"));
+    };
+    if !value.is_finite() {
+        return Err(report!("non-finite scalar aggregate value"));
+    }
+    let scalar = match data_type {
+        DataType::Float64 => ScalarValue::Float64(Some(value)),
+        DataType::Float32 => ScalarValue::Float32(Some(value as f32)),
+        DataType::Int64 => ScalarValue::Int64(Some(value as i64)),
+        DataType::Decimal128(precision, scale) => ScalarValue::Float64(Some(value))
+            .cast_to(&DataType::Decimal128(precision, scale))
+            .map_err(|error| report!("cannot cast scalar value: {error}"))?,
+        other => ScalarValue::Float64(Some(value))
+            .cast_to(&other)
+            .map_err(|error| report!("cannot cast scalar value: {error}"))?,
+    };
+    Ok(scalar)
 }
 
 /// A projection (and optional filter) of one source.
@@ -773,6 +808,11 @@ impl IvmRuntime {
         let epoch = record.epoch;
         let mut commit_ids = Vec::new();
         let keyed = !view.source.primary_keys.is_empty();
+        // A pending-epoch replay may already have written the new scalar
+        // threshold into the state table; the persisted value is not the
+        // pre-window threshold, so disable threshold-based pruning.
+        let replaying =
+            window.barrier || scalar_windows.iter().any(|window| window.barrier);
 
         let mut scalar_new_values = None;
         let mut scalar_new_accumulators = None;
@@ -855,6 +895,9 @@ impl IvmRuntime {
                 let (mode, values) = self.classify_row_scalar(view, &context).await?;
                 scalar_mode = mode;
                 scalar_new_values = values;
+            }
+            if replaying && scalar_changed {
+                scalar_mode = RowScalarMode::Full;
             }
             let (source_now, mv, affected) = if scalar_mode == RowScalarMode::Full {
                 let source_now = filter_deletes(
@@ -1266,7 +1309,7 @@ impl IvmRuntime {
             {
                 return Ok(None);
             }
-            values.push(value);
+            values.push(row_scalar_value_from_f64(spec, value)?);
             new_accumulators.push(Some(RowScalarAccumulator {
                 sum,
                 count,
@@ -1290,7 +1333,7 @@ impl IvmRuntime {
         &self,
         view: &RowView,
         context: &SessionContext,
-    ) -> Result<(RowScalarMode, Option<Vec<Option<f64>>>)> {
+    ) -> Result<(RowScalarMode, Option<Vec<ScalarValue>>)> {
         let Some(scalar) = &view.scalar else {
             return Ok((RowScalarMode::Full, None));
         };
@@ -1299,10 +1342,7 @@ impl IvmRuntime {
         }
         let mut new_values = Vec::with_capacity(scalar.values.len());
         for value in &scalar.values {
-            let frame = match context
-                .sql(&format!("SELECT CAST(({}) AS DOUBLE) AS v", value.sql))
-                .await
-            {
+            let frame = match context.sql(&format!("SELECT ({}) AS v", value.sql)).await {
                 Ok(frame) => frame,
                 Err(_) => return Ok((RowScalarMode::Full, None)),
             };
@@ -1310,21 +1350,13 @@ impl IvmRuntime {
                 Ok(batches) => batches,
                 Err(_) => return Ok((RowScalarMode::Full, None)),
             };
-            let batch = batches.iter().find(|batch| batch.num_rows() > 0);
-            let Some(batch) = batch else {
+            let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
                 return Ok((RowScalarMode::Full, None));
             };
-            let Some(values) = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow_array::Float64Array>()
-            else {
+            let Ok(scalar) = ScalarValue::try_from_array(batch.column(0), 0) else {
                 return Ok((RowScalarMode::Full, None));
             };
-            if values.is_null(0) {
-                return Ok((RowScalarMode::Full, None));
-            }
-            new_values.push(Some(values.value(0)));
+            new_values.push(scalar);
         }
         let old_values = self.read_row_scalar_values(view).await?;
         let mode = classify_row_scalar_values(
@@ -1341,7 +1373,7 @@ impl IvmRuntime {
     async fn read_row_scalar_values(
         &self,
         view: &RowView,
-    ) -> Result<Option<Vec<Option<f64>>>> {
+    ) -> Result<Option<Vec<ScalarValue>>> {
         let Some(state) = self.open_row_scalar_state(view, false).await? else {
             return Ok(None);
         };
@@ -1355,7 +1387,7 @@ impl IvmRuntime {
             .map_err(|error| report!("cannot read scalar state: {error}"))?
             .collect()
             .await?;
-        let mut by_name: std::collections::HashMap<String, Option<f64>> =
+        let mut by_name: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         for batch in &batches {
             let names = batch
@@ -1373,25 +1405,36 @@ impl IvmRuntime {
                 let parsed = if values.is_null(row) {
                     None
                 } else {
-                    match values.value(row).parse::<f64>() {
-                        Ok(parsed) => Some(parsed),
-                        Err(_) => return Ok(None),
-                    }
+                    Some(values.value(row).to_string())
                 };
                 by_name.insert(names.value(row).to_string(), parsed);
             }
         }
-        let count = view
-            .scalar
-            .as_ref()
-            .map(|scalar| scalar.values.len())
-            .unwrap_or(0);
-        let mut values = Vec::with_capacity(count);
-        for index in 0..count {
-            match by_name.get(&index.to_string()) {
-                Some(value) => values.push(*value),
-                None => return Ok(None),
+        let Some(scalar) = &view.scalar else {
+            return Ok(None);
+        };
+        let mut values = Vec::with_capacity(scalar.values.len());
+        for (index, spec) in scalar.values.iter().enumerate() {
+            let Some(entry) = by_name.get(&index.to_string()) else {
+                return Ok(None);
+            };
+            if spec.result.is_empty() {
+                return Ok(None);
             }
+            let Ok(data_type) = decode_data_type(&spec.result) else {
+                return Ok(None);
+            };
+            let value = match entry {
+                Some(text) => match decode_scalar_state_value(text, &data_type) {
+                    Some(value) => value,
+                    None => return Ok(None),
+                },
+                None => match ScalarValue::try_from(&data_type) {
+                    Ok(value) => value,
+                    Err(_) => return Ok(None),
+                },
+            };
+            values.push(value);
         }
         Ok(Some(values))
     }
@@ -1617,7 +1660,7 @@ impl IvmRuntime {
         view: &RowView,
         context: &SessionContext,
         epoch: i64,
-    ) -> Result<Option<(Vec<Option<f64>>, Vec<Option<RowScalarAccumulator>>)>> {
+    ) -> Result<Option<(Vec<ScalarValue>, Vec<Option<RowScalarAccumulator>>)>> {
         let Some(scalar) = &view.scalar else {
             return Ok(None);
         };
@@ -1696,6 +1739,10 @@ impl IvmRuntime {
             {
                 return Ok(None);
             }
+            let value = match row_scalar_value_from_f64(spec, value) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            };
             values.push(value);
             accumulators.push(Some(RowScalarAccumulator { sum, count, epoch }));
         }
@@ -1707,7 +1754,7 @@ impl IvmRuntime {
     async fn persist_row_scalar_values(
         &self,
         view: &RowView,
-        values: &[Option<f64>],
+        values: &[ScalarValue],
         epoch: i64,
     ) -> Result<Vec<String>> {
         let Some(state) = self.open_row_scalar_state(view, true).await? else {
@@ -1717,7 +1764,7 @@ impl IvmRuntime {
         let unions = values
             .iter()
             .enumerate()
-            .map(|(index, value)| match value {
+            .map(|(index, value)| match encode_scalar_state_value(value) {
                 Some(value) => {
                     format!("SELECT '{index}' AS name, '{value}' AS value")
                 }

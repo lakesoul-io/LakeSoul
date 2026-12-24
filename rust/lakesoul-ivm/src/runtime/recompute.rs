@@ -3433,16 +3433,6 @@ impl LookupRefreshPlan {
     }
 }
 
-fn encode_lookup_state_value(value: &ScalarValue) -> Option<String> {
-    (!value.is_null()).then(|| value.to_string())
-}
-
-fn decode_lookup_state_value(text: &str, data_type: &DataType) -> Option<ScalarValue> {
-    ScalarValue::try_from_string(text.to_string(), data_type)
-        .ok()
-        .filter(|value| !value.is_null())
-}
-
 fn lookup_accumulator_sql_type(data_type: &DataType) -> Option<String> {
     match data_type {
         DataType::Decimal128(precision, scale) => {
@@ -4415,7 +4405,7 @@ impl IvmRuntime {
         let Some(text) = self.read_lookup_state_value(view_id, name).await? else {
             return Ok(None);
         };
-        Ok(decode_lookup_state_value(&text, data_type))
+        Ok(decode_scalar_state_value(&text, data_type))
     }
 
     /// Evaluate a lookup aggregate over a raw lookup frame without
@@ -4545,6 +4535,11 @@ impl IvmRuntime {
         let lookup_changed = lookup_window
             .as_ref()
             .is_some_and(|window| !window.added_files.is_empty());
+        // A pending-epoch replay may already have persisted the new lookup
+        // threshold; do not use it as the pre-window value for restricted
+        // pruning.
+        let replaying =
+            window.barrier || lookup_window.as_ref().is_some_and(|window| window.barrier);
         if window.added_files.is_empty() && !lookup_changed {
             return Ok(None);
         }
@@ -4752,7 +4747,8 @@ impl IvmRuntime {
             let mut observed_value: Option<ScalarValue> = precomputed_frame
                 .as_ref()
                 .map(|(_, value, _)| value.clone());
-            if global_lookup_changed
+            if !replaying
+                && global_lookup_changed
                 && parts.group_exprs.is_empty()
                 && index.is_some()
                 && lookup.decreasing
@@ -4929,7 +4925,7 @@ impl IvmRuntime {
                 self.persist_lookup_state_rows(
                     parts.view_id,
                     parts.mv,
-                    &[("lookup", encode_lookup_state_value(value))],
+                    &[("lookup", encode_scalar_state_value(value))],
                     epoch,
                 )
                 .await?,
@@ -5128,7 +5124,7 @@ impl IvmRuntime {
                 self.persist_lookup_state_rows(
                     parts.view_id,
                     parts.mv,
-                    &[("lookup", encode_lookup_state_value(value))],
+                    &[("lookup", encode_scalar_state_value(value))],
                     epoch,
                 )
                 .await?,

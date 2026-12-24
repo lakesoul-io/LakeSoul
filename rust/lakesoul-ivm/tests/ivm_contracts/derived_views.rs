@@ -11359,3 +11359,180 @@ async fn having_lookup_rebuild_advances_cursor_and_toggles_empty() {
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(read().await, vec![(1, 150)]);
 }
+
+/// A fallback scalar evaluation that produces SQL NULL must persist NULL so a
+/// later source-only refresh does not reuse a stale threshold.
+#[test_log::test(tokio::test)]
+async fn row_scalar_fallback_persists_null_threshold() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = create_source(&runtime, &dir, &format!("ivm_nullfb_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_nullfb_dim_{suffix}")).await;
+    let output_columns = vec!["k".to_string(), "v".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_nullfb_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE v > (SELECT MAX(v) FROM {})",
+        mv.table_name, source.table_name, dim.table_name
+    );
+    dim.append_batch(runtime.client(), source_batch(&[(1, "d", 5, "insert")]))
+        .await
+        .unwrap();
+    source
+        .append_batch(runtime.client(), source_batch(&[(1, "a", 15, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(1, 15)]);
+
+    dim.append_batch(runtime.client(), source_batch(&[(1, "d", 10, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(1, 15)]);
+
+    // Delete the last dim row: MAX becomes NULL and the MV empties.
+    dim.append_batch(runtime.client(), source_batch(&[(1, "d", 10, "delete")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+
+    // Source-only refresh must compare against persisted NULL, not stale 10.
+    source
+        .append_batch(runtime.client(), source_batch(&[(2, "a", 25, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+}
+
+/// BIGINT scalar thresholds must not round-trip through DOUBLE: distinct
+/// values above 2^53 must compare and bind exactly.
+#[test_log::test(tokio::test)]
+async fn row_scalar_bigint_thresholds_are_exact() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+
+    // Case 1: threshold change from 2^53 to 2^53+1 must retract the equal row.
+    let source = create_source(&runtime, &dir, &format!("ivm_bigmax_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_bigmax_dim_{suffix}")).await;
+    let output_columns = vec!["k".to_string(), "v".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_bigmax_mv_{suffix}"),
+                table_path(&dir, "mv_max"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let max_statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE v > (SELECT MAX(v) FROM {})",
+        mv.table_name, source.table_name, dim.table_name
+    );
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "d", 9_007_199_254_740_992, "insert")]),
+    )
+    .await
+    .unwrap();
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, "a", 9_007_199_254_740_993, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&max_statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_kv_rows(runtime, &mv).await,
+        vec![(1, 9_007_199_254_740_993)]
+    );
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "d", 9_007_199_254_740_993, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&max_statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+
+    // Case 2: a source-only insert equal to a SUM threshold above 2^53 is
+    // rejected because the cached threshold stays exact.
+    let source2 =
+        create_source(&runtime, &dir, &format!("ivm_bigsum_src_{suffix}")).await;
+    let dim2 = create_source(&runtime, &dir, &format!("ivm_bigsum_dim_{suffix}")).await;
+    let mv2 = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_bigsum_mv_{suffix}"),
+                table_path(&dir, "mv_sum"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let sum_statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE v > (SELECT SUM(v) FROM {})",
+        mv2.table_name, source2.table_name, dim2.table_name
+    );
+    dim2.append_batch(runtime.client(), source_batch(&[(1, "d", 1, "insert")]))
+        .await
+        .unwrap();
+    source2
+        .append_batch(runtime.client(), source_batch(&[(1, "a", 1, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&sum_statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert!(read_kv_rows(runtime, &mv2).await.is_empty());
+
+    dim2.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "d", 9_007_199_254_740_993, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&sum_statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    source2
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(2, "a", 9_007_199_254_740_993, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&sum_statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv2).await.is_empty());
+}

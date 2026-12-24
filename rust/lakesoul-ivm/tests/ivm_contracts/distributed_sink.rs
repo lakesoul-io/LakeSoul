@@ -2632,3 +2632,236 @@ async fn having_lookup_state_commit_crash_does_not_double_apply_delta() {
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, 1, "group 150 must survive threshold 130");
 }
+
+/// Pending-epoch replay may see a threshold already persisted by the aborted
+/// attempt.  It must re-evaluate every row instead of pruning with that value.
+#[test_log::test(tokio::test)]
+async fn row_scalar_pending_replay_does_not_prune_with_persisted_threshold() {
+    let _guard = test_lock().lock().await;
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new("op", DataType::Utf8, false),
+    ]));
+    let batch = |rows: &[(i64, i64, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap()
+    };
+    let source = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_pending_max_src_{suffix}"),
+                format!("file://{}", dir.path().join("src").display()),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column("op"),
+        )
+        .await
+        .unwrap();
+    let dim = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_pending_max_dim_{suffix}"),
+                format!("file://{}", dir.path().join("dim").display()),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column("op"),
+        )
+        .await
+        .unwrap();
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_pending_max_mv_{suffix}"),
+                format!("file://{}", dir.path().join("mv").display()),
+                row_mv_schema_for(&source.schema, &["k".to_string(), "v".to_string()])
+                    .unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE v > (SELECT MAX(v) FROM {})",
+        mv.table_name, source.table_name, dim.table_name
+    );
+    dim.append_batch(runtime.client(), batch(&[(1, 5, "insert")]))
+        .await
+        .unwrap();
+    source
+        .append_batch(runtime.client(), batch(&[(1, 15, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+
+    dim.append_batch(runtime.client(), batch(&[(1, 10, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+
+    // MAX moves to 20; abort after the scalar state write so replay sees the
+    // persisted threshold 20 as if it were the previous one.
+    dim.append_batch(runtime.client(), batch(&[(1, 20, "insert")]))
+        .await
+        .unwrap();
+    // SAFETY: the test lock serializes the process-wide switch.
+    unsafe { std::env::set_var("LAKESOUL_IVM_TEST_ABORT_AFTER_STATE_COMMIT", "1") };
+    let error = executor.execute(&statement).await.unwrap_err();
+    // SAFETY: no other refresh runs while the lock is held.
+    unsafe { std::env::remove_var("LAKESOUL_IVM_TEST_ABORT_AFTER_STATE_COMMIT") };
+    assert!(
+        error.to_string().contains("after state commit"),
+        "unexpected error: {error}"
+    );
+    executor.execute(&statement).await.unwrap();
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(&mv)))
+        .unwrap();
+    let batches = context
+        .sql("select k, v from mv")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 0, "row 15 must fail v > 20 after replay");
+}
+
+/// Lowering a global HAVING lookup threshold during a pending replay must
+/// re-evaluate all groups instead of pruning with the persisted new value.
+#[test_log::test(tokio::test)]
+async fn having_lookup_pending_replay_readmits_after_threshold_drop() {
+    use lakesoul_ivm::{IVM_EPOCH_COLUMN, IVM_ROW_KINDS_COLUMN};
+
+    let _guard = test_lock().lock().await;
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new("op", DataType::Utf8, false),
+    ]));
+    let batch = |rows: &[(i64, i64, i64, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap()
+    };
+    let items = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_pending_having_items_{suffix}"),
+                format!("file://{}", dir.path().join("items").display()),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_cdc_column("op"),
+        )
+        .await
+        .unwrap();
+    let lookup = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_pending_having_lookup_{suffix}"),
+                format!("file://{}", dir.path().join("lookup").display()),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_cdc_column("op"),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_pending_having_mv_{suffix}"),
+                format!("file://{}", dir.path().join("mv").display()),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["grp".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT grp, SUM(val) AS total FROM {} GROUP BY grp \
+         HAVING SUM(val) > (SELECT SUM(val) FROM {})",
+        mv.table_name, items.table_name, lookup.table_name
+    );
+    lookup
+        .append_batch(runtime.client(), batch(&[(1, 0, 20, "insert")]))
+        .await
+        .unwrap();
+    items
+        .append_batch(runtime.client(), batch(&[(1, 1, 15, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+
+    // Lower the lookup threshold from 20 to 10 and abort after state commit.
+    lookup
+        .append_batch(runtime.client(), batch(&[(1, 0, 10, "insert")]))
+        .await
+        .unwrap();
+    // SAFETY: the test lock serializes the process-wide switch.
+    unsafe { std::env::set_var("LAKESOUL_IVM_TEST_ABORT_AFTER_STATE_COMMIT", "1") };
+    let error = executor.execute(&statement).await.unwrap_err();
+    // SAFETY: no other refresh runs while the lock is held.
+    unsafe { std::env::remove_var("LAKESOUL_IVM_TEST_ABORT_AFTER_STATE_COMMIT") };
+    assert!(
+        error.to_string().contains("after state commit"),
+        "unexpected error: {error}"
+    );
+    executor.execute(&statement).await.unwrap();
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(&mv)))
+        .unwrap();
+    let batches = context
+        .sql("select grp, total from mv")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 1, "group 15 must be readmitted under threshold 10");
+}

@@ -3044,6 +3044,22 @@ pub(super) async fn signed_source_delta(
     })
 }
 
+/// Encode a typed scalar value for a small text state table.  SQL NULL is
+/// stored as a NULL state column (`None`).
+pub(crate) fn encode_scalar_state_value(value: &ScalarValue) -> Option<String> {
+    (!value.is_null()).then(|| value.to_string())
+}
+
+/// Decode a non-NULL typed scalar value from its state text.
+pub(crate) fn decode_scalar_state_value(
+    text: &str,
+    data_type: &DataType,
+) -> Option<ScalarValue> {
+    ScalarValue::try_from_string(text.to_string(), data_type)
+        .ok()
+        .filter(|value| !value.is_null())
+}
+
 /// The canonical identity of a refresh window.
 ///
 /// Entries are `(source_table_id, partition_desc, from_version, to_version)`
@@ -5063,7 +5079,7 @@ async fn row_filter_predicate(
 async fn row_filter_predicate_with_values(
     context: &SessionContext,
     view: &RowView,
-    values: &[Option<f64>],
+    values: &[ScalarValue],
 ) -> Result<Option<Expr>> {
     let Some(filter) = view.filter.as_deref() else {
         return Ok(None);
@@ -5096,7 +5112,8 @@ async fn row_filter_predicate_with_values(
             complete = false;
             return Ok(Transformed::no(node));
         };
-        let Some(literal) = row_scalar_literal_expr(&scalar.values[index], values[index])
+        let Some(literal) =
+            row_scalar_literal_expr(&scalar.values[index], &values[index])
         else {
             complete = false;
             return Ok(Transformed::no(node));
@@ -5113,67 +5130,54 @@ async fn row_filter_predicate_with_values(
 }
 
 /// Bind a maintained scalar value as a typed literal expression of the
-/// subquery's SQL result type.  `None` is SQL NULL.
+/// subquery's SQL result type, preserving exact integers/decimals and typed
+/// SQL NULL.
 fn row_scalar_literal_expr(
     spec: &RowScalarValueSpec,
-    value: Option<f64>,
+    value: &ScalarValue,
 ) -> Option<Expr> {
-    let data_type = decode_data_type(&spec.result).ok()?;
-    let Some(value) = value else {
-        return Some(Expr::Literal(
-            datafusion::common::ScalarValue::try_from(&data_type).ok()?,
-            None,
-        ));
+    let result_type = (!spec.result.is_empty())
+        .then(|| decode_data_type(&spec.result).ok())
+        .flatten();
+    let literal = match (value.is_null(), &result_type) {
+        (true, Some(data_type)) => ScalarValue::try_from(data_type).ok()?,
+        (true, None) => value.clone(),
+        (false, Some(data_type)) if value.data_type() != *data_type => {
+            value.cast_to(data_type).ok()?
+        }
+        (false, _) => value.clone(),
     };
-    if !value.is_finite() {
-        return None;
-    }
-    Some(match data_type {
-        DataType::Float64 => {
-            Expr::Literal(datafusion::common::ScalarValue::Float64(Some(value)), None)
-        }
-        DataType::Float32 => Expr::Literal(
-            datafusion::common::ScalarValue::Float32(Some(value as f32)),
-            None,
-        ),
-        DataType::Decimal128(precision, scale) => {
-            Expr::Cast(datafusion::logical_expr::Cast::new(
-                Box::new(Expr::Literal(
-                    datafusion::common::ScalarValue::Float64(Some(value)),
-                    None,
-                )),
-                DataType::Decimal128(precision, scale),
-            ))
-        }
-        DataType::Int64 => Expr::Literal(
-            datafusion::common::ScalarValue::Int64(Some(value as i64)),
-            None,
-        ),
-        _ => return None,
-    })
+    Some(Expr::Literal(literal, None))
 }
 
-/// Render a maintained scalar value as a SQL literal of the subquery's result
-/// type, so a rewritten filter compares in the same type as the subquery.
-fn row_scalar_sql_literal(spec: &RowScalarValueSpec, value: f64) -> Option<String> {
-    if !value.is_finite() {
+/// Render a maintained typed scalar value as a SQL literal of the subquery's
+/// result type, so a rewritten filter compares in the same type as the
+/// subquery without lossy DOUBLE conversion.
+fn row_scalar_sql_literal(
+    spec: &RowScalarValueSpec,
+    value: &ScalarValue,
+) -> Option<String> {
+    if value.is_null() {
         return None;
     }
     let result_type = (!spec.result.is_empty())
         .then(|| decode_data_type(&spec.result).ok())
         .flatten();
-    Some(match result_type {
-        Some(DataType::Decimal128(precision, scale)) => {
+    Some(match value {
+        ScalarValue::Int64(Some(value)) => format!("CAST({value} AS BIGINT)"),
+        ScalarValue::Int32(Some(value)) => format!("CAST({value} AS INT)"),
+        ScalarValue::Float64(Some(value)) => format!("CAST({value} AS DOUBLE)"),
+        ScalarValue::Float32(Some(value)) => format!("CAST({value} AS FLOAT)"),
+        ScalarValue::Decimal128(Some(_), precision, scale) => {
             format!("CAST({value} AS DECIMAL({precision},{scale}))")
         }
-        Some(DataType::Float64) | None => format!("CAST({value} AS DOUBLE)"),
-        Some(other) => {
-            tracing::debug!(
-                result_type = ?other,
-                "row scalar literal type not supported; using double"
-            );
-            format!("CAST({value} AS DOUBLE)")
-        }
+        _ => match result_type {
+            Some(DataType::Decimal128(precision, scale)) => {
+                format!("CAST({value} AS DECIMAL({precision},{scale}))")
+            }
+            Some(DataType::Float64) => format!("CAST({value} AS DOUBLE)"),
+            _ => return None,
+        },
     })
 }
 
@@ -5183,7 +5187,7 @@ fn row_scalar_sql_literal(spec: &RowScalarValueSpec, value: f64) -> Option<Strin
 /// column the bound reads is projected unchanged under the same name.
 fn row_scalar_failure_sql(
     view: &RowView,
-    values: Option<&[Option<f64>]>,
+    values: Option<&[ScalarValue]>,
 ) -> Option<String> {
     let (Some(scalar), Some(values)) = (&view.scalar, values) else {
         return None;
@@ -5194,7 +5198,9 @@ fn row_scalar_failure_sql(
     let mut clauses = Vec::with_capacity(scalar.values.len());
     for (spec, value) in scalar.values.iter().zip(values) {
         let comparison = spec.comparison.as_ref()?;
-        let value = (*value)?;
+        if value.is_null() {
+            return None;
+        }
         if comparison.columns.iter().any(|column| {
             !comparison.unchanged_columns.contains(column)
                 || view.mv.schema.field_with_name(column).is_err()
