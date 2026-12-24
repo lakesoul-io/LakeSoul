@@ -803,19 +803,16 @@ mod tests {
             Vec::new(),
         );
 
-        let runner_metadata = metadata.clone();
-        let runner_id = id.clone();
-        tokio::spawn(
-            async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                runner_metadata
-                    .set_state(&runner_id, "disabled", None)
-                    .await
-                    .unwrap();
-            }
-            .boxed(),
-        );
-        supervisor.disable(&record).await.unwrap();
+        // Acknowledge only after the request is visible, or it can overwrite `disabled`.
+        let disable = supervisor.disable(&record);
+        tokio::pin!(disable);
+        tokio::select! {
+            biased;
+            result = &mut disable => panic!("disable returned before runner acknowledgment: {result:?}"),
+            result = supervisor.wait_for_state(&id, "disabling") => result.unwrap(),
+        }
+        metadata.set_state(&id, "disabled", None).await.unwrap();
+        disable.await.unwrap();
         assert_eq!(
             metadata.state(&id).await.unwrap().as_deref(),
             Some("disabled")
@@ -838,16 +835,15 @@ mod tests {
             Vec::new(),
         );
 
-        let runner_metadata = metadata.clone();
-        let runner_id = id.clone();
-        tokio::spawn(
-            async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                runner_metadata.unregister(&runner_id).await.unwrap();
-            }
-            .boxed(),
-        );
-        supervisor.drop_subscription(&record).await.unwrap();
+        let drop_subscription = supervisor.drop_subscription(&record);
+        tokio::pin!(drop_subscription);
+        tokio::select! {
+            biased;
+            result = &mut drop_subscription => panic!("drop returned before runner acknowledgment: {result:?}"),
+            result = supervisor.wait_for_state(&id, "dropping") => result.unwrap(),
+        }
+        assert!(metadata.unregister(&id).await.unwrap());
+        drop_subscription.await.unwrap();
         assert!(!metadata.exists(&id).await.unwrap());
     }
 }
