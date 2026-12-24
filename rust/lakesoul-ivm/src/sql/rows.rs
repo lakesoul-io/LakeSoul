@@ -546,8 +546,9 @@ fn render_scalar_subquery(
 
 /// The incremental description of a scalar subquery's global aggregate, when
 /// it is a single non-distinct `AVG`/`SUM` over one filtered table whose
-/// result is a double or decimal (the filter comparison can then use the
-/// maintained value rendered as a literal of that result type).
+/// result is a double (the filter comparison can then use the maintained
+/// value rendered as a literal of that result type).  Decimal aggregates use
+/// the typed scalar evaluation path instead of the floating-point accumulator.
 fn scalar_aggregate_spec(
     aggregate: &Aggregate,
     tables: &HashMap<String, IvmTable>,
@@ -556,9 +557,7 @@ fn scalar_aggregate_spec(
         return Ok(None);
     }
     let result_type = aggregate.schema.field(0).data_type().clone();
-    let supported_type = matches!(result_type, DataType::Float64)
-        || matches!(result_type, DataType::Decimal128(_, _));
-    if !supported_type {
+    if !matches!(result_type, DataType::Float64) {
         return Ok(None);
     }
     let Expr::AggregateFunction(function) = &aggregate.aggr_expr[0] else {
@@ -572,9 +571,6 @@ fn scalar_aggregate_spec(
         return Ok(None);
     }
     if function.params.args.len() != 1 {
-        return Ok(None);
-    }
-    if matches!(result_type, DataType::Decimal128(_, _)) && function_name != "avg" {
         return Ok(None);
     }
     let (source, filter) =

@@ -1765,11 +1765,13 @@ impl IvmRuntime {
             .iter()
             .enumerate()
             .map(|(index, value)| match encode_scalar_state_value(value) {
-                Some(value) => {
-                    format!("SELECT '{index}' AS name, '{value}' AS value")
-                }
+                Some(value) => format!(
+                    "SELECT '{}' AS name, {} AS value",
+                    index,
+                    super::sql_literal(&value)
+                ),
                 None => {
-                    format!("SELECT '{index}' AS name, CAST(NULL AS VARCHAR) AS value")
+                    format!("SELECT '{}' AS name, CAST(NULL AS VARCHAR) AS value", index)
                 }
             })
             .collect::<Vec<_>>()

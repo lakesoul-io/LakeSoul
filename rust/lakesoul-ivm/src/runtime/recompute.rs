@@ -4364,11 +4364,16 @@ impl IvmRuntime {
         let selects = rows
             .iter()
             .map(|(name, value)| match value {
-                Some(value) => {
-                    format!("SELECT '{name}' AS name, '{value}' AS value")
-                }
+                Some(value) => format!(
+                    "SELECT {} AS name, {} AS value",
+                    super::sql_literal(name),
+                    super::sql_literal(value)
+                ),
                 None => {
-                    format!("SELECT '{name}' AS name, CAST(NULL AS VARCHAR) AS value")
+                    format!(
+                        "SELECT {} AS name, CAST(NULL AS VARCHAR) AS value",
+                        super::sql_literal(name)
+                    )
                 }
             })
             .collect::<Vec<_>>()

@@ -11536,3 +11536,141 @@ async fn row_scalar_bigint_thresholds_are_exact() {
     assert_eq!(execution.action.label(), "incremental");
     assert!(read_kv_rows(runtime, &mv2).await.is_empty());
 }
+
+/// DECIMAL AVG must not round-trip through a DOUBLE accumulator: values
+/// above 2^53 must compare exactly on bootstrap and incremental refresh.
+#[test_log::test(tokio::test)]
+async fn row_scalar_decimal_avg_is_exact() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = create_source(&runtime, &dir, &format!("ivm_decavg_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_decavg_dim_{suffix}")).await;
+    let output_columns = vec!["k".to_string(), "v".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_decavg_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} \
+         WHERE CAST(v AS DECIMAL(24,4)) > \
+           (SELECT AVG(CAST(v AS DECIMAL(20,0))) FROM {})",
+        mv.table_name, source.table_name, dim.table_name
+    );
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "d", 9_007_199_254_740_993, "insert")]),
+    )
+    .await
+    .unwrap();
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, "a", 9_007_199_254_740_993, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+
+    // Lowering the decimal average below the source value admits the row.
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "d", 9_007_199_254_740_992, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_kv_rows(runtime, &mv).await,
+        vec![(1, 9_007_199_254_740_993)]
+    );
+
+    // Raising it back to the equal value must retract the row again.
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "d", 9_007_199_254_740_993, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+}
+
+/// A text scalar threshold containing an apostrophe must be escaped when
+/// persisted into the scalar-value state table.
+#[test_log::test(tokio::test)]
+async fn row_scalar_text_threshold_with_apostrophe() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source =
+        create_source(&runtime, &dir, &format!("ivm_textthr_src_{suffix}")).await;
+    let dim = create_source(&runtime, &dir, &format!("ivm_textthr_dim_{suffix}")).await;
+    let output_columns = vec!["k".to_string(), "v".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_textthr_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                row_mv_schema_for(&source_schema(), &output_columns).unwrap(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT k, v FROM {} WHERE g > (SELECT MAX(g) FROM {})",
+        mv.table_name, source.table_name, dim.table_name
+    );
+    dim.append_batch(runtime.client(), source_batch(&[(1, "Adams", 0, "insert")]))
+        .await
+        .unwrap();
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, "Miller", 10, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(1, 10)]);
+
+    // O'Brien sorts after Miller; the apostrophe must not break state SQL.
+    dim.append_batch(
+        runtime.client(),
+        source_batch(&[(1, "O'Brien", 0, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert!(read_kv_rows(runtime, &mv).await.is_empty());
+
+    // Baker sorts before Miller: the row is admitted again.
+    dim.append_batch(runtime.client(), source_batch(&[(1, "Baker", 0, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_kv_rows(runtime, &mv).await, vec![(1, 10)]);
+}
