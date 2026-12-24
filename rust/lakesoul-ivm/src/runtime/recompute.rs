@@ -2916,21 +2916,6 @@ fn validate_multi_agg_view(view: &MultiAggView) -> Result<()> {
 /// non-NULL tuples of a deduplicated subquery instead.
 /// Project the lookup delta onto the joined group key names, so it can take
 /// part in the affected-group union.
-/// Materialize `batches` while preserving `schema` when the result has no
-/// rows.  DataFusion's `read_batches` derives the schema from the first batch
-/// and otherwise produces a zero-field frame.
-fn materialize_batches(
-    context: &SessionContext,
-    batches: Vec<RecordBatch>,
-    schema: &SchemaRef,
-) -> Result<DataFrame> {
-    if batches.is_empty() {
-        dataframe(context, Vec::new(), schema)
-    } else {
-        Ok(context.read_batches(batches)?)
-    }
-}
-
 fn project_lookup_keys(
     frame: DataFrame,
     lookup: &RecomputeLookup<'_>,

@@ -1871,13 +1871,80 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
 /// auxiliary accumulator state.  The state has the same key/schema layout as
 /// the MV, so the existing keyed accumulator refresh can update it without
 /// scanning the source or MV.
+///
+/// The accumulator contract is deliberately narrower than the affected-group
+/// recomputation path:
+/// - only exact sum types (signed integers and decimals) are admitted;
+///   floating-point subtraction can round a delta away, and unsigned integers
+///   have no SQL unary minus for the retraction expression;
+/// - group-key names must not collide with the accumulator CTE aliases
+///   (`dsum`, `dcount`, ...), which would make unqualified references
+///   ambiguous.
+///
+/// Views outside this contract fall back to affected-group recomputation,
+/// which re-aggregates the current source rows in the declared SQL type.
 fn sum_count_having_state_eligible(view: &SumCountView) -> bool {
-    view.having.is_some()
-        && !view.group_keys.is_empty()
-        && view.group_exprs.is_empty()
-        && !view.source.primary_keys.is_empty()
-        && view.mv.primary_keys == view.group_keys
-        && view.mv.range_partition_columns.is_empty()
+    if view.having.is_none()
+        || view.group_keys.is_empty()
+        || !view.group_exprs.is_empty()
+        || view.source.primary_keys.is_empty()
+        || view.mv.primary_keys != view.group_keys
+        || !view.mv.range_partition_columns.is_empty()
+    {
+        return false;
+    }
+    let Ok(sum_field) = view.mv.schema.field_with_name(IVM_SUM_COLUMN) else {
+        return false;
+    };
+    let exact_type = matches!(
+        sum_field.data_type(),
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
+    );
+    if !exact_type {
+        return false;
+    }
+    const RESERVED_ALIASES: &[&str] = &[
+        "dsum",
+        "dcount",
+        "dnonnull",
+        "sum_v",
+        "count_v",
+        "n_nonnull",
+        "s_epoch",
+        "s_nonnull",
+        "new_sum",
+        "old_sum",
+        "new_count",
+        "old_count",
+        "new_nonnull",
+        "old_nonnull",
+        "new_agg",
+        "old_agg",
+        "delta_pks",
+        "old_changed",
+        "raw",
+        "d2",
+        "merged",
+        "new_values",
+        "active",
+        "already",
+        "deletes",
+        "inserts",
+        "src",
+        "mv",
+        "delta",
+        "old",
+    ];
+    !view.group_keys.iter().any(|key| {
+        RESERVED_ALIASES
+            .iter()
+            .any(|alias| key.eq_ignore_ascii_case(alias))
+    })
 }
 
 /// MV-side SQL for a `HAVING` sum/count refresh driven by the all-groups

@@ -996,12 +996,7 @@ impl IvmRuntime {
                     // The candidate rows feed several joins (already/inserts/
                     // deletes); materialize the single MV scan so it is not
                     // re-executed once per reference.
-                    let batches = mv.collect().await?;
-                    let mv = if batches.is_empty() {
-                        dataframe(&context, Vec::new(), &view.mv.schema)?
-                    } else {
-                        context.read_batches(batches)?
-                    };
+                    let mv = materialize_frame(&context, mv).await?;
                     let affected = delta_keys
                         .union(mv.clone().select(key_exprs.clone())?.distinct()?)?
                         .distinct()?;
@@ -1048,12 +1043,7 @@ impl IvmRuntime {
                     // The delta-key MV rows are reused by the already,
                     // insert and delete joins; materialize the bounded lookup
                     // once instead of repeating it per reference.
-                    let batches = mv.collect().await?;
-                    if batches.is_empty() {
-                        dataframe(&context, Vec::new(), &view.mv.schema)?
-                    } else {
-                        context.read_batches(batches)?
-                    }
+                    materialize_frame(&context, mv).await?
                 } else {
                     match &partitions {
                         Some(restriction) => {

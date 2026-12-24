@@ -3072,6 +3072,35 @@ pub(crate) fn decode_scalar_state_value(
         .filter(|value| !value.is_null())
 }
 
+/// Materialize `batches` while preserving `schema` when the result has no
+/// rows.  DataFusion's `read_batches` derives the schema from the first batch
+/// and otherwise produces a zero-field frame.
+pub(crate) fn materialize_batches(
+    context: &SessionContext,
+    batches: Vec<RecordBatch>,
+    schema: &SchemaRef,
+) -> Result<DataFrame> {
+    if batches.is_empty() {
+        dataframe(context, Vec::new(), schema)
+    } else {
+        Ok(context.read_batches(batches)?)
+    }
+}
+
+/// Collect a refresh frame once into a memory table, preserving its schema
+/// even when the frame produces no rows.
+///
+/// The caller must not assume the collected result is bounded by the size of
+/// the source delta: a single changed key can fan out to many matching pairs.
+pub(crate) async fn materialize_frame(
+    context: &SessionContext,
+    frame: DataFrame,
+) -> Result<DataFrame> {
+    let schema = Arc::new(frame.schema().as_arrow().clone());
+    let batches = frame.collect().await?;
+    materialize_batches(context, batches, &schema)
+}
+
 /// The canonical identity of a refresh window.
 ///
 /// Entries are `(source_table_id, partition_desc, from_version, to_version)`

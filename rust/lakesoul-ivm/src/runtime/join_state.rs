@@ -182,6 +182,49 @@ pub(crate) fn join_keys_form_pk_prefix(source: &IvmTable, join_keys: &[String]) 
             .all(|key| !source.range_partition_columns.contains(key))
 }
 
+/// How a join side can be probed by its join keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinSideAccess {
+    /// Join keys are the full source primary key: the source's own PK locator
+    /// can serve the lookup.
+    FullPkLocator,
+    /// Join keys are a strict prefix of the primary key: the source reader
+    /// answers a multi-match prefix probe; no side-state copy is needed.
+    PrefixProbe,
+    /// The side needs a materialized side-state table (arbitrary/computed
+    /// keys or null-safe matching).
+    SideState,
+}
+
+impl JoinSideAccess {
+    pub(crate) fn needs_state(self) -> bool {
+        matches!(self, Self::SideState)
+    }
+}
+
+/// Derive the one access strategy for a join side.  Refresh, rebuild and the
+/// lookup helpers all consult this so they agree about which representation
+/// exists at probe time.
+pub(crate) fn join_side_access(
+    source: &IvmTable,
+    join_keys: &[String],
+    key_exprs_empty: bool,
+    null_safe: bool,
+) -> JoinSideAccess {
+    if source.primary_keys.is_empty() || join_keys.is_empty() {
+        return JoinSideAccess::SideState;
+    }
+    if !null_safe && key_exprs_empty && join_keys_form_pk_prefix(source, join_keys) {
+        if join_keys.len() == source.primary_keys.len() {
+            JoinSideAccess::FullPkLocator
+        } else {
+            JoinSideAccess::PrefixProbe
+        }
+    } else {
+        JoinSideAccess::SideState
+    }
+}
+
 /// Encoder for the hidden join-key column.
 pub(crate) struct JoinKeyEncoder {
     keys: Vec<String>,

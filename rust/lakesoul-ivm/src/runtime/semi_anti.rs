@@ -1027,12 +1027,13 @@ impl IvmRuntime {
             right_join_keys(view),
             &[],
         );
-        let left_prefix = !view.null_safe
-            && super::join_state::join_keys_form_pk_prefix(
-                &left_state_source,
-                &view.join_keys,
-            );
-        let left_state = if side_keyed && !left_prefix {
+        let left_access = super::join_state::join_side_access(
+            &left_state_source,
+            &view.join_keys,
+            true,
+            view.null_safe,
+        );
+        let left_state = if side_keyed && left_access.needs_state() {
             self.ensure_join_side_state_for_view(
                 &view.view_id,
                 &left_state_source,
@@ -1045,12 +1046,13 @@ impl IvmRuntime {
         } else {
             None
         };
-        let right_prefix = !view.null_safe
-            && super::join_state::join_keys_form_pk_prefix(
-                &right_state_source,
-                right_join_keys(view),
-            );
-        let right_state = if side_keyed && !right_prefix {
+        let right_access = super::join_state::join_side_access(
+            &right_state_source,
+            right_join_keys(view),
+            true,
+            view.null_safe,
+        );
+        let right_state = if side_keyed && right_access.needs_state() {
             self.ensure_join_side_state_for_view(
                 &view.view_id,
                 &right_state_source,
@@ -1805,14 +1807,13 @@ impl IvmRuntime {
                 &view.join_keys,
                 &[],
             );
-            let left_skip_state = !view.null_safe
-                && super::join_state::join_keys_form_pk_prefix(
-                    &left_state_source,
-                    &view.join_keys,
-                );
-            let left_state = if left_skip_state {
-                None
-            } else {
+            let left_access = super::join_state::join_side_access(
+                &left_state_source,
+                &view.join_keys,
+                true,
+                view.null_safe,
+            );
+            let left_state = if left_access.needs_state() {
                 self.ensure_join_side_state_for_view(
                     &view.view_id,
                     &left_state_source,
@@ -1822,6 +1823,8 @@ impl IvmRuntime {
                     left_natural,
                 )
                 .await?
+            } else {
+                None
             };
             if let Some(state) = left_state {
                 commit_ids.extend(
@@ -1839,14 +1842,13 @@ impl IvmRuntime {
                 right_join_keys(view),
                 &[],
             );
-            let right_skip_state = !view.null_safe
-                && super::join_state::join_keys_form_pk_prefix(
-                    &right_state_source,
-                    right_join_keys(view),
-                );
-            let right_state = if right_skip_state {
-                None
-            } else {
+            let right_access = super::join_state::join_side_access(
+                &right_state_source,
+                right_join_keys(view),
+                true,
+                view.null_safe,
+            );
+            let right_state = if right_access.needs_state() {
                 self.ensure_join_side_state_for_view(
                     &view.view_id,
                     &right_state_source,
@@ -1856,6 +1858,8 @@ impl IvmRuntime {
                     right_natural,
                 )
                 .await?
+            } else {
+                None
             };
             if let Some(state) = right_state {
                 commit_ids.extend(

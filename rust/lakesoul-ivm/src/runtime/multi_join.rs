@@ -456,119 +456,63 @@ fn multi_join_frame(
         projected.push(Some(frame.select(expressions)?));
     }
 
-    let order = source_weights.and_then(|weights| {
-        multi_join_source_order(source_count, weights, primary_keys, keys)
-    });
-    let mut current = if let Some(order) = order {
-        // Rebuild joins start from the largest source and grow through
-        // connected sources.  DataFusion flattens inner joins in this order,
-        // and the physical build-side rule picks the smaller input per step;
-        // the largest source therefore stays on the streaming probe side.
-        let mut used = vec![false; source_count];
-        let first = order[0];
-        used[first] = true;
-        let mut current = projected[first]
+    let order = source_weights
+        .and_then(|weights| {
+            multi_join_source_order(source_count, weights, primary_keys, keys)
+        })
+        .unwrap_or_else(|| (0..source_count).collect());
+    let Some(&first) = order.first() else {
+        return Err(report!("multi join view has no sources"));
+    };
+    let mut used = vec![false; source_count];
+    used[first] = true;
+    let mut current = projected[first]
+        .take()
+        .ok_or_else(|| report!("multi join view has no sources"))?;
+    for &next in &order[1..] {
+        let right = projected[next]
             .take()
-            .ok_or_else(|| report!("multi join view has no sources"))?;
-        for &next in &order[1..] {
-            let right = projected[next]
-                .take()
-                .ok_or_else(|| report!("multi join view has too few sources"))?;
-            let mut left_names = Vec::new();
-            let mut right_names = Vec::new();
-            for key in keys {
-                if key.left_source == next && used[key.right_source] {
-                    right_names.push(multi_join_column_alias(next, &key.left_column));
-                    left_names.push(multi_join_column_alias(
-                        key.right_source,
-                        &key.right_column,
-                    ));
-                } else if key.right_source == next && used[key.left_source] {
-                    right_names.push(multi_join_column_alias(next, &key.right_column));
-                    left_names
-                        .push(multi_join_column_alias(key.left_source, &key.left_column));
-                }
-            }
-            if left_names.is_empty() {
-                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
-                    .cross_join(right.logical_plan().clone())?
-                    .build()?;
-                current = DataFrame::new(context.state(), plan);
-            } else if null_safe {
-                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
-                    .join_detailed(
-                        right.logical_plan().clone(),
-                        JoinType::Inner,
-                        (left_names, right_names),
-                        None,
-                        NullEquality::NullEqualsNull,
-                    )?
-                    .build()?;
-                current = DataFrame::new(context.state(), plan);
-            } else {
-                let left_refs = left_names.iter().map(String::as_str).collect::<Vec<_>>();
-                let right_refs =
-                    right_names.iter().map(String::as_str).collect::<Vec<_>>();
-                current = current.join(
-                    right,
-                    JoinType::Inner,
-                    &left_refs,
-                    &right_refs,
-                    None,
-                )?;
-            }
-            used[next] = true;
-        }
-        current
-    } else {
-        let mut remaining = projected
-            .into_iter()
-            .map(|frame| {
-                frame.ok_or_else(|| report!("multi join view has too few sources"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut current = remaining
-            .drain(..1)
-            .next()
-            .ok_or_else(|| report!("multi join view has no sources"))?;
-        for source in 1..source_count {
-            let right = remaining
-                .drain(..1)
-                .next()
-                .ok_or_else(|| report!("multi join view has too few sources"))?;
-            let mut left_names = Vec::new();
-            let mut right_names = Vec::new();
-            for key in keys.iter().filter(|key| key.right_source == source) {
+            .ok_or_else(|| report!("multi join view has too few sources"))?;
+        // Orient every edge against the sources already joined, so the
+        // original order and the weighted rebuild order share one join
+        // construction path (including null-safe and cross joins).
+        let mut left_names = Vec::new();
+        let mut right_names = Vec::new();
+        for key in keys {
+            if key.left_source == next && used[key.right_source] {
+                right_names.push(multi_join_column_alias(next, &key.left_column));
+                left_names
+                    .push(multi_join_column_alias(key.right_source, &key.right_column));
+            } else if key.right_source == next && used[key.left_source] {
+                right_names.push(multi_join_column_alias(next, &key.right_column));
                 left_names
                     .push(multi_join_column_alias(key.left_source, &key.left_column));
-                right_names.push(multi_join_column_alias(source, &key.right_column));
             }
-            if left_names.is_empty() {
-                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
-                    .cross_join(right.logical_plan().clone())?
-                    .build()?;
-                current = DataFrame::new(context.state(), plan);
-                continue;
-            }
+        }
+        if left_names.is_empty() {
+            let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
+                .cross_join(right.logical_plan().clone())?
+                .build()?;
+            current = DataFrame::new(context.state(), plan);
+        } else if null_safe {
+            let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
+                .join_detailed(
+                    right.logical_plan().clone(),
+                    JoinType::Inner,
+                    (left_names, right_names),
+                    None,
+                    NullEquality::NullEqualsNull,
+                )?
+                .build()?;
+            current = DataFrame::new(context.state(), plan);
+        } else {
             let left_refs = left_names.iter().map(String::as_str).collect::<Vec<_>>();
             let right_refs = right_names.iter().map(String::as_str).collect::<Vec<_>>();
-            current = if null_safe {
-                let plan = LogicalPlanBuilder::new(current.logical_plan().clone())
-                    .join_detailed(
-                        right.logical_plan().clone(),
-                        JoinType::Inner,
-                        (left_names.clone(), right_names.clone()),
-                        None,
-                        NullEquality::NullEqualsNull,
-                    )?
-                    .build()?;
-                DataFrame::new(context.state(), plan)
-            } else {
-                current.join(right, JoinType::Inner, &left_refs, &right_refs, None)?
-            };
+            current =
+                current.join(right, JoinType::Inner, &left_refs, &right_refs, None)?;
         }
-        current
-    };
+        used[next] = true;
+    }
 
     let mut clauses = conditions
         .iter()
