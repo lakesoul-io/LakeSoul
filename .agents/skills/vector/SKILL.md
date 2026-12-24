@@ -21,7 +21,7 @@ LakeSoul 向量索引模块，基于建索引和量化实现基于 rabitq-rs (ht
 │     ivf/builder.rs      IvfRabitqBuilder (双遍流式构建) │
 │     ivf/cluster.rs      ClusterData (FastScan 布局)    │
 │     ivf/lut.rs          FastScan LUT                   │
-│     manifest.rs         ManifestStore (对象存储持久化)  │
+│     segment.rs          IndexStore (segment 文件读写)   │
 │     quantizer.rs        RaBitQ 量化算法                │
 │     rotation.rs         FHT 随机旋转                   │
 │     simd.rs             AVX2 FastScan 批量距离计算     │
@@ -37,10 +37,10 @@ LakeSoul 向量索引模块，基于建索引和量化实现基于 rabitq-rs (ht
 │                            按分片构建索引               │
 │   src/vector/reader.rs     extract_vector_batch        │
 │                            从 RecordBatch 提取向量      │
-│   src/vector_search.rs     检索: 加载索引 → search     │
+│   src/vector/search.rs     检索: 加载索引 → search     │
 │   src/reader.rs            LakeSoulReader::start()     │
-│                            → inject_vector_search_filter│
-│                            → IDs 转为 PK filter         │
+│                            → inject_index_search_filters│
+│                            → 候选主键交给 PK locator   │
 │   src/config/options.rs    向量检索配置项               │
 └────────────────────────────────────────────────────────┘
                          ↑
@@ -48,7 +48,7 @@ LakeSoul 向量索引模块，基于建索引和量化实现基于 rabitq-rs (ht
 │ lakesoul-python (PyO3 绑定 + Python 编排)              │
 │                                                        │
 │   src/vector.rs           build_shard_vector_index()   │
-│   src/dataset.rs          sync_reader(options=...)     │
+│   src/reader.rs           _sync_reader(options=...)    │
 │                                                       │
 │   src/lakesoul/                                        │
 │     vector_index.py       Python 编排层                │
@@ -74,9 +74,9 @@ Compaction 任务 (后台)
      ├─ Fresh: IvfRabitqBuilder::new() + 双遍流式
      │   Pass 1: 读 parquet → 水库抽样
      │   Pass 2: builder.build(make_stream) → K-Means + 量化
-     │   → index.save_to_v4(&mstore)
-     └─ Loaded: IvfRabitqBuilder::load(&mstore)
-         → insert_batch → flush(&mstore) (delta segments)
+     │   → 返回 header + segments, 由调用方 commit 到 catalog
+     └─ with_base(): IvfRabitqBuilder::load(istore, header, segments)
+         → insert_batch → flush_with_mutations(istore) (delta segments)
 ```
 
 ### 检索
@@ -84,34 +84,30 @@ Compaction 任务 (后台)
 ```
 LakeSoulReader::start()
   ├─ get_filter_exprs() → 用户 filter
-  ├─ inject_vector_search_filter()
+  ├─ inject_index_search_filters()
   │   ├─ 检查 options: vector_search_column, vector_search_query, ...
   │   ├─ 从 session RuntimeEnv 获取 ObjectStore
-  │   ├─ search_matching_shards(store, files, column, prefix, query)
-  │   │   └─ derive_index_prefixes() 从文件路径自动推导索引位置
-  │   └─ IDs → pk IN (id1, id2, ...) DataFusion Expr
-  └─ build_physical_plan(filters + id_filter) → 读数据
+  │   ├─ search_request() 检索调用方已解析的索引 shard
+  │   └─ 候选主键 → PK locator 直接定位行
+  └─ build_physical_plan(filters, key_candidates) → 读数据
 
-索引路径推导（统一公共函数 derive_index_prefixes）：
-  从 file_paths 提取 partition_desc + bucket_id
-  → 构造 _vector_index/{column}/{partition_desc}/{bucket_id}/
-  → 通过 ManifestStore 加载索引
+索引路径：
+  有 catalog 元数据时用 canonical_index_prefix()
+  → _vector_index/{column}/{partition_desc}/{bucket_id}/
+  只有文件路径时用 derive_index_prefixes() 推导
 ```
 
-## 对象存储持久化 (V4)
+## 对象存储持久化
 
 ```
 {table_path}/_vector_index/{vec_col}/{partition_desc}/{bucket_id}/
-├── LATEST                     # CAS 版本指针
-├── manifests/g{gen}_v{ver}.bin
-├── cluster_0000_v0000.seg     # Base segment
-├── cluster_0000_v0001.seg     # Delta segment (增量)
+├── cluster_{id}_{version}_{rand}.seg   # 不可变 segment (base 或 delta)
 └── ...
 ```
 
-- ManifestStore = Arc<dyn ObjectStore> + prefix，所有 rabitq-rs API 统一接受
+- `IndexStore` (`src/rabitq/segment.rs`) 只读写 segment 文件；当前索引由哪些 segment 组成，记录在元数据 catalog (`lakesoul-metadata`) 中
 - Delta segment 设计: 增量 flush 只写新向量，不读/改/删已有文件
-- manifest 通过 CAS (Compare-And-Swap) 保证并发安全
+- `src/vector_commit.rs` 在一个 catalog 事务中以 CAS 发布 segments 和 mutation head；基于过期快照的构建会被拒绝
 
 ## 依赖关系 (无循环)
 
@@ -123,26 +119,28 @@ lakesoul-io (builder + search + reader 集成)
 lakesoul-python (PyO3 绑定 + Python 编排)
 ```
 
-- `lakesoul-vector` 不依赖 `lakesoul-io`：纯计算 crate
+- `lakesoul-vector` 不依赖 `lakesoul-io`；对 `lakesoul-metadata` 的依赖是可选的，仅用于 catalog 发布
 - `lakesoul-io` 依赖 `lakesoul-vector`：单向
 - `builder.rs` 在 `lakesoul-io` 中：需要 `LakeSoulReader` 读 parquet → 不能放 `lakesoul-vector`（否则循环依赖）
 
 ## 配置项
 
-### 索引构建配置 (Python)
+### 索引构建配置 (表属性 `vector_index_columns`, JSON)
 
-```python
-VectorIndexConfig(
-    column_name="vec",     # 向量列名
-    dim=768,               # 向量维度
-    nlist=256,             # IVF 聚类数 (默认 256)
-    total_bits=7,          # RaBitQ 总位数 (默认 7)
-    metric="L2",           # L2 或 IP (InnerProduct)
-    rotator_type="FhtKacRotator",
-    seed=42,
-    use_faster_config=True,  # 快速量化，精度损失 <1%
-)
+```json
+[{
+  "column": "vec",
+  "dim": 768,
+  "nlist": 256,
+  "total_bits": 7,
+  "metric": "L2",
+  "rotator_type": "FhtKac",
+  "seed": 42,
+  "use_faster_config": true
+}]
 ```
+
+`metric` 可选 `L2` / `IP`，`rotator_type` 可选 `FhtKac` / `Matrix`；`use_faster_config` 为快速量化，精度损失 <1%。
 
 ### 向量检索配置 (LakeSoulIOConfig options)
 
@@ -159,11 +157,11 @@ VectorIndexConfig(
 
 | 变更类型 | 操作 | 说明 |
 |----------|------|------|
-| Rust 代码 | `cargo check` 验证编译 → `uv run --directory python tests/...` | `uv run` 自动检测 Rust 源码变更并触发 maturin 重编译 |
+| Rust 代码 | `cargo -q check -p <crate>` 验证编译 → `uv run --directory python maturin develop` → `uv run --directory python python tests/...` | `maturin develop` 重新编译并安装 Rust 扩展 |
 | Python 代码 | 直接 `uv run --directory python python tests/...` | Python 源码即时生效，无需 build |
-| 项目依赖变更 | `uv sync --directory python --python 3.10` | 仅当 `pyproject.toml` 或 `uv.lock` 变化时需要 |
+| 项目依赖变更 | `uv sync --directory python --python 3.11 --group dev` | 仅当 `pyproject.toml` 或 `uv.lock` 变化时需要 |
 
-**关键**：不需要创建或重建 venv，不需要手动安装 wheel。`uv run` 自动管理编译缓存和虚拟环境。
+**关键**：不需要创建或重建 venv，不需要手动安装 wheel。
 
 ### 本地测试
 
@@ -175,8 +173,7 @@ uv run --directory python python tests/vector/prepare_data.py
 uv run --directory python python tests/vector/test_e2e_glove.py
 
 # Catalog 模式（需要 PG）
-# 前置: docker run -d --name lakesoul-pg -e POSTGRES_PASSWORD=lakesoul_test ... 
-#       ./script/meta_init_for_local_test.sh -j 2
+# 前置: 用 `devenv up` 启动 PostgreSQL 和 RustFS
 uv run --directory python python tests/vector/test_e2e_glove.py --use-catalog
 ```
 
@@ -184,16 +181,12 @@ uv run --directory python python tests/vector/test_e2e_glove.py --use-catalog
 
 ```bash
 # lakesoul-vector 单元测试
-cargo test -p lakesoul-vector
+cargo -q test --profile test-fast -p lakesoul-vector
 
 # lakesoul-io 集成测试
-cargo test -p lakesoul-io --test vector_e2e_test -- --nocapture
+cargo -q test --profile test-fast -p lakesoul-io --test io_contracts vector_e2e_test -- --nocapture
 ```
 
 ### CI (GitHub Actions)
 
-`.github/workflows/python-ci.yml`:
-- PG via Docker service
-- `mvn package -pl lakesoul-spark` 构建 Spark jar
-- `cd python && uv sync --python 3.10`
-- `.venv/bin/python -m pytest ./tests/ -s`
+Python 与向量相关 CI 流程（PG 服务、Spark jar 构建、Python 依赖同步与 pytest）以 `.github/workflows/python-ci.yml` 为准。

@@ -17,7 +17,7 @@ Every commit the AI creates or modifies needs both trailers:
   from the user's instructions or repository convention. Ask if unknown.
 
 Preserve existing trailers and avoid adding duplicate identities. Use a concise
-subject. Keep personal identities out of chat output.
+`[Component] Description` subject. Keep personal identities out of chat output.
 
 ## jj workspace
 
@@ -62,11 +62,16 @@ jj log --no-graph -r "$rev" -T 'description' | git interpret-trailers --parse
 2. For a new commit, set `message` to the subject and body, then run
    `git commit -s -m "$message" -m "Co-Authored-By: $ai"`. Git appends the
    sign-off to the trailer block.
-3. Before amending, check the existing trailers. If the committer's sign-off
-   is missing, use `git commit --amend --signoff`. Otherwise preserve it with
-   `git commit --amend`: repeating `--signoff` can duplicate a sign-off that
-   is not the last trailer. Add any missing AI trailer in the editor. Use
-   `--no-edit` only when the resulting message needs no manual changes.
+3. Before amending, check the existing trailers. Keep commands non-interactive
+   (do not open an editor):
+   - To keep the existing message and only repair trailers, run
+     `git commit --amend --no-edit`, passing `--signoff` only if the
+     committer's sign-off is missing (repeating `--signoff` can duplicate a
+     sign-off that is not the last trailer) and `--trailer "Co-Authored-By: $ai"`
+     if the AI trailer is missing.
+   - To rewrite the message, pass the full updated text with `-m` together with
+     any needed `--signoff` and `--trailer` flags (or pipe the message through
+     `git interpret-trailers` first).
 4. Verify both identities with `git log -1 --format=%B | git interpret-trailers --parse`.
 
 ## Rewrites and publishing

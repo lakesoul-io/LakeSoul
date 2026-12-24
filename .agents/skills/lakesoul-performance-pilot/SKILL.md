@@ -15,8 +15,8 @@ Vortex.
 
 - Create pilot source/target tables with `PhysicalFormat::Vortex`.
 - Keep `PILOT_INTERNAL_FILE_FORMAT` unset or set it to `vortex`; do not set
-  it to `parquet`.  IVM no longer reads `LAKESOUL_IVM_*` environment
-  variables; the pilot builds `IvmRuntimeConfig` in `src/bin/support/mod.rs`.
+  it to `parquet`.  The pilot builds `IvmRuntimeConfig` in
+  `src/bin/support/mod.rs`.
 - After a run, verify every data file under the table root:
 
 ```bash
@@ -48,7 +48,7 @@ The 10M pilot maps its own `PILOT_*` variables in `src/bin/support/mod.rs`:
 | `PILOT_TOPK_MATERIALIZE_BYTES` | Per-frame top-k budget |
 | `PILOT_INTERNAL_FILE_FORMAT` | Internal table format (`vortex`) |
 
-Do not reintroduce process-wide `LAKESOUL_IVM_*` knobs.  A datafusion-distributed
+Do not add process-wide `LAKESOUL_IVM_*` knobs.  A datafusion-distributed
 deployment sets the same session/options from its executor configuration.
 
 ## 3. Run pilots with jemalloc and a cgroup
@@ -122,7 +122,7 @@ tuned settings:
 
 ```bash
 RUST_LOG=warn <pilot-command> 2>&1 \
-  | rg 'persistent pk lookup unavailable|failed to build pk index'
+  | rg 'persistent pk lookup unavailable|cannot index|pk index'
 ```
 
 No such line should appear for the path being measured. A fallback means the
@@ -236,7 +236,7 @@ cp rust/target/profiling/lib*.so rust/target/release/
 Build the Spark jar against those libraries:
 
 ```bash
-mvn -q package -pl lakesoul-spark -am -Pcross-build -DskipTests
+mvn -q package -pl integrations/lakesoul-spark -am -Pcross-build -DskipTests
 ```
 
 `-Pcross-build` uses `rust/target/release` and does not invoke Cargo.
@@ -246,24 +246,23 @@ switching profiles forces a full recompilation and produces numbers on a
 different binary.
 
 ```bash
-cd /home/chenxu/ivm-pilot
+cd <pilot-checkout>
 RUSTFLAGS='-Ctarget-feature=+avx2 -Clink-arg=-Wl,--no-rosegment' \
-  cargo build --profile profiling --bin verify_salorderentry_scale
+  cargo -q build --profile profiling --bin verify_salorderentry_scale
 ```
 
 ### async-profiler for compaction
 
-The local async-profiler is at
-`/home/chenxu/soft/async-profiler-4.6-linux-x64`.  Run the compaction
+Use async-profiler 4.6 for Linux x64.  Run the compaction
 listener JVM with jemalloc as well (the same `LD_PRELOAD` and `MALLOC_CONF`
 as the pilot; put them in `start_tuned_compaction*.sh`).  Attach the profiler
 to the Spark driver JVM (`NewCompactionTask`) while a compaction step is
 running:
 
 ```bash
-/home/chenxu/soft/async-profiler-4.6-linux-x64/bin/asprof \
+<async-profiler-dir>/bin/asprof \
   -e cpu -d 60 --cstack fp \
-  -o collapsed -f /tmp/opencode/compaction.collapsed <jvm-pid>
+  -o collapsed -f /tmp/compaction.collapsed <jvm-pid>
 ```
 
 - `-e cpu` samples CPU; `--cstack fp` (or `dwarf`) walks native frames.
