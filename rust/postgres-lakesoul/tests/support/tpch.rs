@@ -64,6 +64,7 @@ const CACHE_ENV: &str = "LAKESOUL_TPCH_CACHE";
 const FIXTURE_DIR_ENV: &str = "LAKESOUL_TPCH_FIXTURE_DIR";
 const FIXTURE_DROP_ENV: &str = "LAKESOUL_TPCH_FIXTURE_DROP";
 const FIXTURE_MANIFEST_FILE: &str = "manifest.json";
+const FIXTURE_LOCK_FILE: &str = "fixture.lock";
 const FIXTURE_MANIFEST_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +95,19 @@ pub(super) struct TpchFixtureState {
     pub(super) manifest: Option<TpchFixtureManifest>,
     pub(super) reused: bool,
     pub(super) drop_on_cleanup: bool,
+    /// Exclusive advisory lock held from before manifest inspection through
+    /// teardown, so a second benchmark process cannot reset the same fixture.
+    pub(super) lock: Arc<File>,
+}
+
+/// In-memory base snapshot for restoring TPC-H sources after each query.
+///
+/// Kept for disposable runs as well as persistent fixtures so query order
+/// cannot leak one query's source deltas into another's starting state.
+#[derive(Debug, Clone)]
+pub(super) struct TpchBaseSnapshot {
+    pub(super) protected_tables: Vec<String>,
+    pub(super) sources: Vec<TpchSourceBase>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -766,6 +780,22 @@ pub(super) fn persistent_fixture_for_new(
             root.display()
         )
     })?;
+    let lock_path = root.join(FIXTURE_LOCK_FILE);
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open TPC-H fixture lock {}", lock_path.display()))?;
+    lock.try_lock().map_err(|error| {
+        anyhow!(
+            "persistent TPC-H fixture dir {} is already in use by another process \
+             (lock {}): {error}",
+            root.display(),
+            lock_path.display()
+        )
+    })?;
+    let lock = Arc::new(lock);
     let warehouse_dir = root.join("warehouse");
     let manifest_path = root.join(FIXTURE_MANIFEST_FILE);
     if manifest_path.exists() {
@@ -824,6 +854,7 @@ pub(super) fn persistent_fixture_for_new(
             manifest: Some(manifest),
             reused: true,
             drop_on_cleanup: config.fixture_drop,
+            lock,
         };
         return Ok(Some((state, namespace)));
     }
@@ -848,8 +879,9 @@ pub(super) fn persistent_fixture_for_new(
         std::fs::read_dir(&root).with_context(|| format!("read {}", root.display()))?
     {
         let entry = entry?;
+        let name = entry.file_name();
         ensure!(
-            entry.file_name().to_string_lossy() == "warehouse",
+            name == "warehouse" || name == FIXTURE_LOCK_FILE,
             "persistent TPC-H fixture dir {} has no manifest but contains unexpected entry {}",
             root.display(),
             entry.path().display()
@@ -862,6 +894,7 @@ pub(super) fn persistent_fixture_for_new(
         manifest: None,
         reused: false,
         drop_on_cleanup: config.fixture_drop,
+        lock,
     };
     Ok(Some((state, String::new())))
 }
@@ -899,6 +932,84 @@ async fn metadata_tables(
         .collect())
 }
 
+/// Capture the protected tables and their frozen base partition/commit
+/// snapshots from metadata.
+pub(super) async fn capture_tpch_base_snapshot(
+    meta: &Arc<MetaDataClient>,
+    namespace: &str,
+) -> Result<TpchBaseSnapshot> {
+    let tables = metadata_tables(meta, namespace).await?;
+    let protected_tables = tables
+        .iter()
+        .map(|table| table.table_name.clone())
+        .collect::<Vec<_>>();
+    let mut sources = Vec::with_capacity(TABLES.len());
+    {
+        let pool = meta.pooled_client();
+        let guard = pool.lock().await;
+        let client = guard
+            .get(QueryType::RW)
+            .await
+            .map_err(|error| anyhow!("metadata connection: {error:?}"))?;
+        for spec in &TABLES {
+            let table = tables
+                .iter()
+                .find(|table| table.table_name == spec.name)
+                .with_context(|| {
+                    format!(
+                        "metadata has no fixture table {} in namespace {}",
+                        spec.name, namespace
+                    )
+                })?;
+            let partition_rows = client
+                .query(
+                    "SELECT DISTINCT ON (partition_desc) partition_desc, version, \
+                            ARRAY(SELECT x::text FROM unnest(snapshot) x) AS snapshot \
+                     FROM public.partition_info WHERE table_id = $1 \
+                     ORDER BY partition_desc, version DESC",
+                    &[&table.table_id],
+                )
+                .await?;
+            let mut partitions = Vec::with_capacity(partition_rows.len());
+            for row in partition_rows {
+                partitions.push(TpchPartitionBase {
+                    partition_desc: row.get(0),
+                    version: row.get(1),
+                    snapshot: row.get(2),
+                });
+            }
+            ensure!(
+                !partitions.is_empty(),
+                "fixture table {} has no base partition snapshot",
+                spec.name
+            );
+            let commits_row = client
+                .query_one(
+                    "SELECT ARRAY(SELECT commit_id::text FROM public.data_commit_info \
+                            WHERE table_id = $1 ORDER BY commit_id)",
+                    &[&table.table_id],
+                )
+                .await?;
+            let base_commits: Vec<String> = commits_row.get(0);
+            ensure!(
+                !base_commits.is_empty(),
+                "fixture table {} has no base metadata commits",
+                spec.name
+            );
+            sources.push(TpchSourceBase {
+                name: spec.name.to_owned(),
+                table_id: table.table_id.clone(),
+                partitions,
+                base_commits,
+            });
+        }
+    }
+    Ok(TpchBaseSnapshot {
+        protected_tables,
+        sources,
+    })
+}
+
 impl StartupState {
     /// Freeze the fixture base snapshots into the persistent manifest.
     pub(super) async fn capture_tpch_fixture_manifest(
@@ -908,72 +1019,7 @@ impl StartupState {
         let Some(fixture) = self.tpch_fixture.as_ref() else {
             return Ok(());
         };
-        let tables = metadata_tables(&self.meta, &self.namespace).await?;
-        let protected_tables = tables
-            .iter()
-            .map(|table| table.table_name.clone())
-            .collect::<Vec<_>>();
-        let mut sources = Vec::with_capacity(TABLES.len());
-        {
-            let pool = self.meta.pooled_client();
-            let guard = pool.lock().await;
-            let client = guard
-                .get(QueryType::RW)
-                .await
-                .map_err(|error| anyhow!("metadata connection: {error:?}"))?;
-            for spec in &TABLES {
-                let table = tables
-                    .iter()
-                    .find(|table| table.table_name == spec.name)
-                    .with_context(|| {
-                        format!(
-                            "metadata has no fixture table {} in namespace {}",
-                            spec.name, self.namespace
-                        )
-                    })?;
-                let partition_rows = client
-                    .query(
-                        "SELECT DISTINCT ON (partition_desc) partition_desc, version, \
-                                ARRAY(SELECT x::text FROM unnest(snapshot) x) AS snapshot \
-                         FROM public.partition_info WHERE table_id = $1 \
-                         ORDER BY partition_desc, version DESC",
-                        &[&table.table_id],
-                    )
-                    .await?;
-                let mut partitions = Vec::with_capacity(partition_rows.len());
-                for row in partition_rows {
-                    partitions.push(TpchPartitionBase {
-                        partition_desc: row.get(0),
-                        version: row.get(1),
-                        snapshot: row.get(2),
-                    });
-                }
-                ensure!(
-                    !partitions.is_empty(),
-                    "fixture table {} has no base partition snapshot",
-                    spec.name
-                );
-                let commits_row = client
-                    .query_one(
-                        "SELECT ARRAY(SELECT commit_id::text FROM public.data_commit_info \
-                                WHERE table_id = $1 ORDER BY commit_id)",
-                        &[&table.table_id],
-                    )
-                    .await?;
-                let base_commits: Vec<String> = commits_row.get(0);
-                ensure!(
-                    !base_commits.is_empty(),
-                    "fixture table {} has no base metadata commits",
-                    spec.name
-                );
-                sources.push(TpchSourceBase {
-                    name: spec.name.to_owned(),
-                    table_id: table.table_id.clone(),
-                    partitions,
-                    base_commits,
-                });
-            }
-        }
+        let base = capture_tpch_base_snapshot(&self.meta, &self.namespace).await?;
         let manifest = TpchFixtureManifest {
             format_version: FIXTURE_MANIFEST_VERSION,
             scale: config.scale.to_owned(),
@@ -983,8 +1029,8 @@ impl StartupState {
             buckets: fixture_hash_buckets(config.scale),
             namespace: self.namespace.clone(),
             warehouse_dir: self.warehouse_dir.to_string_lossy().into_owned(),
-            protected_tables,
-            sources,
+            protected_tables: base.protected_tables.clone(),
+            sources: base.sources.clone(),
         };
         let raw = serde_json::to_string_pretty(&manifest)
             .context("serialize TPC-H fixture manifest")?;
@@ -1007,6 +1053,7 @@ impl StartupState {
             .as_mut()
             .expect("fixture state present")
             .manifest = Some(manifest);
+        self.tpch_base = Some(base);
         Ok(())
     }
 
@@ -1039,7 +1086,8 @@ impl StartupState {
                 source.name
             );
         }
-        let restored = restore_tpch_fixture_sources(&self.meta, manifest).await?;
+        let restored =
+            restore_tpch_fixture_sources(&self.meta, &manifest.sources).await?;
         let dropped = drop_tpch_non_protected_tables(
             &self.meta,
             &self.warehouse_dir,
@@ -1106,6 +1154,10 @@ impl StartupState {
             total_rows,
             total_files,
         );
+        self.tpch_base = Some(TpchBaseSnapshot {
+            protected_tables: manifest.protected_tables.clone(),
+            sources: manifest.sources.clone(),
+        });
         Ok(())
     }
 }
@@ -1114,7 +1166,7 @@ impl StartupState {
 /// restore each fixture partition's latest version.
 pub(super) async fn restore_tpch_fixture_sources(
     meta: &Arc<MetaDataClient>,
-    manifest: &TpchFixtureManifest,
+    sources: &[TpchSourceBase],
 ) -> Result<usize> {
     let pool = meta.pooled_client();
     let guard = pool.lock().await;
@@ -1124,7 +1176,7 @@ pub(super) async fn restore_tpch_fixture_sources(
         .map_err(|error| anyhow!("metadata connection: {error:?}"))?;
     let transaction = client.transaction().await?;
     let mut restored = 0_usize;
-    for source in &manifest.sources {
+    for source in sources {
         let base_partitions = source
             .partitions
             .iter()
@@ -1171,12 +1223,20 @@ pub(super) async fn drop_tpch_non_protected_tables(
     namespace: &str,
     protected: &[String],
 ) -> Result<Vec<String>> {
+    let runtime = super::state::ivm_runtime(meta).await?;
     let tables = metadata_tables(meta, namespace).await?;
     let mut dropped = Vec::new();
     for table in tables {
         if protected.iter().any(|name| name == &table.table_name) {
             continue;
         }
+        super::state::drop_ivm_views_for_target(
+            &runtime,
+            meta,
+            namespace,
+            &table.table_name,
+        )
+        .await?;
         meta.delete_table_by_table_id_cascade(&table.table_id, &table.table_path)
             .await
             .map_err(|error| {
@@ -1207,21 +1267,19 @@ pub(super) async fn drop_tpch_non_protected_tables(
 }
 
 impl Harness {
-    /// Restore the persistent TPC-H fixture sources and remove the query's
+    /// Restore the TPC-H fixture sources and remove the query's
     /// targets/derived state tables after a benchmark query completes.
     pub async fn finish_tpch_query(&self, query: &str) -> Result<()> {
-        let Some(fixture) = self.state.tpch_fixture.as_ref() else {
+        let Some(base) = self.state.tpch_base.as_ref() else {
             return Ok(());
         };
-        let Some(manifest) = fixture.manifest.as_ref() else {
-            return Ok(());
-        };
-        let restored = restore_tpch_fixture_sources(&self.state.meta, manifest).await?;
+        let restored =
+            restore_tpch_fixture_sources(&self.state.meta, &base.sources).await?;
         let dropped = drop_tpch_non_protected_tables(
             &self.state.meta,
             &self.state.warehouse_dir,
             &self.state.namespace,
-            &manifest.protected_tables,
+            &base.protected_tables,
         )
         .await?;
         eprintln!(
@@ -1388,5 +1446,45 @@ async fn fixture_execute(context: &SessionContext, sql: &str) -> Result<()> {
         ),
         Ok(Err(error)) => Err(anyhow!("fixture statement failed: {sql}: {error}")),
         Ok(Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_lock_blocks_second_opener_before_manifest_inspection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("fixture");
+        let config = TpchConfig {
+            scale: "0.1",
+            layout: "pk",
+            cache: false,
+            fixture_dir: Some(root.clone()),
+            fixture_drop: false,
+        };
+        let (state, namespace) =
+            persistent_fixture_for_new(&config)?.context("first opener state")?;
+        ensure!(namespace.is_empty(), "new fixture uses a fresh namespace");
+        // An invalid manifest proves the second opener fails on the lock before
+        // reading or mutating fixture state.
+        std::fs::write(root.join(FIXTURE_MANIFEST_FILE), "not-json")?;
+        let error = persistent_fixture_for_new(&config)
+            .err()
+            .context("second opener must fail")?;
+        ensure!(
+            format!("{error:#}").contains("already in use"),
+            "unexpected second-opener error: {error:#}"
+        );
+        drop(state);
+        let error = persistent_fixture_for_new(&config)
+            .err()
+            .context("invalid manifest must still fail after lock release")?;
+        ensure!(
+            !format!("{error:#}").contains("already in use"),
+            "lock must be released with the fixture state: {error:#}"
+        );
+        Ok(())
     }
 }

@@ -518,12 +518,18 @@ struct StartupState {
     metrics_addr: Option<SocketAddr>,
     namespace_created: bool,
     ivm: bool,
+    /// Whether this suite materialized a TPC-H fixture (benchmark server
+    /// overrides are scoped to these suites).
+    tpch: bool,
     /// Local disk cache directory for the server child, when the fixture
     /// enables `LAKESOUL_CACHE`.
     cache_dir: Option<PathBuf>,
     /// Persistent TPC-H fixture manifest/state, when the run was given a
     /// fixture directory.
     tpch_fixture: Option<tpch::TpchFixtureState>,
+    /// Frozen TPC-H source base state, kept in memory for disposable runs and
+    /// mirrored from the manifest for persistent fixtures.
+    tpch_base: Option<tpch::TpchBaseSnapshot>,
     /// Set for a `--jwt-auth` server: signs the harness's own tokens.
     jwt: Option<Arc<JwtServer>>,
     /// Start the server with `--rbac` as well.
@@ -549,6 +555,7 @@ struct StartupState {
 
 impl StartupState {
     async fn new(fixtures: &Fixtures) -> Result<Self> {
+        let tpch = matches!(fixtures, Fixtures::Tpch(_));
         let persistent = match fixtures {
             Fixtures::Tpch(config) => tpch::persistent_fixture_for_new(config)?,
             _ => None,
@@ -633,8 +640,10 @@ impl StartupState {
             metrics_addr: None,
             namespace_created: false,
             ivm: false,
+            tpch,
             cache_dir: None,
             tpch_fixture,
+            tpch_base: None,
             jwt: None,
             rbac: false,
             staged_files_limit: None,
@@ -715,12 +724,23 @@ impl StartupState {
                     workers.start(&self.warehouse_url).await?;
                 }
                 match self.tpch_fixture.as_ref().map(|fixture| fixture.reused) {
-                    Some(true) => self.reuse_tpch_fixture(&config).await?,
+                    Some(true) => {
+                        self.reuse_tpch_fixture(&config).await?;
+                        // The reused fixture owns an existing namespace; mark
+                        // it for cleanup so a final drop reclaims its metadata.
+                        self.namespace_created = true;
+                    }
                     Some(false) => {
                         self.create_tpch_fixtures(&config).await?;
                         self.capture_tpch_fixture_manifest(&config).await?;
                     }
-                    None => self.create_tpch_fixtures(&config).await?,
+                    None => {
+                        self.create_tpch_fixtures(&config).await?;
+                        self.tpch_base = Some(
+                            tpch::capture_tpch_base_snapshot(&self.meta, &self.namespace)
+                                .await?,
+                        );
+                    }
                 }
             }
         }
@@ -989,6 +1009,16 @@ impl StartupState {
         prove_pk_two_commits(&self.meta, &namespace).await
     }
 
+    /// Ambient execution limits are benchmark settings and apply only to
+    /// TPC-H fixture suites; ordinary contracts keep the fixed zero defaults.
+    fn server_limit(&self, key: &str) -> String {
+        if self.tpch {
+            std::env::var(key).unwrap_or_else(|_| "0".to_string())
+        } else {
+            "0".to_string()
+        }
+    }
+
     async fn launch_server(&mut self, fault: Option<&str>) -> Result<()> {
         // Hold both listeners until the last moment so the two ports cannot
         // collide with each other, then release them for the child.
@@ -1020,7 +1050,7 @@ impl StartupState {
             .arg("--metrics-addr")
             .arg(metrics_addr.to_string())
             .arg("--worker-threads")
-            .arg("8")
+            .arg(if self.tpch { "8" } else { "2" })
             .arg("--max-connections")
             .arg("16")
             .arg("--max-queries-per-user")
@@ -1028,11 +1058,9 @@ impl StartupState {
             .args(["--max-result-rows", "0", "--max-result-bytes", "0"])
             .args([
                 "--memory-limit",
-                &std::env::var("LAKESOUL_MEMORY_LIMIT")
-                    .unwrap_or_else(|_| "0".to_string()),
+                &self.server_limit("LAKESOUL_MEMORY_LIMIT"),
                 "--vortex-decode-budget",
-                &std::env::var("LAKESOUL_VORTEX_DECODE_BUDGET")
-                    .unwrap_or_else(|_| "0".to_string()),
+                &self.server_limit("LAKESOUL_VORTEX_DECODE_BUDGET"),
             ])
             // Deferred-index maintenance has its own unit tests; a background
             // child in every contract suite would only add noise.
@@ -1304,20 +1332,25 @@ impl StartupState {
                 .push("metadata namespaces were not created".to_string());
         }
         let recorded = std::mem::take(self.table_ids.get_mut());
+        let mut own_namespace_reclaimed = !self.namespace_created;
         for (namespace, tables) in namespaces {
             let recorded = recorded
                 .iter()
                 .filter(|(owner, _)| *owner == namespace)
                 .map(|(_, table_id)| table_id.clone())
                 .collect();
-            self.reclaim_namespace(
-                metadata.as_ref().map(|(client, _)| client),
-                namespace,
-                tables,
-                recorded,
-                &mut outcome,
-            )
-            .await;
+            let reclaimed = self
+                .reclaim_namespace(
+                    metadata.as_ref().map(|(client, _)| client),
+                    namespace.clone(),
+                    tables,
+                    recorded,
+                    &mut outcome,
+                )
+                .await;
+            if namespace == self.namespace {
+                own_namespace_reclaimed = reclaimed;
+            }
         }
         if let Some(manifest) = retained_fixture {
             self.retain_persistent_namespace(
@@ -1434,16 +1467,32 @@ impl StartupState {
         if let Some(fixture) = self.tpch_fixture.take() {
             let retain = fixture.manifest.is_some() && !fixture.drop_on_cleanup;
             if !retain {
-                match std::fs::remove_dir_all(&fixture.root) {
-                    Ok(()) => outcome.resources.push(format!(
-                        "persistent fixture directory {} removed",
+                // Never remove persisted files while metadata may still point
+                // at them.  A validated reused fixture has namespace_created
+                // set; a failed pre-validation reuse has it false and keeps
+                // the directory.
+                let namespace_ready = if self.namespace_created {
+                    own_namespace_reclaimed
+                } else {
+                    fixture.manifest.is_none()
+                };
+                if namespace_ready {
+                    match std::fs::remove_dir_all(&fixture.root) {
+                        Ok(()) => outcome.resources.push(format!(
+                            "persistent fixture directory {} removed",
+                            fixture.root.display()
+                        )),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => outcome.errors.push(format!(
+                            "remove persistent fixture directory {}: {error}",
+                            fixture.root.display()
+                        )),
+                    }
+                } else {
+                    outcome.errors.push(format!(
+                        "persistent fixture directory {} kept: metadata namespace was not reclaimed",
                         fixture.root.display()
-                    )),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => outcome.errors.push(format!(
-                        "remove persistent fixture directory {}: {error}",
-                        fixture.root.display()
-                    )),
+                    ));
                 }
             }
         }
@@ -1493,11 +1542,36 @@ impl StartupState {
         let mut non_fixture_ids = Vec::new();
         let mut dropped = 0_usize;
         let mut cleaned = true;
+        let ivm_runtime = match state::ivm_runtime(&self.meta).await {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                cleaned = false;
+                outcome.errors.push(format!(
+                    "create IVM runtime for {namespace} cleanup: {error:#}"
+                ));
+                None
+            }
+        };
         for (table_id, table_name, table_path) in &rows {
             if protected.iter().any(|name| name == table_name) {
                 continue;
             }
             non_fixture_ids.push(table_id.clone());
+            if let Some(runtime) = &ivm_runtime {
+                if let Err(error) = state::drop_ivm_views_for_target(
+                    runtime, &self.meta, &namespace, table_name,
+                )
+                .await
+                {
+                    cleaned = false;
+                    outcome.errors.push(format!(
+                        "drop IVM metadata for {namespace}.{table_name}: {error:#}"
+                    ));
+                    continue;
+                }
+            } else {
+                continue;
+            }
             let meta = Arc::clone(&self.meta);
             let drop_result = bounded(CLEANUP_TIMEOUT, "drop metadata table", async {
                 meta.delete_table_by_table_id_cascade(table_id, table_path)
@@ -1593,7 +1667,7 @@ impl StartupState {
         mut tables: Vec<String>,
         recorded: Vec<String>,
         outcome: &mut CleanupOutcome,
-    ) {
+    ) -> bool {
         let mut reclaimed = metadata.is_some();
         let mut table_ids = Vec::new();
         if let Some(client) = metadata {
@@ -1621,7 +1695,60 @@ impl StartupState {
         table_ids.dedup();
         tables.sort();
         tables.dedup();
+        let ivm_runtime = if metadata.is_some() {
+            match state::ivm_runtime(&self.meta).await {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    reclaimed = false;
+                    outcome.errors.push(format!(
+                        "create IVM runtime for {namespace} cleanup: {error:#}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         for table in tables {
+            if let Some(runtime) = &ivm_runtime {
+                match state::drop_ivm_views_for_target(
+                    runtime, &self.meta, &namespace, &table,
+                )
+                .await
+                {
+                    Ok(_) => {}
+                    Err(error) => {
+                        reclaimed = false;
+                        outcome.errors.push(format!(
+                            "drop IVM metadata for {namespace}.{table}: {error:#}"
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                reclaimed = false;
+                continue;
+            }
+            match self
+                .meta
+                .get_table_info_by_table_name(&table, &namespace)
+                .await
+            {
+                Ok(None) => {
+                    outcome.resources.push(format!(
+                        "metadata table {namespace}.{table} already dropped with its IVM derived state"
+                    ));
+                    continue;
+                }
+                Err(error) => {
+                    reclaimed = false;
+                    outcome.errors.push(format!(
+                        "look up metadata table {namespace}.{table}: {error:?}"
+                    ));
+                    continue;
+                }
+                Ok(Some(_)) => {}
+            }
             let meta = Arc::clone(&self.meta);
             match bounded(CLEANUP_TIMEOUT, "drop metadata table", async {
                 meta.drop_table(&table, &namespace)
@@ -1705,7 +1832,7 @@ impl StartupState {
             outcome.errors.push(format!(
                 "metadata namespace {namespace} kept: its tables were not all dropped and verified"
             ));
-            return;
+            return false;
         }
         let meta = Arc::clone(&self.meta);
         match bounded(CLEANUP_TIMEOUT, "delete metadata namespace", async {
@@ -1715,12 +1842,18 @@ impl StartupState {
         })
         .await
         {
-            Ok(()) => outcome
-                .resources
-                .push(format!("metadata namespace {namespace} deleted")),
-            Err(error) => outcome
-                .errors
-                .push(format!("delete metadata namespace {namespace}: {error:#}")),
+            Ok(()) => {
+                outcome
+                    .resources
+                    .push(format!("metadata namespace {namespace} deleted"));
+                true
+            }
+            Err(error) => {
+                outcome
+                    .errors
+                    .push(format!("delete metadata namespace {namespace}: {error:#}"));
+                false
+            }
         }
     }
 }

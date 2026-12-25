@@ -82,7 +82,11 @@ reason.
 `postgres-lakesoul/tests/contracts/tpch_ivm_bench.rs` is the manual PG-wire
 harness.  It materializes the TPC-H fixture once, creates an incremental and
 a full target per query, applies the same query-specific delta to the sources
-for both targets, and verifies the two targets with `EXCEPT ALL`.
+for both targets, and checks correctness after bootstrap, after the final
+round, and in an untimed per-round correctness replay.  The 19 exact queries
+use bidirectional `EXCEPT ALL` over all columns; `q08`, `q14` and `q17`
+compare the displayed numeric value with their documented tolerance (the
+bound is on the displayed/rounded value, not the raw floating-point value).
 
 Run it in the **release** profile for timings; `test-fast` is for correctness
 checks only.  On a shared local host the benchmark metadata connection uses a
@@ -119,10 +123,12 @@ Per query the harness runs:
 1. **Bootstrap** the incremental target: create the CDC target and run
    `INSERT ... SELECT` once with `lakesoul.ivm.enabled = on` (timed
    separately).  Then build the full reference target with IVM off (an
-   untimed full build) and verify both targets.  `ensure_incremental` reads
-   the IVM metadata and fails the query if the target or any derived step is
-   a Tier-2 fallback view, or if any benchmark table (target, full target,
-   derived steps and internal state tables) has `hashBucketNum` other than 8.
+   untimed full build) and verify both targets using bidirectional
+   `EXCEPT ALL` for the exact queries or the displayed-value tolerance for
+   `q08`/`q14`/`q17`.  `ensure_incremental` reads the IVM metadata and fails
+   the query if the target or any derived step is a Tier-2 fallback view, or
+   if any benchmark table (target, full target, derived steps and internal
+   state tables) has `hashBucketNum` other than 8.
 2. **Incremental refreshes** (`LAKESOUL_TPCH_IVM_REFRESHES`, default 2):
    before each round the management connection applies the query's source
    delta to the same tables the full target reads, and asserts the incremental
@@ -131,12 +137,20 @@ Per query the harness runs:
    **cold**: its first window also builds persistent per-file key indexes and
    spills where needed.  Round 1 (and later) is **warm steady-state** keyed
    maintenance; the results tables report both, and a single-round p50 is the
-   warm value.
+   warm value.  Each round logs the requested `LAKESOUL_TPCH_IVM_CHANGE_ROWS`
+   cap separately from the observed rows written per source table.
 3. **Full recompute** once at the final source state: `DELETE` followed by
    `INSERT ... SELECT` into the full target with `lakesoul.ivm.enabled = off`,
-   timed as one statement; the harness then verifies `EXCEPT ALL` between
-   targets again.  `Speedup` in the tables is full recompute time divided by
-   warm incremental time.
+   timed as one statement; the harness verifies the two targets again.
+   `Speedup` in the tables is full recompute time divided by warm incremental
+   time.
+4. **Untimed correctness replay**: after all timed numbers for a query are
+   recorded, the harness resets the sources to their frozen base state and
+   replays bootstrap plus every incremental round on fresh targets.  After
+   each replay refresh it rebuilds the reference target at that round's
+   source state and verifies the incremental target.  This rejects a wrong
+   cold result that a later correct warm result could mask without warming
+   the timed run.
 
 `DATAFUSION_EXECUTION_TARGET_PARTITIONS=8` is required for a parallel
 single-node run: LakeSoul defaults a single-node session to
@@ -155,8 +169,10 @@ sources, incremental and full targets, derived steps and internal state
 tables — uses `TPCH_HASH_BUCKETS=8` (`tests/support/tpch.rs`; the harness
 passes `hash_bucket_num = 8` for both targets and verifies all tables).
 `LAKESOUL_MEMORY_LIMIT` and `LAKESOUL_VORTEX_DECODE_BUDGET` are passed to the
-server as `--memory-limit`/`--vortex-decode-budget`; the runs below use
-16 GiB / 4 GiB.  SF100 additionally needs `LAKESOUL_IVM_WRITE_POOL_SIZE=8GB`
+TPC-H server as `--memory-limit`/`--vortex-decode-budget`; the runs below use
+16 GiB / 4 GiB.  These benchmark overrides (including 8 worker threads) apply
+only to TPC-H fixture suites; other PG contracts keep the 2-thread, zero-limit
+defaults.  SF100 additionally needs `LAKESOUL_IVM_WRITE_POOL_SIZE=8GB`
 (its per-bucket writer sort windows use 10M rows / 1 GiB each) and eight
 generator partitions (`fixture_generator_parts` in `tests/support/tpch.rs`),
 and runs under a 50 GiB / 8-core cgroup (`systemd-run --user --scope -p
@@ -167,11 +183,18 @@ the Parquet writer, so repeated subsets can reuse one generated fixture:
 and writes `manifest.json` with the base `partition_info` versions and
 `data_commit_info` commit set for every source table.  The first run in that
 directory generates the fixture once; later runs verify and reuse it without
-regenerating data.  Each benchmark query returns its source-table metadata to
-that frozen base snapshot (deleting the delta commits from metadata) and drops
-its target/derived/state/index tables and their warehouse directories before
-the next query, so the delta rows of one query cannot leak into the next and
-derived state does not accumulate across queries.  The temporary cache and
+regenerating data.  A process holds an exclusive lock on the fixture directory
+from before manifest inspection through teardown, so a second opener fails
+without resetting the active run's sources or targets.  Each benchmark query
+returns its source-table metadata to that frozen base snapshot (deleting the
+delta commits from metadata) and drops its target/derived/state/index tables
+and their warehouse directories before the next query, so the delta rows of
+one query cannot leak into the next and derived state does not accumulate
+across queries.  Disposable runs keep the same base snapshot in memory and
+reset between queries too, so query order does not change the inputs.  Cleanup
+uses the IVM-aware drop path before generic table cleanup (also after a
+failure), and a final drop reclaims the namespace metadata before removing
+the fixture directory.  The temporary cache and
 server log still live in a per-run temp directory.  Set
 `LAKESOUL_TPCH_FIXTURE_DROP=1` on the final run (or remove the fixture
 directory and its metadata namespace) to reclaim the persistent fixture.  Even
@@ -181,15 +204,20 @@ process exits and releases cached file handles between groups.
 
 Each query gets a delta that actually changes its result: a fixed lineitem
 insert with `l_shipdate = 1995-06-01` would miss `q06`'s ship-date window, for
-example.  The harness's `Delta` cases insert or update rows shaped to each
-query's filters and join keys (1,000 changed rows per round where the shape
-allows: lineitem rows for most queries, partsupp/part batches for `q16`/`q02`,
-order/lineitem pairs for `q04`/`q21`, a qualifying part lineitem for `q17`,
-and fresh Canada supplier/partsupp/lineitem rows for `q20`).  The same
-statement is applied to the source tables read by both targets, and the
-harness compares the two targets after every round.  Because the full target
-receives the same query and delta, the speedup measures the maintenance
-strategy rather than a different query.
+example.  `LAKESOUL_TPCH_IVM_CHANGE_ROWS` (default 1,000) is the **requested**
+batch cap; the reported `observed_writes` field counts the rows actually
+written per source table by each management statement.  Most lineitem deltas
+write the requested 1,000 rows, but smaller shapes are not hidden behind that
+cap: `q02` selects one partsupp row, `q17` selects at most 50 lineitems (its
+query uses a 50-order `LIMIT`), `q21` inserts one order and two lineitems,
+`q22` adds one customer, `q11` updates a modulo-selected partsupp subset, and
+`q16` creates a fresh brand/type/size group with the available compliant
+suppliers (999 at SF0.1 because one supplier is filtered out) each round.  The
+same statement is applied to the source tables read by both targets, and the
+harness verifies the two targets after bootstrap, final recompute and every
+round of the untimed replay.  Because the full target receives the same query
+and delta, the speedup measures the maintenance strategy rather than a
+different query.
 
 ## Release results
 
@@ -198,8 +226,9 @@ single local node (PostgreSQL metadata with the benchmark role above, local
 warehouse, 50 GiB / 8-core cgroup with `CPUQuota=800%`,
 `DATAFUSION_EXECUTION_TARGET_PARTITIONS=8`, 16 GiB execution memory limit
 and 4 GiB Vortex decode budget, all keyed tables with 8 hash buckets,
-`LAKESOUL_TPCH_CACHE=1`, 1,000 changed rows per round, the default two
-incremental refreshes and one full recompute per query).  The SF1 and SF10
+`LAKESOUL_TPCH_CACHE=1`, requested `LAKESOUL_TPCH_IVM_CHANGE_ROWS=1000`
+per round (actual per-source writes vary by query and are logged), the default
+two incremental refreshes and one full recompute per query).  The SF1 and SF10
 tables report `Cold` (round 0, including first-window per-file index
 construction), `Warm` (round 1, steady-state keyed maintenance), `Full` (one
 full recompute at the final source state), and `Speedup` (`Full / Warm`).
@@ -213,10 +242,13 @@ fixture, per-query target cleanup) on 8 cores; incremental refresh at SF100 is
 available through the harness's bounded `LAKESOUL_TPCH_IVM_QUERIES` subsets.
 Same-machine variance between runs is tens of percent; treat the numbers as
 one representative release run at each scale rather than a precision
-benchmark.  The three division queries use numeric comparison tolerances:
-`q08` and `q17` 1e-4 (their displayed values are rounded to four decimals)
-and `q14` 1e-10; parallel summation can move a value across a rounding
-boundary by the last displayed digit.
+benchmark.  The other 19 queries use bidirectional `EXCEPT ALL`.  The three
+division queries use numeric comparison tolerances on their **displayed**
+values: `q08` and `q17` 1e-4 (their displayed values are rounded to four
+decimals) and `q14` 1e-10 (cast to ten decimal places); the bound is applied
+after that rounding, not to the raw floating-point value, and parallel
+summation can move a value across a rounding boundary by the last displayed
+digit.
 
 ### SF1 (release)
 
@@ -314,9 +346,10 @@ final source state.
 
 ### SF100 IVM refresh results (release, 32 GiB cache, 8 GB write pool, 8 buckets / 8 parts)
 
-All 22 queries were measured with the persistent SF100 fixture, 1,000 changed
-rows per round, two incremental refreshes and one full recompute per query,
-with per-query cleanup.  They were run in bounded
+All 22 queries were measured with the persistent SF100 fixture, requested
+`LAKESOUL_TPCH_IVM_CHANGE_ROWS=1000` per round (actual writes vary and are
+reported per round), two incremental refreshes and one full recompute per
+query, with per-query cleanup.  They were run in bounded
 `LAKESOUL_TPCH_IVM_QUERIES` groups (a single all-22 process would retain every
 query's derived state and take much longer).  Every query passed `EXCEPT ALL`,
 the no-Tier-2-fallback check and the `hashBucketNum = 8` check for every
@@ -518,12 +551,15 @@ are gone.  Running the all-22 set in one process is still a long bounded-run
 evaluation because other bootstrap-heavy shapes remain (`q19` takes
 12.6 min), not because `q18`/`q21` fail to finish.
 
-The SF1 all-22 release harness was rerun on the final source state and
-passed the full correctness protocol (`EXCEPT ALL` after bootstrap and every
-refresh, no Tier-2 fallback, and bucket checks); the SF100 table above was
-produced with the same checked-in query SQL and persistent-fixture protocol,
-using the best observed final-source measurements across the bounded SF100
-runs and isolated `q09`/`q20` reruns.
+The SF1 all-22 release table above was collected before the untimed per-round
+correctness replay was added; those runs verified bootstrap and final
+recomputation (bidirectional `EXCEPT ALL` for exact queries and
+displayed-value tolerance for `q08`/`q14`/`q17`), with no Tier-2 fallback and
+bucket checks.  The harness now also verifies every incremental round in the
+untimed replay; the focused SF0.1 Q16/Q17/Q22 regressions pass that replay.
+The SF100 table above was produced with the same checked-in query SQL and
+persistent-fixture protocol, using the best observed final-source measurements
+across the bounded SF100 runs and isolated `q09`/`q20` reruns.
 
 
 ## Coverage matrix
@@ -548,6 +584,7 @@ The matrix has four columns:
 
 Current result: all 22 `ivm-definition` rows are `incremental` or `derived`,
 and all 22 are verified end to end by the release benchmark harness
-(`EXCEPT ALL` after bootstrap and every refresh), with no Tier-2 fallback
-views.  The benchmark tables above cover SF1, SF10 and SF100; the same 22
+(bidirectional `EXCEPT ALL` for 19 queries and displayed-value tolerance for
+`q08`/`q14`/`q17`, after bootstrap, final recompute and every round of the
+untimed replay), with no Tier-2 fallback views.  The benchmark tables above cover SF1, SF10 and SF100; the same 22
 queries also pass the correctness check at SF0.1.

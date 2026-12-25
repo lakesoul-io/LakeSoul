@@ -18,14 +18,21 @@
 //! target is a plain table refreshed with `DELETE` + `INSERT ... SELECT` while
 //! IVM is off.  Both targets receive the same statement and the same source
 //! delta, so the speedup measures the maintenance strategy rather than a
-//! different query.  The harness rejects any Tier-2 fallback view.
+//! different query.  The harness rejects any Tier-2 fallback view, checks the
+//! targets after bootstrap and final recompute, and runs an untimed replay
+//! that verifies the incremental target after every round (bidirectional
+//! `EXCEPT ALL` for exact queries, displayed-value tolerance for Q08/Q14/Q17).
 
 use crate::support;
 use crate::support::tpch::TpchConfig;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use datafusion::arrow::array::UInt64Array;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionContext;
 use tokio_postgres::Client;
 
@@ -378,7 +385,7 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
             let change_rows = env_usize("LAKESOUL_TPCH_IVM_CHANGE_ROWS", 1_000);
             eprintln!(
                 "tpch-ivm: scale={} layout={} cache={} refreshes={} \
-                 change_rows={}",
+                 requested_change_rows={}",
                 config.scale, config.layout, config.cache, refreshes, change_rows
             );
             let selected = std::env::var("LAKESOUL_TPCH_IVM_QUERIES")
@@ -409,25 +416,12 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
     .await
 }
 
-async fn run_query(
-    harness: &support::Harness,
+async fn create_query_targets(
+    client: &Client,
     query: &BenchQuery,
-    refreshes: usize,
-    change_rows: usize,
-    linenumber_base: usize,
-    scale: &str,
+    inc: &str,
+    full: &str,
 ) -> Result<()> {
-    let client = &harness.lake;
-    let management = harness.management();
-    let namespace = &harness.lake_namespace;
-    // Workload files carry a {{SF}} scale placeholder (Q11's threshold).
-    let select = query.select.replace("{{SF}}", scale);
-    let query = &BenchQuery {
-        select: Box::leak(select.into_boxed_str()),
-        ..*query
-    };
-    let inc = format!("tpch_ivm_{}_inc", query.name);
-    let full = format!("tpch_ivm_{}_full", query.name);
     client
         .batch_execute(&format!("DROP TABLE IF EXISTS {inc}"))
         .await?;
@@ -454,6 +448,29 @@ async fn run_query(
             support::tpch::TPCH_HASH_BUCKETS
         ))
         .await?;
+    Ok(())
+}
+
+async fn run_query(
+    harness: &support::Harness,
+    query: &BenchQuery,
+    refreshes: usize,
+    change_rows: usize,
+    linenumber_base: usize,
+    scale: &str,
+) -> Result<()> {
+    let client = &harness.lake;
+    let management = harness.management();
+    let namespace = &harness.lake_namespace;
+    // Workload files carry a {{SF}} scale placeholder (Q11's threshold).
+    let select = query.select.replace("{{SF}}", scale);
+    let query = &BenchQuery {
+        select: Box::leak(select.into_boxed_str()),
+        ..*query
+    };
+    let inc = format!("tpch_ivm_{}_inc", query.name);
+    let full = format!("tpch_ivm_{}_full", query.name);
+    create_query_targets(client, query, &inc, &full).await?;
 
     client
         .batch_execute("SET lakesoul.ivm.enabled = on")
@@ -483,7 +500,7 @@ async fn run_query(
         // maintaining anything.  Snapshot the result and require a change.
         let before = target_rows(client, query, &inc).await?;
         let source_started = Instant::now();
-        apply_delta(
+        let writes = apply_delta(
             query,
             management,
             namespace,
@@ -508,10 +525,12 @@ async fn run_query(
         );
         incremental.push(incr);
         eprintln!(
-            "tpch-ivm {},round={},change_rows={},source_write={:.1}ms,incr={:.1}ms",
+            "tpch-ivm {},round={},requested_change_rows={},observed_writes={},\
+             source_write={:.1}ms,incr={:.1}ms",
             query.name,
             round,
             change_rows,
+            format_writes(&writes),
             ms(source_write),
             ms(incr)
         );
@@ -541,15 +560,104 @@ async fn run_query(
     let incr_avg =
         incremental.iter().copied().sum::<Duration>() / incremental.len() as u32;
     eprintln!(
-        "tpch-ivm {}: incr_cold={:.1}ms incr_warm={:.1}ms incr_avg={:.1}ms full={:.1}ms speedup={:.2}x",
+        "tpch-ivm {}: incr_cold={:.1}ms incr_warm={:.1}ms incr_avg={:.1}ms full={:.1}ms speedup={:.2}x verification={}",
         query.name,
         ms(incr_cold),
         ms(incr_warm),
         ms(incr_avg),
         ms(full_time),
-        full_time.as_secs_f64() / incr_warm.as_secs_f64()
+        full_time.as_secs_f64() / incr_warm.as_secs_f64(),
+        verification_mode(query)
     );
+    // Untimed correctness replay on fresh targets after all timed numbers are
+    // recorded.  Verifying after every replay refresh rejects a wrong cold
+    // result later masked by a correct warm result, without warming the timed
+    // run it is checking.
     harness.finish_tpch_query(query.name).await?;
+    replay_query(
+        harness,
+        query,
+        refreshes,
+        change_rows,
+        linenumber_base,
+        scale,
+    )
+    .await?;
+    harness.finish_tpch_query(query.name).await?;
+    Ok(())
+}
+
+async fn replay_query(
+    harness: &support::Harness,
+    query: &BenchQuery,
+    refreshes: usize,
+    change_rows: usize,
+    linenumber_base: usize,
+    scale: &str,
+) -> Result<()> {
+    let client = &harness.lake;
+    let management = harness.management();
+    let namespace = &harness.lake_namespace;
+    let select = query.select.replace("{{SF}}", scale);
+    let query = &BenchQuery {
+        select: Box::leak(select.into_boxed_str()),
+        ..*query
+    };
+    let inc = format!("tpch_ivm_{}_inc", query.name);
+    let full = format!("tpch_ivm_{}_full", query.name);
+    create_query_targets(client, query, &inc, &full).await?;
+    client
+        .batch_execute("SET lakesoul.ivm.enabled = on")
+        .await?;
+    client
+        .execute(&format!("INSERT INTO {inc} {}", query.select), &[])
+        .await?;
+    client
+        .batch_execute("SET lakesoul.ivm.enabled = off")
+        .await?;
+    client.batch_execute(&format!("DELETE FROM {full}")).await?;
+    client
+        .execute(&format!("INSERT INTO {full} {}", query.select), &[])
+        .await?;
+    client
+        .batch_execute("SET lakesoul.ivm.enabled = on")
+        .await?;
+    verify(client, query, &inc, &full).await?;
+    ensure_incremental(harness, query, &inc).await?;
+    for round in 0..refreshes {
+        let writes = apply_delta(
+            query,
+            management,
+            namespace,
+            change_rows,
+            linenumber_base + round,
+            round,
+        )
+        .await?;
+        client
+            .execute(&format!("INSERT INTO {inc} {}", query.select), &[])
+            .await?;
+        ensure_incremental(harness, query, &inc).await?;
+        client
+            .batch_execute("SET lakesoul.ivm.enabled = off")
+            .await?;
+        client.batch_execute(&format!("DELETE FROM {full}")).await?;
+        client
+            .execute(&format!("INSERT INTO {full} {}", query.select), &[])
+            .await?;
+        client
+            .batch_execute("SET lakesoul.ivm.enabled = on")
+            .await?;
+        verify(client, query, &inc, &full).await?;
+        eprintln!(
+            "tpch-ivm {} replay: round={} requested_change_rows={} observed_writes={} verified={}",
+            query.name,
+            round,
+            change_rows,
+            format_writes(&writes),
+            verification_mode(query)
+        );
+    }
     Ok(())
 }
 
@@ -560,7 +668,7 @@ async fn apply_delta(
     rows: usize,
     round: usize,
     round_index: usize,
-) -> Result<()> {
+) -> Result<BTreeMap<String, u64>> {
     let lake = format!("lakesoul.{namespace}");
     // Every delta row carries a fresh key (round-based line numbers and
     // partkeys), so INSERT OR REPLACE is exact here — and it matters: a
@@ -724,11 +832,26 @@ async fn apply_delta(
             "1995-09-15",
         )],
         Delta::PartSuppBenchGroup => vec![
+            // One fresh (brand, type, size) output group per round.  Do not
+            // skip suppliers by round offset: at SF0.1 there are only 1,000
+            // suppliers before filtering, so a second round offset by the
+            // requested 1,000 rows would select none.
             format!(
-                "INSERT OR REPLACE INTO {lake}.part                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         'bench part', 'Manufacturer#1', 'Brand#99',                         'BENCH TYPE', 49, 'SM BOX', 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
+                "INSERT OR REPLACE INTO {lake}.part \
+                 SELECT 900000000 + {round} * 100000 + s_suppkey, \
+                        'bench part', 'Manufacturer#1', 'Brand#99', \
+                        'BENCH TYPE {round}', 49, 'SM BOX', 1.00, 'bench' \
+                 FROM (SELECT s_suppkey FROM {lake}.supplier \
+                       WHERE s_comment NOT LIKE '%Customer%Complaints%' \
+                       ORDER BY s_suppkey LIMIT {rows}) s"
             ),
             format!(
-                "INSERT OR REPLACE INTO {lake}.partsupp                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         s_suppkey, 1, 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
+                "INSERT OR REPLACE INTO {lake}.partsupp \
+                 SELECT 900000000 + {round} * 100000 + s_suppkey, \
+                        s_suppkey, 1, 1.00, 'bench' \
+                 FROM (SELECT s_suppkey FROM {lake}.supplier \
+                       WHERE s_comment NOT LIKE '%Customer%Complaints%' \
+                       ORDER BY s_suppkey LIMIT {rows}) s"
             ),
         ],
         Delta::PartsuppMinCost => vec![format!(
@@ -823,10 +946,59 @@ async fn apply_delta(
             "INSERT OR REPLACE INTO {lake}.customer              SELECT 900000000 + {round} * 100000, 'bench' AS c_name, 'bench address',                     (SELECT min(n_nationkey) FROM {lake}.nation), '13-9',                     100000.00, 'BUILDING', 'bench' AS c_comment"
         )],
     };
+    let mut observed = BTreeMap::new();
     for statement in statements {
-        management.sql(&statement).await?.collect().await?;
+        let table = written_table(&statement, &lake)?;
+        let batches = management.sql(&statement).await?.collect().await?;
+        let count = written_rows(&batches)?;
+        *observed.entry(table).or_insert(0) += count;
     }
-    Ok(())
+    Ok(observed)
+}
+
+/// The source table an `INSERT OR REPLACE INTO <lake>.<table>` targets.
+fn written_table(statement: &str, lake: &str) -> Result<String> {
+    let marker = format!("INTO {lake}.");
+    let rest = statement
+        .split_once(marker.as_str())
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| anyhow!("delta statement has no target after {marker:?}"))?;
+    let table: String = rest
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+        .collect();
+    ensure!(
+        !table.is_empty(),
+        "delta statement has an empty target table"
+    );
+    Ok(table)
+}
+
+/// Actual rows written by one management DML statement, from its `count`
+/// batch column.
+fn written_rows(batches: &[RecordBatch]) -> Result<u64> {
+    let mut total = 0_u64;
+    for batch in batches {
+        let Some(column) = batch.column_by_name("count") else {
+            continue;
+        };
+        let values = column
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                anyhow!("management write returned a non-UInt64 count column")
+            })?;
+        total += values.values().iter().sum::<u64>();
+    }
+    Ok(total)
+}
+
+fn format_writes(writes: &BTreeMap<String, u64>) -> String {
+    writes
+        .iter()
+        .map(|(table, count)| format!("{table}:{count}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The target's rows as text, sorted, for a "the delta changed something"
@@ -908,17 +1080,23 @@ fn text_projection(query: &BenchQuery) -> String {
         .join(", ")
 }
 
+fn verification_mode(query: &BenchQuery) -> &'static str {
+    match query.name {
+        "q08" | "q14" | "q17" => "numeric-tolerance-on-displayed-value",
+        _ => "bidirectional-EXCEPT-ALL",
+    }
+}
+
 async fn verify(
     client: &Client,
     query: &BenchQuery,
     inc: &str,
     full: &str,
 ) -> Result<()> {
-    // The three division queries can differ in the last bits between the
-    // accumulated DECIMAL measures and the full scan's sums, and parallel
-    // summation also changes the rounding of a value that lands on a
-    // rounding boundary.  Compare their final numeric column within the
-    // documented tolerance instead of requiring bit-identical rounded text.
+    // Q08/Q14/Q17 compare the displayed (rounded/cast) numeric column with
+    // the documented tolerance; every other query uses bidirectional
+    // EXCEPT ALL over all columns.  The numeric bound applies after the
+    // displayed rounding, not to the raw floating-point value.
     let tolerance = match query.name {
         "q08" => Some(1e-4_f64),
         "q14" => Some(1e-10_f64),
@@ -1072,4 +1250,428 @@ fn env_usize(key: &str, default: usize) -> usize {
         .and_then(|value| value.parse().ok())
         .filter(|value| *value > 0)
         .unwrap_or(default)
+}
+
+type MetadataCounts = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+
+fn ensure_eq<T, U>(label: impl std::fmt::Display, actual: T, expected: U) -> Result<()>
+where
+    T: PartialEq<U> + std::fmt::Debug,
+    U: std::fmt::Debug,
+{
+    if actual == expected {
+        Ok(())
+    } else {
+        anyhow::bail!("{label}: expected {expected:?}, got {actual:?}")
+    }
+}
+
+async fn metadata_counts_for(
+    namespace: &str,
+    table_ids: &[String],
+) -> Result<MetadataCounts> {
+    let meta = lakesoul_metadata::MetaDataClient::from_env()
+        .await
+        .map_err(|error| anyhow!("{error:?}"))?;
+    let pool = meta.pooled_client();
+    let client = {
+        let guard = pool.lock().await;
+        guard.clone()
+    };
+    let rows = client
+        .query(
+            "select
+               (select count(*) from public.namespace where namespace = $1),
+               (select count(*) from public.table_info where table_namespace = $1),
+               (select count(*) from public.table_name_id where table_namespace = $1),
+               (select count(*) from public.table_path_id where table_namespace = $1),
+               (select count(*) from public.partition_info where table_id = any($2::text[])),
+               (select count(*) from public.data_commit_info where table_id = any($2::text[])),
+               (select count(*) from ivm.views where view_id = any($2::text[])),
+               (select count(*) from ivm.cursors where view_id = any($2::text[])),
+               (select count(*) from ivm.epochs where view_id = any($2::text[])),
+               (select count(*) from ivm.states where view_id = any($2::text[]))",
+            lakesoul_metadata::QueryType::RO,
+            &[&namespace, &table_ids.to_vec()],
+        )
+        .await
+        .map_err(|error| anyhow!("metadata counts for {namespace}: {error}"))?;
+    let row = rows
+        .first()
+        .ok_or_else(|| anyhow!("metadata counts query returned no row"))?;
+    Ok((
+        row.try_get(0)?,
+        row.try_get(1)?,
+        row.try_get(2)?,
+        row.try_get(3)?,
+        row.try_get(4)?,
+        row.try_get(5)?,
+        row.try_get(6)?,
+        row.try_get(7)?,
+        row.try_get(8)?,
+        row.try_get(9)?,
+    ))
+}
+
+fn manifest_namespace_and_source_ids(
+    root: &std::path::Path,
+) -> Result<(String, Vec<String>)> {
+    let raw = std::fs::read_to_string(root.join("manifest.json"))
+        .with_context(|| format!("read {}/manifest.json", root.display()))?;
+    let manifest: serde_json::Value = serde_json::from_str(&raw)?;
+    let namespace = manifest["namespace"]
+        .as_str()
+        .context("manifest namespace")?
+        .to_string();
+    let ids = manifest["sources"]
+        .as_array()
+        .context("manifest sources")?
+        .iter()
+        .map(|source| {
+            source["table_id"]
+                .as_str()
+                .context("manifest source table_id")
+                .map(str::to_string)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((namespace, ids))
+}
+
+async fn bootstrap_q03_views(
+    harness: &support::Harness,
+) -> Result<(String, Vec<String>)> {
+    let select = Q03.select.replace("{{SF}}", "0.1");
+    let query = &BenchQuery {
+        select: Box::leak(select.into_boxed_str()),
+        ..Q03
+    };
+    let inc = format!("tpch_ivm_{}_inc", query.name);
+    let full = format!("tpch_ivm_{}_full", query.name);
+    create_query_targets(&harness.lake, query, &inc, &full).await?;
+    harness
+        .lake
+        .batch_execute("SET lakesoul.ivm.enabled = on")
+        .await?;
+    harness
+        .lake
+        .execute(&format!("INSERT INTO {inc} {}", query.select), &[])
+        .await?;
+    let view_ids = harness.ivm_view_ids_for_prefix(&inc).await?;
+    ensure!(
+        view_ids.len() >= 2,
+        "join query must register target and derived IVM views; got {view_ids:?}"
+    );
+    Ok((inc, view_ids))
+}
+
+fn sf01_config(
+    fixture_dir: Option<std::path::PathBuf>,
+    fixture_drop: bool,
+) -> TpchConfig {
+    TpchConfig {
+        scale: "0.1",
+        layout: "pk",
+        cache: false,
+        fixture_dir,
+        fixture_drop,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
+async fn tpch_ivm_q16_default_rounds_and_observed_delta_sizes() -> Result<()> {
+    support::run_tpch_suite(sf01_config(None, false), |h| {
+        Box::pin(async move {
+            // Q16 alone at SF0.1 with defaults: both rounds must change the
+            // result and the replay verifies each round against recomputation.
+            run_query(h, &Q16, 2, 1_000, 1_300, "0.1").await?;
+
+            let q02 = apply_delta(&Q02, h.management(), &h.lake_namespace, 1_000, 200, 0)
+                .await?;
+            ensure_eq(
+                "q02 observed writes",
+                q02,
+                BTreeMap::from([("partsupp".to_string(), 1)]),
+            )?;
+            let q17 =
+                apply_delta(&Q17, h.management(), &h.lake_namespace, 1_000, 1_700, 0)
+                    .await?;
+            let q17_rows = *q17.get("lineitem").unwrap_or(&0);
+            ensure!(
+                q17_rows > 0 && q17_rows <= 50,
+                "q17 should write at most its 50-order LIMIT, got {q17_rows}"
+            );
+            let q21 =
+                apply_delta(&Q21, h.management(), &h.lake_namespace, 1_000, 2_100, 0)
+                    .await?;
+            ensure_eq("q21 orders", *q21.get("orders").unwrap_or(&0), 1)?;
+            ensure_eq("q21 lineitems", *q21.get("lineitem").unwrap_or(&0), 2)?;
+            let q22 =
+                apply_delta(&Q22, h.management(), &h.lake_namespace, 1_000, 2_200, 0)
+                    .await?;
+            ensure_eq("q22 customers", *q22.get("customer").unwrap_or(&0), 1)?;
+            let q11 =
+                apply_delta(&Q11, h.management(), &h.lake_namespace, 1_000, 1_100, 0)
+                    .await?;
+            let q11_rows = *q11.get("partsupp").unwrap_or(&0);
+            ensure!(
+                q11_rows > 0 && q11_rows < 1_000,
+                "q11 uses a modulo predicate, not the 1,000-row request; got {q11_rows}"
+            );
+            h.finish_tpch_query("delta_sizes").await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
+async fn tpch_ivm_create_reuse_drop_fixture_reclaims_everything() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("fixture");
+    support::run_tpch_suite(sf01_config(Some(root.clone()), false), |h| {
+        let root = root.clone();
+        Box::pin(async move {
+            ensure!(root.join("manifest.json").is_file(), "manifest written");
+            ensure!(root.join("warehouse").is_dir(), "fixture warehouse created");
+            h.finish_tpch_query("create_check").await?;
+            Ok(())
+        })
+    })
+    .await?;
+    let (namespace, source_ids) = manifest_namespace_and_source_ids(&root)?;
+    let created = metadata_counts_for(&namespace, &source_ids).await?;
+    ensure!(
+        created.0 == 1
+            && created.1 > 0
+            && created.2 > 0
+            && created.3 > 0
+            && created.4 > 0
+            && created.5 > 0,
+        "created fixture metadata should exist before drop: {created:?}"
+    );
+
+    support::run_tpch_suite(sf01_config(Some(root.clone()), true), |_h| {
+        Box::pin(async move { Ok(()) })
+    })
+    .await?;
+    ensure!(
+        !root.exists(),
+        "fixture directory must be removed only after namespace reclamation"
+    );
+    let after = metadata_counts_for(&namespace, &source_ids).await?;
+    ensure_eq(
+        "reused fixture drop must clear namespace, table, partition, commit and IVM rows",
+        after,
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
+async fn tpch_ivm_join_finish_and_retry_cleans_ivm_metadata() -> Result<()> {
+    support::run_tpch_suite(sf01_config(None, false), |h| {
+        Box::pin(async move {
+            for attempt in 0..2 {
+                let (inc, view_ids) = bootstrap_q03_views(h).await?;
+                let before = h.ivm_bookkeeping_counts(&view_ids).await?;
+                ensure!(
+                    before.0 > 0 && before.1 > 0 && before.2 > 0 && before.3 > 0,
+                    "attempt {attempt}: join bootstrap must register views, cursors, epochs and states; got {before:?}"
+                );
+                h.finish_tpch_query("q03").await?;
+                let after = h.ivm_bookkeeping_counts(&view_ids).await?;
+                ensure_eq(
+                    format!("attempt {attempt} join finish cleanup"),
+                    after,
+                    (0, 0, 0, 0, 0),
+                )?;
+                ensure!(
+                    h.meta()
+                        .get_table_info_by_table_name(&inc, &h.lake_namespace)
+                        .await?
+                        .is_none(),
+                    "attempt {attempt}: target table metadata must be gone after finish"
+                );
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
+async fn tpch_ivm_failure_teardown_cleans_ivm_metadata() -> Result<()> {
+    let captured: Arc<
+        std::sync::Mutex<Option<(String, Vec<String>, std::path::PathBuf)>>,
+    > = Arc::new(std::sync::Mutex::new(None));
+    let result = support::run_tpch_suite(sf01_config(None, false), |h| {
+        let captured = Arc::clone(&captured);
+        Box::pin(async move {
+            let (_inc, view_ids) = bootstrap_q03_views(h).await?;
+            *captured.lock().unwrap() =
+                Some((h.lake_namespace.clone(), view_ids, h.warehouse_dir.clone()));
+            anyhow::bail!("injected failure after registering IVM views")
+        })
+    })
+    .await;
+    ensure!(result.is_err(), "injected suite failure must propagate");
+    let (namespace, view_ids, warehouse) = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .context("captured IVM view ids")?;
+    let after = metadata_counts_for(&namespace, &view_ids).await?;
+    ensure_eq(
+        "failure teardown must clear namespace, table, partition, commit and IVM rows",
+        after,
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    )?;
+    ensure!(
+        !warehouse.exists(),
+        "failure teardown must remove the disposable warehouse"
+    );
+    Ok(())
+}
+
+async fn q06_revenue(h: &support::Harness) -> Result<f64> {
+    let row = h
+        .lake
+        .query_one(
+            "SELECT CAST(SUM(CAST(l_extendedprice * l_discount AS DECIMAL(18,2))) AS DOUBLE PRECISION) \
+             FROM lineitem \
+             WHERE l_shipdate >= DATE '1994-01-01' \
+               AND l_shipdate < DATE '1995-01-01' \
+               AND l_discount BETWEEN 0.05 AND 0.07 \
+               AND l_quantity < 24",
+            &[],
+        )
+        .await?;
+    Ok(row.try_get::<_, Option<f64>>(0)?.unwrap_or(0.0))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
+async fn tpch_ivm_disposable_and_persistent_reset_prevents_q01_leak_into_q06()
+-> Result<()> {
+    let persistent_temp = tempfile::tempdir()?;
+    let persistent_root = persistent_temp.path().join("fixture");
+    for (label, fixture_dir) in [
+        ("disposable", None),
+        ("persistent", Some(persistent_root.clone())),
+    ] {
+        let drop_fixture = fixture_dir.is_some();
+        support::run_tpch_suite(sf01_config(fixture_dir, drop_fixture), |h| {
+            Box::pin(async move {
+                let base = q06_revenue(h).await?;
+                // Q01's two default rounds add 2,000 Q06-qualifying lineitems:
+                // 2 * 1000 * 1000 * 0.06 = 120,000.
+                apply_delta(&Q01, h.management(), &h.lake_namespace, 1_000, 200, 0)
+                    .await?;
+                apply_delta(&Q01, h.management(), &h.lake_namespace, 1_000, 201, 1)
+                    .await?;
+                let shifted = q06_revenue(h).await?;
+                ensure!(
+                    (shifted - base - 120_000.0).abs() < 1.0,
+                    "Q01 delta should raise Q06 revenue by 120,000: base={base} shifted={shifted}"
+                );
+                h.finish_tpch_query("q01").await?;
+                let restored = q06_revenue(h).await?;
+                ensure!(
+                    (restored - base).abs() < 1e-6,
+                    "{label}: Q06 base revenue must be restored after Q01: base={base} restored={restored}"
+                );
+                Ok(())
+            })
+        })
+        .await
+        .with_context(|| format!("{label} source reset case"))?;
+        if drop_fixture {
+            ensure!(
+                !persistent_root.exists(),
+                "drop_fixture must remove persistent fixture after case"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
+async fn tpch_ivm_fixture_lock_rejects_concurrent_opener() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("fixture");
+    support::run_tpch_suite(sf01_config(Some(root.clone()), false), |_h| {
+        Box::pin(async move { Ok(()) })
+    })
+    .await?;
+    let (namespace, source_ids) = manifest_namespace_and_source_ids(&root)?;
+    let base_counts = metadata_counts_for(&namespace, &source_ids).await?;
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first_root = root.clone();
+    let first_started = Arc::clone(&started);
+    let first_release = Arc::clone(&release);
+    let second_started = Arc::clone(&started);
+    let second_release = Arc::clone(&release);
+    let second_root = root.clone();
+    let first = support::run_tpch_suite(sf01_config(Some(first_root), false), move |h| {
+        Box::pin(async move {
+            apply_delta(&Q22, h.management(), &h.lake_namespace, 1_000, 2_200, 0).await?;
+            first_started.notify_one();
+            first_release.notified().await;
+            h.finish_tpch_query("lock").await?;
+            Ok(())
+        })
+    });
+    let second = async move {
+        second_started.notified().await;
+        let during = metadata_counts_for(&namespace, &source_ids).await?;
+        ensure!(
+            during.5 > base_counts.5,
+            "paused run's source delta should be visible: base={base_counts:?} during={during:?}"
+        );
+        let second_result =
+            support::run_tpch_suite(sf01_config(Some(second_root), false), |_h| {
+                Box::pin(async move { Ok(()) })
+            })
+            .await;
+        ensure!(
+            second_result.is_err(),
+            "second opener must fail while the fixture lock is held"
+        );
+        let error = format!("{:#}", second_result.unwrap_err());
+        ensure!(
+            error.contains("already in use"),
+            "unexpected second-opener error: {error}"
+        );
+        let after_second = metadata_counts_for(&namespace, &source_ids).await?;
+        ensure_eq(
+            "second opener must not reset the paused run's sources",
+            after_second,
+            during,
+        )?;
+        second_release.notify_one();
+        Ok::<_, anyhow::Error>((namespace, source_ids))
+    };
+    let (first_result, second_result) = tokio::join!(first, second);
+    first_result?;
+    let (namespace, source_ids) = second_result?;
+
+    support::run_tpch_suite(sf01_config(Some(root.clone()), true), |_h| {
+        Box::pin(async move { Ok(()) })
+    })
+    .await?;
+    ensure!(!root.exists(), "final drop removes fixture directory");
+    let after_drop = metadata_counts_for(&namespace, &source_ids).await?;
+    ensure_eq(
+        "lock test final drop cleanup",
+        after_drop,
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    )?;
+    Ok(())
 }
