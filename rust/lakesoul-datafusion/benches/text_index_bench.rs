@@ -68,6 +68,13 @@ const WRITE_BATCH_SIZE: usize = 8192;
 const FORCE_REBUILD_RATIO: f32 = 1e-9;
 /// Quality metrics are computed from the top 100 results.
 const QUALITY_K: usize = 100;
+/// Result of one overlapping benchmark catch-up: shards built and elapsed ms.
+type CatchUpResult = Result<(usize, f64), String>;
+/// A catch-up running while the next round's write commits.
+struct PendingCatchUp {
+    round: usize,
+    handle: tokio::task::JoinHandle<CatchUpResult>,
+}
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -138,6 +145,7 @@ struct Args {
     sql_defer_tail_updates: bool,
     sql_cdc_tail: bool,
     sql_cdc_auto: bool,
+    sql_cdc_overlap: bool,
     sql_residual: bool,
     sql_filter_only: bool,
     sql_select_body: bool,
@@ -183,6 +191,7 @@ impl Default for Args {
             sql_defer_tail_updates: false,
             sql_cdc_tail: false,
             sql_cdc_auto: false,
+            sql_cdc_overlap: false,
             sql_residual: false,
             sql_filter_only: false,
             sql_select_body: false,
@@ -230,6 +239,7 @@ fn usage() -> String {
   --sql-defer-tail-updates                  With --sql-defer-tail[-multisplit], later rounds update existing prefix keys instead of appending new keys (tail touched-set hybrid); --sql-defer-tail-multisplit round 0 still appends to build a clean delta prefix
   --sql-cdc-tail                            SQL scenario creates a CDC table, builds the base index, then leaves rounds with CDC update/delete/insert operations deferred (CDC prefix + raw-touched tail hybrid; compare with --sql-residual for the exact fallback)
   --sql-cdc-auto                            SQL scenario creates a CDC table with automatic deferred maintenance: each round writes data, then a worker catch-up rebuilds the text shard; write and maintenance latency are reported separately (baseline for --sql-cdc-tail)
+  --sql-cdc-overlap                         With --sql-cdc-auto, overlap each round's write with the previous round's worker catch-up (pipelined): the first write runs alone, later writes run while the prior catch-up is rebuilding; rounds_wall_ms shows the overlapped wall time
   --sql-residual                            SQL scenario adds a residual predicate (exact-row fallback path)
   --sql-filter-only                         SQL scenario uses a filter-only query (no relevance ordering; exact-id order LIMIT) instead of ORDER BY text_score
   --sql-select-body                         SQL scenario projects id and body (wide projection) instead of id only
@@ -317,6 +327,7 @@ fn parse_args() -> Result<Args, String> {
             "--sql-defer-tail-updates" => args.sql_defer_tail_updates = true,
             "--sql-cdc-tail" => args.sql_cdc_tail = true,
             "--sql-cdc-auto" => args.sql_cdc_auto = true,
+            "--sql-cdc-overlap" => args.sql_cdc_overlap = true,
             "--sql-residual" => args.sql_residual = true,
             "--sql-filter-only" => args.sql_filter_only = true,
             "--sql-select-body" => args.sql_select_body = true,
@@ -374,6 +385,18 @@ fn parse_args() -> Result<Args, String> {
     if args.sql_cdc_tail && args.sql_cdc_auto {
         return Err(
             "--sql-cdc-tail and --sql-cdc-auto are mutually exclusive: one leaves CDC maintenance pending, the other catches it up after every round"
+                .to_string(),
+        );
+    }
+    if args.sql_cdc_overlap && !args.sql_cdc_auto {
+        return Err(
+            "--sql-cdc-overlap requires --sql-cdc-auto: it overlaps writes with the automatic worker catch-up"
+                .to_string(),
+        );
+    }
+    if args.sql_cdc_overlap && args.rounds < 2 {
+        return Err(
+            "--sql-cdc-overlap requires --rounds >= 2: the first write cannot overlap a previous catch-up"
                 .to_string(),
         );
     }
@@ -2084,9 +2107,16 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         base_index_ms = t.elapsed().as_secs_f64() * 1000.0;
     }
 
+    let overlap_maintenance = args.sql_cdc_auto && args.sql_cdc_overlap;
     let mut pool = Dataset::load_pool(args)?;
     let mut round_ms = Vec::new();
-    let mut round_maintenance_ms = Vec::new();
+    let mut round_maintenance_ms = if overlap_maintenance {
+        vec![0.0; args.rounds]
+    } else {
+        Vec::new()
+    };
+    let rounds_started = Instant::now();
+    let mut pending_maintenance: Option<PendingCatchUp> = None;
     let mut next_key = args.limit as u64;
     let mut delta_keys: Vec<u64> = Vec::new();
     let mut cdc_updated = 0usize;
@@ -2182,28 +2212,78 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             .await
             .map_err(|e| format!("round insert: {e}"))?;
         round_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-        let tail_catch_up_round = args.sql_defer_tail_multisplit
-            && (round == 0 || (args.sql_defer_tail_overlap && round == 1));
-        let catch_up_round = auto_maintenance || tail_catch_up_round;
-        if catch_up_round {
-            // Healthy/auto scenarios model the asynchronous worker catching up
-            // one shard after each committed round; (multi-split) tail
-            // scenarios catch up only the rounds needed to form their prefix.
-            let t = Instant::now();
+        if overlap_maintenance {
+            // Pipelined mode: this round's write has just run while the
+            // previous round's catch-up was in flight.  Wait for that catch-up
+            // now, then start this round's catch-up so the next write overlaps
+            // it.  A zero-build catch-up is valid here: an earlier overlapping
+            // build may already have covered the files.
+            if let Some(PendingCatchUp {
+                round: previous_round,
+                handle,
+            }) = pending_maintenance.take()
+            {
+                let (built, elapsed_ms) = handle
+                    .await
+                    .map_err(|e| format!("round text index task: {e}"))??;
+                let _ = built;
+                round_maintenance_ms[previous_round] = elapsed_ms;
+            }
             let partition_desc = prefix_partition_desc
                 .clone()
                 .ok_or_else(|| "round text index build found no partition".to_string())?;
-            let built = catch_up_text_partition(&client, &table, &partition_desc)
-                .await
-                .map_err(|e| format!("round text index build: {e}"))?;
-            if built == 0 {
-                return Err("round text index build produced no split".to_string());
-            }
-            round_maintenance_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let client_clone = client.clone();
+            let table_clone = table.clone();
+            pending_maintenance = Some(PendingCatchUp {
+                round,
+                handle: tokio::task::spawn_blocking(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("round text index runtime: {e}"))?;
+                    let t = Instant::now();
+                    let built = runtime.block_on(catch_up_text_partition(
+                        &client_clone,
+                        &table_clone,
+                        &partition_desc,
+                    ))?;
+                    Ok((built, t.elapsed().as_secs_f64() * 1000.0))
+                }),
+            });
         } else {
-            round_maintenance_ms.push(0.0);
+            let tail_catch_up_round = args.sql_defer_tail_multisplit
+                && (round == 0 || (args.sql_defer_tail_overlap && round == 1));
+            let catch_up_round = auto_maintenance || tail_catch_up_round;
+            if catch_up_round {
+                // Healthy/auto scenarios model the asynchronous worker catching up
+                // one shard after each committed round; (multi-split) tail
+                // scenarios catch up only the rounds needed to form their prefix.
+                let t = Instant::now();
+                let partition_desc = prefix_partition_desc.clone().ok_or_else(|| {
+                    "round text index build found no partition".to_string()
+                })?;
+                let built = catch_up_text_partition(&client, &table, &partition_desc)
+                    .await
+                    .map_err(|e| format!("round text index build: {e}"))?;
+                if built == 0 {
+                    return Err("round text index build produced no split".to_string());
+                }
+                round_maintenance_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                round_maintenance_ms.push(0.0);
+            }
         }
     }
+    if overlap_maintenance
+        && let Some(PendingCatchUp { round, handle }) = pending_maintenance.take()
+    {
+        let (built, elapsed_ms) = handle
+            .await
+            .map_err(|e| format!("round text index task: {e}"))??;
+        let _ = built;
+        round_maintenance_ms[round] = elapsed_ms;
+    }
+    let rounds_wall_ms = rounds_started.elapsed().as_secs_f64() * 1000.0;
 
     // Search through SQL: candidate scan + residual exact predicate.
     let filter_only = args.sql_filter_only;
@@ -2360,6 +2440,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "deferred_tail_updates": args.sql_defer_tail_updates,
         "cdc_tail": args.sql_cdc_tail,
         "cdc_auto": args.sql_cdc_auto,
+        "cdc_overlap": args.sql_cdc_overlap,
         "maintenance_mode": "deferred",
         "n_cdc_updated": cdc_updated,
         "n_cdc_deleted": cdc_deleted,
@@ -2377,6 +2458,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "base_index_ms": base_index_ms,
         "round_insert_ms": round_ms,
         "round_maintenance_ms": round_maintenance_ms,
+        "rounds_wall_ms": rounds_wall_ms,
         "total_write_ms": base_insert_ms + round_ms.iter().sum::<f64>(),
         "total_maintenance_ms": base_index_ms
             + round_maintenance_ms.iter().sum::<f64>(),
