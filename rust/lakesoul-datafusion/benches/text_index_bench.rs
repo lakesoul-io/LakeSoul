@@ -238,8 +238,8 @@ fn usage() -> String {
   --sql-defer-tail-overlap                  With --sql-defer-tail-multisplit --sql-defer-tail-updates, catches up round 1's overlapping updates as a non-clean delta before leaving later update rounds deferred (non-clean multi-split prefix + touched tail)
   --sql-defer-tail-updates                  With --sql-defer-tail[-multisplit], later rounds update existing prefix keys instead of appending new keys (tail touched-set hybrid); --sql-defer-tail-multisplit round 0 still appends to build a clean delta prefix
   --sql-cdc-tail                            SQL scenario creates a CDC table, builds the base index, then leaves rounds with CDC update/delete/insert operations deferred (CDC prefix + raw-touched tail hybrid; compare with --sql-residual for the exact fallback)
-  --sql-cdc-auto                            SQL scenario creates a CDC table with automatic deferred maintenance: each round writes data, then a worker catch-up rebuilds the text shard; write and maintenance latency are reported separately (baseline for --sql-cdc-tail)
-  --sql-cdc-overlap                         With --sql-cdc-auto, overlap each round's write with the previous round's worker catch-up (pipelined): the first write runs alone, later writes run while the prior catch-up is rebuilding; rounds_wall_ms shows the overlapped wall time
+  --sql-cdc-auto                            SQL scenario creates a CDC table with automatic deferred maintenance: each round writes data, then a worker catch-up maintenance pass incrementally appends a CDC delta split (or consolidates when drift requires) and publishes its mutation chain; write and maintenance latency are reported separately (baseline for --sql-cdc-tail)
+  --sql-cdc-overlap                         With --sql-cdc-auto, overlap each round's write with the previous round's worker catch-up (pipelined): the first write runs alone, later writes run while the prior catch-up is building; rounds_wall_ms shows the overlapped wall time
   --sql-residual                            SQL scenario adds a residual predicate (exact-row fallback path)
   --sql-filter-only                         SQL scenario uses a filter-only query (no relevance ordering; exact-id order LIMIT) instead of ORDER BY text_score
   --sql-select-body                         SQL scenario projects id and body (wide projection) instead of id only
@@ -1242,6 +1242,11 @@ fn eval_quality(
 
 struct QualitySummary {
     recall_at_k: f64,
+    /// Fraction of the returned top-k ids that also belong to the exact BM25
+    /// top-k list (stricter than `recall_at_k`, which only asks whether a
+    /// returned id is anywhere in the exact top-100).  Ranking drift from
+    /// inclusive BM25 statistics shows up here even when top-100 recall is 1.0.
+    exact_top_k_overlap: f64,
     ndcg_at_10: f64,
     recall_at_100: f64,
     mrr_at_10: f64,
@@ -1256,6 +1261,7 @@ fn summarize_quality(
 ) -> QualitySummary {
     let count = outcomes.len().max(1) as f64;
     let mut recall_at_k = 0.0;
+    let mut exact_top_k_overlap = 0.0;
     let mut ndcg = 0.0;
     let mut recall100 = 0.0;
     let mut mrr = 0.0;
@@ -1263,12 +1269,24 @@ fn summarize_quality(
         let judged = qrels.get(&queries[index].id);
         let (r, n, r100, m) = eval_quality(&outcome.ids, &gt[index], judged, k);
         recall_at_k += r;
+        if k > 0 {
+            let exact_top: std::collections::HashSet<u64> =
+                gt[index].iter().take(k).copied().collect();
+            let overlap = outcome
+                .ids
+                .iter()
+                .take(k)
+                .filter(|id| exact_top.contains(id))
+                .count();
+            exact_top_k_overlap += overlap as f64 / k as f64;
+        }
         ndcg += n;
         recall100 += r100;
         mrr += m;
     }
     QualitySummary {
         recall_at_k: recall_at_k / count,
+        exact_top_k_overlap: exact_top_k_overlap / count,
         ndcg_at_10: ndcg / count,
         recall_at_100: recall100 / count,
         mrr_at_10: mrr / count,
@@ -1288,6 +1306,7 @@ fn quality_json(
         outcomes.iter().map(|o| o.verify_ms).sum::<f64>() / outcomes.len().max(1) as f64;
     json!({
         "recall_at_k_vs_exact_bm25": quality.recall_at_k,
+        "exact_top_k_overlap": quality.exact_top_k_overlap,
         "ndcg_at_10": quality.ndcg_at_10,
         "recall_at_100": quality.recall_at_100,
         "mrr_at_10": quality.mrr_at_10,
@@ -1514,6 +1533,7 @@ async fn run_build(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         (
             json!({
                 "recall_at_k_vs_exact_bm25": quality.recall_at_k,
+                "exact_top_k_overlap": quality.exact_top_k_overlap,
                 "ndcg_at_10": quality.ndcg_at_10,
                 "recall_at_100": quality.recall_at_100,
                 "mrr_at_10": quality.mrr_at_10,
