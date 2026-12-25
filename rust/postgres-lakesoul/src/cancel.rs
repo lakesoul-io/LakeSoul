@@ -686,8 +686,8 @@ impl QueryCancellation {
         // lives for the whole match, and parking_lot mutexes are not reentrant,
         // so locking again in the `None` arm would deadlock.
         let existing = self.portals.lock().get(portal).cloned();
-        let state = match existing {
-            Some(state) => state,
+        let (state, inserted) = match existing {
+            Some(state) => (state, false),
             None => {
                 let identity = {
                     let mut statements = self.statements.lock();
@@ -696,14 +696,15 @@ impl QueryCancellation {
                         .or_insert_with(|| StatementIdentity::new(&self.user))
                         .clone()
                 };
-                let state = ExecutionState::new(&self.server, identity, timeout);
-                self.portals
-                    .lock()
-                    .insert(portal.to_string(), Arc::clone(&state));
-                state
+                (ExecutionState::new(&self.server, identity, timeout), true)
             }
         };
         state.restart(timeout)?;
+        if inserted {
+            self.portals
+                .lock()
+                .insert(portal.to_string(), Arc::clone(&state));
+        }
         *self.current.lock() = Some(Arc::clone(&state));
         Ok(state)
     }

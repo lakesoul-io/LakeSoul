@@ -1588,6 +1588,163 @@ async fn an_interrupted_execute_releases_its_portal() {
     );
 }
 
+/// A `replan_if_stale` failure must still end the execution and release the
+/// portal; the `?` that used to return here left the portal holding its slot
+/// until Close or disconnect.
+#[tokio::test]
+async fn a_failed_replan_releases_its_portal_and_slot() {
+    let factory = test_factory().await;
+    let mut client = MockClient::new();
+    let state = attach_session_with_limits(
+        &factory,
+        &mut client,
+        "user_a",
+        Limits {
+            max_queries_per_user: 1,
+            ..Limits::default()
+        },
+    )
+    .await;
+    let router = LakeSoulQueryRouter::new();
+    <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
+        &router,
+        &mut client,
+        Query::new("CREATE TEMP TABLE replan_fail (id INT)".to_string()),
+    )
+    .await
+    .expect("create temp table");
+
+    <LakeSoulQueryRouter as ExtendedQueryHandler>::on_parse(
+        &router,
+        &mut client,
+        Parse::new(
+            Some("s".to_string()),
+            "SELECT id FROM replan_fail".to_string(),
+            vec![],
+        ),
+    )
+    .await
+    .expect("parse");
+    <LakeSoulQueryRouter as ExtendedQueryHandler>::on_bind(
+        &router,
+        &mut client,
+        Bind::new(
+            Some("p".to_string()),
+            Some("s".to_string()),
+            vec![],
+            vec![],
+            vec![],
+        ),
+    )
+    .await
+    .expect("bind");
+    <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
+        &router,
+        &mut client,
+        Query::new("DROP TABLE replan_fail".to_string()),
+    )
+    .await
+    .expect("drop temp table");
+
+    let error = <LakeSoulQueryRouter as ExtendedQueryHandler>::on_execute(
+        &router,
+        &mut client,
+        Execute::new(Some("p".to_string()), 0),
+    )
+    .await
+    .expect_err("the stale plan must fail to replan");
+    assert!(
+        matches!(error, PgWireError::UserError(ref info) if info.code == "42P01"),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        client.portal_store().get_portal("p").is_none(),
+        "a failed replan must not leave the portal behind"
+    );
+    assert!(!state.cancellation.cancel(), "nothing may remain in flight");
+    assert!(
+        state.cancellation.begin_statement(None, None).is_ok(),
+        "a failed replan must return its statement slot"
+    );
+}
+
+/// The same cleanup when the replan is interrupted by the statement deadline
+/// before it can fail on its own.
+#[tokio::test]
+async fn an_interrupted_replan_releases_its_portal_and_slot() {
+    let factory = test_factory().await;
+    let mut client = MockClient::new();
+    let state = attach_session_with_limits(
+        &factory,
+        &mut client,
+        "user_a",
+        Limits {
+            max_queries_per_user: 1,
+            ..Limits::default()
+        },
+    )
+    .await;
+    let router = LakeSoulQueryRouter::new();
+    <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
+        &router,
+        &mut client,
+        Query::new("CREATE TEMP TABLE replan_timeout (id INT)".to_string()),
+    )
+    .await
+    .expect("create temp table");
+
+    <LakeSoulQueryRouter as ExtendedQueryHandler>::on_parse(
+        &router,
+        &mut client,
+        Parse::new(
+            Some("s".to_string()),
+            "SELECT id FROM replan_timeout".to_string(),
+            vec![],
+        ),
+    )
+    .await
+    .expect("parse");
+    <LakeSoulQueryRouter as ExtendedQueryHandler>::on_bind(
+        &router,
+        &mut client,
+        Bind::new(
+            Some("p".to_string()),
+            Some("s".to_string()),
+            vec![],
+            vec![],
+            vec![],
+        ),
+    )
+    .await
+    .expect("bind");
+    state.settings.bump();
+    client.metadata_mut().insert(
+        crate::cancel::STATEMENT_TIMEOUT_KEY.to_string(),
+        "0".to_string(),
+    );
+
+    let error = <LakeSoulQueryRouter as ExtendedQueryHandler>::on_execute(
+        &router,
+        &mut client,
+        Execute::new(Some("p".to_string()), 0),
+    )
+    .await
+    .expect_err("the deadline must interrupt the replan");
+    assert!(
+        matches!(error, PgWireError::UserError(ref info) if info.code == "57014"),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        client.portal_store().get_portal("p").is_none(),
+        "an interrupted replan must not leave the portal behind"
+    );
+    assert!(!state.cancellation.cancel(), "nothing may remain in flight");
+    assert!(
+        state.cancellation.begin_statement(None, None).is_ok(),
+        "an interrupted replan must return its statement slot"
+    );
+}
+
 /// A suspended portal still holds rows, so it keeps the statement's slot: a
 /// client cannot park results and run more statements than its limit allows.
 #[tokio::test]
