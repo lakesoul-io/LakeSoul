@@ -36,7 +36,9 @@ def read_lakesoul(scan: LakeSoulScan) -> Any:
     _require_daft()
     from lakesoul.daft.source import LakeSoulDataSource
 
-    scan_config = scan.to_scan_config()
+    # Daft runs one native reader per bucket; text scoring must use the same
+    # query-wide BM25 statistics as SQL and Python's native scan.
+    scan_config = scan.to_scan_config(include_text_global_stats=True)
     source = LakeSoulDataSource(
         scan_config,
         columns=scan.columns,

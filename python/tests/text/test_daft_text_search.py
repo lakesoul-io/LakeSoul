@@ -7,7 +7,8 @@
 Validates that a Daft query can use the text index for full-text filtering:
 
 - ``scan.options(reader_options={...}).to_daft()`` runs the per-bucket
-  Tantivy search inside the native reader;
+  Tantivy search inside the native reader with shared query-wide BM25
+  statistics;
 - ``lakesoul.daft.text_search`` returns exact matches (the native reader
   verifies candidates against the current rows, so stale index entries do
   not leak);

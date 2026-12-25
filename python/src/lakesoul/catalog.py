@@ -2749,18 +2749,27 @@ class LakeSoulScan:
 
         return lakesoul_dataset(self._scan_config())
 
-    def to_scan_config(self) -> Any:
+    def to_scan_config(self, *, include_text_global_stats: bool = False) -> Any:
+        """Return the native scan config for an external consumer.
+
+        ``include_text_global_stats`` is opt-in for Daft, which splits one
+        logical scan into per-bucket tasks.  Ray/Torch and other adapters use
+        the default and keep the plain scan config.
+        """
         self._require_unsupported_text_order("to_scan_config")
-        return self._scan_config_with_text_stats()
+        if include_text_global_stats:
+            return self._scan_config_with_text_stats()
+        return self._scan_config()
 
     def _scan_config_with_text_stats(self) -> Any:
-        """Resolve shared BM25 statistics for consumers that split by bucket.
+        """Resolve query-wide BM25 statistics for Daft's per-bucket tasks.
 
-        Daft, Ray and Torch turn each scan partition into a separate native
-        reader task.  A per-bucket reader would otherwise score with that
-        bucket's local statistics, so compute the query-wide statistics once
-        here and pass them through ``text_search_global_stats``.  Python's own
-        ordered scan keeps computing them in the native multi-bucket reader.
+        Daft turns each scan partition into a separate native reader task.  A
+        per-bucket reader would otherwise score with that bucket's local
+        statistics, so compute the query-wide statistics once here and pass
+        them through ``text_search_global_stats``.  Python's own ordered scan
+        keeps computing them in the native multi-bucket reader; Ray/Torch are
+        not ordered-BM25 paths and keep the plain ``to_scan_config``.
         """
         scan_config = self._scan_config()
         if not _text_search_uses_scores(scan_config.reader_options):
