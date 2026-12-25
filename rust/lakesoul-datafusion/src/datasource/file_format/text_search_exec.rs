@@ -358,27 +358,45 @@ impl LakeSoulTextSearchExec {
         allow_prefix_tail: bool,
         hybrid_participant: bool,
     ) -> DFResult<Vec<ReaderConfig>> {
-        let mut configs = Vec::with_capacity(self.file_groups.len());
-        for (group, values) in self.file_groups.iter().zip(&self.partition_values) {
-            let config = match tokio::task::block_in_place(|| {
-                lakesoul_io::session::GLOBAL_RUNTIME.block_on(self.reader_config(
-                    group,
-                    values,
-                    force_scan,
-                    allow_prefix_tail,
-                    hybrid_participant,
-                    None,
-                    None,
-                ))
-            }) {
-                Ok(config) => config,
+        // Resolve every bucket's index commit and lease concurrently.  With
+        // one bucket per hash shard this is the difference between N metadata
+        // round trips in series (the dominant many-shard query setup cost)
+        // and one round trip; the per-bucket readers already run on scoped
+        // threads afterwards.
+        let results = tokio::task::block_in_place(|| {
+            lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
+                let lookups = self.file_groups.iter().zip(&self.partition_values).map(
+                    |(group, values)| {
+                        self.reader_config(
+                            group,
+                            values,
+                            force_scan,
+                            allow_prefix_tail,
+                            hybrid_participant,
+                            None,
+                            None,
+                        )
+                    },
+                );
+                futures::future::join_all(lookups).await
+            })
+        });
+        let mut configs = Vec::with_capacity(results.len());
+        let mut first_error = None;
+        for result in results {
+            match result {
+                Ok(config) => configs.push(config),
                 Err(error) => {
-                    let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
-                    drop(configs);
-                    return Err(error);
+                    first_error.get_or_insert(error);
                 }
-            };
-            configs.push(config);
+            }
+        }
+        if let Some(error) = first_error {
+            // Release leases acquired by the successful lookups with the
+            // process-wide runtime entered, as the sequential path did.
+            let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
+            drop(configs);
+            return Err(error);
         }
         Ok(configs)
     }
@@ -1983,8 +2001,10 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
             && self.primary_keys.len() == 1
             && self.text_search.order_by
             && lakesoul_text::is_plain_query(&self.text_search.query);
+        let t_configs = std::time::Instant::now();
         let mut configs =
             self.build_reader_configs(force_exact, allow_prefix_tail, false)?;
+        let mut configs_ms = t_configs.elapsed().as_secs_f64() * 1000.0;
         let any_prefix_tail = configs.iter().any(|config| config.prefix_tail.is_some());
         let any_hybrid_healthy = configs.iter().any(|config| config.hybrid_healthy);
         let mut hybrid_discovery = allow_prefix_tail
@@ -2092,7 +2112,9 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
                     let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
                     drop(configs);
                 }
+                let t = std::time::Instant::now();
                 configs = self.build_reader_configs(force_exact, false, false)?;
+                configs_ms = t.elapsed().as_secs_f64() * 1000.0;
             }
         }
         if hybrid_discovery {
@@ -2141,7 +2163,9 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
             // Preflight rejected the hybrid (tail overlaps the prefix or the
             // query has no plain terms).  Rebuild normal configs so the
             // existing exact BM25 fallback runs.
+            let t = std::time::Instant::now();
             configs = self.build_reader_configs(force_exact, false, false)?;
+            configs_ms = t.elapsed().as_secs_f64() * 1000.0;
         }
         // A score/ordered query cannot mix buckets with and without an index:
         // its corpus statistics and top-k must be global.  If any bucket is
@@ -2184,6 +2208,7 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
         // set; per-bucket readers inherit it through an internal option.  The
         // statistics load uses the same cached shard snapshots the readers
         // will search, so split files are read once.
+        let t_stats = std::time::Instant::now();
         let global_stats = if !exact_score_fallback {
             match tokio::task::block_in_place(|| {
                 lakesoul_io::session::GLOBAL_RUNTIME
@@ -2208,6 +2233,7 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
                 .collect(),
             None => configs,
         };
+        let stats_ms = t_stats.elapsed().as_secs_f64() * 1000.0;
         let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
         let schema = Arc::clone(&self.schema);
 
@@ -2265,11 +2291,13 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
         let output_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
         if profile {
             eprintln!(
-                "text_search_exec buckets={} force_exact={} exact_fallback={} resolve_ms={:.3} read_ms={:.3} sort_ms={:.3} input_batches={} input_rows={} output_rows={}",
+                "text_search_exec buckets={} force_exact={} exact_fallback={} resolve_ms={:.3} configs_ms={:.3} stats_ms={:.3} read_ms={:.3} sort_ms={:.3} input_batches={} input_rows={} output_rows={}",
                 self.file_groups.len(),
                 force_exact,
                 exact_score_fallback,
                 resolve_ms,
+                configs_ms,
+                stats_ms,
                 read_ms,
                 sort_ms,
                 input_batches,

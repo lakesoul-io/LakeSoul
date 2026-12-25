@@ -13143,3 +13143,211 @@ async fn score_order_with_offset_returns_the_requested_window() {
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
 }
+
+/// Data compaction replaces a shard's active data files.  The text index must
+/// not trust its old coverage proof between the data compaction commit and the
+/// next text catch-up: queries fall back to exact and still return current
+/// rows.  The worker catch-up then rebuilds the shard from the compacted file,
+/// restoring the index-only proof without a query-time fallback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_cdc_data_compaction_keeps_queries_exact_and_reindexes() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_non_cdc_data_compaction";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[
+            (1, "apple one"),
+            (2, "banana two"),
+            (3, "uniqueemerald three"),
+            (4, "date four"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(batch(&[(1, "apricot alpha"), (2, "blueberry beta")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(batch(&[(3, "cranberry gamma"), (4, "date delta")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition = partitions.first().expect("partition").clone();
+    let infos = client
+        .get_data_file_infos_of_single_partition(&partition)
+        .await
+        .unwrap();
+    assert_eq!(infos.len(), 3, "three data files before compaction");
+    let root = table_info
+        .table_path
+        .strip_prefix("file://")
+        .unwrap_or(&table_info.table_path)
+        .trim_end_matches('/')
+        .to_string();
+    let bucket =
+        lakesoul_metadata::transfusion::DataFileInfo::parse_bucket_id(&infos[0].path)
+            .unwrap_or(0);
+    let output = format!(
+        "{root}/part-compacttest{}_{bucket:04}.parquet",
+        std::process::id()
+    );
+    let paths = infos
+        .iter()
+        .map(|file| {
+            file.path
+                .strip_prefix("file://")
+                .unwrap_or(&file.path)
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    let options =
+        lakesoul_io::compaction::CompactToOneOptions::new(vec!["id".to_string()]);
+    let result = lakesoul_io::compaction::compact_to_one_file(&paths, &output, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.output_rows, 4,
+        "compaction must keep one row per key"
+    );
+    let new_file = lakesoul_metadata::transfusion::DataFileInfo {
+        partition_desc: partition.partition_desc.clone(),
+        path: format!("file://{output}"),
+        file_op: "add".to_string(),
+        size: result.output_bytes as i64,
+        bucket_id: Some(bucket),
+        modification_time: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        file_exist_cols: result.file_exist_cols.join(","),
+    };
+    client
+        .commit_compaction(table_name, "default", vec![new_file], vec![partition])
+        .await
+        .unwrap();
+
+    let active_after = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert_eq!(active_after.len(), 1, "one compacted data file");
+    let view_before = latest_text_commit(&client, table_name).await;
+    assert!(
+        !lakesoul_text::text_index_only_cover(&view_before.segments, &active_after, None),
+        "the old text proof must reject the replaced data files"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let match_ids = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') order by id limit 20"
+        )
+    };
+    let exact_match_ids = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 20"
+        )
+    };
+    let score_order = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 20"
+        )
+    };
+    for term in [
+        "apple",
+        "banana",
+        "apricot",
+        "blueberry",
+        "uniqueemerald",
+        "cranberry",
+        "date",
+        "four",
+        "delta",
+    ] {
+        assert_eq!(
+            query_ids(&ctx, &match_ids(term)).await,
+            query_ids(&ctx, &exact_match_ids(term)).await,
+            "query after data compaction and before text catch-up must match current rows for '{term}'"
+        );
+    }
+
+    assert!(
+        catch_up_text_index(&client, table_name).await > 0,
+        "worker catch-up must repair the text proof after data compaction"
+    );
+    let view_after = latest_text_commit(&client, table_name).await;
+    assert!(
+        lakesoul_text::text_index_only_cover(&view_after.segments, &active_after, None),
+        "the rebuilt text proof must cover the compacted file"
+    );
+    let expected_terms: &[(&str, &[u64])] = &[
+        ("apple", &[]),
+        ("banana", &[]),
+        ("apricot", &[1]),
+        ("blueberry", &[2]),
+        ("uniqueemerald", &[]),
+        ("cranberry", &[3]),
+        ("date", &[4]),
+        ("delta", &[4]),
+    ];
+    for (term, expected) in expected_terms {
+        assert_eq!(
+            query_ids(&ctx, &match_ids(term)).await,
+            expected.to_vec(),
+            "reindexed query must expose current rows for '{term}'"
+        );
+        assert_eq!(
+            query_ids(&ctx, &exact_match_ids(term)).await,
+            expected.to_vec(),
+            "exact scan must match current rows for '{term}'"
+        );
+    }
+    for term in ["apricot", "blueberry", "cranberry", "date"] {
+        assert_eq!(
+            query_ids_in_order(&ctx, &score_order(term)).await,
+            query_ids_in_order(
+                &ctx,
+                &format!(
+                    "select id from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by text_score(body, '{term}') desc limit 20"
+                )
+            )
+            .await,
+            "score-ordered query must match exact after reindex for '{term}'"
+        );
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}

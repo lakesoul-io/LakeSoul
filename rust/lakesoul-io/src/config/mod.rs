@@ -1077,6 +1077,18 @@ impl LakeSoulIOConfigBuilder {
 }
 
 impl LakeSoulIOConfig {
+    /// Whether any user filter expression was configured on this reader.
+    ///
+    /// Used by the text index-only fast path to decide, before schema
+    /// resolution, whether it may skip the generic reader setup.  It only
+    /// inspects the raw containers; it does not parse or consume them.
+    pub fn has_filter_exprs(&self) -> bool {
+        !self.filter_strs.is_empty()
+            || !self.filters.is_empty()
+            || !self.filter_protos.is_empty()
+            || !self.filter_buf.is_empty()
+    }
+
     /// Get filter in datafusion logical expr
     ///
     /// This will consume all filters

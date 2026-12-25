@@ -150,6 +150,7 @@ struct Args {
     sql_cdc_auto: bool,
     sql_cdc_overlap: bool,
     sql_upsert_existing: bool,
+    sql_data_compact_every: usize,
     gc_grace_seconds: u64,
     sql_residual: bool,
     sql_filter_only: bool,
@@ -199,6 +200,7 @@ impl Default for Args {
             sql_cdc_auto: false,
             sql_cdc_overlap: false,
             sql_upsert_existing: false,
+            sql_data_compact_every: 0,
             gc_grace_seconds: 3600,
             sql_residual: false,
             sql_filter_only: false,
@@ -250,6 +252,7 @@ fn usage() -> String {
   --sql-cdc-auto                            SQL scenario creates a CDC table with automatic deferred maintenance: each round writes data, then a worker catch-up maintenance pass incrementally appends a CDC delta split (or consolidates when drift requires) and publishes its mutation chain; write and maintenance latency are reported separately (baseline for --sql-cdc-tail)
   --sql-cdc-overlap                         With --sql-cdc-auto, overlap each round's write with the previous round's worker catch-up (pipelined): the first write runs alone, later writes run while the prior catch-up is building; rounds_wall_ms shows the overlapped wall time
   --sql-upsert-existing                     Non-CDC SQL scenario updates a rotating window of existing keys each round instead of appending new keys (plain upsert path; exercises non-CDC overlap/compaction and its query fallback)
+  --sql-data-compact-every <n>              With --sql-upsert-existing, compact each bucket's active data files into one file before every n-th round (the write then runs and the round's worker catch-up rebuilds the text index for the replacement files); 0 disables data compaction. Local work dirs only.
   --gc-grace-seconds <n>                    Text index GC grace period recorded in the table's management config (default 3600; 0 lets GC reclaim superseded files during a long run)
   --sql-residual                            SQL scenario adds a residual predicate (exact-row fallback path)
   --sql-filter-only                         SQL scenario uses a filter-only query (no relevance ordering; exact-id order LIMIT) instead of ORDER BY text_score
@@ -341,6 +344,9 @@ fn parse_args() -> Result<Args, String> {
             "--sql-cdc-auto" => args.sql_cdc_auto = true,
             "--sql-cdc-overlap" => args.sql_cdc_overlap = true,
             "--sql-upsert-existing" => args.sql_upsert_existing = true,
+            "--sql-data-compact-every" => {
+                args.sql_data_compact_every = parse_num(&value()?)?;
+            }
             "--gc-grace-seconds" => {
                 args.gc_grace_seconds = value()?
                     .parse()
@@ -456,6 +462,23 @@ fn parse_args() -> Result<Args, String> {
     if args.sql_upsert_existing && args.per_round > args.limit.max(1) {
         return Err(
             "--sql-upsert-existing requires --per-round <= --limit so one round updates distinct existing keys"
+                .to_string(),
+        );
+    }
+    if args.sql_data_compact_every > 0
+        && (!args.sql_upsert_existing
+            || args.sql_deferred
+            || args.sql_filter_only
+            || args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_defer_tail_updates
+            || args.sql_cdc_tail
+            || args.sql_cdc_auto
+            || args.sql_s3_location.is_some())
+    {
+        return Err(
+            "--sql-data-compact-every requires the plain non-CDC local --sql-upsert-existing scenario with per-round worker catch-up"
                 .to_string(),
         );
     }
@@ -1225,6 +1248,29 @@ struct Timing {
     p95_ms: f64,
     p99_ms: f64,
     qps: f64,
+}
+
+/// Read a `kB` value from `/proc/self/status` (Linux only).
+fn proc_status_kb(field: &str) -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix(field)?;
+        rest.trim()
+            .trim_end_matches(" kB")
+            .trim()
+            .parse::<u64>()
+            .ok()
+    })
+}
+
+/// Current resident set size in MiB, when the OS exposes it.
+fn current_rss_mb() -> Option<f64> {
+    proc_status_kb("VmRSS:").map(|kb| kb as f64 / 1024.0)
+}
+
+/// Peak resident set size in MiB, when the OS exposes it.
+fn proc_peak_rss_mb() -> Option<f64> {
+    proc_status_kb("VmHWM:").map(|kb| kb as f64 / 1024.0)
 }
 
 async fn measure<F, Fut>(
@@ -2078,6 +2124,137 @@ async fn catch_up_text_partition(
     .map_err(|e| format!("text index catch-up: {e}"))
 }
 
+/// Compact each hash bucket's active data files into one file and publish the
+/// replacement as a normal LakeSoul `CompactionCommit`.
+///
+/// This uses the existing per-bucket data-compaction path and snapshot CAS; it
+/// does not touch the text index.  The caller runs the normal per-round worker
+/// catch-up afterwards, which sees that the active file set changed and
+/// rebuilds each text shard from the compacted files.
+async fn compact_data_partition(
+    client: &lakesoul_datafusion::MetaDataClientRef,
+    table: &str,
+    location: &str,
+    partition_desc: &str,
+) -> Result<(usize, usize, u64), String> {
+    let table_info = client
+        .get_table_info_by_table_name(table, "default")
+        .await
+        .map_err(|e| format!("data compaction table info: {e}"))?
+        .ok_or_else(|| "data compaction found no table".to_string())?;
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .map_err(|e| format!("data compaction partitions: {e}"))?;
+    let partition = partitions
+        .into_iter()
+        .find(|partition| partition.partition_desc == partition_desc)
+        .ok_or_else(|| format!("data compaction found no partition {partition_desc}"))?;
+    let infos = client
+        .get_data_file_infos_of_single_partition(&partition)
+        .await
+        .map_err(|e| format!("data compaction files: {e}"))?;
+    let input_files = infos.len();
+    let mut by_bucket: std::collections::BTreeMap<
+        isize,
+        Vec<lakesoul_metadata::transfusion::DataFileInfo>,
+    > = std::collections::BTreeMap::new();
+    for info in infos {
+        // `active_added_files` leaves `bucket_id` unset; recover it from the
+        // file name exactly as the metadata catalog does on read.
+        let bucket = if info.bucket_id() >= 0 {
+            info.bucket_id()
+        } else {
+            lakesoul_metadata::transfusion::DataFileInfo::parse_bucket_id(&info.path)
+                .filter(|bucket| *bucket >= 0)
+                .unwrap_or(0)
+        };
+        by_bucket.entry(bucket).or_default().push(info);
+    }
+    let root = location.trim_end_matches('/');
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("data compaction clock: {e}"))?
+        .as_millis();
+    let mut new_files = Vec::new();
+    let mut output_bytes = 0u64;
+    for (bucket, files) in by_bucket {
+        if files.len() <= 1 {
+            continue;
+        }
+        // `active_added_files` preserves add order (oldest first), which is
+        // what the merge reader expects.
+        let paths = files
+            .iter()
+            .map(|file| {
+                file.path
+                    .strip_prefix("file://")
+                    .unwrap_or(&file.path)
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        let output = format!(
+            "{root}/part-compact{stamp:x}{}_{bucket:04}.parquet",
+            new_files.len()
+        );
+        let options = lakesoul_io::compaction::CompactToOneOptions::new(vec![
+            PK_COLUMN.to_string(),
+        ]);
+        let result =
+            lakesoul_io::compaction::compact_to_one_file(&paths, &output, &options)
+                .await
+                .map_err(|e| format!("data compaction merge bucket {bucket}: {e}"))?;
+        output_bytes += result.output_bytes;
+        new_files.push(lakesoul_metadata::transfusion::DataFileInfo {
+            partition_desc: partition.partition_desc.clone(),
+            path: format!("file://{output}"),
+            file_op: "add".to_string(),
+            size: result.output_bytes as i64,
+            bucket_id: Some(bucket),
+            modification_time: stamp as i64,
+            file_exist_cols: result.file_exist_cols.join(","),
+        });
+    }
+    if new_files.is_empty() {
+        return Ok((input_files, 0, 0));
+    }
+    let output_files = new_files.len();
+    client
+        .commit_compaction(table, "default", new_files, vec![partition])
+        .await
+        .map_err(|e| format!("data compaction commit: {e}"))?;
+    Ok((input_files, output_files, output_bytes))
+}
+
+/// Number and compressed size of the current snapshot's data files.
+async fn active_data_file_stats(
+    client: &lakesoul_datafusion::MetaDataClientRef,
+    table: &str,
+    partition_desc: &str,
+) -> Result<(usize, u64), String> {
+    let table_info = client
+        .get_table_info_by_table_name(table, "default")
+        .await
+        .map_err(|e| format!("active data stats table info: {e}"))?
+        .ok_or_else(|| "active data stats found no table".to_string())?;
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .map_err(|e| format!("active data stats partitions: {e}"))?;
+    let partition = partitions
+        .into_iter()
+        .find(|partition| partition.partition_desc == partition_desc)
+        .ok_or_else(|| {
+            format!("active data stats found no partition {partition_desc}")
+        })?;
+    let infos = client
+        .get_data_file_infos_of_single_partition(&partition)
+        .await
+        .map_err(|e| format!("active data stats files: {e}"))?;
+    let bytes = infos.iter().map(|file| file.size.max(0) as u64).sum();
+    Ok((infos.len(), bytes))
+}
+
 async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     use datafusion::prelude::SessionContext;
     use lakesoul_datafusion::cli::CoreArgs;
@@ -2249,7 +2426,34 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     let mut delta_keys: Vec<u64> = Vec::new();
     let mut cdc_updated = 0usize;
     let mut cdc_deleted = 0usize;
+    let mut data_compaction_ms = 0.0;
+    let mut data_compaction_runs = 0usize;
+    let mut data_files_peak = 0usize;
     for round in 0..args.rounds {
+        if args.sql_data_compact_every > 0
+            && round > 0
+            && round % args.sql_data_compact_every == 0
+            && auto_maintenance
+            && !overlap_maintenance
+            && !cdc_scenario
+        {
+            let partition_desc = prefix_partition_desc
+                .as_deref()
+                .ok_or_else(|| "data compaction found no partition desc".to_string())?;
+            let t = Instant::now();
+            let (before, after, bytes) =
+                compact_data_partition(&client, &table, &location, partition_desc)
+                    .await?;
+            let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+            data_compaction_ms += elapsed;
+            data_compaction_runs += 1;
+            data_files_peak = data_files_peak.max(before);
+            if std::env::var_os("LAKESOUL_QUERY_TRACE").is_some() {
+                eprintln!(
+                    "data_compact round={round} before={before} after={after} out_bytes={bytes} ms={elapsed:.3}"
+                );
+            }
+        }
         let mut updates: Vec<(u64, String)> = Vec::new();
         let mut cdc_ops: Vec<&str> = Vec::new();
         if cdc_scenario {
@@ -2434,6 +2638,13 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         round_maintenance_ms[round] = elapsed_ms;
     }
     let rounds_wall_ms = rounds_started.elapsed().as_secs_f64() * 1000.0;
+    let (active_data_files, active_data_bytes) = match prefix_partition_desc.as_deref() {
+        Some(partition_desc) => {
+            active_data_file_stats(&client, &table, partition_desc).await?
+        }
+        None => (0, 0),
+    };
+    data_files_peak = data_files_peak.max(active_data_files);
 
     // Search through SQL: candidate scan + residual exact predicate.
     let filter_only = args.sql_filter_only;
@@ -2531,6 +2742,8 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             && args.rounds > 0;
     let uses_index = pushdown && !(args.sql_deferred || args.sql_residual);
 
+    let rss_before_queries_mb = current_rss_mb();
+    let trace_query = std::env::var_os("LAKESOUL_BENCH_QUERY_TRACE").is_some();
     let (outcomes, timing) = measure(&dataset.queries, |query| {
         let escaped = query.replace('\'', "''");
         let sql = if filter_only {
@@ -2548,13 +2761,21 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         };
         let ctx = Arc::clone(&ctx);
         async move {
-            let batches = ctx
-                .sql(&sql)
-                .await
-                .map_err(|e| format!("sql: {e}"))?
+            let t_plan = Instant::now();
+            let dataframe = ctx.sql(&sql).await.map_err(|e| format!("sql: {e}"))?;
+            let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+            let t_collect = Instant::now();
+            let batches = dataframe
                 .collect()
                 .await
                 .map_err(|e| format!("collect: {e}"))?;
+            if trace_query {
+                eprintln!(
+                    "bench_query plan_ms={:.3} collect_ms={:.3}",
+                    plan_ms,
+                    t_collect.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             let mut ids = Vec::new();
             for batch in batches {
                 let values = batch
@@ -2575,6 +2796,8 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         }
     })
     .await?;
+    let rss_after_queries_mb = current_rss_mb();
+    let rss_peak_mb = proc_peak_rss_mb();
     let quality = summarize_quality(
         &outcomes,
         &gt_ids,
@@ -2715,6 +2938,15 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "text_index_retained_splits": text_index_retained_splits,
         "data_files_on_disk": data_files_on_disk,
         "data_bytes_on_disk": data_bytes_on_disk,
+        "data_compaction_every": args.sql_data_compact_every,
+        "data_compaction_runs": data_compaction_runs,
+        "data_compaction_ms": data_compaction_ms,
+        "active_data_files": active_data_files,
+        "active_data_bytes": active_data_bytes,
+        "active_data_files_peak": data_files_peak,
+        "rss_before_queries_mb": rss_before_queries_mb,
+        "rss_after_queries_mb": rss_after_queries_mb,
+        "rss_peak_mb": rss_peak_mb,
     });
 
     if std::env::var_os("LAKESOUL_BENCH_KEEP_TABLE").is_none() {

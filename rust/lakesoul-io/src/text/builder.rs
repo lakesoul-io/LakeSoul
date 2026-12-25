@@ -224,11 +224,13 @@ impl TextShardIndexBuilder {
                 }
             }
         }
+        let mut delta_keys: Vec<u64> = Vec::new();
         let mut split = match self
             .build_sorted_streaming(
                 &index_prefix,
                 base_membership.as_deref(),
                 &mut clean_chain,
+                &mut delta_keys,
             )
             .await?
         {
@@ -255,7 +257,8 @@ impl TextShardIndexBuilder {
                     "text index input is not strictly ordered by primary key; \
                      falling back to the upsert build path"
                 );
-                let documents = self.read_documents().await?;
+                let (documents, documents_keys) = self.read_documents().await?;
+                delta_keys = documents_keys;
                 if documents.is_empty() {
                     match self.build_empty_split(&index_prefix).await? {
                         Some(split) => split,
@@ -292,9 +295,12 @@ impl TextShardIndexBuilder {
         // therefore produced no document.  The commit records those keys in
         // the mutation chain, and the query collector hides older copies
         // before top-k, mirroring the CDC path for plain upsert tables.
+        // Every primary key of a non-CDC delta was collected during the
+        // single streaming read above (including rows whose text is empty),
+        // so no second reader pass is needed to build the mutation chain.
         let mutation_keys =
             if !cdc_mode && self.base.is_some() && !clean_chain && base_allows_mutation {
-                self.read_pk_ids().await?
+                delta_keys
             } else {
                 Vec::new()
             };
@@ -462,13 +468,17 @@ impl TextShardIndexBuilder {
         index_prefix: &str,
         base_membership: Option<&CachedTextShard>,
         clean_chain: &mut bool,
+        mutation_keys: &mut Vec<u64>,
     ) -> Result<StreamingAttempt> {
+        let trace_build = std::env::var_os("LAKESOUL_TEXT_BUILD_TRACE").is_some();
+        let t_writer = std::time::Instant::now();
         let mut writer = TextSplitWriter::new(
             &self.config,
             DEFAULT_WRITER_MEMORY_BUDGET,
             TextSplitMode::StrictlyIncreasing,
         )
         .map_err(|error| report!("failed to create text split writer: {error}"))?;
+        let writer_new_ms = t_writer.elapsed().as_secs_f64() * 1000.0;
         let cdc_column = self.cdc_column.clone();
         let filter_deletes = cdc_column.is_some();
         let mut stream = Box::pin(stream_shard_batches_with_cdc(
@@ -481,15 +491,34 @@ impl TextShardIndexBuilder {
             filter_deletes,
         ));
         let mut last_clean_id: Option<u64> = None;
+        let t_loop = std::time::Instant::now();
+        let mut first_batch_ms = 0.0;
+        let mut first_batch = true;
+        let mut add_ms = 0.0;
+        let mut batches = 0usize;
+        // A non-CDC delta on top of an existing commit may start or extend a
+        // mutation chain; collect every source primary key (empty text
+        // included) in the same pass so the builder never reads the delta
+        // twice.  Rebuilds have no base and need no mutation keys.
+        let collect_mutation_keys = self.cdc_column.is_none() && self.base.is_some();
         while let Some(batch) = stream.next().await {
             let batch = batch?;
-            if *clean_chain {
+            if first_batch {
+                first_batch_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
+                first_batch = false;
+            }
+            batches += 1;
+            let t_add = std::time::Instant::now();
+            if *clean_chain || collect_mutation_keys {
                 // Check every PK, including rows whose text is empty/skipped:
                 // such a row can still make an older split's document stale.
                 let row_ids =
                     collect_pk_ids(&batch, &self.pk_column).map_err(|error| {
                         report!("failed to extract text primary keys: {error}")
                     })?;
+                if collect_mutation_keys {
+                    mutation_keys.extend(row_ids.iter().copied());
+                }
                 for id in &row_ids {
                     if let Some(previous) = last_clean_id
                         && *id <= previous
@@ -538,53 +567,65 @@ impl TextShardIndexBuilder {
                     }
                 }
             }
+            add_ms += t_add.elapsed().as_secs_f64() * 1000.0;
         }
+        let loop_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
         if writer.num_documents() == 0 {
+            if trace_build {
+                eprintln!(
+                    "builder_stream prefix={} files={} batches={} writer_new_ms={:.3} first_batch_ms={:.3} loop_ms={:.3} add_ms={:.3} docs=0",
+                    index_prefix,
+                    self.file_paths.len(),
+                    batches,
+                    writer_new_ms,
+                    first_batch_ms,
+                    loop_ms,
+                    add_ms
+                );
+            }
             return Ok(StreamingAttempt::Empty);
         }
+        let t_finish = std::time::Instant::now();
         let split = writer
             .finish(&self.store, index_prefix)
             .await
             .map_err(|error| {
                 report!("failed to finish text index split at '{index_prefix}': {error}")
             })?;
+        if trace_build {
+            eprintln!(
+                "builder_stream prefix={} files={} batches={} writer_new_ms={:.3} first_batch_ms={:.3} loop_ms={:.3} add_ms={:.3} finish_ms={:.3} docs={} bytes={}",
+                index_prefix,
+                self.file_paths.len(),
+                batches,
+                writer_new_ms,
+                first_batch_ms,
+                loop_ms,
+                add_ms,
+                t_finish.elapsed().as_secs_f64() * 1000.0,
+                split.num_docs,
+                split.file_size
+            );
+        }
         Ok(StreamingAttempt::Built(split))
     }
 
-    /// Read every primary key in the delta files, including rows whose text
-    /// is empty and rows that CDC delete filtering would drop.  Non-CDC
-    /// overlapping deltas need the raw key set to hide older index copies.
-    fn read_pk_ids<'a>(&'a self) -> LocalBoxFuture<'a, Result<Vec<u64>>> {
-        let future: LocalBoxFuture<'a, Result<Vec<u64>>> =
-            Box::pin(Self::read_pk_ids_impl(self));
-        future
-    }
-
-    async fn read_pk_ids_impl(&self) -> Result<Vec<u64>> {
-        let batches = read_shard_batches_with_cdc(
-            &self.file_paths,
-            std::slice::from_ref(&self.pk_column),
-            std::slice::from_ref(&self.config.column_name),
-            &self.object_store_options,
-            self.default_fs.as_deref(),
-            None,
-            false,
-        )
-        .await?;
-        let mut ids = Vec::new();
-        for batch in &batches {
-            ids.extend(collect_pk_ids(batch, &self.pk_column)?);
-        }
-        Ok(ids)
-    }
-
-    fn read_documents<'a>(&'a self) -> LocalBoxFuture<'a, Result<Vec<(u64, String)>>> {
-        let future: LocalBoxFuture<'a, Result<Vec<(u64, String)>>> =
+    /// Read every document and every raw primary key in one pass.
+    ///
+    /// Only the unordered fallback path uses this.  The streamed ordered path
+    /// collects the same keys while building documents, so an overlapping
+    /// non-CDC delta never reads its data files twice.  Keys include rows
+    /// whose text is empty or skipped: such a row can still make an older
+    /// split's document stale.
+    fn read_documents<'a>(
+        &'a self,
+    ) -> LocalBoxFuture<'a, Result<(Vec<(u64, String)>, Vec<u64>)>> {
+        let future: LocalBoxFuture<'a, Result<(Vec<(u64, String)>, Vec<u64>)>> =
             Box::pin(Self::read_documents_impl(self));
         future
     }
 
-    async fn read_documents_impl(&self) -> Result<Vec<(u64, String)>> {
+    async fn read_documents_impl(&self) -> Result<(Vec<(u64, String)>, Vec<u64>)> {
         let cdc_column = self.cdc_column.clone();
         let filter_deletes = cdc_column.is_some();
         let batches = read_shard_batches_with_cdc(
@@ -599,13 +640,15 @@ impl TextShardIndexBuilder {
         .await?;
 
         let mut documents = Vec::new();
+        let mut keys = Vec::new();
         for batch in &batches {
+            keys.extend(collect_pk_ids(batch, &self.pk_column)?);
             documents.extend(collect_text_documents(
                 batch,
                 &self.pk_column,
                 &self.config.column_name,
             )?);
         }
-        Ok(documents)
+        Ok((documents, keys))
     }
 }
