@@ -20,9 +20,14 @@ use lakesoul_common::IndexKind;
 use lakesoul_common::index::pending_shard_files;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_metadata::MetaDataClientRef;
+use lakesoul_metadata::index_catalog::IndexCommitView;
 use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_text::TextSplitEntry;
+use lakesoul_vector::rabitq::mutation::load_state;
+use lakesoul_vector::rabitq::segment::IndexStore;
+use object_store::ObjectStore;
 use rootcause::compat::boxed_error::IntoBoxedError;
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 use crate::index::build::group_files_by_shard;
@@ -292,9 +297,14 @@ async fn build_pending_indices_for_table_impl(
     let mut built = 0usize;
     for config in text_configs {
         let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
-        let pending =
-            pending_for_text_column(&catalog, &all_files, config, cdc_column.as_deref())
-                .await;
+        let pending = pending_for_text_column(
+            &catalog,
+            &all_files,
+            config,
+            cdc_column.as_deref(),
+            &object_store_options,
+        )
+        .await;
         if pending.is_empty() {
             debug!(column = %config.column, "text index fully covered");
             continue;
@@ -364,6 +374,28 @@ pub async fn text_target_health(
     column: &str,
     partition_desc: &str,
 ) -> Result<TextTargetHealth> {
+    text_target_health_with_options(
+        client,
+        table_info,
+        column,
+        partition_desc,
+        &SecretMap::default(),
+    )
+    .await
+}
+
+/// [`text_target_health`] with the object-store options of the maintenance
+/// worker, so a chain-backed CDC shard can be checked for sidecar presence and
+/// loadability as part of the read-only health gate.  Without the options a
+/// local table works via the empty default map; an S3 table needs the
+/// server's `fs.s3a.*` settings to read the same store the builder writes.
+pub async fn text_target_health_with_options(
+    client: &lakesoul_metadata::MetaDataClient,
+    table_info: &TableInfo,
+    column: &str,
+    partition_desc: &str,
+    object_store_options: &SecretMap,
+) -> Result<TextTargetHealth> {
     let text_configs =
         crate::text_index::parse_text_index_from_table_properties(&table_info.properties)
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
@@ -410,9 +442,14 @@ pub async fn text_target_health(
     let cdc_column =
         crate::text_index::cdc_column_from_table_properties(&table_info.properties);
     let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
-    let pending =
-        pending_for_text_column(&catalog, &all_files, config, cdc_column.as_deref())
-            .await;
+    let pending = pending_for_text_column(
+        &catalog,
+        &all_files,
+        config,
+        cdc_column.as_deref(),
+        object_store_options,
+    )
+    .await;
     let pending_files = pending.values().map(|(files, _)| files.len()).sum();
     Ok(TextTargetHealth {
         configured: true,
@@ -433,13 +470,39 @@ pub async fn text_target_health(
 /// rebuild.  A commit whose analyzer header differs from the current
 /// configuration is pending as a full shard rebuild even when every active
 /// file is already covered.
+///
+/// Even a fully covered mutation-backed CDC shard is pending when its mutation
+/// chain cannot be loaded (sidecar missing, truncated, or structurally
+/// invalid).  This lets the maintenance worker proactively heal a broken
+/// chain on the next pass instead of waiting for a new write or a query to
+/// fail closed.  The chain is only read for shards that have no uncovered
+/// files; a shard with a pending tail is already rebuilt and the builder
+/// validates the chain before appending to it.
 async fn pending_for_text_column(
     catalog: &lakesoul_metadata::index_catalog::IndexCatalog<TextSplitEntry>,
     all_files: &[String],
     config: &crate::text_index::TextIndexTableConfig,
     cdc_column: Option<&str>,
+    object_store_options: &SecretMap,
 ) -> HashMap<String, (Vec<String>, u64)> {
     let expected = config.to_text_index_config();
+    // Read the chain from the same store the builder writes.  A failure to
+    // construct it is logged lazily by the chain check so shards without a
+    // chain can still be inspected.
+    let store: Option<Arc<dyn ObjectStore>> = if cdc_column.is_some() {
+        match crate::index::store_for_files(&all_files[0], object_store_options) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                warn!(
+                    column = %config.column,
+                    "failed to open the text index object store; mutation-backed CDC shards will be rebuilt: {error}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut pending: HashMap<String, (Vec<String>, u64)> = HashMap::new();
     for (prefix, files) in
         group_files_by_shard(all_files, IndexKind::Text, &config.column)
@@ -454,10 +517,24 @@ async fn pending_for_text_column(
                     );
                     files.clone()
                 } else if cdc_column.is_some() {
-                    if crate::text_index::text_cdc_base_ready(&view, &files, cdc_column) {
-                        pending_shard_files(&files, &view.segments)
-                    } else {
+                    if !crate::text_index::text_cdc_base_ready(&view, &files, cdc_column)
+                    {
                         files.clone()
+                    } else {
+                        let missing = pending_shard_files(&files, &view.segments);
+                        if missing.is_empty()
+                            && view.mutation_head.is_some()
+                            && !text_mutation_chain_usable(store.as_ref(), &prefix, &view)
+                                .await
+                        {
+                            warn!(
+                                index = %prefix,
+                                "text mutation chain is unusable; rebuilding the shard"
+                            );
+                            files.clone()
+                        } else {
+                            missing
+                        }
                     }
                 } else {
                     pending_shard_files(&files, &view.segments)
@@ -473,4 +550,35 @@ async fn pending_for_text_column(
         }
     }
     pending
+}
+
+/// Whether the mutation chain named by a CDC text commit can be loaded at the
+/// commit's version.  A commit without a chain needs no sidecar.  Any
+/// structural error or missing object is treated as unusable so maintenance
+/// rebuilds the whole shard from current active files.
+async fn text_mutation_chain_usable(
+    store: Option<&Arc<dyn ObjectStore>>,
+    prefix: &str,
+    view: &IndexCommitView<TextSplitEntry>,
+) -> bool {
+    let Some(head) = view.mutation_head.as_deref() else {
+        return view.mutation_records == 0;
+    };
+    if view.mutation_records == 0 {
+        return false;
+    }
+    let Some(store) = store else {
+        return false;
+    };
+    let istore = IndexStore::new(store.clone(), prefix.trim_end_matches('/').to_string());
+    match load_state(&istore, Some(head), view.mutation_records, view.version).await {
+        Ok(_) => true,
+        Err(error) => {
+            debug!(
+                index = %prefix,
+                "text mutation chain failed validation: {error}"
+            );
+            false
+        }
+    }
 }

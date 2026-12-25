@@ -33,6 +33,7 @@ use std::time::Instant;
 use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use lakesoul_common::IndexKind;
+use lakesoul_common::misc::SecretMap;
 use lakesoul_datafusion::index::IndexManagementConfig;
 use lakesoul_datafusion::text_index::{
     TextIndexParams, TextIndexTableConfig, auto_build_text_index,
@@ -151,6 +152,7 @@ struct Args {
     sql_select_body: bool,
     sql_payload: bool,
     sql_select_payload: bool,
+    sql_s3_location: Option<String>,
 }
 
 impl Default for Args {
@@ -197,6 +199,7 @@ impl Default for Args {
             sql_select_body: false,
             sql_payload: false,
             sql_select_payload: false,
+            sql_s3_location: None,
         }
     }
 }
@@ -245,6 +248,7 @@ fn usage() -> String {
   --sql-select-body                         SQL scenario projects id and body (wide projection) instead of id only
   --sql-payload                             SQL scenario adds a deterministic 512-byte payload string column (bench-only; exercises top-k materialisation projection pruning)
   --sql-select-payload                      SQL scenario projects id and payload instead of id only (implies --sql-payload)
+  --sql-s3-location <s3://bucket/prefix>    SQL scenario stores the table under this S3 location while the GT index stays under --work-dir; AWS_ENDPOINT/AWS_BUCKET/AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY configure the object store
 "#
     .to_string()
 }
@@ -336,6 +340,7 @@ fn parse_args() -> Result<Args, String> {
                 args.sql_payload = true;
                 args.sql_select_payload = true;
             }
+            "--sql-s3-location" => args.sql_s3_location = Some(value()?),
             "-h" | "--help" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -1956,6 +1961,7 @@ async fn catch_up_text_partition(
     client: &lakesoul_datafusion::MetaDataClientRef,
     table: &str,
     partition_desc: &str,
+    object_store_options: SecretMap,
 ) -> Result<usize, String> {
     let table_info = client
         .get_table_info_by_table_name(table, "default")
@@ -1965,7 +1971,7 @@ async fn catch_up_text_partition(
     lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_options(
         client.clone(),
         table_info,
-        Default::default(),
+        object_store_options,
         DOC_COLUMN.to_string(),
         partition_desc.to_string(),
     )
@@ -1982,25 +1988,23 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             .await
             .map_err(|e| format!("metadata client: {e}"))?,
     );
-    let ctx: Arc<SessionContext> = lakesoul_datafusion::create_lakesoul_session_ctx(
-        client.clone(),
-        &CoreArgs {
-            warehouse_prefix: None,
-            endpoint: None,
-            s3_bucket: None,
-            s3_access_key: None,
-            s3_secret_key: None,
-            s3_virtual_host_style: false,
-            worker_threads: 2,
-        },
-    )
-    .map_err(|e| format!("session: {e}"))?;
+    // Read the object-store settings from the same AWS_*/LAKESOUL_* variables
+    // the production session uses, so an S3 run can point the table at a real
+    // bucket while the ground-truth index stays local under --work-dir.
+    let core_args = CoreArgs::from_env();
+    let object_store_options = SecretMap::from_map(core_args.s3_options());
+    let ctx: Arc<SessionContext> =
+        lakesoul_datafusion::create_lakesoul_session_ctx(client.clone(), &core_args)
+            .map_err(|e| format!("session: {e}"))?;
 
     let table = args.table.clone();
     let cdc_scenario = args.sql_cdc_tail || args.sql_cdc_auto;
     let _ = client.drop_table(&table, "default").await;
     let work_dir = prepare_work_dir(&args.work_dir)?;
     clean_work_dir(&work_dir)?;
+    if args.clear_split_cache {
+        clear_split_cache();
+    }
 
     let text_option = serde_json::json!([{
         "column": DOC_COLUMN,
@@ -2010,7 +2014,10 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     }])
     .to_string()
     .replace('\'', "''");
-    let location = work_dir.display().to_string();
+    let location = args
+        .sql_s3_location
+        .clone()
+        .unwrap_or_else(|| work_dir.display().to_string());
     // Automatic maintenance is deferred-only: every scenario stores the
     // explicit deferred property so a mixed-version worker (old binary) can
     // also pick the table up; the write path never builds or compacts shards.
@@ -2115,7 +2122,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_options(
                 client.clone(),
                 table_info,
-                Default::default(),
+                object_store_options.clone(),
                 DOC_COLUMN.to_string(),
                 partition_desc,
             )
@@ -2254,6 +2261,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                 .ok_or_else(|| "round text index build found no partition".to_string())?;
             let client_clone = client.clone();
             let table_clone = table.clone();
+            let options_clone = object_store_options.clone();
             pending_maintenance = Some(PendingCatchUp {
                 round,
                 handle: tokio::task::spawn_blocking(move || {
@@ -2266,6 +2274,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                         &client_clone,
                         &table_clone,
                         &partition_desc,
+                        options_clone,
                     ))?;
                     Ok((built, t.elapsed().as_secs_f64() * 1000.0))
                 }),
@@ -2282,9 +2291,14 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                 let partition_desc = prefix_partition_desc.clone().ok_or_else(|| {
                     "round text index build found no partition".to_string()
                 })?;
-                let built = catch_up_text_partition(&client, &table, &partition_desc)
-                    .await
-                    .map_err(|e| format!("round text index build: {e}"))?;
+                let built = catch_up_text_partition(
+                    &client,
+                    &table,
+                    &partition_desc,
+                    object_store_options.clone(),
+                )
+                .await
+                .map_err(|e| format!("round text index build: {e}"))?;
                 if built == 0 {
                     return Err("round text index build produced no split".to_string());
                 }

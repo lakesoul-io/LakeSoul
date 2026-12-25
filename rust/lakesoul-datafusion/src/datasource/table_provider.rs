@@ -3101,8 +3101,22 @@ impl LakeSoulTableProvider {
             .filter(|f| !crate::udf::vector_search_marker::is_marker_expr(f))
             .cloned()
             .collect();
-        let text_search = if index_pushdown_allowed {
-            crate::udf::text_search_marker::parse_text_search_request(&filters)
+        // Pinned snapshots and fixed-snapshot sessions cannot use the latest
+        // index, but ordered text searches still need exact BM25 top-k.  Keep
+        // the text marker for them and force the executor's exact fallback;
+        // it reads the pinned files and never resolves index shards.
+        let pinned_or_fixed = self.read_snapshot.is_some()
+            || crate::write_mode::LakeSoulFixedSnapshot::from_session(session_state)
+                .is_some();
+        let text_search = if index_pushdown_allowed || pinned_or_fixed {
+            crate::udf::text_search_marker::parse_text_search_request(&filters).map(
+                |mut request| {
+                    if !index_pushdown_allowed {
+                        request.force_exact = true;
+                    }
+                    request
+                },
+            )
         } else {
             None
         };

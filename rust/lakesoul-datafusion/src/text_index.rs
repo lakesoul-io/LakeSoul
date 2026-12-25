@@ -28,6 +28,42 @@ use rootcause::{bail, report};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Test-only, one-shot fault injection for the CDC delta CAS path.  The
+/// production code never sets this; unit/SQL tests use it to prove that a
+/// losing `commit_with_mutations` race removes the sidecar it just wrote.
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::sync::Mutex;
+
+    /// Pending injected conflicts as `(index prefix fragment, remaining)`.
+    /// Scoping the fault to one table keeps tests that run in parallel from
+    /// consuming another test's injected CAS failure.
+    static TEXT_DELTA_COMMIT_CONFLICTS: Mutex<Option<(String, usize)>> = Mutex::new(None);
+
+    pub(crate) fn fail_next_text_delta_commits(prefix_fragment: &str, count: usize) {
+        *TEXT_DELTA_COMMIT_CONFLICTS.lock().unwrap() =
+            Some((prefix_fragment.to_string(), count));
+    }
+
+    pub(crate) fn take_text_delta_commit_conflict(prefix: &str) -> bool {
+        let mut guard = TEXT_DELTA_COMMIT_CONFLICTS.lock().unwrap();
+        let Some((fragment, remaining)) = guard.as_mut() else {
+            return false;
+        };
+        if !prefix.contains(fragment.as_str()) {
+            return false;
+        }
+        let injected = *remaining > 0;
+        if injected {
+            *remaining -= 1;
+            if *remaining == 0 {
+                *guard = None;
+            }
+        }
+        injected
+    }
+}
 use tracing::warn;
 
 use crate::Result;
@@ -770,6 +806,11 @@ async fn auto_build_text_index_impl(
                 split.birth_version = birth_version;
             }
             let mut cleanup_mutation: Option<String> = None;
+            // A definite CAS rollback also leaves every split written for the
+            // stale base unreferenced.  Delete them together with the mutation
+            // sidecar so a lost race does not accumulate orphan `.split`
+            // objects until the GC grace window expires.
+            let mut cleanup_splits = false;
             let commit_result: Result<bool> = if commit_mode == CommitMode::Delta
                 && cdc_mode
             {
@@ -805,17 +846,44 @@ async fn auto_build_text_index_impl(
                                     {
                                         cleanup_mutation = mutation_head.clone();
                                     }
-                                    catalog
-                                        .commit_with_mutations(
-                                            &prefix,
-                                            &outcome.header,
-                                            &outcome.new_splits,
-                                            CommitMode::Delta,
-                                            (base.generation, base.version),
-                                            mutation_head,
-                                            mutation_records,
+                                    #[cfg(test)]
+                                    let inject_conflict = {
+                                        let conflict =
+                                            test_faults::take_text_delta_commit_conflict(
+                                                &prefix,
+                                            );
+                                        if conflict {
+                                            cleanup_mutation = mutation_head.clone();
+                                            cleanup_splits = true;
+                                        }
+                                        conflict
+                                    };
+                                    #[cfg(not(test))]
+                                    let inject_conflict = false;
+                                    let commit_outcome = if inject_conflict {
+                                        Err::<(), LakeSoulMetaDataError>(
+                                            LakeSoulMetaDataError::IndexVersionConflict {
+                                                expected_generation: base.generation,
+                                                expected_version: base.version,
+                                                actual_generation: base.generation,
+                                                actual_version: base.version + 1,
+                                            },
                                         )
-                                        .await
+                                    } else {
+                                        catalog
+                                            .commit_with_mutations(
+                                                &prefix,
+                                                &outcome.header,
+                                                &outcome.new_splits,
+                                                CommitMode::Delta,
+                                                (base.generation, base.version),
+                                                mutation_head,
+                                                mutation_records,
+                                            )
+                                            .await
+                                            .map(|_| ())
+                                    };
+                                    commit_outcome
                                         .map(|_| true)
                                         .map_err(|error| {
                                             // A version conflict is a definite
@@ -830,10 +898,12 @@ async fn auto_build_text_index_impl(
                                             // Such an orphan is bounded and is
                                             // reclaimed when the generation is
                                             // dropped by a later rebuild/GC.
-                                            if !matches!(
+                                            if matches!(
                                                 error,
                                                 LakeSoulMetaDataError::IndexVersionConflict { .. }
                                             ) {
+                                                cleanup_splits = true;
+                                            } else {
                                                 cleanup_mutation = None;
                                             }
                                             report!(
@@ -871,6 +941,23 @@ async fn auto_build_text_index_impl(
                                 index = %prefix,
                                 "failed to clean up unreferenced text mutation '{key}': {cleanup_error}"
                             );
+                        }
+                    }
+                    if cleanup_splits {
+                        for split in &outcome.new_splits {
+                            let object = object_store::path::Path::from(format!(
+                                "{}/{}",
+                                prefix.trim_end_matches('/'),
+                                split.filename
+                            ));
+                            if let Err(cleanup_error) = store.delete(&object).await {
+                                warn!(
+                                    index = %prefix,
+                                    split = %split.filename,
+                                    "failed to clean up unreferenced text split '{}': {cleanup_error}",
+                                    split.filename
+                                );
+                            }
                         }
                     }
                     failures.push(format!(

@@ -9,12 +9,15 @@ use std::collections::{HashMap, HashSet};
 
 use tantivy::collector::{Count, FilterCollector, TopDocs};
 use tantivy::fastfield::Column;
+use tantivy::postings::Postings;
 use tantivy::query::{
     BooleanQuery, EmptyQuery, Occur, Query, QueryParser, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, FieldType, IndexRecordOption};
 use tantivy::tokenizer::TokenStream;
-use tantivy::{DocAddress, Index, IndexReader, ReloadPolicy, Searcher, Term};
+use tantivy::{
+    DocAddress, DocSet, Index, IndexReader, ReloadPolicy, Searcher, TERMINATED, Term,
+};
 use tracing::debug;
 
 use crate::TextError;
@@ -307,6 +310,123 @@ impl PreparedTextIndex {
     /// Uses this snapshot's searcher; no reader or split is reopened.
     pub fn collect_stats(&self, terms: &[String]) -> Result<CorpusStats> {
         crate::bm25::collect_stats_from_searcher(&self.searcher, &self.text_schema, terms)
+    }
+
+    /// Count and total-token base of the documents in this split that pass
+    /// `filter` (the live, mutation-visible subset).
+    ///
+    /// Token counts are recovered exactly from the sum of term frequencies,
+    /// which matches the stored `total_num_tokens` of a mutation-free segment;
+    /// summing field norms instead would reintroduce Tantivy's lossy
+    /// quantization.  Callers cache this per shard snapshot because it scans
+    /// the segment's postings once.
+    pub fn live_token_base<F>(&self, filter: &F) -> Result<(u64, u64)>
+    where
+        F: Fn(u64) -> bool,
+    {
+        let text_field = self.text_schema.text_field;
+        let mut num_docs = 0u64;
+        let mut total_tokens = 0u64;
+        for (segment_ord, segment) in self.searcher.segment_readers().iter().enumerate() {
+            let pk_column = self.pk_columns.get(segment_ord).ok_or_else(|| {
+                TextError::Invalid(format!(
+                    "text index hit references missing segment {segment_ord}"
+                ))
+            })?;
+            let mut visible = Vec::with_capacity(segment.max_doc() as usize);
+            for doc in 0..segment.max_doc() {
+                let is_visible = pk_column.first(doc).is_some_and(filter);
+                visible.push(is_visible);
+                if is_visible {
+                    num_docs += 1;
+                }
+            }
+            let inverted = segment.inverted_index(text_field)?;
+            let mut term_stream = inverted.terms().stream()?;
+            while term_stream.advance() {
+                let term_info = term_stream.value();
+                let mut postings = inverted.read_postings_from_terminfo(
+                    term_info,
+                    IndexRecordOption::WithFreqs,
+                )?;
+                while postings.doc() != TERMINATED {
+                    if visible
+                        .get(postings.doc() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        total_tokens += u64::from(postings.term_freq());
+                    }
+                    postings.advance();
+                }
+            }
+        }
+        Ok((num_docs, total_tokens))
+    }
+
+    /// Document frequencies of `terms` among the documents that pass
+    /// `filter`.  Only the requested terms' postings are decoded.
+    pub fn live_doc_freqs<F>(
+        &self,
+        terms: &[String],
+        filter: &F,
+    ) -> Result<HashMap<String, u64>>
+    where
+        F: Fn(u64) -> bool,
+    {
+        let mut doc_freq = HashMap::new();
+        if terms.is_empty() {
+            return Ok(doc_freq);
+        }
+        let text_field = self.text_schema.text_field;
+        for (segment_ord, segment) in self.searcher.segment_readers().iter().enumerate() {
+            let pk_column = self.pk_columns.get(segment_ord).ok_or_else(|| {
+                TextError::Invalid(format!(
+                    "text index hit references missing segment {segment_ord}"
+                ))
+            })?;
+            let inverted = segment.inverted_index(text_field)?;
+            for term in terms {
+                let query_term = Term::from_field_text(text_field, term);
+                let Some(mut postings) =
+                    inverted.read_postings(&query_term, IndexRecordOption::Basic)?
+                else {
+                    continue;
+                };
+                while postings.doc() != TERMINATED {
+                    if let Some(pk) = pk_column.first(postings.doc())
+                        && filter(pk)
+                    {
+                        *doc_freq.entry(term.clone()).or_insert(0) += 1;
+                    }
+                    postings.advance();
+                }
+            }
+        }
+        Ok(doc_freq)
+    }
+
+    /// Corpus statistics of the documents in this split that pass `filter`
+    /// (the live, mutation-visible subset).
+    ///
+    /// This is the uncached convenience form; shard caches call
+    /// [`PreparedTextIndex::live_token_base`] once and
+    /// [`PreparedTextIndex::live_doc_freqs`] per query-term set instead.
+    pub fn collect_live_stats<F>(
+        &self,
+        terms: &[String],
+        filter: F,
+    ) -> Result<CorpusStats>
+    where
+        F: Fn(u64) -> bool,
+    {
+        let (num_docs, total_tokens) = self.live_token_base(&filter)?;
+        let doc_freq = self.live_doc_freqs(terms, &filter)?;
+        Ok(CorpusStats {
+            num_docs,
+            total_tokens,
+            doc_freq,
+        })
     }
 
     /// Search with caller-supplied corpus statistics instead of this split's
@@ -667,6 +787,32 @@ mod tests {
         let distributed = scores(merge_hits(hit, 10));
         let baseline = scores(combined.search("apple", 10).unwrap());
         assert_eq!(distributed, baseline);
+    }
+
+    #[test]
+    fn live_stats_match_clean_index_and_exclude_filtered_documents() {
+        let long_body = "apple ".repeat(100);
+        let index = index_with(&[
+            (1, long_body.as_str()),
+            (2, "banana banana"),
+            (3, "apple banana"),
+            (4, "apple"),
+        ]);
+        let prepared = PreparedTextIndex::open(&index).unwrap();
+        let terms = vec!["apple".to_string(), "banana".to_string()];
+        let inclusive = prepared.collect_stats(&terms).unwrap();
+        let live = prepared.collect_live_stats(&terms, |_| true).unwrap();
+        assert_eq!(
+            live, inclusive,
+            "an unfiltered live scan must reproduce the stored inclusive statistics"
+        );
+        assert_eq!(inclusive.total_tokens, 105);
+
+        let filtered = prepared.collect_live_stats(&terms, |pk| pk != 1).unwrap();
+        assert_eq!(filtered.num_docs, 3);
+        assert_eq!(filtered.total_tokens, 5);
+        assert_eq!(filtered.doc_freq.get("apple"), Some(&2));
+        assert_eq!(filtered.doc_freq.get("banana"), Some(&2));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! Text index search: load a shard's splits and merge their BM25 top-k.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lakesoul_common::IndexKind;
 use lakesoul_text::{
@@ -43,6 +43,18 @@ pub struct CachedTextShard {
     /// commit, so repeated multi-split and `shard_stats` calls do not rescan
     /// term dictionaries.
     stats_cache: Mutex<HashMap<Vec<String>, Arc<CorpusStats>>>,
+    /// Live (mutation-visible) corpus statistics keyed by the sorted query
+    /// terms.  A mutation-backed shard keeps its stale physical documents out
+    /// of BM25 counts so index ranking matches live-corpus scoring.
+    live_stats_cache: Mutex<HashMap<Vec<String>, Arc<CorpusStats>>>,
+    /// Live document count and exact token total.  Recovering exact token
+    /// counts scans every posting once per shard snapshot; the live set is
+    /// fixed for that snapshot, so the result is cached separately from the
+    /// per-query-term document frequencies.
+    live_base: OnceLock<(u64, u64)>,
+    /// Live document frequency per query term, cached independently so
+    /// queries sharing a term reuse its filtered postings scan.
+    live_df_cache: Mutex<HashMap<String, u64>>,
     /// Mutation chain of the commit, empty for mutation-free commits.  The
     /// cache entry is keyed by commit id, so the chain is immutable for this
     /// shard snapshot.
@@ -80,6 +92,101 @@ impl CachedTextShard {
         }
         let stats = Arc::new(stats);
         let mut cache = self.stats_cache.lock().expect("text stats cache poisoned");
+        if cache.len() >= STATS_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, stats.clone());
+        Ok(stats)
+    }
+
+    /// Live corpus statistics for `terms`.
+    ///
+    /// Mutation-free commits have no stale documents, so their inclusive
+    /// statistics already describe the live corpus.  A CDC commit excludes
+    /// documents the mutation chain hides before counting documents, tokens,
+    /// and term frequencies.
+    fn live_stats_for_terms(
+        &self,
+        terms: &[String],
+    ) -> lakesoul_text::Result<Arc<CorpusStats>> {
+        if self.mutation.is_empty() {
+            return self.stats_for_terms(terms);
+        }
+        let mut key = terms.to_vec();
+        key.sort();
+        key.dedup();
+        if let Some(stats) = self
+            .live_stats_cache
+            .lock()
+            .expect("text live stats cache poisoned")
+            .get(&key)
+        {
+            return Ok(stats.clone());
+        }
+        let live_base = match self.live_base.get() {
+            Some(base) => *base,
+            None => {
+                let mut base = (0u64, 0u64);
+                for (split_index, prepared) in self.prepared.iter().enumerate() {
+                    let birth_version =
+                        self.birth_versions.get(split_index).copied().unwrap_or(0);
+                    let mutation = Arc::clone(&self.mutation);
+                    let (docs, tokens) = prepared.live_token_base(&|pk| {
+                        mutation.is_valid(&text_mutation_key(pk), birth_version)
+                    })?;
+                    base.0 += docs;
+                    base.1 += tokens;
+                }
+                let _ = self.live_base.set(base);
+                base
+            }
+        };
+        let mut doc_freq = HashMap::new();
+        for term in &key {
+            let cached = self
+                .live_df_cache
+                .lock()
+                .expect("text live df cache poisoned")
+                .get(term)
+                .copied();
+            let frequency = match cached {
+                Some(frequency) => frequency,
+                None => {
+                    let mut frequency = 0u64;
+                    for (split_index, prepared) in self.prepared.iter().enumerate() {
+                        let birth_version =
+                            self.birth_versions.get(split_index).copied().unwrap_or(0);
+                        let mutation = Arc::clone(&self.mutation);
+                        let split_df = prepared.live_doc_freqs(
+                            std::slice::from_ref(term),
+                            &|pk| {
+                                mutation.is_valid(&text_mutation_key(pk), birth_version)
+                            },
+                        )?;
+                        frequency += split_df.get(term).copied().unwrap_or(0);
+                    }
+                    let mut cache = self
+                        .live_df_cache
+                        .lock()
+                        .expect("text live df cache poisoned");
+                    if cache.len() >= STATS_CACHE_ENTRIES * 4 {
+                        cache.clear();
+                    }
+                    cache.insert(term.clone(), frequency);
+                    frequency
+                }
+            };
+            doc_freq.insert(term.clone(), frequency);
+        }
+        let stats = Arc::new(CorpusStats {
+            num_docs: live_base.0,
+            total_tokens: live_base.1,
+            doc_freq,
+        });
+        let mut cache = self
+            .live_stats_cache
+            .lock()
+            .expect("text live stats cache poisoned");
         if cache.len() >= STATS_CACHE_ENTRIES {
             cache.clear();
         }
@@ -331,6 +438,52 @@ pub async fn shard_stats_with_identity(
     Ok((*stats).clone())
 }
 
+/// Like [`shard_stats_with_identity`], but returns live (mutation-visible)
+/// statistics for a mutation-backed commit.  Mutation-free commits use their
+/// inclusive statistics, which already equal the live corpus.
+pub async fn shard_live_stats_with_identity(
+    identity: &str,
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    terms: &[String],
+) -> IoResult<lakesoul_text::CorpusStats> {
+    if !resolved.is_kind(IndexKind::Text) {
+        return Err(rootcause::report!(
+            "resolved index '{}' is not a text index",
+            resolved.index_prefix
+        ));
+    }
+    let entry = open_cached_shard(identity, store, resolved).await?;
+    let stats = entry.live_stats_for_terms(terms).map_err(|error| {
+        rootcause::report!(
+            "failed to collect live text index statistics at '{}': {}",
+            resolved.index_prefix,
+            error
+        )
+    })?;
+    Ok((*stats).clone())
+}
+
+/// Whether the resolved shard commit carries a mutation chain.
+///
+/// The SQL executor uses this to decide whether a single-bucket ordered query
+/// needs live statistics; a mutation-free shard keeps its existing local-stats
+/// path without an extra statistics pass.
+pub async fn shard_has_mutation(
+    identity: &str,
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+) -> IoResult<bool> {
+    if !resolved.is_kind(IndexKind::Text) {
+        return Err(rootcause::report!(
+            "resolved index '{}' is not a text index",
+            resolved.index_prefix
+        ));
+    }
+    let entry = open_cached_shard(identity, store, resolved).await?;
+    Ok(!entry.mutation.is_empty())
+}
+
 /// Whether any of `ids` occurs in a text index shard (all of its splits).
 ///
 /// The SQL prefix+tail hybrid calls this before merging indexed prefix
@@ -426,6 +579,9 @@ pub(crate) async fn open_cached_shard(
                 prepared,
                 bytes,
                 stats_cache: Mutex::new(HashMap::new()),
+        live_stats_cache: Mutex::new(HashMap::new()),
+        live_base: OnceLock::new(),
+        live_df_cache: Mutex::new(HashMap::new()),
                 mutation: Arc::new(mutation),
                 birth_versions,
             })

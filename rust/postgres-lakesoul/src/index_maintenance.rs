@@ -1148,6 +1148,7 @@ async fn execute_text_claim(
     let started = std::time::Instant::now();
     let build_meta = Arc::clone(&meta);
     let build_table = table_info.clone();
+    let health_options = object_store_options.clone();
     let build_options = object_store_options;
     let build_column = column.clone();
     let build_partition = claim.partition_desc.clone();
@@ -1218,11 +1219,12 @@ async fn execute_text_claim(
                 // with the current analyzer/CDC proof.  Files added during the
                 // build or a shard that failed to publish keep the claim in
                 // backoff instead of advancing the completed watermark.
-                let health = lakesoul_datafusion::index_maintenance::text_target_health(
+                let health = lakesoul_datafusion::index_maintenance::text_target_health_with_options(
                     meta.as_ref(),
                     &after,
                     &column,
                     &claim.partition_desc,
+                    &health_options,
                 )
                 .await
                 .map_err(|error| rootcause::report!("{error}"))?;

@@ -60,7 +60,8 @@ use lakesoul_io::reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader};
 use lakesoul_io::text::verify::TEXT_SCORE_FIELD;
 use lakesoul_metadata::index_catalog::IndexCatalog;
 use lakesoul_text::{
-    TextIndexConfig, TextSplitEntry, splits_cover_exactly_for, text_index_only_cover,
+    TextIndexConfig, TextSplitEntry, splits_cover_exactly_for,
+    text_cdc_incremental_ready, text_index_only_cover,
 };
 
 use super::vector_search_exec::{
@@ -136,14 +137,16 @@ struct HybridBatches {
     /// exactly.  Index-only prefix/healthy participants are *not* in these
     /// rows.
     batches: Vec<arrow::record_batch::RecordBatch>,
-    /// Global inclusive statistics: prefix shard statistics plus live tail
-    /// rows, merged across all buckets.
+    /// Global live statistics: prefix shard statistics plus live tail rows,
+    /// merged across all buckets.  Mutation-free clean prefixes contribute
+    /// inclusive statistics (which equal live); mutation-backed CDC prefixes
+    /// exclude documents hidden by their mutation chain.
     stats: lakesoul_text::CorpusStats,
     /// `(primary key, score)` candidates already scored by index-only
     /// participants (healthy buckets, including mutation-backed CDC commits,
-    /// and pending buckets with a single exact-cover mutation-free prefix
-    /// split) using the global statistics.  Empty when every bucket contributes
-    /// full rows for rescoring.
+    /// and pending buckets whose covered prefix has an index-only proof,
+    /// including a mutation-backed CDC prefix) using the global statistics.
+    /// Empty when every bucket contributes full rows for rescoring.
     scored: Vec<(u64, f32)>,
     /// Number of participants that stayed on the index-only path.
     index_only_buckets: usize,
@@ -263,7 +266,7 @@ impl LakeSoulTextSearchExec {
         &self,
         configs: &[LakeSoulIOConfig],
     ) -> DFResult<Option<String>> {
-        if configs.len() <= 1
+        if configs.is_empty()
             || !(self.text_search.order_by || self.text_search.expose_score)
             || !lakesoul_text::is_plain_query(&self.text_search.query)
         {
@@ -298,11 +301,29 @@ impl LakeSoulTextSearchExec {
             &store,
             Some(configs[0].object_store_options()),
         );
-        // Collect shard statistics concurrently; the shared per-commit shard
-        // cache means these opens are also reused by the bucket readers.
+        // A single mutation-backed bucket needs live statistics too: its
+        // inclusive split statistics still count stale CDC documents and
+        // would rank differently from exact live BM25.  Mutation-free
+        // single-bucket queries keep their existing local-stats fast path.
+        if configs.len() == 1 {
+            let resolved = &configs[0].resolved_index_shards_slice()[0];
+            let has_mutation = lakesoul_io::text::search::shard_has_mutation(
+                &identity, &store, resolved,
+            )
+            .await
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+            if !has_mutation {
+                return Ok(None);
+            }
+        }
+        // Collect live shard statistics concurrently; the shared per-commit
+        // shard cache means these opens are also reused by the bucket
+        // readers.  Clean shards return inclusive statistics, which equal the
+        // live corpus because their proof excludes stale documents; CDC
+        // mutation-backed shards exclude stale documents through the chain.
         let lookups = configs.iter().flat_map(|config| {
             config.resolved_index_shards_slice().iter().map(|resolved| {
-                lakesoul_io::text::search::shard_stats_with_identity(
+                lakesoul_io::text::search::shard_live_stats_with_identity(
                     &identity, &store, resolved, &terms,
                 )
             })
@@ -362,7 +383,8 @@ impl LakeSoulTextSearchExec {
     }
 
     /// Store and store identity used to validate prefix membership and to
-    /// load inclusive prefix statistics for the append-only hybrid.  The
+    /// load prefix statistics for the append-only hybrid (live when the
+    /// prefix carries a mutation chain, inclusive otherwise).  The
     /// build config supplies the final object-store options (including the
     /// default path-style setting), so this identity matches the one the
     /// bucket readers use for their shard cache.
@@ -385,7 +407,7 @@ impl LakeSoulTextSearchExec {
 
     /// Read an append-only prefix+tail query: prefix candidates from each
     /// bucket's covered prefix splits plus the exact unindexed tail, scored
-    /// later against inclusive global statistics.
+    /// later against global live statistics.
     ///
     /// With `keep_healthy_index_only`, healthy buckets whose reader already
     /// uses the PK/score index-only fast path (including CDC commits whose
@@ -393,8 +415,10 @@ impl LakeSoulTextSearchExec {
     /// candidates (scored against the same global statistics) instead of being
     /// rebuilt for full-row rescoring.  Pending buckets whose covered prefix
     /// is a single exact-cover, mutation-free split join the same pre-scored
-    /// path; only their unindexed tail is read as full rows.  A pending prefix
-    /// carrying a mutation chain is not admitted yet and falls back to the
+    /// path, including a pending mutation-backed CDC prefix whose stale
+    /// documents the collector hides through the mutation chain; only their
+    /// unindexed tail is read as full rows.  A prefix that cannot prove its
+    /// covered files (or whose mutation chain is unusable) falls back to the
     /// exact path for that bucket.
     ///
     /// Returns `None` when a tail key overlaps the prefix (the tail may have
@@ -426,8 +450,9 @@ impl LakeSoulTextSearchExec {
         // prefix reads all active files and the exclusions hide its stale
         // versions of every tail-touched key.  Non-CDC delete/rewrite changes
         // the active file set and fails the exact-cover gate below.
-        // Pre-scored PK/score candidates: healthy single-split buckets and
-        // pending buckets whose covered prefix is a single exact-cover split.
+        // Pre-scored PK/score candidates: healthy index-only buckets and
+        // pending buckets whose covered prefix has an index-only proof
+        // (single exact-cover split or mutation-backed CDC prefix).
         // Keep each bucket's position so tail-touched exclusions can be
         // attached to the right reader configuration.
         let mut scored_configs: Vec<(usize, LakeSoulIOConfig)> =
@@ -759,29 +784,33 @@ impl LakeSoulTextSearchExec {
             touched_exclusions[index] = Some(ids);
         }
 
-        // Inclusive global statistics: every prefix shard's documents plus
-        // live tail rows.  When the tail updates a prefix row, the old
-        // prefix document stays in inclusive statistics and the new tail row
-        // is added, matching the pending-tail delta-unmerged contract
-        // (§5.3/§5.7.2); the collector filter only hides stale candidates.
+        // Global live statistics: every prefix shard's live documents plus
+        // live tail rows.  A mutation-free clean prefix contributes inclusive
+        // statistics, which equal live.  A mutation-backed CDC prefix hides
+        // its superseded base documents through the mutation chain, so the
+        // pending-tail delta-unmerged contract (§5.3/§5.7.2) no longer lets
+        // replaced prefix rows pollute avgdl/token counts.  Tail rows are all
+        // live, including rows that replace prefix keys; the collector filter
+        // still hides stale prefix candidates before top-k.
         let mut stats = lakesoul_text::CorpusStats::default();
         for shard in &shards {
-            let shard_stats = match lakesoul_io::text::search::shard_stats_with_identity(
-                &identity, &store, shard, &terms,
-            )
-            .await
-            {
-                Ok(shard_stats) => shard_stats,
-                Err(error) => {
-                    tracing::debug!(
-                        "prefix-tail global statistics failed; falling back to exact: {error}"
-                    );
-                    let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
-                    drop(pending_configs);
-                    drop(scored_configs);
-                    return Ok(None);
-                }
-            };
+            let shard_stats =
+                match lakesoul_io::text::search::shard_live_stats_with_identity(
+                    &identity, &store, shard, &terms,
+                )
+                .await
+                {
+                    Ok(shard_stats) => shard_stats,
+                    Err(error) => {
+                        tracing::debug!(
+                            "prefix-tail global statistics failed; falling back to exact: {error}"
+                        );
+                        let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
+                        drop(pending_configs);
+                        drop(scored_configs);
+                        return Ok(None);
+                    }
+                };
             stats.merge(shard_stats);
         }
         for rows in &tail_rows {
@@ -913,7 +942,7 @@ impl LakeSoulTextSearchExec {
     ///
     /// When every participant has the clean prefix/healthy proof, the
     /// PK/score index-only path can rank all candidates against the shared
-    /// inclusive statistics without reading or re-tokenising full rows.  A
+    /// live statistics without reading or re-tokenising full rows.  A
     /// mutation-backed CDC commit participates because its mutation chain
     /// filters stale base documents before top-k.  Only the global top-k
     /// current rows then need to be fetched for the wide projection (for
@@ -932,10 +961,11 @@ impl LakeSoulTextSearchExec {
         };
         // Extend the PK/score index-only scoring path to wide projections in
         // two shapes: a pending tail whose every prefix/healthy participant is
-        // clean, or an all-healthy set whose clean proof (or mutation chain)
-        // rules out stale documents before top-k.  A non-clean prefix or
-        // healthy chain keeps the existing full-row touched-set/fallback
-        // behaviour.
+        // clean (including a mutation-backed CDC prefix whose stale documents
+        // the mutation chain filters before top-k), or an all-healthy set
+        // whose clean proof (or mutation chain) rules out stale documents
+        // before top-k.  A non-clean prefix or an unproven chain keeps the
+        // existing full-row touched-set/fallback behaviour.
         let has_pending_tail = configs.iter().any(|config| {
             config
                 .prefix_tail
@@ -996,8 +1026,8 @@ impl LakeSoulTextSearchExec {
                         prefix_index_only: true,
                     }
                 }
-                // A non-clean pending prefix has no clean proof for the
-                // index-only collector; keep the full-row path.
+                // A non-clean pending prefix has no index-only proof for the
+                // collector; keep the full-row path.
                 Some(_) => return Ok(None),
                 // Only a clean healthy participant can be ranked index-only.
                 // A disjoint but overlapping multi-split healthy bucket has
@@ -1339,15 +1369,13 @@ impl LakeSoulTextSearchExec {
             // index path, while the uncovered tail is scanned exactly and
             // merged with exact global BM25 statistics.  Multi-split prefixes
             // are the normal result of incremental catch-up builds.  CDC
-            // tables currently use the same hybrid only when the covered
-            // prefix is a single CDC-visible, mutation-free exact-cover split
-            // and the tail's raw PKs (including delete tombstones) are
-            // excluded from the prefix.  A mutation-backed incremental prefix
-            // (base plus deltas) is not admitted by the pending-tail hybrid:
-            // its bucket is unusable, so score/ordered queries fall back to the
-            // whole-query exact scan and filter-only queries scan that bucket
-            // exactly until maintenance catches up.  Everything else keeps the
-            // previous fallback semantics.
+            // tables use the same hybrid for a single CDC-visible snapshot
+            // prefix or a mutation-backed incremental prefix (base plus
+            // deltas whose mutation chain hides stale documents before top-k);
+            // the tail's raw PKs (including delete tombstones) are excluded
+            // from the prefix before top-k and supplied by the exact tail.
+            // A stale or unusable CDC prefix proof, or an overlap the touched
+            // set cannot safely exclude, keeps the whole-query exact fallback.
             let full_ready =
                 text_index_ready_for_active_files(&file_uris, &view.segments);
             let cdc_column =
@@ -1359,8 +1387,6 @@ impl LakeSoulTextSearchExec {
                     && expected_shards == 1
                     && self.partition_cols.is_empty()
                     && !view.segments.is_empty()
-                    && view.mutation_head.is_none()
-                    && view.mutation_records == 0
                 {
                     let pending = pending_shard_files(&file_uris, &view.segments);
                     let covered = file_uris
@@ -1368,19 +1394,26 @@ impl LakeSoulTextSearchExec {
                         .filter(|file| !pending.contains(file))
                         .cloned()
                         .collect::<Vec<_>>();
-                    // CDC prefix proofs are single-split: a CDC rebuild
-                    // materialises the visible snapshot, so only that split
-                    // can attest the covered prefix under the current change
-                    // column.  Legacy non-CDC prefixes keep the existing
-                    // single/multi-split exact-cover rules below.
-                    let cdc_prefix = cdc_column.is_none()
-                        || (view.segments.len() == 1
-                            && view.segments[0].covers_exactly_for(&covered, cdc_column));
-                    if !pending.is_empty()
-                        && !covered.is_empty()
-                        && cdc_prefix
-                        && splits_cover_exactly_for(&view.segments, &covered, cdc_column)
-                    {
+                    // A CDC prefix must prove its covered files under the
+                    // current change column: either one CDC-visible snapshot
+                    // split, or a base plus mutation-backed deltas whose
+                    // mutation chain filters stale base documents before top-k
+                    // (`text_cdc_incremental_ready`).  Non-CDC prefixes keep the
+                    // single/multi-split exact-cover rules.
+                    let prefix_proof = if cdc_column.is_some() {
+                        !covered.is_empty()
+                            && text_cdc_incremental_ready(
+                                &view.segments,
+                                &covered,
+                                cdc_column,
+                                view.mutation_head.as_deref(),
+                                view.mutation_records,
+                                view.version,
+                            )
+                    } else {
+                        splits_cover_exactly_for(&view.segments, &covered, None)
+                    };
+                    if !pending.is_empty() && !covered.is_empty() && prefix_proof {
                         let tail = files
                             .iter()
                             .filter(|file| {
@@ -1393,22 +1426,24 @@ impl LakeSoulTextSearchExec {
                             .cloned()
                             .collect::<Vec<_>>();
                         if tail.len() == pending.len() {
-                            // A single exact-cover split with no mutation
-                            // chain has no dead documents to hide: the prefix
-                            // can keep the PK/score index-only reader schema
-                            // and be scored against the shared hybrid
-                            // statistics.  A multi-split prefix qualifies only
-                            // when every split carries the non-CDC append-only
-                            // clean-chain proof; legacy/overlapping multi-split
+                            // A mutation-free single exact-cover split has no
+                            // dead documents; a CDC mutation-backed prefix has
+                            // stale base documents but the collector filters
+                            // them through the mutation chain before top-k.
+                            // Either way the prefix can keep the PK/score
+                            // index-only reader schema and be scored against the
+                            // shared hybrid statistics.  A non-CDC multi-split
+                            // prefix qualifies only when every split carries the
+                            // append-only clean-chain proof; legacy/overlapping
                             // prefixes still read full rows because their older
                             // splits may hold dead documents.  A mixed full-row
                             // rebuild (hybrid_participant) opts out for exact
                             // full-row rescoring.
-                            let prefix_clean = text_index_only_cover(
-                                &view.segments,
-                                &covered,
-                                cdc_column,
-                            );
+                            let prefix_clean = if cdc_column.is_some() {
+                                true
+                            } else {
+                                text_index_only_cover(&view.segments, &covered, None)
+                            };
                             prefix_index_only = !hybrid_participant
                                 && ordered_reader_schema.is_some()
                                 && prefix_clean;
@@ -1923,10 +1958,10 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
         let force_exact = self.text_search.force_exact;
         // Prefix+tail hybrid: ordered plain queries on unpartitioned,
         // single-PK tables.  Non-CDC tails rely on exact-cover/clean proofs;
-        // CDC tables participate only when the covered prefix is one
-        // CDC-visible, mutation-free exact-cover split and the tail's raw PKs
-        // (including tombstones) are used as the touched set.  Mutation-backed
-        // CDC prefixes fall back to exact scans while a tail is pending.
+        // CDC tables participate when the covered prefix is one CDC-visible
+        // snapshot split or a mutation-backed incremental prefix, and the
+        // tail's raw PKs (including tombstones) are used as the touched set.
+        // Stale or unprovable CDC prefixes keep the exact fallback.
         let allow_prefix_tail = !force_exact
             && self.partition_cols.is_empty()
             && self.primary_keys.len() == 1
@@ -2009,7 +2044,7 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
                 if !keep_healthy_index_only {
                     // Mixed healthy+pending query: healthy buckets join the
                     // hybrid with an empty tail so every bucket supplies full
-                    // rows and inclusive statistics for one global rescore.
+                    // rows and live statistics for one global rescore.
                     // Rebuild once with hybrid participants (healthy buckets
                     // otherwise keep their narrow index-only/score schema).
                     {
@@ -2133,7 +2168,7 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
         // set; per-bucket readers inherit it through an internal option.  The
         // statistics load uses the same cached shard snapshots the readers
         // will search, so split files are read once.
-        let global_stats = if !exact_score_fallback && configs.len() > 1 {
+        let global_stats = if !exact_score_fallback {
             match tokio::task::block_in_place(|| {
                 lakesoul_io::session::GLOBAL_RUNTIME
                     .block_on(self.global_text_stats(&configs))
@@ -2822,7 +2857,7 @@ fn scored_candidates_batch(
 }
 
 /// Exact global top-k over rows merged from prefix candidates and the exact
-/// tail, scored against the inclusive prefix+tail statistics.  Healthy
+/// tail, scored against the live prefix+tail statistics.  Healthy
 /// single-split index-only participants contribute pre-scored candidates;
 /// pending prefix rows and exact tail rows are rescored here with the same
 /// global statistics and merged by `(score desc, primary key asc)`.

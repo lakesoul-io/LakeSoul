@@ -313,11 +313,12 @@ pub fn text_cdc_incremental_ready(
     if covered != active {
         return false;
     }
-    // A delta that indexed documents must publish the mutation mask that
-    // invalidates superseded copies in the base.  A delta that produced no
-    // documents (for example a tombstone-only or empty delta) has nothing to
-    // hide, so an inherited empty chain is still sufficient.
-    if mutation_head.is_none() && splits[1..].iter().any(|split| split.num_docs > 0) {
+    // Every delta split covers data files whose upserts, deletes, or empty
+    // text rows can supersede base documents.  Even when a delta indexed no
+    // documents (tombstone-only or empty-text rows), its mutation keys are
+    // what hide the corresponding base copies; a multi-split commit without a
+    // mutation chain cannot prove that visibility, so it must be rebuilt.
+    if mutation_head.is_none() {
         return false;
     }
     true
@@ -1258,6 +1259,35 @@ mod tests {
             ),
             "a delta must record a positive birth revision"
         );
+        let tombstone_delta = TextSplitEntry {
+            num_docs: 0,
+            data_files: vec!["c.parquet".to_string(), "d.parquet".to_string()],
+            ..delta.clone()
+        };
+        let mut tombstone_active = active.clone();
+        tombstone_active.push("d.parquet".to_string());
+        assert!(
+            !ready(
+                &[base.clone(), tombstone_delta.clone()],
+                &tombstone_active,
+                Some("op"),
+                None,
+                0,
+                2
+            ),
+            "a tombstone-only delta must publish the mutation mask even without documents"
+        );
+        assert!(
+            ready(
+                &[base.clone(), tombstone_delta],
+                &tombstone_active,
+                Some("op"),
+                Some("mutation"),
+                1,
+                2
+            ),
+            "a mutation-backed tombstone-only delta is valid"
+        );
         let overlap = TextSplitEntry {
             data_files: vec!["b.parquet".to_string(), "c.parquet".to_string()],
             ..delta.clone()
@@ -1292,14 +1322,17 @@ mod tests {
             num_docs: 0,
             ..delta.clone()
         };
-        assert!(ready(
-            &[base.clone(), empty_delta],
-            &active,
-            Some("op"),
-            None,
-            0,
-            2
-        ));
+        assert!(
+            !ready(
+                &[base.clone(), empty_delta],
+                &active,
+                Some("op"),
+                None,
+                0,
+                2
+            ),
+            "an empty-text or tombstone-only delta must carry the mutation mask"
+        );
         let base_not_complete = TextSplitEntry {
             cdc_visibility_complete: false,
             ..base.clone()
