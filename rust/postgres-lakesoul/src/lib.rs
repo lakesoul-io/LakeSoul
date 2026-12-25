@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use datafusion_postgres::{
-    ServerOptions, TcpKeepalive, auth::AuthManager, serve_with_handlers,
-};
+use datafusion_postgres::{TcpKeepalive, auth::AuthManager, pgwire::tokio::TlsAcceptor};
 use futures::future::BoxFuture;
 use lakesoul_common::misc::JiffTime;
 use lakesoul_datafusion::cli::{CoreArgs, DistributedArgs, IvmArgs};
@@ -85,6 +83,7 @@ mod temp_table;
 mod time_travel;
 mod transaction;
 mod transaction_settings;
+mod transport;
 mod truncate;
 mod update;
 mod update_from;
@@ -266,6 +265,16 @@ struct Cli {
         default_value_t = 0
     )]
     server_execution_timeout_ms: u64,
+
+    /// Deadline in milliseconds for final control responses, error delivery
+    /// and flush. Expiry destroys the connection and its buffers directly.
+    /// 0 disables the cleanup deadline explicitly; the default is finite.
+    #[clap(
+        long,
+        env = "LAKESOUL_PG_TRANSPORT_CLEANUP_TIMEOUT_MS",
+        default_value_t = 1000
+    )]
+    transport_cleanup_timeout_ms: u64,
 
     /// Maximum number of rows a statement may return, 0 for unlimited
     #[clap(long, env = "LAKESOUL_PG_MAX_RESULT_ROWS", default_value_t = 0)]
@@ -531,15 +540,12 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     // Dynamic log level: edit LAKESOUL_LOG_FILTER_FILE and `kill -HUP <pid>`.
     spawn_reload_on_sighup(tracing.filter_handle());
     allocator::log_active();
-    // Validate TLS before any listener, metadata connection or worker starts.
-    // datafusion-postgres' setup_tls warns and keeps serving in cleartext when
-    // the material cannot be loaded; an operator who configured TLS must get a
-    // hard failure instead.
+    // Load TLS once before starting any listener, metadata connection or worker.
     if cli.require_tls && (cli.tls_cert.is_none() || cli.tls_key.is_none()) {
         rootcause::bail!("--require-tls requires --tls-cert and --tls-key");
     }
-    if let (Some(cert), Some(key)) = (&cli.tls_cert, &cli.tls_key) {
-        validate_tls_material(cert, key)?;
+    let tls_acceptor = if let (Some(cert), Some(key)) = (&cli.tls_cert, &cli.tls_key) {
+        let config = load_tls_config(cert, key)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -557,9 +563,11 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
             require_tls = cli.require_tls,
             "TLS configured"
         );
+        Some(TlsAcceptor::from(Arc::new(config)))
     } else {
         info!("TLS not configured; client traffic is unencrypted");
-    }
+        None
+    };
     if cli.jwt_auth && cli.tls_cert.is_none() {
         warn!(
             "JWT authentication without TLS: the token travels as a cleartext \
@@ -576,6 +584,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     cancel::register_query_metrics();
     jobs::register_metrics();
     limits::register_limit_metrics();
+    transport::register_transport_metrics();
     transaction::register_metrics();
     alter::register_metrics();
     auth::register_metrics();
@@ -792,7 +801,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     }
 
     info!(
-        "start serving on {}:{} (max_connections={}, max_queries_per_user={}, max_concurrent_queries={}, max_result_rows={}, max_result_bytes={}, server_execution_timeout_ms={}, max_staged_files_per_transaction={}, max_staged_bytes_per_transaction={}, max_jobs={})",
+        "start serving on {}:{} (max_connections={}, max_queries_per_user={}, max_concurrent_queries={}, max_result_rows={}, max_result_bytes={}, server_execution_timeout_ms={}, transport_cleanup_timeout_ms={}, max_staged_files_per_transaction={}, max_staged_bytes_per_transaction={}, max_jobs={})",
         cli.bind,
         cli.port,
         cli.max_connections,
@@ -801,21 +810,17 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         cli.max_result_rows,
         cli.max_result_bytes,
         cli.server_execution_timeout_ms,
+        cli.transport_cleanup_timeout_ms,
         cli.max_staged_files_per_transaction,
         cli.max_staged_bytes_per_transaction,
         cli.max_jobs
     );
 
-    let mut server_opts = ServerOptions::new()
-        .with_host(cli.bind.clone())
-        .with_port(cli.port)
-        .with_tcp_keepalive(tcp_keepalive(&cli));
-    if let (Some(cert), Some(key)) = (&cli.tls_cert, &cli.tls_key) {
-        server_opts = server_opts
-            .with_tls_cert_path(Some(cert.display().to_string()))
-            .with_tls_key_path(Some(key.display().to_string()));
-    }
-    info!(tcp_keepalive = ?server_opts.tcp_keepalive(), "client connection keepalive");
+    // LakeSoul admits sessions at startup, not at accept: a dedicated
+    // CancelRequest must still be able to connect at the session limit.
+    let server_addr = format!("{}:{}", cli.bind, cli.port);
+    let keepalive = tcp_keepalive(&cli);
+    info!(tcp_keepalive = ?keepalive, "client connection keepalive");
 
     let limits = Limits {
         max_connections: cli.max_connections,
@@ -824,6 +829,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         max_result_rows: cli.max_result_rows,
         max_result_bytes: cli.max_result_bytes,
         server_execution_timeout_ms: cli.server_execution_timeout_ms,
+        transport_cleanup_timeout_ms: cli.transport_cleanup_timeout_ms,
         max_staged_files_per_transaction: cli.max_staged_files_per_transaction,
         max_staged_bytes_per_transaction: cli.max_staged_bytes_per_transaction,
     };
@@ -858,9 +864,10 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         }
     };
 
+    let cleanup_timeout = limits.transport_cleanup_timeout();
     let handlers = Arc::new(LakeSoulHandlers::new(Arc::clone(&session_factory), limits));
     let server_result = tokio::select! {
-        result = serve_with_handlers(handlers, &server_opts) => Some(result),
+        result = transport::serve(handlers, &server_addr, tls_acceptor, keepalive, cleanup_timeout) => Some(result),
         _ = shutdown_signal() => None,
     };
     // Children are separate processes. Stop them before this supervisor exits;
@@ -1040,12 +1047,8 @@ fn tcp_keepalive(cli: &Cli) -> Option<TcpKeepalive> {
 /// Load the configured certificate and key and build the rustls configuration
 /// the listener will use.
 ///
-/// `datafusion-postgres` treats a TLS setup failure as a warning and keeps
-/// serving in cleartext. That is fine for an embedding that never claimed TLS,
-/// but not for an operator who passed `--tls-cert`: validating here, with the
-/// same PEM parser and provider, turns a bad path, a non-PKCS#8 key or a
-/// mismatched pair into a start-up failure instead of a silent downgrade.
-fn validate_tls_material(cert_path: &Path, key_path: &Path) -> Result<()> {
+/// A bad certificate or key must fail startup instead of silently downgrading.
+fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<rustls::ServerConfig> {
     use std::fs::File;
     use std::io::BufReader;
 
@@ -1100,8 +1103,7 @@ fn validate_tls_material(cert_path: &Path, key_path: &Path) -> Result<()> {
                 cert_path.display(),
                 key_path.display()
             )
-        })?;
-    Ok(())
+        })
 }
 
 #[cfg(test)]
@@ -1164,6 +1166,7 @@ mod cli_probe_tests {
             "distributed_workers": cli.distributed.distributed_workers,
             "max_concurrent_queries": cli.max_concurrent_queries,
             "server_execution_timeout_ms": cli.server_execution_timeout_ms,
+            "transport_cleanup_timeout_ms": cli.transport_cleanup_timeout_ms,
             "tcp_keepalive_idle_secs": cli.tcp_keepalive_idle_secs,
             "tcp_keepalive_interval_secs": cli.tcp_keepalive_interval_secs,
             "tcp_keepalive_retries": cli.tcp_keepalive_retries,
@@ -1347,7 +1350,7 @@ mod cli_probe_tests {
         let key = directory.path().join("server.key");
         std::fs::write(&cert, "this is not a PEM certificate").expect("write cert");
         std::fs::write(&key, "this is not a PEM key").expect("write key");
-        let error = validate_tls_material(&cert, &key)
+        let error = load_tls_config(&cert, &key)
             .expect_err("a malformed certificate must be refused");
         let message = format!("{error}");
         assert!(
@@ -1421,6 +1424,7 @@ mod cli_probe_tests {
         assert_eq!(defaults["max_connections"], 0);
         assert_eq!(defaults["max_concurrent_queries"], 0);
         assert_eq!(defaults["server_execution_timeout_ms"], 0);
+        assert_eq!(defaults["transport_cleanup_timeout_ms"], 1000);
         assert_eq!(defaults["tcp_keepalive_idle_secs"], 60);
         assert_eq!(defaults["tcp_keepalive_interval_secs"], 10);
         assert_eq!(defaults["tcp_keepalive_retries"], 6);
@@ -1432,6 +1436,7 @@ mod cli_probe_tests {
                 ("LAKESOUL_PG_MAX_CONNECTIONS", "64"),
                 ("LAKESOUL_PG_MAX_CONCURRENT_QUERIES", "32"),
                 ("LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS", "5000"),
+                ("LAKESOUL_PG_TRANSPORT_CLEANUP_TIMEOUT_MS", "250"),
                 ("LAKESOUL_PG_TCP_KEEPALIVE_IDLE_SECS", "0"),
             ],
             &[],
@@ -1441,6 +1446,7 @@ mod cli_probe_tests {
         assert_eq!(via_env["max_connections"], 64);
         assert_eq!(via_env["max_concurrent_queries"], 32);
         assert_eq!(via_env["server_execution_timeout_ms"], 5000);
+        assert_eq!(via_env["transport_cleanup_timeout_ms"], 250);
         assert_eq!(via_env["tcp_keepalive_idle_secs"], 0);
 
         // Explicitly passed values that equal the defaults still beat env.

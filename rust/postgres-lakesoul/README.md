@@ -765,6 +765,29 @@ not implemented.
 
 `--server-execution-timeout-ms` / `LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS` (default `0`, unlimited) is a deadline clients cannot relax. Each execution round uses the shorter of this deadline and the client's `statement_timeout`, including Parse planning and a resumed `Execute`. Expiry returns SQLSTATE `57014`. This setting does not limit how long a portal can remain suspended or how long the server can spend sending the final error response.
 
+### Transport cleanup timeout
+
+`--transport-cleanup-timeout-ms` / `LAKESOUL_PG_TRANSPORT_CLEANUP_TIMEOUT_MS`
+(default `1000` ms, `0` to disable) bounds the time spent sending control
+responses, reporting errors and flushing the connection. It applies to startup
+and to every control frame of SimpleQuery, the extended protocol and COPY in
+both directions, including `ParseComplete`, `CommandComplete`,
+`PortalSuspended`, `CopyDone` and `CopyFail`. It does not set a deadline for
+planning, query execution or normal `DataRow` and `CopyData` streaming.
+The execution deadline above still applies independently. Bind parameter
+processing and Describe schema construction do not consume the write budget.
+
+A control frame waits for the data buffered before it, so its deadline includes
+sending the end of the result. Raise the timeout when clients on slow links read
+very large rows. A `COPY ... FROM STDIN` counts as completed, and releases its
+statement slot, before its `CommandComplete` is sent.
+
+If the client stops reading and cleanup times out, the server drops the socket
+and write buffers instead of waiting for a graceful close. This releases the
+connection's permits, portals and staged files through the normal drop path.
+Monitor `lakesoul_transport_cleanup_timeout_total` and
+`lakesoul_forced_closures_total{reason}` for these closures.
+
 ### Time travel: `lakesoul_table_scan(table, mode, value)`
 
 The SQL entry point for the provider's `snapshot_view()`. The three arguments
@@ -817,14 +840,14 @@ the bin unit tests in `src/time_travel.rs` and `src/snapshot.rs`,
 ### Transport security: TLS
 
 The listener can terminate TLS itself. `--tls-cert` (PEM chain) and `--tls-key`
-(PEM PKCS#8) are passed to the fork's `ServerOptions`; `--require-tls` refuses
-a startup that did not negotiate TLS with `FATAL 28000`, the `hostssl`
+(PEM PKCS#8) are loaded once at startup into the rustls configuration used
+by the listener. `--require-tls`
+refuses a startup that did not negotiate TLS with `FATAL 28000`, the `hostssl`
 equivalent. Plain TLS-offering without the flag keeps the pre-TLS behaviour
 (PostgreSQL `ssl = on` without a `hostssl` rule).
 
-`datafusion-postgres` treats a TLS setup failure as a warning and keeps serving
-in cleartext. Start-up therefore validates the material itself with the same
-`rustls-pemfile` parser and provider, and exits non-zero on a missing file, a
+Startup validates TLS material with `rustls-pemfile` and rustls, and exits
+non-zero on a missing file, a
 non-PKCS#8 key or a certificate/key mismatch. A configured listener never
 silently downgrades.
 
