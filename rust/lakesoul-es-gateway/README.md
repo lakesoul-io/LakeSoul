@@ -7,8 +7,11 @@ IVF+RaBitQ vector indexes.
 Indexes are **pre-declared** in a TOML configuration; the gateway provisions
 each declared index as a LakeSoul table with a fixed document schema and
 rejects undeclared indexes.  Document writes go through the LakeSoul upsert
-path, so the text/vector indexes are built synchronously before the request
-returns (writes are immediately searchable).
+path, which only commits data; deferred text and vector maintenance is owned
+by the unified `lakesoul index_maintenance` command (shared with
+`pg_endpoint` and standalone deployments).  The gateway supervises that
+command as a child by default; searches keep read-your-writes visibility by
+scanning pending data files until catch-up completes.
 
 ## Status
 
@@ -60,6 +63,12 @@ hash_bucket_num = 4
 tokenizer = "jieba"
 with_positions = true
 nprobe = 64                # IVF clusters probed per shard for vector search
+# Deferred text/vector catch-up is owned by `lakesoul index_maintenance`:
+# local    - supervise one child process (default)
+# external - leave it to an operator-managed runner
+# off      - disable automatic maintenance
+# index_maintenance_executor = "local"
+# index_maintenance_bin = "/usr/local/bin/lakesoul"
 
 [[indexes]]
 name = "weknora"          # Elasticsearch index name
@@ -76,6 +85,31 @@ Metadata comes from the standard `LAKESOUL_PG_URL` / `LAKESOUL_PG_USERNAME` /
 ```bash
 cargo run -p lakesoul-es-gateway -- --config lakesoul-es-gateway.toml
 ```
+
+## Maintenance
+
+The gateway does not run its own maintenance loop.  With the default
+`index_maintenance_executor = "local"`, it starts and supervises
+`lakesoul index_maintenance`, which owns deferred text catch-up, the vector
+maintenance queue, and automatic vector GC in one process.  The child
+inherits the gateway's metadata (`LAKESOUL_PG_*`) environment, and the
+`[lakesoul]` warehouse/endpoint/S3 settings are forwarded as
+`LAKESOUL_WAREHOUSE` / `AWS_*` so the maintenance child works in a
+config-only deployment even when the process has no `AWS_*` variables; any
+other object-store environment is inherited.  The gateway's own document
+writes still resolve the object store from the standard `AWS_*` variables in
+the gateway process (pre-existing write-path behavior), so set those as well
+unless maintenance runs externally.  The child receives SIGTERM when the
+gateway exits.  `LAKESOUL_INDEX_MAINTENANCE_BIN` (or
+`defaults.index_maintenance_bin`) locates the `lakesoul` binary; by default
+the gateway looks for a sibling `lakesoul` next to its own executable, then
+on `PATH`.  `LAKESOUL_ES_INDEX_MAINTENANCE_EXECUTOR` overrides the configured
+executor (`local` / `external` / `off`).  Set
+`index_maintenance_executor = "external"` when a separate Deployment already
+runs `lakesoul index_maintenance`, or `"off"` to disable automatic catch-up.
+The legacy `index_build` /
+`index_build_interval_secs` keys are accepted for configuration
+compatibility and ignored.
 
 ## Document model
 

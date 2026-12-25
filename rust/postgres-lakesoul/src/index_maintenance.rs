@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use futures::FutureExt;
@@ -66,6 +66,13 @@ const TEXT_ONCE_MAX_CLAIMS: usize = 256;
 /// Lease TTL for one claimed text target.  The claim heartbeat renews it while
 /// the builder runs; an expired claim may be reclaimed and fenced out.
 const TEXT_CLAIM_LEASE_TTL: Duration = Duration::from_secs(60);
+/// How often the long-running runner sweeps stale text-index generations.
+///
+/// Write-triggered GC is amortized over shard builds and only cleans the shard
+/// that triggered it; an idle or unevenly written table needs a periodic
+/// table-wide sweep so superseded generations do not accumulate forever.
+/// `--once` always performs one sweep regardless of this interval.
+const TEXT_GC_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Run the standalone worker.  No PG wire server is started.
 pub fn run(
@@ -274,18 +281,33 @@ pub async fn run_once(
     owner: String,
     table_id: Option<String>,
 ) -> Result<usize> {
-    if text_queue_installed(&meta).await? {
+    let filter = table_id.clone();
+    let built = if text_queue_installed(&meta).await? {
         run_text_queue_pass(
-            meta,
-            object_store_options,
+            Arc::clone(&meta),
+            object_store_options.clone(),
             owner,
             table_id,
             TEXT_ONCE_MAX_CLAIMS,
         )
-        .await
+        .await?
     } else {
-        run_legacy_once(meta, object_store_options, owner, table_id).await
+        run_legacy_once(
+            Arc::clone(&meta),
+            object_store_options.clone(),
+            owner,
+            table_id,
+        )
+        .await?
+    };
+    // Always sweep once in `--once` mode so an idle table converges after
+    // its write-amortized GC has fallen behind or stopped.
+    if let Err(error) =
+        sweep_text_gc(&meta, &object_store_options, filter.as_deref()).await
+    {
+        warn!(%error, "text index GC sweep failed");
     }
+    Ok(built)
 }
 
 /// Automatic text-index sweep used on databases that do not yet have the
@@ -350,6 +372,7 @@ async fn run_impl(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heartbeat: Option<JoinHandle<()>> = None;
     let mut owns_lease = false;
+    let mut last_text_gc: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -454,6 +477,17 @@ async fn run_impl(
                     }
                     Err(error) => {
                         warn!(%error, "checking for the text maintenance queue failed");
+                    }
+                }
+                if last_text_gc
+                    .is_none_or(|last| last.elapsed() >= TEXT_GC_SWEEP_INTERVAL)
+                {
+                    last_text_gc = Some(Instant::now());
+                    if let Err(error) =
+                        sweep_text_gc(&meta, &object_store_options, table_id.as_deref())
+                            .await
+                    {
+                        warn!(%error, "text index GC sweep failed");
                     }
                 }
             }
@@ -725,6 +759,60 @@ async fn text_maintenance_tables(
         .iter()
         .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect())
+}
+
+/// Sweep stale text-index generations for every auto-maintained text table
+/// (or the single `table_filter`).  Best effort: per-table failures are logged
+/// and never fail the maintenance pass.
+async fn sweep_text_gc(
+    meta: &MetaDataClientRef,
+    object_store_options: &SecretMap,
+    table_filter: Option<&str>,
+) -> Result<usize> {
+    let candidates = match text_maintenance_tables(meta).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            warn!(%error, "listing deferred-index tables for text GC sweep failed");
+            return Ok(0);
+        }
+    };
+    let mut scanned = 0usize;
+    for (table_id, namespace, table) in candidates {
+        if table_filter.is_some_and(|wanted| wanted != table_id) {
+            continue;
+        }
+        let table_info = match meta.get_table_info_by_table_id(&table_id).await {
+            Ok(Some(table_info)) => table_info,
+            Ok(None) => continue,
+            Err(error) => {
+                warn!(namespace = %namespace, table = %table, %error, "reading table for text GC sweep failed");
+                continue;
+            }
+        };
+        match lakesoul_datafusion::index_maintenance::gc_text_index_table_with_options(
+            Arc::clone(meta),
+            table_info,
+            object_store_options.clone(),
+        )
+        .await
+        {
+            Ok(table_scanned) => {
+                if table_scanned > 0 {
+                    debug!(
+                        namespace = %namespace,
+                        table = %table,
+                        shards = table_scanned,
+                        "swept stale text index generations"
+                    );
+                }
+                scanned += table_scanned;
+            }
+            Err(error) => {
+                warn!(namespace = %namespace, table = %table, %error, "text index GC sweep failed");
+            }
+        }
+    }
+    Ok(scanned)
 }
 
 async fn build_table(

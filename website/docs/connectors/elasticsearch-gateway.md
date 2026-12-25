@@ -229,15 +229,26 @@ writers need more parallelism.  Other knobs:
   it runs on every 16th write and can be tuned with
   `LAKESOUL_INDEX_GC_EVERY` (set `1` for the old per-write behavior; a grace
   of `0` always runs it per write).
-- **`index_build`** — always `deferred`: writes commit data only and a
-  background task builds the pending shards every `index_build_interval_secs`
-  (default 15). While shards are pending, searches scan the not-yet-indexed
+- **`index_build`** — always `deferred`: writes commit data only, and the
+  unified `lakesoul index_maintenance` process catches up pending text and
+  vector shards. While shards are pending, searches scan the not-yet-indexed
   data files exactly, so every write is searchable immediately at the cost of
   reading the backlog. On the 20K-document corpus above (1 bucket, 500-document
   batches), deferred writes reached ~12,900 docs/s with recall@100 identical to
   the index-backed baseline; search p50 was ~160 ms while a backlog existed and
   ~46 ms once the background build caught up. The mode is a table property set
   at provisioning and is fixed to `deferred`.
+- **`index_maintenance_executor`** — who runs the unified maintenance process:
+  `local` (default) makes the gateway supervise one `lakesoul index_maintenance`
+  child; `external` expects an operator-managed Deployment; `off` disables
+  automatic catch-up. `index_maintenance_bin` (or
+  `LAKESOUL_INDEX_MAINTENANCE_BIN`) locates the `lakesoul` binary; by default
+  the gateway uses a sibling `lakesoul` next to its executable, then `PATH`.
+  The local child inherits the gateway's `LAKESOUL_PG_*` metadata environment,
+  and the `[lakesoul]` warehouse/endpoint/S3 settings are forwarded to it as
+  `LAKESOUL_WAREHOUSE` / `AWS_*`. The legacy `index_build_interval_secs` key is
+  accepted for configuration compatibility and ignored; scheduling is owned by
+  the unified runner.
 - **Per-phase timings** — start the gateway with
   `LAKESOUL_ES_GATEWAY_TIMING=1` and
   `RUST_LOG=lakesoul_es_gateway::timing=info` to log write

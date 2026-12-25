@@ -547,41 +547,90 @@ pub(crate) async fn open_cached_shard(
                     mutation_head.is_some()
                 )));
             }
-            let mutation = if mutation_head.is_some() {
-                let istore = IndexStore::new(store.clone(), prefix.clone());
-                load_mutation_state(
-                    &istore,
-                    mutation_head.as_deref(),
-                    mutation_records,
-                    commit_version,
-                )
-                .await
-                .map_err(|error| {
-                    TextError::Invalid(format!(
-                        "invalid text mutation chain at '{prefix}': {error}"
-                    ))
-                })?
-            } else {
-                MutationState::new(commit_version, 0, Vec::new())
-            };
             let birth_versions: Vec<u64> =
                 splits.iter().map(|split| split.birth_version).collect();
-            let split_cache = SplitCache::from_env();
+            let mutation = |store: Arc<dyn ObjectStore>, prefix: String| async move {
+                if mutation_head.is_some() {
+                    let istore = IndexStore::new(store, prefix.clone());
+                    load_mutation_state(
+                        &istore,
+                        mutation_head.as_deref(),
+                        mutation_records,
+                        commit_version,
+                    )
+                    .await
+                    .map_err(|error| {
+                        TextError::Invalid(format!(
+                            "invalid text mutation chain at '{prefix}': {error}"
+                        ))
+                    })
+                } else {
+                    Ok(MutationState::new(commit_version, 0, Vec::new()))
+                }
+            };
+            // Single split is the healthy hot path; keep it inline so no task
+            // scheduling is added there.  Multi-split shards open every split
+            // concurrently (download, unpack and Tantivy open in parallel) and
+            // load the mutation chain alongside them.  Both paths collect
+            // results in commit split order and open every split once.
+            if splits.len() <= 1 {
+                let mutation = mutation(store.clone(), prefix.clone()).await?;
+                let split_cache = SplitCache::from_env();
+                let mut prepared = Vec::with_capacity(splits.len());
+                let mut bytes = 0usize;
+                for split in &splits {
+                    let index = split_cache.open(&store, &prefix, split).await?;
+                    prepared.push(PreparedTextIndex::open(&index)?);
+                    bytes += split.file_size as usize;
+                }
+                return Ok(CachedTextShard {
+                    commit_id,
+                    prepared,
+                    bytes,
+                    stats_cache: Mutex::new(HashMap::new()),
+                    live_stats_cache: Mutex::new(HashMap::new()),
+                    live_base: OnceLock::new(),
+                    live_df_cache: Mutex::new(HashMap::new()),
+                    mutation: Arc::new(mutation),
+                    birth_versions,
+                });
+            }
+            let opens = splits.iter().cloned().map(|split| {
+                let store = store.clone();
+                let prefix = prefix.clone();
+                tokio::spawn(async move {
+                    let split_cache = SplitCache::from_env();
+                    let index = split_cache.open(&store, &prefix, &split).await?;
+                    let prepared = PreparedTextIndex::open(&index)?;
+                    Ok::<_, TextError>((prepared, split.file_size as usize))
+                })
+            });
+            let opened = futures::future::try_join_all(opens.into_iter().map(|handle| {
+                let prefix = prefix.clone();
+                async move {
+                    handle.await.map_err(|error| {
+                        TextError::Invalid(format!(
+                            "text split open task failed at '{prefix}': {error}"
+                        ))
+                    })?
+                }
+            }));
+            let (mutation, opened) =
+                tokio::try_join!(mutation(store.clone(), prefix.clone()), opened)?;
             let mut prepared = Vec::with_capacity(splits.len());
             let mut bytes = 0usize;
-            for split in &splits {
-                let index = split_cache.open(&store, &prefix, split).await?;
-                prepared.push(PreparedTextIndex::open(&index)?);
-                bytes += split.file_size as usize;
+            for (split_prepared, split_bytes) in opened {
+                prepared.push(split_prepared);
+                bytes += split_bytes;
             }
             Ok::<CachedTextShard, TextError>(CachedTextShard {
                 commit_id,
                 prepared,
                 bytes,
                 stats_cache: Mutex::new(HashMap::new()),
-        live_stats_cache: Mutex::new(HashMap::new()),
-        live_base: OnceLock::new(),
-        live_df_cache: Mutex::new(HashMap::new()),
+                live_stats_cache: Mutex::new(HashMap::new()),
+                live_base: OnceLock::new(),
+                live_df_cache: Mutex::new(HashMap::new()),
                 mutation: Arc::new(mutation),
                 birth_versions,
             })
@@ -785,5 +834,102 @@ mod tests {
                 .contains("invalid text search excluded primary key"),
             "unexpected error: {error}"
         );
+    }
+
+    /// Multi-split cold open runs one task per split; the opened shard must
+    /// still carry every split exactly once in commit order, with the
+    /// matching birth versions and byte accounting, and each prepared index
+    /// must own only its own documents.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn parallel_multi_split_open_preserves_split_order_and_contents() {
+        use lakesoul_text::{
+            DEFAULT_WRITER_MEMORY_BUDGET, TextIndexConfig, TextSplitMode, TextSplitWriter,
+        };
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let config = TextIndexConfig {
+            column_name: "body".to_string(),
+            tokenizer: "default".to_string(),
+            with_positions: true,
+            stored: false,
+        };
+        let prefix = format!(
+            "text_index/parallel-open/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let split_docs: [Vec<(u64, &str)>; 3] = [
+            vec![(10, "apple delta ten"), (11, "banana delta eleven")],
+            vec![(1, "apple base one"), (2, "banana base two")],
+            vec![(20, "apple tail twenty")],
+        ];
+        let mut entries = Vec::new();
+        for (index, docs) in split_docs.iter().enumerate() {
+            let mut writer = TextSplitWriter::new(
+                &config,
+                DEFAULT_WRITER_MEMORY_BUDGET,
+                TextSplitMode::Upsert,
+            )
+            .unwrap();
+            for (id, text) in docs {
+                writer.add_document(*id, text).unwrap();
+            }
+            let mut entry = writer.finish(&store, &prefix).await.unwrap();
+            entry.birth_version = index as u64 + 7;
+            entries.push(entry);
+        }
+        let resolved = ResolvedIndex {
+            kind: IndexKind::Text,
+            index_prefix: prefix,
+            commit_id: 42,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments: serde_json::to_value(&entries).unwrap(),
+            mutation_head: None,
+            mutation_records: 0,
+        };
+        let identity = format!("parallel-open-{}", uuid::Uuid::new_v4().simple());
+        let shard = open_cached_shard(&identity, &store, &resolved)
+            .await
+            .unwrap();
+        assert_eq!(
+            shard.prepared.len(),
+            entries.len(),
+            "every split must be opened exactly once"
+        );
+        assert_eq!(
+            shard.birth_versions,
+            entries
+                .iter()
+                .map(|entry| entry.birth_version)
+                .collect::<Vec<_>>(),
+            "birth versions must stay in commit split order"
+        );
+        assert_eq!(
+            shard.bytes,
+            entries
+                .iter()
+                .map(|entry| entry.file_size as usize)
+                .sum::<usize>(),
+            "byte accounting must cover every split"
+        );
+        for (index, prepared) in shard.prepared.iter().enumerate() {
+            let own: Vec<u64> = split_docs[index].iter().map(|(id, _)| *id).collect();
+            assert!(
+                prepared.contains_any_ids(&own).unwrap(),
+                "prepared split {index} must own its documents"
+            );
+            for (other, docs) in split_docs.iter().enumerate() {
+                if other == index {
+                    continue;
+                }
+                let foreign: Vec<u64> = docs.iter().map(|(id, _)| *id).collect();
+                assert!(
+                    !prepared.contains_any_ids(&foreign).unwrap(),
+                    "prepared split {index} must not own split {other}'s documents"
+                );
+            }
+        }
     }
 }

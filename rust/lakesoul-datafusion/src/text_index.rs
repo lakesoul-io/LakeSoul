@@ -7,7 +7,6 @@
 //! carries the column and the management knobs, the kind parameters
 //! (tokenizer/positions/stored) are flattened next to them.
 
-use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use lakesoul_common::IndexKind;
 use lakesoul_common::misc::SecretMap;
@@ -38,31 +37,51 @@ pub(crate) mod test_faults {
     use std::sync::Mutex;
 
     /// Pending injected conflicts as `(index prefix fragment, remaining)`.
-    /// Scoping the fault to one table keeps tests that run in parallel from
-    /// consuming another test's injected CAS failure.
-    static TEXT_DELTA_COMMIT_CONFLICTS: Mutex<Option<(String, usize)>> = Mutex::new(None);
+    /// A list (rather than a single slot) lets tests that run in parallel
+    /// register faults for their own table without consuming or overwriting
+    /// another test's injected CAS failure.
+    static TEXT_DELTA_COMMIT_CONFLICTS: Mutex<Vec<(String, usize)>> =
+        Mutex::new(Vec::new());
+
+    /// Pending injected shard-build panics as `(index prefix fragment,
+    /// remaining)`.  Used to prove that one panicking shard does not discard
+    /// the results of the other shards built on sibling worker threads.
+    static TEXT_SHARD_BUILD_PANICS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
     pub(crate) fn fail_next_text_delta_commits(prefix_fragment: &str, count: usize) {
-        *TEXT_DELTA_COMMIT_CONFLICTS.lock().unwrap() =
-            Some((prefix_fragment.to_string(), count));
+        TEXT_DELTA_COMMIT_CONFLICTS
+            .lock()
+            .unwrap()
+            .push((prefix_fragment.to_string(), count));
+    }
+
+    pub(crate) fn panic_next_text_shard_build(prefix_fragment: &str, count: usize) {
+        TEXT_SHARD_BUILD_PANICS
+            .lock()
+            .unwrap()
+            .push((prefix_fragment.to_string(), count));
+    }
+
+    fn take_scoped_fault(faults: &Mutex<Vec<(String, usize)>>, prefix: &str) -> bool {
+        let mut guard = faults.lock().unwrap();
+        let Some(index) = guard.iter().position(|(fragment, remaining)| {
+            *remaining > 0 && prefix.contains(fragment.as_str())
+        }) else {
+            return false;
+        };
+        guard[index].1 -= 1;
+        if guard[index].1 == 0 {
+            guard.remove(index);
+        }
+        true
+    }
+
+    pub(crate) fn take_text_shard_build_panic(prefix: &str) -> bool {
+        take_scoped_fault(&TEXT_SHARD_BUILD_PANICS, prefix)
     }
 
     pub(crate) fn take_text_delta_commit_conflict(prefix: &str) -> bool {
-        let mut guard = TEXT_DELTA_COMMIT_CONFLICTS.lock().unwrap();
-        let Some((fragment, remaining)) = guard.as_mut() else {
-            return false;
-        };
-        if !prefix.contains(fragment.as_str()) {
-            return false;
-        }
-        let injected = *remaining > 0;
-        if injected {
-            *remaining -= 1;
-            if *remaining == 0 {
-                *guard = None;
-            }
-        }
-        injected
+        take_scoped_fault(&TEXT_DELTA_COMMIT_CONFLICTS, prefix)
     }
 }
 use tracing::warn;
@@ -529,12 +548,127 @@ fn is_text_split_file(name: &str) -> bool {
     name.ends_with(".split")
 }
 
+/// Sweep superseded generation objects of one text shard.
+///
+/// The unified maintenance runner calls this as an idle/periodic retention
+/// sweep so that generations left behind by write-amortized GC are reclaimed
+/// even when no further write rebuilds the shard.
+pub(crate) async fn gc_text_shard(
+    store: &Arc<dyn ObjectStore>,
+    catalog: &IndexCatalog<TextSplitEntry>,
+    prefix: &str,
+    grace: Duration,
+    keep_generations: usize,
+) -> crate::Result<crate::index::gc::IndexGcReport> {
+    gc_shard_now(
+        store,
+        catalog,
+        prefix,
+        grace,
+        keep_generations,
+        &is_text_split_file,
+    )
+    .await
+}
+
+/// Internal diagnostic knob: bound on concurrent text-shard builds.
+///
+/// Not a user-facing table property.  `1` forces the historical serial path;
+/// unset uses the RSS-bounded default.  Mainly for benchmarks and tests that
+/// need to isolate the effect of shard parallelism; never documented as a user
+/// tuning parameter.
+const ENV_TEXT_MAINT_JOBS: &str = "LAKESOUL_TEXT_MAINT_JOBS";
+
+/// Default number of concurrent shard builds for tables with at most four
+/// shards.
+///
+/// Three jobs on 4 buckets measured 433.8 MiB VmHWM against a 394.2 MiB
+/// baseline (+10.0%), so the small-table default stays at two jobs: across
+/// two clean 80-round runs it used 332.4-383.8 MiB (-15.7% to -2.7%) with a
+/// 1.50-1.53x median and 1.51x mean maintenance speedup.
+const DEFAULT_TEXT_MAINT_JOBS_SMALL: usize = 2;
+
+/// Default number of concurrent shard builds for tables with more than four
+/// shards.
+///
+/// Each concurrent shard build holds its own Tantivy writer (128 MiB budget)
+/// plus split-upload buffers, so CPU-wide parallelism inflates peak RSS far
+/// beyond the maintenance baseline (SciFact 2k, 80 rounds: 4 jobs on 4 buckets
+/// +18.7% VmHWM, 8 jobs on 8 buckets +61.0%, 16 jobs on 16 buckets +105.8%).
+/// Three jobs keep every 8/16/32-bucket measurement within the 10% RSS budget
+/// while building shards on independent OS threads in parallel.  Final
+/// 80-round runs: 8 buckets 446.1 MiB (+8.5%) / 1.88x median, 16 buckets
+/// 420.7 MiB (+6.7%) / 1.90x, 32 buckets 430.9 MiB (+1.0%) / 2.01x; separate
+/// 40-round probes measured 397.0 / 427.2 / 412.2 MiB, so the 8-bucket peak
+/// has the least headroom against the 10% line.  The diagnostic
+/// [`ENV_TEXT_MAINT_JOBS`] override remains available for measurements.
+const DEFAULT_TEXT_MAINT_JOBS: usize = 3;
+
+fn default_text_maint_jobs(shard_count: usize) -> usize {
+    if shard_count <= 4 {
+        DEFAULT_TEXT_MAINT_JOBS_SMALL
+    } else {
+        DEFAULT_TEXT_MAINT_JOBS
+    }
+}
+
+/// Internal diagnostic knob: print per-shard start/end and phase timings to
+/// stderr so a benchmark can prove which shards actually overlapped.
+const ENV_TEXT_MAINT_TRACE: &str = "LAKESOUL_TEXT_MAINT_TRACE";
+
+fn text_maint_trace() -> bool {
+    std::env::var_os(ENV_TEXT_MAINT_TRACE).is_some_and(|value| !value.is_empty())
+}
+
+fn unix_epoch_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+fn thread_label() -> String {
+    std::thread::current()
+        .name()
+        .unwrap_or("<unnamed>")
+        .to_string()
+}
+
+/// Number of shard builds to run at once.
+///
+/// Defaults to [`default_text_maint_jobs`] (two independent shard builds for
+/// small tables, three for larger ones, capped by the shard count) to respect
+/// the maintenance RSS budget; the internal [`ENV_TEXT_MAINT_JOBS`] knob can
+/// force serial (`1`) or a wider diagnostic bound.  Values never exceed the
+/// number of shards.
+fn text_shard_jobs(shard_count: usize) -> usize {
+    if shard_count <= 1 {
+        return 1;
+    }
+    let configured = std::env::var(ENV_TEXT_MAINT_JOBS)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|jobs| *jobs > 0);
+    configured
+        .unwrap_or_else(|| default_text_maint_jobs(shard_count))
+        .clamp(1, shard_count)
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_string())
+}
+
 /// Shared, immutable inputs for building one text index shard.
 ///
 /// A shard has its own index prefix, commit history, and mutation chain, so
 /// multiple shards can be built without sharing mutable state.  The context is
-/// owned by `Arc` because a parallel shard build runs on a blocking worker
-/// thread with its own current-thread runtime.
+/// owned by `Arc` because parallel shard builds run on dedicated OS threads
+/// that each enter the process-wide IO runtime
+/// ([`lakesoul_io::session::GLOBAL_RUNTIME`]).
 struct ShardBuildContext {
     store: Arc<dyn ObjectStore>,
     catalog: IndexCatalog<TextSplitEntry>,
@@ -566,6 +700,10 @@ async fn build_text_shard(
         IndexKind::Text,
         &ctx.config.column,
     );
+    #[cfg(test)]
+    if test_faults::take_text_shard_build_panic(&prefix) {
+        panic!("injected text shard build panic at {prefix}");
+    }
     let resolve_started = std::time::Instant::now();
     let resolved = match ctx.catalog.resolve(&prefix).await {
         Ok(view) => view,
@@ -998,7 +1136,196 @@ async fn build_text_shard(
         gc_ms,
         "text index shard updated"
     );
+    if text_maint_trace() {
+        eprintln!(
+            "text_maint_trace shard_phases prefix={prefix} rebuilt={should_rebuild} resolve_ms={resolve_ms:.3} build_ms={build_ms:.3} commit_ms={commit_ms:.3} gc_ms={gc_ms:.3} new_splits={} mutation_keys={}",
+            outcome.new_splits.len(),
+            outcome.mutation_keys.len()
+        );
+    }
     Ok(1)
+}
+
+/// Wrap one shard build with optional per-shard overlap tracing.
+async fn build_text_shard_traced(
+    ctx: Arc<ShardBuildContext>,
+    partition_desc: String,
+    bucket: u32,
+    bucket_files: Vec<String>,
+) -> std::result::Result<usize, String> {
+    if !text_maint_trace() {
+        return build_text_shard(ctx, partition_desc, bucket, bucket_files).await;
+    }
+    let prefix = lakesoul_io::index::prefix::shard_index_prefix(
+        &bucket_files,
+        IndexKind::Text,
+        &ctx.config.column,
+    );
+    let started = std::time::Instant::now();
+    eprintln!(
+        "text_maint_trace shard_start prefix={prefix} partition={partition_desc:?} bucket={bucket} thread={} epoch_ms={:.3}",
+        thread_label(),
+        unix_epoch_ms()
+    );
+    let result = build_text_shard(ctx, partition_desc, bucket, bucket_files).await;
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match &result {
+        Ok(count) => eprintln!(
+            "text_maint_trace shard_end prefix={prefix} ok={count} wall_ms={wall_ms:.3} epoch_ms={:.3}",
+            unix_epoch_ms()
+        ),
+        Err(error) => eprintln!(
+            "text_maint_trace shard_end prefix={prefix} err={error:?} wall_ms={wall_ms:.3} epoch_ms={:.3}",
+            unix_epoch_ms()
+        ),
+    }
+    result
+}
+
+/// Build independent shards on a bounded pool of OS threads.
+///
+/// Each worker enters the process-wide IO runtime for its shard build, so
+/// connections and background tasks created during the build are driven by
+/// that long-lived runtime.  A per-build runtime would drop connections that
+/// the shared bb8 pool still holds and poison concurrent vector maintenance
+/// with `connection closed` (r37).  Building on dedicated threads, rather than
+/// polling non-`Send` builder futures cooperatively on one task, lets Tantivy
+/// indexing, split uploads and metadata round trips of different shards
+/// actually overlap.
+///
+/// The returned vector is in shard order so failure aggregation is
+/// deterministic; every shard is attempted even when another one fails.
+async fn run_shard_builds_parallel(
+    context: Arc<ShardBuildContext>,
+    shards: Vec<crate::index::build::ShardFiles>,
+    jobs: usize,
+) -> Vec<std::result::Result<usize, String>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let total = shards.len();
+    let jobs = jobs.clamp(1, total.max(1));
+    let started = std::time::Instant::now();
+    if text_maint_trace() {
+        eprintln!(
+            "text_maint_trace parallel_begin shards={total} jobs={jobs} caller_thread={} epoch_ms={:.3}",
+            thread_label(),
+            unix_epoch_ms()
+        );
+    }
+    let worker_context = Arc::clone(&context);
+    let join = tokio::task::spawn_blocking(move || {
+        let next = AtomicUsize::new(0);
+        let collected: Mutex<Vec<(usize, std::result::Result<usize, String>)>> =
+            Mutex::new(Vec::with_capacity(total));
+        // Scoped OS threads keep the fan-out independent of the caller
+        // runtime's blocking-pool size (GLOBAL_RUNTIME allows only 16 blocking
+        // threads) while still joining every worker before returning.
+        let spawn_errors = std::thread::scope(|scope| {
+            let mut spawn_errors = Vec::new();
+            for slot in 0..jobs {
+                let context = Arc::clone(&worker_context);
+                let shards = &shards;
+                let next = &next;
+                let collected = &collected;
+                let spawned = std::thread::Builder::new()
+                    .name(format!("text-maint-{slot}"))
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(shard) = shards.get(index) else {
+                                break;
+                            };
+                            // Isolate a panicking shard so the remaining shards
+                            // still complete and the caller reports one aggregated
+                            // failure instead of losing all results.
+                            let result = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
+                                    lakesoul_io::session::GLOBAL_RUNTIME.block_on(
+                                        build_text_shard_traced(
+                                            Arc::clone(&context),
+                                            shard.partition_desc.clone(),
+                                            shard.bucket,
+                                            shard.files.clone(),
+                                        ),
+                                    )
+                                }),
+                            )
+                            .unwrap_or_else(|payload| {
+                                Err(format!(
+                                    "partition {:?} bucket {}: shard build panicked: {}",
+                                    shard.partition_desc,
+                                    shard.bucket,
+                                    panic_payload_message(payload.as_ref()),
+                                ))
+                            });
+                            collected
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .push((index, result));
+                        }
+                    });
+                if let Err(error) = spawned {
+                    spawn_errors.push(format!("worker {slot}: {error}"));
+                }
+            }
+            spawn_errors
+        });
+        if !spawn_errors.is_empty() && text_maint_trace() {
+            eprintln!(
+                "text_maint_trace parallel_spawn_errors count={} details={:?}",
+                spawn_errors.len(),
+                spawn_errors
+            );
+        }
+        let mut ordered: Vec<Option<std::result::Result<usize, String>>> =
+            (0..total).map(|_| None).collect();
+        for (index, result) in collected
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            if let Some(slot) = ordered.get_mut(index) {
+                *slot = Some(result);
+            }
+        }
+        ordered
+            .into_iter()
+            .enumerate()
+            .map(|(index, result)| {
+                result.unwrap_or_else(|| {
+                    let detail = if spawn_errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", spawn_errors.join("; "))
+                    };
+                    Err(format!(
+                        "shard {index} was not built because no worker thread ran{detail}"
+                    ))
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let results = match join.await {
+        Ok(results) => results,
+        Err(error) => {
+            let failure = format!("parallel text shard build task failed: {error}");
+            (0..total).map(|_| Err(failure.clone())).collect()
+        }
+    };
+    if text_maint_trace() {
+        let built = results
+            .iter()
+            .filter(|result| matches!(result, Ok(_)))
+            .count();
+        let failed = total.saturating_sub(built);
+        eprintln!(
+            "text_maint_trace parallel_end shards={total} jobs={jobs} ok={built} failed={failed} wall_ms={:.3} caller_thread={} epoch_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1000.0,
+            thread_label(),
+            unix_epoch_ms()
+        );
+    }
+    results
 }
 
 /// Build (or incrementally update) the text index for newly committed files
@@ -1010,8 +1337,10 @@ async fn build_text_shard(
 /// Stale splits are harmless for correctness (the reader verifies candidates
 /// against the current rows exactly) and are compacted away once the shard's
 /// delta history outweighs its compacted base (`max_delta_ratio`).
-/// Multiple shards are built concurrently with a bounded fan-out so a wide
-/// hash-bucketed table does not serialize independent shard commits.
+/// Multiple shards are built on dedicated OS threads with a bounded fan-out so
+/// a wide hash-bucketed table does not serialize independent shard builds.
+/// Each worker enters the process-wide `GLOBAL_RUNTIME`, keeping the shared
+/// metadata pool's connections on a long-lived runtime (r37).
 pub fn auto_build_text_index<'a>(
     configs: &'a [TextIndexTableConfig],
     primary_keys: &'a [String],
@@ -1087,14 +1416,29 @@ async fn auto_build_text_index_impl(
             shard_all_files,
         });
         let shards = group_shard_files(partition_files);
+        let total_shards = shards.len();
+        let jobs = text_shard_jobs(total_shards);
+        let trace = text_maint_trace();
+        let config_started = std::time::Instant::now();
+        let built_before = built;
+        if trace {
+            eprintln!(
+                "text_maint_trace config_begin column={} shards={total_shards} jobs={jobs} auto_rebuild={auto_rebuild} cdc_mode={cdc_mode} caller_thread={} epoch_ms={:.3}",
+                config.column,
+                thread_label(),
+                unix_epoch_ms()
+            );
+        }
         let mut failures: Vec<String> = Vec::new();
-        // A single shard keeps the original in-line path.  Multiple shards
-        // are independent prefixes with their own commits and mutation chains,
-        // so they can be built concurrently; cap the fan-out so a 16-bucket
-        // table does not flood the metadata pool or object store.
-        if shards.len() <= 1 {
+        // A single shard (or an explicit serial diagnostic run) keeps the
+        // original in-line path.  Multiple shards are independent prefixes
+        // with their own commits and mutation chains, so they are built on
+        // separate OS threads that enter `GLOBAL_RUNTIME`; see
+        // `run_shard_builds_parallel` for why that runtime choice is required
+        // by the shared metadata pool.
+        if total_shards <= 1 || jobs <= 1 {
             for shard in shards {
-                match build_text_shard(
+                match build_text_shard_traced(
                     Arc::clone(&context),
                     shard.partition_desc,
                     shard.bucket,
@@ -1107,38 +1451,24 @@ async fn auto_build_text_index_impl(
                 }
             }
         } else {
-            let concurrency = std::thread::available_parallelism()
-                .map(|parallelism| parallelism.get())
-                .unwrap_or(2)
-                .clamp(2, 8);
-            // Shard futures run on the caller's runtime, so the metadata
-            // client's pooled connections stay on the runtime that created
-            // them.  This is cooperative concurrency: async file reads and
-            // metadata round trips overlap across shards, while Tantivy
-            // indexing stays on the polling task because the builder future
-            // is not `Send` (it cannot move to a `tokio::spawn` task, and a
-            // per-shard runtime would break shared pooled connections).
-            let results = futures::stream::iter(shards.into_iter().map(|shard| {
-                let context = Arc::clone(&context);
-                async move {
-                    build_text_shard(
-                        context,
-                        shard.partition_desc,
-                        shard.bucket,
-                        shard.files,
-                    )
-                    .await
-                }
-            }))
-            .buffer_unordered(concurrency)
-            .collect::<Vec<_>>()
-            .await;
+            let results =
+                run_shard_builds_parallel(Arc::clone(&context), shards, jobs).await;
             for result in results {
                 match result {
                     Ok(count) => built += count,
                     Err(failure) => failures.push(failure),
                 }
             }
+        }
+        if trace {
+            eprintln!(
+                "text_maint_trace config_end column={} shards={total_shards} jobs={jobs} built={} failed={} wall_ms={:.3} epoch_ms={:.3}",
+                config.column,
+                built - built_before,
+                failures.len(),
+                config_started.elapsed().as_secs_f64() * 1000.0,
+                unix_epoch_ms()
+            );
         }
         if !failures.is_empty() {
             return Err(report!(
@@ -1749,5 +2079,44 @@ mod tests {
             validate_text_index_configs(&configs, &schema(), &[]).is_err(),
             "a text index requires a primary key"
         );
+    }
+
+    #[test]
+    fn shard_job_default_is_bounded_by_shards_and_cpu() {
+        assert_eq!(text_shard_jobs(0), 1);
+        assert_eq!(text_shard_jobs(1), 1);
+        if std::env::var_os(ENV_TEXT_MAINT_JOBS).is_none() {
+            assert_eq!(text_shard_jobs(2), 2);
+            assert_eq!(text_shard_jobs(4), DEFAULT_TEXT_MAINT_JOBS_SMALL);
+            assert_eq!(text_shard_jobs(8), DEFAULT_TEXT_MAINT_JOBS);
+        }
+        for shards in [2usize, 4, 8, 16, 32] {
+            let jobs = text_shard_jobs(shards);
+            assert!(
+                (1..=shards).contains(&jobs),
+                "jobs={jobs} must stay within 1..={shards}"
+            );
+            if std::env::var_os(ENV_TEXT_MAINT_JOBS).is_none() {
+                assert_eq!(
+                    jobs,
+                    default_text_maint_jobs(shards).min(shards),
+                    "unconfigured jobs must follow the RSS-bounded default"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn panic_payload_message_extracts_static_and_owned_strings() {
+        let payload =
+            std::panic::catch_unwind(|| panic!("static shard panic")).unwrap_err();
+        assert_eq!(
+            panic_payload_message(payload.as_ref()),
+            "static shard panic"
+        );
+
+        let owned = String::from("owned shard panic");
+        let payload = std::panic::catch_unwind(move || panic!("{}", owned)).unwrap_err();
+        assert_eq!(panic_payload_message(payload.as_ref()), "owned shard panic");
     }
 }

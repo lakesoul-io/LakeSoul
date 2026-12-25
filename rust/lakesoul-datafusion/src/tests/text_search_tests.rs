@@ -146,6 +146,35 @@ fn cdc_batch(rows: &[(u64, &str, &str)]) -> RecordBatch {
     .unwrap()
 }
 
+/// CDC table with an extra non-indexed payload column, to exercise
+/// multi-column/all-column/body-only wide projections on a mutation-backed
+/// prefix plus a pending tail.
+fn cdc_tagged_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("op", DataType::Utf8, true),
+    ]))
+}
+
+fn cdc_tagged_batch(rows: &[(u64, &str, &str, &str)]) -> RecordBatch {
+    let ids: Vec<u64> = rows.iter().map(|(id, _, _, _)| *id).collect();
+    let bodies: Vec<&str> = rows.iter().map(|(_, body, _, _)| *body).collect();
+    let tags: Vec<&str> = rows.iter().map(|(_, _, tag, _)| *tag).collect();
+    let ops: Vec<&str> = rows.iter().map(|(_, _, _, op)| *op).collect();
+    RecordBatch::try_new(
+        cdc_tagged_schema(),
+        vec![
+            Arc::new(UInt64Array::from(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(tags)),
+            Arc::new(StringArray::from(ops)),
+        ],
+    )
+    .unwrap()
+}
+
 fn cdc_int64_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -10193,6 +10222,533 @@ async fn cdc_incremental_pending_tail_hybrid_hides_stale_prefix_documents() {
     }
     assert!(query_ids(&ctx, &ordered("base", 10)).await.is_empty());
     assert_eq!(query_ids(&ctx, &ordered("apricot", 10)).await, vec![15]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// Assert that the indexed result (index/global-stats path) matches the exact
+/// live fallback for `term` in strict order, score values and ordered ids.
+async fn assert_cdc_hybrid_strict_ranking(
+    ctx: &Arc<SessionContext>,
+    base: &str,
+    term: &str,
+) {
+    let scored = format!(
+        "select id, text_score(body, '{term}') as score from {base} \
+         where text_match(body, '{term}') order by score desc limit 10"
+    );
+    let exact_scored = format!(
+        "select id, text_score(body, '{term}') as score from {base} \
+         where text_match(body, '{term}') and id >= 1 order by score desc limit 10"
+    );
+    let indexed = query_id_scores(ctx, &scored).await;
+    let exact = query_id_scores(ctx, &exact_scored).await;
+    let indexed_ids: Vec<u64> = indexed.iter().map(|(id, _)| *id).collect();
+    let exact_ids: Vec<u64> = exact.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        indexed_ids, exact_ids,
+        "indexed BM25 order must equal exact live order for '{term}'"
+    );
+    for ((id, got), (_, want)) in indexed.iter().zip(&exact) {
+        assert!(
+            (got - want).abs() <= 1e-4,
+            "indexed BM25 score for id {id} must equal exact score for '{term}': \
+             got {got}, want {want}"
+        );
+    }
+    let ordered = format!(
+        "select id from {base} where text_match(body, '{term}') \
+         order by text_score(body, '{term}') desc limit 10"
+    );
+    let exact_ordered = format!(
+        "select id from {base} where text_match(body, '{term}') and id >= 1 \
+         order by text_score(body, '{term}') desc limit 10"
+    );
+    assert_eq!(
+        query_ids_in_order(ctx, &ordered).await,
+        query_ids_in_order(ctx, &exact_ordered).await,
+        "ordered ids must equal exact live order for '{term}'"
+    );
+}
+
+/// Strict BM25 ranking (order *and* scores) for a mutation-backed CDC
+/// multi-split prefix plus a pending tail.  The match-set assertions in
+/// [`cdc_incremental_pending_tail_hybrid_hides_stale_prefix_documents`] allow
+/// tie drift; this test pins the total order and scores:
+/// - pure mutation window (caught-up 2-split and 3-split commits): exact
+///   equality with the live exact fallback (same order and scores);
+/// - pending tail: inclusive statistics (prefix physical + tail visible) are
+///   pinned to the documented BM25 model, and the allowed drift from the live
+///   exact fallback is asserted explicitly, while current bodies and the exact
+///   live match set are required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_pending_tail_hybrid_matches_exact_ranking_and_scores() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_inc_pending_ranking";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs_with_management("none", 1.0),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple apple apple orchard", "insert"),
+            (2, "apple orchard", "insert"),
+            (3, "apple apple", "insert"),
+            (4, "banana apple", "insert"),
+            (5, "cherry", "insert"),
+            (6, "apple orchard orchard orchard", "insert"),
+            (7, "apple apple apple apple", "insert"),
+            (8, "date apple", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    // Round 1 is caught up as a mutation-backed CDC delta: the prefix becomes
+    // a base snapshot plus a delta split with a live mutation chain.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apricot apple", "update"),
+            (2, "apple apple apple apple apple", "update"),
+            (8, "date apple", "delete"),
+            (9, "apple apple orchard", "insert"),
+            (10, "apple", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 2);
+    assert_eq!(mutation_sidecar_count(table_name), 1);
+
+    // Pure mutation window (no pending tail): the live-filtered index-only
+    // path must produce the exact live total order and scores, because the
+    // mutation chain hides every stale physical prefix document from the live
+    // statistics used by the exact fallback.
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide_ordered = |term: &str, k: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_wide = |term: &str, k: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let terms = [
+        "apple", "orchard", "apricot", "cherry", "banana", "date", "base",
+    ];
+    for term in terms {
+        assert_cdc_hybrid_strict_ranking(&ctx, &base, term).await;
+    }
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered("apple", 10)).await,
+        vec![2, 7, 3, 10, 9, 1, 4, 6],
+        "mutation-window live BM25 must rank the current rows strictly"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered("orchard", 10)).await,
+        vec![6, 9],
+        "mutation-window live BM25 must rank the current orchard rows strictly"
+    );
+
+    // Round 2 stays pending.  It updates both a base key (3) and a delta-born
+    // key (9), deletes a base-only key (7), suppresses a row to empty text (4),
+    // and inserts two new keys (11, 12).  The touched set must hide every stale
+    // prefix copy before top-k and the returned rows must be current versions.
+    table
+        .execute_upsert(cdc_batch(&[
+            (3, "apple apple apple apple apple apple", "update"),
+            (9, "apple apple apple apple apple apple apple", "update"),
+            (7, "apple apple apple apple", "delete"),
+            (4, "", "update"),
+            (11, "apple apple apple", "insert"),
+            (12, "apple orchard apple", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        2,
+        "pending tail must not add splits"
+    );
+
+    // Pending-tail contract: the prefix keeps its live physical documents
+    // (including old versions of keys updated/deleted by the pending tail) and
+    // the tail adds its visible current rows, so the shared BM25 statistics are
+    // inclusive.  Scores are therefore expected to differ from the live exact
+    // fallback; the match set, the current bodies and the inclusive ranking
+    // formula are still exact.
+    for term in terms {
+        assert_eq!(
+            query_ids(&ctx, &ordered(term, 10)).await,
+            query_ids(&ctx, &exact_ordered(term, 10)).await,
+            "pending hybrid must return the exact current match set for '{term}'"
+        );
+    }
+    assert!(
+        query_ids(&ctx, &ordered("date", 10)).await.is_empty(),
+        "deleted base and delta rows must not resurrect for the pending hybrid"
+    );
+    assert!(
+        query_ids(&ctx, &ordered("banana", 10)).await.is_empty(),
+        "a base row updated to empty text must be suppressed by the pending hybrid"
+    );
+    // Inclusive model for `apple` while the tail is pending: prefix live
+    // N=9/tokens=24, tail visible N=4/tokens=19, merged N=13/tokens=43,
+    // df(apple)=12 -> idf=ln(1.12); current rows have (tf, dl):
+    // 9:(7,7), 3:(6,6), 2:(5,5), 11:(3,3), 12:(2,3), 10:(1,1), 1:(1,2), 6:(1,4).
+    // Order and values are pinned so a stats change in the pending path cannot
+    // slip through as "set equality is still correct".
+    let pending_apple: [(u64, f32); 8] = [
+        (9, 0.1896065),
+        (3, 0.1885821),
+        (2, 0.1871664),
+        (11, 0.1817101),
+        (12, 0.1600133),
+        (10, 0.1585931),
+        (1, 0.1351941),
+        (6, 0.1043904),
+    ];
+    let indexed_apple = query_id_scores(
+        &ctx,
+        &format!(
+            "select id, text_score(body, 'apple') as score from {base} \
+             where text_match(body, 'apple') order by score desc limit 10"
+        ),
+    )
+    .await;
+    assert_eq!(
+        indexed_apple.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        pending_apple.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "pending hybrid must follow the inclusive-statistics ranking for apple"
+    );
+    for ((id, got), (want_id, want)) in indexed_apple.iter().zip(pending_apple.iter()) {
+        assert_eq!(id, want_id);
+        assert!(
+            (got - want).abs() <= 2e-3,
+            "pending hybrid inclusive BM25 score for id {id} must match the \
+             documented model: got {got}, want {want}"
+        );
+    }
+    let mut unique_ids: Vec<u64> = indexed_apple.iter().map(|(id, _)| *id).collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    assert_eq!(
+        unique_ids.len(),
+        indexed_apple.len(),
+        "a tail-updated key must appear exactly once (current version only)"
+    );
+    assert!(
+        indexed_apple.iter().all(|(id, _)| !matches!(id, 4 | 7 | 8)),
+        "pending hybrid must never rank stale/deleted/suppressed keys: {indexed_apple:?}"
+    );
+    // The exact live fallback scores the same physical state with live
+    // statistics (N=9/tokens=32), so id 9 is 0.2759 there versus 0.1896 in the
+    // pending hybrid.  Pin this documented inclusive drift explicitly.
+    let exact_apple = query_id_scores(
+        &ctx,
+        &format!(
+            "select id, text_score(body, 'apple') as score from {base} \
+             where text_match(body, 'apple') and id >= 1 order by score desc limit 10"
+        ),
+    )
+    .await;
+    let exact_id9 = exact_apple.iter().find(|(id, _)| *id == 9).unwrap().1;
+    let pending_id9 = indexed_apple.iter().find(|(id, _)| *id == 9).unwrap().1;
+    assert!(
+        (exact_id9 - 0.2758847).abs() <= 2e-3,
+        "exact live score for id 9 should be 0.2759, got {exact_id9}"
+    );
+    assert!(
+        exact_id9 - pending_id9 > 0.05,
+        "pending inclusive score for id 9 should be clearly below live exact: \
+         pending {pending_id9}, exact {exact_id9}"
+    );
+    // Current tail bodies must surface for every pending return, in the
+    // pinned inclusive order.
+    let current_bodies: std::collections::BTreeMap<u64, &str> = [
+        (1, "apricot apple"),
+        (2, "apple apple apple apple apple"),
+        (3, "apple apple apple apple apple apple"),
+        (6, "apple orchard orchard orchard"),
+        (9, "apple apple apple apple apple apple apple"),
+        (10, "apple"),
+        (11, "apple apple apple"),
+        (12, "apple orchard apple"),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        query_rows_as_strings(&ctx, &wide_ordered("apple", 10)).await,
+        pending_apple
+            .iter()
+            .map(|(id, _)| vec![id.to_string(), current_bodies[id].to_string()])
+            .collect::<Vec<_>>(),
+        "pending hybrid must materialise current bodies in inclusive order"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered("orchard", 10)).await,
+        vec![6, 12],
+        "pending hybrid must rank the current orchard rows by inclusive BM25"
+    );
+    for term in ["apple", "orchard", "apricot", "cherry"] {
+        assert_eq!(
+            query_id_bodies(&ctx, &wide_ordered(term, 10)).await,
+            query_id_bodies(&ctx, &exact_wide(term, 10)).await,
+            "pending hybrid must return the current (id, body) set for '{term}'"
+        );
+    }
+
+    // Catch up the pending tail and re-assert strict live rank/score equality
+    // on the fully covered mutation-backed 3-split commit.
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        3,
+        "caught-up incremental commit must append a third split"
+    );
+    for term in terms {
+        assert_cdc_hybrid_strict_ranking(&ctx, &base, term).await;
+    }
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered("apple", 10)).await,
+        vec![9, 3, 2, 11, 12, 10, 1, 6],
+        "caught-up 3-split live BM25 must keep the strict ranking"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// Wide projections beyond `id, body` on a CDC mutation-backed multi-split
+/// prefix plus a pending tail: extra payload columns, all columns (`*`),
+/// body-only and payload-only projections must materialise current rows for
+/// the exact top-k order at both one and two buckets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_pending_tail_wide_projections_match_exact() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_inc_pending_wide";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_tagged_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("2")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs_with_management("none", 1.0),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, String, String, &str)> = (1u64..=12)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => format!("apple apple cherry doc{id}"),
+                1 => format!("apple banana doc{id}"),
+                _ => format!("banana doc{id}"),
+            };
+            (id, body, format!("tag-{id}"), "insert")
+        })
+        .collect();
+    let base_rows: Vec<(u64, &str, &str, &str)> = base_rows
+        .iter()
+        .map(|(id, body, tag, op)| (*id, body.as_str(), tag.as_str(), *op))
+        .collect();
+    table
+        .execute_upsert(cdc_tagged_batch(&base_rows))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let base_splits = split_count(table_name);
+    assert!(
+        base_splits >= 2,
+        "two hash buckets must build at least two base splits, got {base_splits}"
+    );
+
+    // Caught-up CDC delta: update a base key, delete another, insert two new
+    // keys.  The prefix becomes a mutation-backed multi-split chain.
+    table
+        .execute_upsert(cdc_tagged_batch(&[
+            (1, "apple apple apple rebalanced", "tag-1-delta", "update"),
+            (4, "apple banana", "tag-4", "delete"),
+            (13, "apple apple fresh", "tag-13", "insert"),
+            (14, "banana banana", "tag-14", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let delta_splits = split_count(table_name);
+    assert!(
+        delta_splits > base_splits,
+        "caught-up CDC delta must append splits ({base_splits} -> {delta_splits})"
+    );
+
+    // Pending tail: update a base key, a delta-born key and an original key,
+    // delete a base key, suppress a row to empty text, and insert two keys.
+    table
+        .execute_upsert(cdc_tagged_batch(&[
+            (2, "apple apple apple apple", "tag-2-tail", "update"),
+            (3, "apple apple cherry apple", "tag-3-tail", "update"),
+            (13, "apple apple apple tail", "tag-13-tail", "update"),
+            (5, "banana", "tag-5", "delete"),
+            (6, "", "tag-6-empty", "update"),
+            (15, "apple apple tail", "tag-15", "insert"),
+            (16, "banana apple", "tag-16", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        delta_splits,
+        "pending tail must not add splits"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let projections = [
+        "id, tag",
+        "body, tag",
+        "id, body, tag",
+        "*",
+        "tag",
+        "body",
+        "id, body, tag, op",
+    ];
+    for term in ["apple", "banana", "cherry"] {
+        for projection in projections {
+            let hybrid = format!(
+                "select {projection} from {base} where text_match(body, '{term}') \
+                 order by text_score(body, '{term}') desc limit 10"
+            );
+            let exact = format!(
+                "select {projection} from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by text_score(body, '{term}') desc limit 10"
+            );
+            let hybrid_rows = query_rows_as_strings(&ctx, &hybrid).await;
+            let exact_rows = query_rows_as_strings(&ctx, &exact).await;
+            assert_eq!(
+                hybrid_rows, exact_rows,
+                "projection '{projection}' on pending CDC hybrid must match exact \
+                 current rows for '{term}'"
+            );
+        }
+    }
+
+    // The updated tail rows must materialise their current body and tag, and
+    // the suppressed row must not surface through any projection.
+    let current = query_rows_as_strings(
+        &ctx,
+        &format!(
+            "select id, body, tag from {base} where text_match(body, 'apple') \
+             order by text_score(body, 'apple') desc limit 10"
+        ),
+    )
+    .await;
+    assert!(
+        current.iter().any(|row| row
+            == &vec![
+                "2".to_string(),
+                "apple apple apple apple".to_string(),
+                "tag-2-tail".to_string(),
+            ]),
+        "updated base key 2 must expose its tail body and tag: {current:?}"
+    );
+    assert!(
+        current.iter().any(|row| row
+            == &vec![
+                "13".to_string(),
+                "apple apple apple tail".to_string(),
+                "tag-13-tail".to_string(),
+            ]),
+        "updated delta-born key 13 must expose its tail body and tag: {current:?}"
+    );
+    let suppressed = query_ids(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'empty') \
+             order by text_score(body, 'empty') desc limit 10"
+        ),
+    )
+    .await;
+    assert!(
+        suppressed.is_empty(),
+        "suppressed empty-text row must not match: {suppressed:?}"
+    );
+    let deleted = query_ids(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'doc4') \
+             order by text_score(body, 'doc4') desc limit 10"
+        ),
+    )
+    .await;
+    assert!(
+        deleted.is_empty(),
+        "deleted CDC row 4 must stay hidden: {deleted:?}"
+    );
+
+    // Catch up and confirm the same wide projections across the caught-up
+    // mutation-backed multi-split commit.
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    for term in ["apple", "banana"] {
+        for projection in projections {
+            let hybrid = format!(
+                "select {projection} from {base} where text_match(body, '{term}') \
+                 order by text_score(body, '{term}') desc limit 10"
+            );
+            let exact = format!(
+                "select {projection} from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by text_score(body, '{term}') desc limit 10"
+            );
+            assert_eq!(
+                query_rows_as_strings(&ctx, &hybrid).await,
+                query_rows_as_strings(&ctx, &exact).await,
+                "caught-up projection '{projection}' must match exact for '{term}'"
+            );
+        }
+    }
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);

@@ -28,6 +28,7 @@ use lakesoul_vector::rabitq::segment::IndexStore;
 use object_store::ObjectStore;
 use rootcause::compat::boxed_error::IntoBoxedError;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::index::build::group_files_by_shard;
@@ -329,6 +330,87 @@ async fn build_pending_indices_for_table_impl(
     }
 
     Ok(built)
+}
+
+/// Sweep superseded text-index generations of every shard of one table.
+///
+/// Write-triggered GC is amortized across shard builds and only cleans the
+/// shard that happened to trigger it, so a shard can otherwise retain old
+/// generations indefinitely when writes stop or another shard keeps winning
+/// the amortization counter.  The unified maintenance runner invokes this as a
+/// periodic/idle sweep; it respects each column's `gc_grace_seconds` and
+/// `gc_keep_generations` and never touches active data files.
+///
+/// Returns the number of shard prefixes scanned.  A per-shard GC failure is
+/// logged and does not stop the sweep or fail maintenance.
+pub async fn gc_text_index_table_with_options(
+    client: MetaDataClientRef,
+    table_info: TableInfo,
+    object_store_options: SecretMap,
+) -> Result<usize> {
+    let Some(table_info) = client
+        .get_table_info_by_table_id(&table_info.table_id)
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?
+    else {
+        return Ok(0);
+    };
+    if automatic_text_maintenance_disabled(&table_info) {
+        return Ok(0);
+    }
+    let text_configs =
+        crate::text_index::parse_text_index_from_table_properties(&table_info.properties)
+            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+    if text_configs.is_empty()
+        || !text_configs
+            .iter()
+            .any(|config| config.management.gc_enabled)
+    {
+        return Ok(0);
+    }
+    let all_files = client
+        .get_data_files_by_table_id(&table_info.table_id)
+        .await
+        .map_err(|error| DataFusionError::External(error.into()))?;
+    let Some(first_file) = all_files.first() else {
+        return Ok(0);
+    };
+    let builder =
+        crate::lakesoul_table::helpers::create_io_config_builder_from_table_info(
+            Arc::new(table_info.clone()),
+            Default::default(),
+            object_store_options,
+        )
+        .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+    let io_config = builder.build();
+    let store =
+        crate::index::store_for_files(first_file, io_config.object_store_options())
+            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+    let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
+    let mut scanned = 0usize;
+    for config in &text_configs {
+        if !config.management.gc_enabled {
+            continue;
+        }
+        let prefixes = group_files_by_shard(&all_files, IndexKind::Text, &config.column);
+        for prefix in prefixes.keys() {
+            match crate::text_index::gc_text_shard(
+                &store,
+                &catalog,
+                prefix,
+                Duration::from_secs(config.management.gc_grace_seconds),
+                config.management.gc_keep_generations,
+            )
+            .await
+            {
+                Ok(_) => scanned += 1,
+                Err(error) => {
+                    warn!(index = %prefix, %error, "text index GC sweep failed");
+                }
+            }
+        }
+    }
+    Ok(scanned)
 }
 
 /// Read-only health snapshot of one configured text target.

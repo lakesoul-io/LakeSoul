@@ -111,9 +111,10 @@ About `hash_bucket_num`:
 `index_maintenance` modes:
 
 - **`deferred` (default)**: writes commit data only; the unified background
-  maintenance process (`lakesoul index_maintenance`), or the ES gateway's
-  built-in background runner, catches up pending text and vector shards. Every
-  write path is deferred — DataFusion/PG SQL, Python
+  maintenance process (`lakesoul index_maintenance`) catches up pending text
+  and vector shards. The ES gateway supervises the same command as a child by
+  default (`index_maintenance_executor = "local"`), or an external runner owns
+  it. Every write path is deferred — DataFusion/PG SQL, Python
   `write_arrow`/`write_daft`/`write_ray`, Daft, and the ES gateway. A running
   maintenance process is required for automatic catch-up; while a shard is
   pending, queries fall back to exact scan or the pending-tail hybrid path.
@@ -254,7 +255,7 @@ Notes:
 | Control query fan-out | Reduce `hash_bucket_num`; one bucket has the cheapest global merge |
 | Control stale versions | Use `rebuild_mode=auto` and tune `max_delta_ratio`; run `build_text_index(rebuild=True)` after heavy updates |
 | Avoid candidate budget starvation | Use a smaller `max_delta_ratio` (more frequent compaction) or rebuild during a maintenance window |
-| Write-latency sensitive | Keep the unified maintenance process (`lakesoul index_maintenance`) or ES gateway runner running; writes are deferred-only, so size worker capacity to keep catch-up latency within your SLO |
+| Write-latency sensitive | Keep the unified maintenance process (`lakesoul index_maintenance`) running, or let the ES gateway supervise it (`index_maintenance_executor = "local"`); writes are deferred-only, so size worker capacity to keep catch-up latency within your SLO |
 | Build memory | Avoid full-index in-memory buffering; control per-write volume and inspect merge/upload stages with `LAKESOUL_TEXT_PROFILE` |
 
 ## 7. Troubleshooting

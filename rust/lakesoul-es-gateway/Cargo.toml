@@ -26,6 +26,7 @@ lakesoul-metadata = { path = "../lakesoul-metadata" }
 lakesoul-metadata-proto = { path = "../lakesoul-metadata-proto" }
 lakesoul-text = { path = "../lakesoul-text" }
 lakesoul-vector = { path = "../lakesoul-vector" }
+libc = "0.2"
 object_store = { workspace = true }
 rootcause = { workspace = true }
 serde = { workspace = true }

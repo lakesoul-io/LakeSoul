@@ -5549,6 +5549,7 @@ dependencies = [
  "lakesoul-metadata-proto",
  "lakesoul-text",
  "lakesoul-vector",
+ "libc",
  "object_store",
  "rootcause",
  "serde",

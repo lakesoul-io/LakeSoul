@@ -5,7 +5,7 @@
 //! Gateway configuration (TOML).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -25,17 +25,34 @@ fn default_true() -> bool {
     true
 }
 
-/// How the gateway schedules text indexing and its secondary-index runner.
+/// Legacy deferred-only write mode, kept for configuration compatibility.
 ///
-/// Automatic text maintenance is deferred-only: writes commit data first, the
-/// gateway's background runner builds pending shards, and searches scan
-/// not-yet-indexed files.
+/// Writes commit data first and searches scan not-yet-indexed files.  The
+/// unified `lakesoul index_maintenance` runner owns the actual catch-up (see
+/// [`IndexMaintenanceExecutor`]); this enum no longer schedules anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IndexBuildMode {
     /// Commit data only and run background index maintenance (default).
     #[default]
     Deferred,
+}
+
+/// Who runs the gateway's deferred text/vector maintenance.
+///
+/// The gateway no longer carries its own text-only catch-up loop: both index
+/// kinds are owned by the same unified `lakesoul index_maintenance` command
+/// that `pg_endpoint` and standalone deployments use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndexMaintenanceExecutor {
+    /// Supervise one local `lakesoul index_maintenance` child (default).
+    #[default]
+    Local,
+    /// Leave maintenance to an externally managed `lakesoul index_maintenance`.
+    External,
+    /// Do not run automatic maintenance.
+    Off,
 }
 
 fn default_index_build_interval() -> u64 {
@@ -114,16 +131,42 @@ pub struct LakesoulConfig {
     pub provision_on_start: bool,
 }
 
+impl Default for LakesoulConfig {
+    fn default() -> Self {
+        Self {
+            namespace: default_namespace(),
+            warehouse_prefix: None,
+            endpoint: None,
+            s3_bucket: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_virtual_host_style: false,
+            provision_on_start: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct IndexDefaults {
-    /// Automatic text/vector maintenance is deferred-only.  The gateway runs
-    /// its background runner every `index_build_interval_secs`; searches scan
-    /// files that have yet to be indexed.
+    /// Automatic text/vector maintenance is deferred-only.  Kept for
+    /// configuration compatibility; the unified maintenance runner owns the
+    /// catch-up schedule.
     #[serde(default)]
     pub index_build: IndexBuildMode,
-    /// Deferred index build period, seconds.
+    /// Legacy deferred build period, seconds.  Kept for configuration
+    /// compatibility; ignored by the unified maintenance runner.
     #[serde(default = "default_index_build_interval")]
     pub index_build_interval_secs: u64,
+    /// Who owns deferred text/vector maintenance: `local` (default)
+    /// supervises one `lakesoul index_maintenance` child, `external` leaves
+    /// it to an operator-managed process, and `off` disables it.
+    #[serde(default)]
+    pub index_maintenance_executor: IndexMaintenanceExecutor,
+    /// Path to the `lakesoul` binary for the local executor.  Defaults to the
+    /// `LAKESOUL_INDEX_MAINTENANCE_BIN` environment variable, then a sibling
+    /// `lakesoul` next to this binary, then `lakesoul` on `PATH`.
+    #[serde(default)]
+    pub index_maintenance_bin: Option<PathBuf>,
     #[serde(default = "default_hash_bucket_num")]
     pub hash_bucket_num: usize,
     #[serde(default = "default_tokenizer")]
@@ -153,6 +196,8 @@ impl Default for IndexDefaults {
         Self {
             index_build: IndexBuildMode::default(),
             index_build_interval_secs: default_index_build_interval(),
+            index_maintenance_executor: IndexMaintenanceExecutor::default(),
+            index_maintenance_bin: None,
             hash_bucket_num: default_hash_bucket_num(),
             tokenizer: default_tokenizer(),
             with_positions: default_true(),

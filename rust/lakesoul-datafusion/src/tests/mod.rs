@@ -35,6 +35,8 @@ mod native_batch_tests;
 #[cfg(test)]
 mod pk_locator_tests;
 #[cfg(test)]
+mod text_maint_parallel_tests;
+#[cfg(test)]
 mod text_search_tests;
 #[cfg(test)]
 mod upsert_tests;

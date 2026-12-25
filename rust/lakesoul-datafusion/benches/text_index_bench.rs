@@ -154,6 +154,23 @@ struct Args {
     gc_grace_seconds: u64,
     sql_residual: bool,
     sql_filter_only: bool,
+    /// Filter-only without relevance ordering (`WHERE text_match(...) LIMIT k`):
+    /// exercises the per-bucket candidate/verify path for healthy buckets and
+    /// the exact scan fallback for pending buckets.
+    sql_filter_unordered: bool,
+    /// After the normal query measurement, run the same queries while a
+    /// background thread performs write + catch-up maintenance rounds on the
+    /// table.  Records `search_concurrent_maintenance` (latency/path/errors
+    /// only; the physical row set is moving, so quality is not comparable).
+    sql_concurrent_maintenance: bool,
+    sql_concurrent_rounds: usize,
+    /// Clear the local split cache after building/maintaining the table and
+    /// right before the measured queries, so the first queries pay cold split
+    /// download/unpack/open costs (new-generation cold start).
+    cold_query_start: bool,
+    /// Run the first N queries once untimed before measuring, to remove
+    /// in-process reader/stats cache warm-up from the reported latency.
+    warmup_queries: usize,
     sql_select_body: bool,
     sql_payload: bool,
     sql_select_payload: bool,
@@ -204,6 +221,11 @@ impl Default for Args {
             gc_grace_seconds: 3600,
             sql_residual: false,
             sql_filter_only: false,
+            sql_filter_unordered: false,
+            sql_concurrent_maintenance: false,
+            sql_concurrent_rounds: 3,
+            cold_query_start: false,
+            warmup_queries: 0,
             sql_select_body: false,
             sql_payload: false,
             sql_select_payload: false,
@@ -256,6 +278,11 @@ fn usage() -> String {
   --gc-grace-seconds <n>                    Text index GC grace period recorded in the table's management config (default 3600; 0 lets GC reclaim superseded files during a long run)
   --sql-residual                            SQL scenario adds a residual predicate (exact-row fallback path)
   --sql-filter-only                         SQL scenario uses a filter-only query (no relevance ordering; exact-id order LIMIT) instead of ORDER BY text_score
+  --sql-filter-unordered                    With --sql-filter-only, drop the ORDER BY id too: the planner rewrites to the text scan, healthy buckets use index candidates + exact verification and pending buckets scan exactly (implies --sql-filter-only)
+  --sql-concurrent-maintenance              After the normal query measurement, run the queries while a background thread writes rounds and catches up the text index (latency/path/error statistics in search_concurrent_maintenance; quality is not comparable while rows move)
+  --sql-concurrent-rounds <n>               Background write + catch-up rounds for --sql-concurrent-maintenance (default 3)
+  --cold-query-start                        Clear the local split cache right before the measured queries (cold/new-generation split open)
+  --warmup-queries <n>                      Run the first n queries once untimed before measuring (in-process reader/stats cache warm-up; 0 disables)
   --sql-select-body                         SQL scenario projects id and body (wide projection) instead of id only
   --sql-payload                             SQL scenario adds a deterministic 512-byte payload string column (bench-only; exercises top-k materialisation projection pruning)
   --sql-select-payload                      SQL scenario projects id and payload instead of id only (implies --sql-payload)
@@ -354,6 +381,15 @@ fn parse_args() -> Result<Args, String> {
             }
             "--sql-residual" => args.sql_residual = true,
             "--sql-filter-only" => args.sql_filter_only = true,
+            "--sql-filter-unordered" => args.sql_filter_unordered = true,
+            "--sql-concurrent-maintenance" => {
+                args.sql_concurrent_maintenance = true;
+            }
+            "--sql-concurrent-rounds" => {
+                args.sql_concurrent_rounds = parse_num(&value()?)?.max(1);
+            }
+            "--cold-query-start" => args.cold_query_start = true,
+            "--warmup-queries" => args.warmup_queries = parse_num(&value()?)?,
             "--sql-select-body" => args.sql_select_body = true,
             "--sql-payload" => args.sql_payload = true,
             "--sql-select-payload" => {
@@ -373,6 +409,19 @@ fn parse_args() -> Result<Args, String> {
     if args.sql_select_payload && args.sql_select_body {
         return Err(
             "--sql-select-payload and --sql-select-body are mutually exclusive"
+                .to_string(),
+        );
+    }
+    if args.sql_filter_unordered {
+        // Unordered filter-only shares every reference/explain rule with the
+        // ordered filter-only scenario; only the SQL ORDER BY clause differs.
+        args.sql_filter_only = true;
+    }
+    if args.sql_concurrent_maintenance
+        && (args.sql_cdc_tail || args.sql_cdc_auto || args.sql_deferred)
+    {
+        return Err(
+            "--sql-concurrent-maintenance supports non-CDC indexed SQL scenarios; it is not available with --sql-deferred or --sql-cdc-tail/--sql-cdc-auto"
                 .to_string(),
         );
     }
@@ -1291,6 +1340,16 @@ where
         outcomes.push(outcome);
     }
     let total = started.elapsed().as_secs_f64();
+    let timing = timing_from_latencies(latencies, total, queries.len());
+    Ok((outcomes, timing))
+}
+
+/// Summarise already-collected query latencies (ms) and the phase wall time.
+fn timing_from_latencies(
+    mut latencies: Vec<f64>,
+    total_secs: f64,
+    count: usize,
+) -> Timing {
     latencies.sort_by(f64::total_cmp);
     let mean = latencies.iter().sum::<f64>() / latencies.len().max(1) as f64;
     let pct = |p: f64| -> f64 {
@@ -1300,16 +1359,23 @@ where
         let idx = ((latencies.len() - 1) as f64 * p).round() as usize;
         latencies[idx]
     };
-    Ok((
-        outcomes,
-        Timing {
-            mean_ms: mean,
-            p50_ms: pct(0.50),
-            p95_ms: pct(0.95),
-            p99_ms: pct(0.99),
-            qps: queries.len() as f64 / total.max(1e-9),
-        },
-    ))
+    Timing {
+        mean_ms: mean,
+        p50_ms: pct(0.50),
+        p95_ms: pct(0.95),
+        p99_ms: pct(0.99),
+        qps: count as f64 / total_secs.max(1e-9),
+    }
+}
+
+/// Print a phase marker with a wall-clock timestamp so external proxies can
+/// attribute object-store requests to the measured query window.
+fn phase_marker(phase: &str) {
+    let ts_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    eprintln!("bench_phase={phase} ts_unix_ms={ts_unix_ms}");
 }
 
 fn dcg(grades: &[u32]) -> f64 {
@@ -2124,6 +2190,173 @@ async fn catch_up_text_partition(
     .map_err(|e| format!("text index catch-up: {e}"))
 }
 
+/// Measure queries while a background thread writes update/append rounds and
+/// catches up the text index.  The physical row set is moving during this
+/// phase, so only latency, errors, phase path counts and background write /
+/// catch-up timings are reported; quality is measured by the idle phase.
+#[allow(clippy::too_many_arguments)]
+async fn run_concurrent_maintenance<F, Fut>(
+    args: &Args,
+    table: &str,
+    location: &str,
+    partition_desc: &str,
+    object_store_options: SecretMap,
+    pool: &mut DocPool,
+    next_key: &mut u64,
+    live: &HashMap<u64, String>,
+    queries: &[Query],
+    mut run_query: F,
+) -> Result<Value, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<SearchOutcome, String>>,
+{
+    let rounds = args.sql_concurrent_rounds.max(1);
+    let per_round = args.per_round.max(1);
+    let upsert_existing = args.sql_upsert_existing;
+    let payload = args.sql_payload;
+    let mut plan: Vec<Vec<(u64, String)>> = Vec::with_capacity(rounds);
+    if upsert_existing {
+        let mut keys: Vec<u64> = live.keys().copied().collect();
+        keys.sort_unstable();
+        if keys.is_empty() {
+            return Err("concurrent maintenance found no existing keys".to_string());
+        }
+        for round in 0..rounds {
+            let mut batch = Vec::with_capacity(per_round);
+            for slot in 0..per_round {
+                let key = keys[(round * per_round + slot) % keys.len()];
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                batch.push((key, text));
+            }
+            plan.push(batch);
+        }
+    } else {
+        for _ in 0..rounds {
+            let mut batch = Vec::with_capacity(per_round);
+            for _ in 0..per_round {
+                let key = *next_key;
+                *next_key += 1;
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                batch.push((key, text));
+            }
+            plan.push(batch);
+        }
+    }
+    let total_writes: usize = plan.iter().map(Vec::len).sum();
+    let table = table.to_string();
+    let partition_desc = partition_desc.to_string();
+    let location = location.to_string();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<Value, String>>();
+    let background_thread = std::thread::Builder::new()
+        .name("bench-concurrent-maint".to_string())
+        .spawn(move || {
+            let result = (|| -> Result<Value, String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("concurrent maintenance runtime: {e}"))?;
+                runtime.block_on(async move {
+                    let client: lakesoul_datafusion::MetaDataClientRef = Arc::new(
+                        lakesoul_metadata::MetaDataClient::from_env()
+                            .await
+                            .map_err(|e| {
+                                format!("concurrent maintenance metadata client: {e}")
+                            })?,
+                    );
+                    let handle =
+                        lakesoul_datafusion::lakesoul_table::LakeSoulTable::for_name(
+                            &table,
+                        )
+                        .await
+                        .map_err(|e| format!("concurrent maintenance open table: {e}"))?;
+                    started_tx.send(()).ok();
+                    let wall = Instant::now();
+                    let mut write_ms = 0.0;
+                    let mut catch_up_ms = 0.0;
+                    let mut built_total = 0usize;
+                    for batch in plan {
+                        let t = Instant::now();
+                        handle
+                            .execute_upsert(doc_batch_sql(&batch, payload, None)?)
+                            .await
+                            .map_err(|e| format!("concurrent maintenance write: {e}"))?;
+                        write_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        let t = Instant::now();
+                        let built = catch_up_text_partition(
+                            &client,
+                            &table,
+                            &partition_desc,
+                            object_store_options.clone(),
+                        )
+                        .await?;
+                        catch_up_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        built_total += built;
+                    }
+                    Ok(json!({
+                        "rounds": rounds,
+                        "per_round": per_round,
+                        "upsert_existing": upsert_existing,
+                        "writes": total_writes,
+                        "write_ms": write_ms,
+                        "catch_up_ms": catch_up_ms,
+                        "built_total": built_total,
+                        "wall_ms": wall.elapsed().as_secs_f64() * 1000.0,
+                        "location": location,
+                    }))
+                })
+            })();
+            done_tx.send(result).ok();
+        })
+        .map_err(|e| format!("spawn concurrent maintenance thread: {e}"))?;
+    started_rx
+        .await
+        .map_err(|e| format!("concurrent maintenance did not start: {e}"))?;
+    phase_marker("concurrent_measure_start");
+    let started = Instant::now();
+    let mut latencies = Vec::with_capacity(queries.len());
+    let mut errors = 0usize;
+    let mut error_samples: Vec<String> = Vec::new();
+    for query in queries {
+        let escaped = query.text.replace('\'', "''");
+        let t = Instant::now();
+        let result = run_query(escaped).await;
+        latencies.push(t.elapsed().as_secs_f64() * 1000.0);
+        if let Err(error) = result {
+            errors += 1;
+            if error_samples.len() < 5 {
+                error_samples.push(error);
+            }
+        }
+    }
+    let total_secs = started.elapsed().as_secs_f64();
+    phase_marker("concurrent_measure_end");
+    let background = done_rx
+        .await
+        .map_err(|e| format!("concurrent maintenance did not finish: {e}"))??;
+    background_thread
+        .join()
+        .map_err(|_| "concurrent maintenance thread panicked".to_string())?;
+    let timing = timing_from_latencies(latencies, total_secs, queries.len());
+    Ok(json!({
+        "queries": queries.len(),
+        "errors": errors,
+        "error_samples": error_samples,
+        "mean_ms": timing.mean_ms,
+        "p50_ms": timing.p50_ms,
+        "p95_ms": timing.p95_ms,
+        "p99_ms": timing.p99_ms,
+        "qps": timing.qps,
+        "phase_wall_ms": total_secs * 1000.0,
+        "background": background,
+    }))
+}
+
 /// Compact each hash bucket's active data files into one file and publish the
 /// replacement as a normal LakeSoul `CompactionCommit`.
 ///
@@ -2365,10 +2598,14 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
 
     // Worker catch-up for the base write.  Tail scenarios build only the base
     // and leave later rounds pending; healthy/auto scenarios catch up after
-    // every round.  `--sql-deferred` and `--sql-filter-only` skip maintenance
-    // entirely because their queries are exact scans.
+    // every round.  `--sql-deferred` and ordered `--sql-filter-only` skip
+    // maintenance entirely because their queries are exact scans.  Unordered
+    // `--sql-filter-unordered` is the indexed filter-only shape: the planner
+    // rewrites it to the text scan, so the base index and round catch-up are
+    // built normally and healthy buckets use candidate + exact verification.
+    let filter_unordered = args.sql_filter_unordered;
     let auto_maintenance = !args.sql_deferred
-        && !args.sql_filter_only
+        && (!args.sql_filter_only || filter_unordered)
         && !(args.sql_defer_tail
             || args.sql_defer_tail_multisplit
             || args.sql_defer_tail_overlap
@@ -2652,7 +2889,11 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     // second user query shape: no relevance ordering or score projection.
     // Its reference is every matching live row ordered by id, not a BM25
     // ranking, so the filter exact-match metric below compares id sets.
-    let filter_gt_ids: Option<Vec<Vec<u64>>> = if filter_only {
+    // The unordered variant drops `ORDER BY id`, which lets the planner
+    // rewrite the scan: the reference is the full matching id set (to verify
+    // every returned row and, when there are at most LIMIT matches, that no
+    // match is missing).
+    let filter_all_ids: Option<Vec<Vec<u64>>> = if filter_only {
         let live_rows: Vec<(u64, Option<String>)> = live
             .iter()
             .map(|(id, text)| (*id, Some(text.clone())))
@@ -2668,7 +2909,6 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                         .into_iter()
                         .collect::<Vec<_>>();
                     ids.sort_unstable();
-                    ids.truncate(QUALITY_K);
                     Ok(ids)
                 })
                 .collect::<Result<_, String>>()?,
@@ -2676,6 +2916,15 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     } else {
         None
     };
+    let filter_gt_ids: Option<Vec<Vec<u64>>> = filter_all_ids.as_ref().map(|all| {
+        all.iter()
+            .map(|ids| {
+                let mut ids = ids.clone();
+                ids.truncate(QUALITY_K);
+                ids
+            })
+            .collect()
+    });
     let gt = GtIndex::build(&work_dir, &text_config(args), &live)?;
     let gt_ids: Vec<Vec<u64>> = match &filter_gt_ids {
         Some(ids) => ids.clone(),
@@ -2709,7 +2958,12 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     } else {
         "id".to_string()
     };
-    let explain_sql = if filter_only {
+    let explain_sql = if filter_unordered {
+        format!(
+            "EXPLAIN VERBOSE SELECT {projection} FROM \"lakesoul\".default.{table} \
+             WHERE text_match({DOC_COLUMN}, 'benchmark'){residual} LIMIT 10"
+        )
+    } else if filter_only {
         format!(
             "EXPLAIN VERBOSE SELECT {projection} FROM \"lakesoul\".default.{table} \
              WHERE text_match({DOC_COLUMN}, 'benchmark'){residual} \
@@ -2742,15 +2996,12 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             && args.rounds > 0;
     let uses_index = pushdown && !(args.sql_deferred || args.sql_residual);
 
-    let rss_before_queries_mb = current_rss_mb();
-    let trace_query = std::env::var_os("LAKESOUL_BENCH_QUERY_TRACE").is_some();
-    let (outcomes, timing) = measure(&dataset.queries, |query| {
-        let escaped = query.replace('\'', "''");
-        let sql = if filter_only {
+    let filter_order = if filter_unordered { "" } else { " ORDER BY id" };
+    let query_sql = |escaped: &str| -> String {
+        if filter_only {
             format!(
                 "SELECT {projection} FROM \"lakesoul\".default.{table} \
-                 WHERE text_match({DOC_COLUMN}, '{escaped}'){residual} \
-                 ORDER BY id LIMIT {QUALITY_K}"
+                 WHERE text_match({DOC_COLUMN}, '{escaped}'){residual}{filter_order} LIMIT {QUALITY_K}"
             )
         } else {
             format!(
@@ -2758,8 +3009,12 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                  WHERE text_match({DOC_COLUMN}, '{escaped}'){residual} \
                  ORDER BY text_score({DOC_COLUMN}, '{escaped}') DESC LIMIT {QUALITY_K}"
             )
-        };
+        }
+    };
+    let trace_query = std::env::var_os("LAKESOUL_BENCH_QUERY_TRACE").is_some();
+    let run_query = |escaped: String| {
         let ctx = Arc::clone(&ctx);
+        let sql = query_sql(&escaped);
         async move {
             let t_plan = Instant::now();
             let dataframe = ctx.sql(&sql).await.map_err(|e| format!("sql: {e}"))?;
@@ -2794,8 +3049,34 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                 verify_ms: 0.0,
             })
         }
+    };
+    let rss_before_queries_mb = current_rss_mb();
+    if args.cold_query_start {
+        clear_split_cache();
+        phase_marker("cold_query_start");
+    }
+    let mut warmup_ms = 0.0;
+    if args.warmup_queries > 0 {
+        phase_marker("warmup");
+        let t_warmup = Instant::now();
+        for query in dataset
+            .queries
+            .iter()
+            .take(args.warmup_queries.min(dataset.queries.len()))
+        {
+            let escaped = query.text.replace('\'', "''");
+            run_query(escaped).await?;
+        }
+        warmup_ms = t_warmup.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("bench_warmup_ms={warmup_ms:.3}");
+    }
+    phase_marker("measure_start");
+    eprintln!("bench_measure_queries={}", dataset.queries.len());
+    let (outcomes, timing) = measure(&dataset.queries, |query| {
+        run_query(query.replace('\'', "''"))
     })
     .await?;
+    phase_marker("measure_end");
     let rss_after_queries_mb = current_rss_mb();
     let rss_peak_mb = proc_peak_rss_mb();
     let quality = summarize_quality(
@@ -2805,11 +3086,46 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         &dataset.qrels,
         args.top_k,
     );
-    let filter_exact_match = filter_only.then(|| {
+    let filter_exact_match = (filter_only && !filter_unordered).then(|| {
         outcomes
             .iter()
             .zip(&gt_ids)
             .filter(|(outcome, expected)| outcome.ids == **expected)
+            .count() as f64
+            / outcomes.len().max(1) as f64
+    });
+    let filter_unordered_valid_fraction = filter_unordered.then(|| {
+        let all = filter_all_ids.as_ref().expect("filter reference");
+        outcomes
+            .iter()
+            .zip(all)
+            .filter(|(outcome, expected)| {
+                let mut seen = std::collections::HashSet::new();
+                outcome
+                    .ids
+                    .iter()
+                    .all(|id| expected.contains(id) && seen.insert(*id))
+            })
+            .count() as f64
+            / outcomes.len().max(1) as f64
+    });
+    // A complete unordered answer must return min(LIMIT, matching rows) valid
+    // current rows; when fewer than LIMIT rows match it must return them all.
+    // Candidate-budget misses or pending-tail rows omitted from the scan would
+    // show up here.
+    let filter_unordered_complete_fraction = filter_unordered.then(|| {
+        let all = filter_all_ids.as_ref().expect("filter reference");
+        outcomes
+            .iter()
+            .zip(all)
+            .filter(|(outcome, expected)| {
+                let mut seen = std::collections::HashSet::new();
+                outcome.ids.len() == expected.len().min(QUALITY_K)
+                    && outcome
+                        .ids
+                        .iter()
+                        .all(|id| expected.contains(id) && seen.insert(*id))
+            })
             .count() as f64
             / outcomes.len().max(1) as f64
     });
@@ -2880,6 +3196,30 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         }
         None => (None, None, None, None),
     };
+    let concurrent_maintenance = if args.sql_concurrent_maintenance {
+        let partition_desc = prefix_partition_desc
+            .clone()
+            .ok_or_else(|| "concurrent maintenance found no partition".to_string())?;
+        let rss_before_concurrent_mb = current_rss_mb();
+        let mut value = run_concurrent_maintenance(
+            args,
+            &table,
+            &location,
+            &partition_desc,
+            object_store_options.clone(),
+            &mut pool,
+            &mut next_key,
+            &live,
+            &dataset.queries,
+            |escaped| run_query(escaped),
+        )
+        .await?;
+        value["rss_before_mb"] = json!(rss_before_concurrent_mb);
+        value["rss_after_mb"] = json!(current_rss_mb());
+        Some(value)
+    } else {
+        None
+    };
     let summary = json!({
         "scenario": "sql",
         "table": table,
@@ -2901,7 +3241,14 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "n_cdc_deleted": cdc_deleted,
         "prefix_tail_hybrid": prefix_tail_hybrid,
         "filter_only": args.sql_filter_only,
+        "filter_unordered": filter_unordered,
         "filter_hybrid": prefix_tail_hybrid && args.sql_filter_only,
+        "filter_unordered_valid_fraction": filter_unordered_valid_fraction,
+        "filter_unordered_complete_fraction": filter_unordered_complete_fraction,
+        "warmup_queries": args.warmup_queries,
+        "warmup_ms": warmup_ms,
+        "cold_query_start": args.cold_query_start,
+        "search_concurrent_maintenance": concurrent_maintenance,
         "select_body": args.sql_select_body,
         "payload_column": args.sql_payload,
         "select_payload": args.sql_select_payload,
