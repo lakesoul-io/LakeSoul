@@ -531,6 +531,7 @@ pub(super) async fn drop_ivm_views_for_target(
     meta: &Arc<MetaDataClient>,
     namespace: &str,
     table_name: &str,
+    clear_stale_locks: bool,
 ) -> Result<usize> {
     if meta
         .get_table_info_by_table_name(table_name, namespace)
@@ -538,6 +539,33 @@ pub(super) async fn drop_ivm_views_for_target(
         .is_none()
     {
         return Ok(0);
+    }
+    if clear_stale_locks {
+        // Cleanup runs after the server child is gone, so any refresh lease
+        // left by a failed or interrupted statement is stale.  The IVM-aware
+        // drop path still refuses a live lease; clear only these namespace
+        // leases before retrying it during teardown.
+        let client = {
+            let pool = meta.pooled_client();
+            let guard = pool.lock().await;
+            guard.clone()
+        };
+        client
+            .execute(
+                "delete from ivm.view_locks
+                 where view_id in (
+                   select v.view_id
+                   from ivm.views v
+                   join public.table_info t on t.table_id = v.view_id
+                   where t.table_namespace = $1
+                 )",
+                QueryType::RW,
+                &[&namespace],
+            )
+            .await
+            .map_err(|error| {
+                anyhow!("clear stale IVM refresh locks for {namespace}: {error}")
+            })?;
     }
     let options = DropViewOptions {
         drop_derived: true,

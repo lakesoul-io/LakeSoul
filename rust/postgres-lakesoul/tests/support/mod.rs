@@ -1559,7 +1559,7 @@ impl StartupState {
             non_fixture_ids.push(table_id.clone());
             if let Some(runtime) = &ivm_runtime {
                 if let Err(error) = state::drop_ivm_views_for_target(
-                    runtime, &self.meta, &namespace, table_name,
+                    runtime, &self.meta, &namespace, table_name, true,
                 )
                 .await
                 {
@@ -1712,7 +1712,7 @@ impl StartupState {
         for table in tables {
             if let Some(runtime) = &ivm_runtime {
                 match state::drop_ivm_views_for_target(
-                    runtime, &self.meta, &namespace, &table,
+                    runtime, &self.meta, &namespace, &table, true,
                 )
                 .await
                 {

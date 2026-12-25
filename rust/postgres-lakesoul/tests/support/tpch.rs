@@ -1235,6 +1235,7 @@ pub(super) async fn drop_tpch_non_protected_tables(
             meta,
             namespace,
             &table.table_name,
+            false,
         )
         .await?;
         meta.delete_table_by_table_id_cascade(&table.table_id, &table.table_path)
