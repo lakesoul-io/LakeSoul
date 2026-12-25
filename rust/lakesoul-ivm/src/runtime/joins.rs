@@ -3923,28 +3923,17 @@ impl IvmRuntime {
                 .map(|key| col(key.as_str()))
                 .collect::<Vec<_>>();
             let contribution = delta_left.clone().select(keys)?.distinct()?;
-            let table_columns = right_join_keys.to_vec();
-            return if view.null_safe {
-                self.lookup_source_by_join_keys_null_safe(
+            return self
+                .lookup_source_by_positional_join_keys(
                     context,
                     &view.right,
                     contribution,
                     &view.join_keys,
-                    &table_columns,
+                    right_join_keys,
                     true,
+                    view.null_safe,
                 )
-                .await
-            } else {
-                self.lookup_source_by_join_keys(
-                    context,
-                    &view.right,
-                    contribution,
-                    &view.join_keys,
-                    &table_columns,
-                    true,
-                )
-                .await
-            };
+                .await;
         }
         Err(report!("right join state lookup is unavailable"))
     }
@@ -4782,6 +4771,61 @@ impl IvmRuntime {
         );
         let materialized = context.read_batches(batches)?;
         Ok((materialized, restriction, true))
+    }
+
+    /// Probe a source with explicit positional key pairs.
+    ///
+    /// The contribution columns are renamed to unique probe-only names before
+    /// the lookup, so `mapped_input_columns` cannot reinterpret a crossed
+    /// pairing (`left.a = right.b`, `left.b = right.a`) as a name-based
+    /// reorder when both sides happen to share column names.
+    #[allow(clippy::too_many_arguments)]
+    async fn lookup_source_by_positional_join_keys(
+        &self,
+        context: &SessionContext,
+        table: &IvmTable,
+        contribution: DataFrame,
+        input_columns: &[String],
+        table_columns: &[String],
+        multi_match: bool,
+        null_safe: bool,
+    ) -> Result<DataFrame> {
+        let schema = contribution.schema().as_arrow().clone();
+        let mut expressions = Vec::with_capacity(input_columns.len());
+        let mut aliases = Vec::with_capacity(input_columns.len());
+        for (index, column) in input_columns.iter().enumerate() {
+            let mut alias = format!("__ivm_join_probe_{index}");
+            while schema.field_with_name(&alias).is_ok()
+                || table.schema.field_with_name(&alias).is_ok()
+                || aliases.iter().any(|existing: &String| existing == &alias)
+            {
+                alias.push('_');
+            }
+            expressions.push(col(column.as_str()).alias(alias.as_str()));
+            aliases.push(alias);
+        }
+        let contribution = contribution.select(expressions)?;
+        if null_safe {
+            self.lookup_source_by_join_keys_null_safe(
+                context,
+                table,
+                contribution,
+                &aliases,
+                table_columns,
+                multi_match,
+            )
+            .await
+        } else {
+            self.lookup_source_by_join_keys(
+                context,
+                table,
+                contribution,
+                &aliases,
+                table_columns,
+                multi_match,
+            )
+            .await
+        }
     }
 
     /// Read a source/MV as the keyed state for a join.  The contribution keys
@@ -6167,13 +6211,14 @@ impl IvmRuntime {
                             .collect::<Vec<_>>();
                         let contribution = delta_left.clone().select(keys)?.distinct()?;
                         lookup = Some(
-                            self.lookup_source_by_join_keys(
+                            self.lookup_source_by_positional_join_keys(
                                 &context,
                                 &view.right,
                                 contribution,
                                 &view.join_keys,
                                 right_join_keys,
                                 true,
+                                view.null_safe,
                             )
                             .await?,
                         );
@@ -6843,24 +6888,26 @@ impl IvmRuntime {
                             )?;
                     let from_delta = project_frame(from_delta, &delta_columns)?;
                     let from_source = self
-                        .lookup_source_by_join_keys(
+                        .lookup_source_by_positional_join_keys(
                             &context,
                             &view.right,
                             missing,
                             &view.join_keys,
                             &right_keys,
                             false,
+                            false,
                         )
                         .await?;
                     from_delta.union(from_source)?
                 }
                 None => {
-                    self.lookup_source_by_join_keys(
+                    self.lookup_source_by_positional_join_keys(
                         &context,
                         &view.right,
                         contribution,
                         &view.join_keys,
                         &right_keys,
+                        false,
                         false,
                     )
                     .await?
