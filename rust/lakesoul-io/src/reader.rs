@@ -1310,17 +1310,17 @@ fn text_index_only_stream(
     // Exact cover: a single split must have been built from every active file
     // of this bucket with the reader's CDC visibility identity; a multi-split
     // commit is trusted only when every split carries the non-CDC append-only
-    // clean-chain proof and the splits exactly cover the active files.  A CDC
-    // commit may instead append mutation-backed delta splits to a full base:
-    // the collector applies the mutation chain before top-k, so the candidate
-    // rows are exactly the visible rows at this snapshot.  Only then does the
-    // index row set equal the reader's visible snapshot.
+    // clean-chain proof and the splits exactly cover the active files.  A
+    // commit may instead append mutation-backed delta splits (CDC, or
+    // overlapping plain upserts on a non-CDC table): the collector applies
+    // the mutation chain before top-k, so the candidate rows are exactly the
+    // visible rows at this snapshot.  Only then does the index row set equal
+    // the reader's visible snapshot.
     let cdc_column = io_config.cdc_column();
     let cdc_column = (!cdc_column.is_empty()).then_some(cdc_column.as_str());
-    let mutation_cover = cdc_column.is_some()
-        && shards[0].mutation_head.is_some()
+    let mutation_cover = shards[0].mutation_head.is_some()
         && shards[0].mutation_records > 0
-        && lakesoul_text::text_cdc_incremental_ready(
+        && lakesoul_text::text_mutation_incremental_ready(
             &splits,
             io_config.files_slice(),
             cdc_column,

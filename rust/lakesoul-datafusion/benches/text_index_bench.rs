@@ -23,6 +23,8 @@
 //!       --scenario build --corpus docs.jsonl --queries queries.jsonl \
 //!       --qrels qrels.tsv --limit 100000 --work-dir /tmp/text-bench/msmarco
 
+#![recursion_limit = "256"]
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -147,6 +149,8 @@ struct Args {
     sql_cdc_tail: bool,
     sql_cdc_auto: bool,
     sql_cdc_overlap: bool,
+    sql_upsert_existing: bool,
+    gc_grace_seconds: u64,
     sql_residual: bool,
     sql_filter_only: bool,
     sql_select_body: bool,
@@ -194,6 +198,8 @@ impl Default for Args {
             sql_cdc_tail: false,
             sql_cdc_auto: false,
             sql_cdc_overlap: false,
+            sql_upsert_existing: false,
+            gc_grace_seconds: 3600,
             sql_residual: false,
             sql_filter_only: false,
             sql_select_body: false,
@@ -243,6 +249,8 @@ fn usage() -> String {
   --sql-cdc-tail                            SQL scenario creates a CDC table, builds the base index, then leaves rounds with CDC update/delete/insert operations deferred (CDC prefix + raw-touched tail hybrid; compare with --sql-residual for the exact fallback)
   --sql-cdc-auto                            SQL scenario creates a CDC table with automatic deferred maintenance: each round writes data, then a worker catch-up maintenance pass incrementally appends a CDC delta split (or consolidates when drift requires) and publishes its mutation chain; write and maintenance latency are reported separately (baseline for --sql-cdc-tail)
   --sql-cdc-overlap                         With --sql-cdc-auto, overlap each round's write with the previous round's worker catch-up (pipelined): the first write runs alone, later writes run while the prior catch-up is building; rounds_wall_ms shows the overlapped wall time
+  --sql-upsert-existing                     Non-CDC SQL scenario updates a rotating window of existing keys each round instead of appending new keys (plain upsert path; exercises non-CDC overlap/compaction and its query fallback)
+  --gc-grace-seconds <n>                    Text index GC grace period recorded in the table's management config (default 3600; 0 lets GC reclaim superseded files during a long run)
   --sql-residual                            SQL scenario adds a residual predicate (exact-row fallback path)
   --sql-filter-only                         SQL scenario uses a filter-only query (no relevance ordering; exact-id order LIMIT) instead of ORDER BY text_score
   --sql-select-body                         SQL scenario projects id and body (wide projection) instead of id only
@@ -332,6 +340,12 @@ fn parse_args() -> Result<Args, String> {
             "--sql-cdc-tail" => args.sql_cdc_tail = true,
             "--sql-cdc-auto" => args.sql_cdc_auto = true,
             "--sql-cdc-overlap" => args.sql_cdc_overlap = true,
+            "--sql-upsert-existing" => args.sql_upsert_existing = true,
+            "--gc-grace-seconds" => {
+                args.gc_grace_seconds = value()?
+                    .parse()
+                    .map_err(|e| format!("invalid gc-grace-seconds: {e}"))?
+            }
             "--sql-residual" => args.sql_residual = true,
             "--sql-filter-only" => args.sql_filter_only = true,
             "--sql-select-body" => args.sql_select_body = true,
@@ -425,6 +439,26 @@ fn parse_args() -> Result<Args, String> {
                 .to_string(),
         );
     }
+    if args.sql_upsert_existing
+        && (args.sql_cdc_tail
+            || args.sql_cdc_auto
+            || args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_defer_tail_updates
+            || args.sql_filter_only)
+    {
+        return Err(
+            "--sql-upsert-existing is the non-CDC plain-upsert scenario: do not combine it with CDC/tail/filter-only modes"
+                .to_string(),
+        );
+    }
+    if args.sql_upsert_existing && args.per_round > args.limit.max(1) {
+        return Err(
+            "--sql-upsert-existing requires --per-round <= --limit so one round updates distinct existing keys"
+                .to_string(),
+        );
+    }
     if args.queries.as_os_str().is_empty() {
         return Err("--queries is required".to_string());
     }
@@ -462,6 +496,7 @@ fn sanitize_query(query: &str) -> String {
 // Dataset
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Doc {
     key: u64,
     text: String,
@@ -579,13 +614,10 @@ impl Dataset {
     }
 
     /// Documents used as the update pool: everything after the base limit.
-    /// The loader stops at `limit`, so the pool is re-read lazily.
-    fn load_pool(args: &Args) -> Result<Vec<Doc>, String> {
-        // Held-out documents from the tail of the corpus (a disjoint id range
-        // from the base prefix), so appends simulate a distribution shift.
-        let capacity = args.rounds * args.per_round + 1024;
-        let mut tail: std::collections::VecDeque<Doc> =
-            std::collections::VecDeque::with_capacity(capacity);
+    /// Held-out documents from the tail of the corpus (a disjoint id range
+    /// from the base prefix), so appends simulate a distribution shift.
+    fn load_pool(args: &Args) -> Result<DocPool, String> {
+        let mut docs: Vec<Doc> = Vec::new();
         let mut seen = 0usize;
         for line in reader(&args.corpus)?.lines() {
             let line = line.map_err(|e| format!("read line: {e}"))?;
@@ -604,15 +636,60 @@ impl Dataset {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if tail.len() == capacity {
-                tail.pop_front();
-            }
-            tail.push_back(Doc {
+            docs.push(Doc {
                 key: key as u64,
                 text,
             });
         }
-        Ok(tail.into_iter().collect())
+        Ok(DocPool::new(docs))
+    }
+}
+
+/// A reusable pool of corpus documents for update/insert workloads.
+///
+/// The corpus tail is finite (3,183 documents for the SciFact benchmark with
+/// the default 2,000-document base).  A long-running benchmark needs many
+/// more updates than that: once the tail was drained, the old owner of this
+/// code fell back to one constant generated string, which made every query
+/// stop matching after ~18 rounds and silently turned later quality numbers
+/// into zeros.  Cycle the held-out documents instead, adding a unique suffix
+/// on every replay so that replayed keys are still distinct documents and
+/// query terms keep matching real corpus text.  The suffix tokens are not
+/// query terms, so BM25 ranking over the query terms stays meaningful.
+struct DocPool {
+    docs: Vec<Doc>,
+    next: usize,
+    generation: u64,
+    emitted: u64,
+}
+
+impl DocPool {
+    fn new(docs: Vec<Doc>) -> Self {
+        Self {
+            docs,
+            next: 0,
+            generation: 0,
+            emitted: 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<Doc> {
+        if self.docs.is_empty() {
+            return None;
+        }
+        let index = self.next;
+        self.next += 1;
+        if self.next >= self.docs.len() {
+            self.next = 0;
+            self.generation += 1;
+        }
+        let mut doc = self.docs[index].clone();
+        if self.generation > 0 {
+            self.emitted += 1;
+            doc.text
+                .push_str(&format!(" lakesoulcycle{}", self.emitted));
+        }
+        Some(doc)
     }
 }
 
@@ -936,9 +1013,10 @@ fn table_config(args: &Args, rebuild_mode: &str, ratio: f32) -> TextIndexTableCo
             shard_max_delta_ratio: 0.1,
             // Production defaults: superseded generations are collected
             // after the grace period, so index size includes files still
-            // protected for in-flight readers.
+            // protected for in-flight readers.  A long-run benchmark can pass
+            // `--gc-grace-seconds 0` to model the post-grace steady state.
             gc_enabled: true,
-            gc_grace_seconds: 3600,
+            gc_grace_seconds: args.gc_grace_seconds,
             gc_keep_generations: 1,
         },
     }
@@ -1118,6 +1196,15 @@ impl GtIndex {
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|hit| hit.id)
+            .collect())
+    }
+
+    /// Exact BM25 score of every matching live document for one query.
+    fn all_scores(&self, query: &str, limit: usize) -> Result<HashMap<u64, f32>, String> {
+        Ok(search_index(&self.index, query, limit)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|hit| (hit.id, hit.score))
             .collect())
     }
 }
@@ -1334,6 +1421,8 @@ struct SplitStats {
     generation: u64,
     splits: usize,
     indexed_docs: u64,
+    index_bytes: u64,
+    mutation_records: u32,
     max_delta_ratio: f32,
 }
 
@@ -1344,6 +1433,8 @@ async fn collect_stats(
     let mut generation = 0u64;
     let mut splits = 0usize;
     let mut indexed_docs = 0u64;
+    let mut index_bytes = 0u64;
+    let mut mutation_records = 0u32;
     let mut max_ratio = 0f32;
     for prefix in prefixes {
         let Some(view) = catalog
@@ -1355,6 +1446,12 @@ async fn collect_stats(
         };
         generation = generation.max(view.generation);
         splits += view.segments.len();
+        index_bytes += view
+            .segments
+            .iter()
+            .map(|split| split.file_size)
+            .sum::<u64>();
+        mutation_records += view.mutation_records;
         let total: u64 = view.segments.iter().map(|split| split.num_docs).sum();
         indexed_docs += total;
         let base = view
@@ -1370,6 +1467,8 @@ async fn collect_stats(
         generation,
         splits,
         indexed_docs,
+        index_bytes,
+        mutation_records,
         max_delta_ratio: max_ratio,
     })
 }
@@ -2006,14 +2105,16 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         clear_split_cache();
     }
 
-    let text_option = serde_json::json!([{
-        "column": DOC_COLUMN,
-        "tokenizer": args.tokenizer,
-        "with_positions": args.with_positions,
-        "stored": args.stored,
-    }])
-    .to_string()
-    .replace('\'', "''");
+    // The SQL table must carry the same management knobs as the native
+    // scenarios: `--gc-grace-seconds`, ratios and GC toggles are only
+    // effective on the server when they are part of the table property.
+    // Earlier revisions wrote only the tokenizer fields here, so a
+    // `--gc-grace-seconds 10` run silently used the 3600s default and never
+    // collected a superseded generation.
+    let text_option =
+        serde_json::to_string(&[table_config(args, "auto", args.max_delta_ratio)])
+            .map_err(|e| format!("serialize text index config: {e}"))?
+            .replace('\'', "''");
     let location = args
         .sql_s3_location
         .clone()
@@ -2194,6 +2295,21 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                 updates.push((key, text));
                 cdc_ops.push("insert");
             }
+        } else if args.sql_upsert_existing {
+            // Non-CDC plain upsert: each round rewrites a rotating window of
+            // existing keys.  The write path is the same `execute_upsert` as
+            // append-only rounds; only the key set differs, so maintenance
+            // sees an overlapping delta and the clean-chain proof is lost.
+            let mut live_keys: Vec<u64> = live.keys().copied().collect();
+            live_keys.sort_unstable();
+            for slot in 0..args.per_round {
+                let key = live_keys[(round * args.per_round + slot) % live_keys.len()];
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                live.insert(key, text.clone());
+                updates.push((key, text));
+            }
         } else {
             // `--sql-defer-tail-updates` turns later rounds into updates of
             // already-indexed keys (the tail touched-set case).  A multi-split
@@ -2358,6 +2474,21 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             .map(|query| gt.top_k(&query.text, QUALITY_K))
             .collect::<Result<_, _>>()?,
     };
+    // Every matching live document's exact BM25 score, used for a tie-aware
+    // top-k check: when many live documents share a score at the cutoff, any
+    // order among them is valid BM25 output and strict id overlap would report
+    // artificial ranking drift.
+    let gt_scores: Option<Vec<HashMap<u64, f32>>> = if filter_only {
+        None
+    } else {
+        Some(
+            dataset
+                .queries
+                .iter()
+                .map(|query| gt.all_scores(&query.text, live.len().max(1)))
+                .collect::<Result<_, _>>()?,
+        )
+    };
 
     let residual = if args.sql_residual { " AND id > 0" } else { "" };
     let projection = if args.sql_select_payload {
@@ -2459,7 +2590,73 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             .count() as f64
             / outcomes.len().max(1) as f64
     });
+    // Tie-aware recall@k: a returned id counts when its exact BM25 score is at
+    // least the exact k-th score.  With distinct scores this equals strict
+    // top-k overlap; with ties it measures ranking drift without penalising a
+    // different valid tie order.
+    let tie_aware_top_k_recall = gt_scores.as_ref().map(|scores_by_query| {
+        let mut total = 0.0;
+        for (outcome, scores) in outcomes.iter().zip(scores_by_query) {
+            let mut ordered: Vec<f32> = scores.values().copied().collect();
+            ordered.sort_by(|left, right| right.total_cmp(left));
+            let cutoff = ordered
+                .get(args.top_k.saturating_sub(1))
+                .copied()
+                .unwrap_or(f32::NEG_INFINITY);
+            let hits = outcome
+                .ids
+                .iter()
+                .take(args.top_k)
+                .filter(|id| scores.get(id).is_some_and(|score| *score >= cutoff - 1e-4))
+                .count();
+            total += hits as f64 / args.top_k.max(1) as f64;
+        }
+        total / outcomes.len().max(1) as f64
+    });
 
+    // Storage/amplification accounting: active catalog segments vs the files
+    // physically retained under the table directory (superseded splits and
+    // mutation sidecars stay until GC's grace period expires).
+    let catalog = bench_catalog().await?;
+    let index_prefixes: Vec<String> = (0..args.sql_hash_buckets)
+        .map(|bucket| {
+            format!(
+                "{}/_text_index/{DOC_COLUMN}/-5/{bucket}",
+                location.trim_end_matches('/')
+            )
+        })
+        .collect();
+    let active_stats = collect_stats(&catalog, &index_prefixes).await?;
+    let local_storage = (!location.starts_with("s3://")).then(|| {
+        let root = PathBuf::from(&location);
+        let text_index_dir = root.join("_text_index");
+        let data_files: Vec<String> = find_data_files(&root)
+            .into_iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let data_bytes: u64 = data_files
+            .iter()
+            .filter_map(|file| fs::metadata(file).ok())
+            .map(|meta| meta.len())
+            .sum();
+        (
+            index_size_bytes(&text_index_dir),
+            index_split_count(&text_index_dir),
+            data_files.len(),
+            data_bytes,
+        )
+    });
+    let (
+        text_index_retained_bytes,
+        text_index_retained_splits,
+        data_files_on_disk,
+        data_bytes_on_disk,
+    ) = match local_storage {
+        Some((bytes, splits, files, data_bytes)) => {
+            (Some(bytes), Some(splits), Some(files), Some(data_bytes))
+        }
+        None => (None, None, None, None),
+    };
     let summary = json!({
         "scenario": "sql",
         "table": table,
@@ -2475,6 +2672,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "cdc_tail": args.sql_cdc_tail,
         "cdc_auto": args.sql_cdc_auto,
         "cdc_overlap": args.sql_cdc_overlap,
+        "upsert_existing": args.sql_upsert_existing,
         "maintenance_mode": "deferred",
         "n_cdc_updated": cdc_updated,
         "n_cdc_deleted": cdc_deleted,
@@ -2499,6 +2697,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "uses_index": uses_index,
         "quality": {
             "recall_at_k_vs_exact_bm25": quality.recall_at_k,
+            "tie_aware_top_k_recall": tie_aware_top_k_recall,
             "ndcg_at_10": quality.ndcg_at_10,
             "recall_at_100": quality.recall_at_100,
             "mrr_at_10": quality.mrr_at_10,
@@ -2507,9 +2706,20 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "search": quality_json(&quality, &timing, &outcomes),
         "index_size_bytes": index_size_bytes(&work_dir),
         "index_splits": index_split_count(&work_dir),
+        "active_index_splits": active_stats.splits,
+        "active_index_bytes": active_stats.index_bytes,
+        "active_indexed_docs": active_stats.indexed_docs,
+        "active_mutation_records": active_stats.mutation_records,
+        "active_max_delta_ratio": active_stats.max_delta_ratio,
+        "text_index_retained_bytes": text_index_retained_bytes,
+        "text_index_retained_splits": text_index_retained_splits,
+        "data_files_on_disk": data_files_on_disk,
+        "data_bytes_on_disk": data_bytes_on_disk,
     });
 
-    let _ = client.drop_table(&table, "default").await;
+    if std::env::var_os("LAKESOUL_BENCH_KEEP_TABLE").is_none() {
+        let _ = client.drop_table(&table, "default").await;
+    }
     write_summary(args, &summary)?;
     Ok(summary)
 }

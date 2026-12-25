@@ -450,14 +450,54 @@ async fn write_text_mutation(
     }
 }
 
+/// Whether a resolved text commit is a sound base for another delta,
+/// validated over the files the commit already claims to cover.
+///
+/// The proof covers the commit's own file set rather than the whole active
+/// set, so a legacy full snapshot or an incremental commit with a pending
+/// tail both qualify.  Every covered file must still be active; otherwise the
+/// commit indexes rows that were rewritten away and must be rebuilt.  A
+/// caller that needs coverage of the whole active set (query readiness) still
+/// uses the public proof with all active files.
+///
+/// CDC commits use [`lakesoul_text::text_cdc_incremental_ready`].  A non-CDC
+/// commit uses [`lakesoul_text::text_mutation_incremental_ready`] when it has
+/// a mutation chain (overlapping plain upserts), and the existing
+/// [`lakesoul_text::text_index_only_cover`] proof otherwise (append-only clean
+/// chains and single exact-cover snapshots).
+pub(crate) fn text_base_ready(
+    view: &IndexCommitView<TextSplitEntry>,
+    active_files: &[String],
+    cdc_column: Option<&str>,
+) -> bool {
+    let covered: Vec<String> = view
+        .segments
+        .iter()
+        .flat_map(|split| split.data_files.iter().cloned())
+        .collect();
+    let active: HashSet<&str> = active_files.iter().map(String::as_str).collect();
+    if covered.is_empty() || !covered.iter().all(|file| active.contains(file.as_str())) {
+        return false;
+    }
+    if cdc_column.is_some() || view.mutation_head.is_some() || view.mutation_records > 0 {
+        lakesoul_text::text_mutation_incremental_ready(
+            &view.segments,
+            &covered,
+            cdc_column,
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        )
+    } else {
+        lakesoul_text::text_index_only_cover(&view.segments, &covered, None)
+    }
+}
+
 /// Whether a resolved CDC text commit is a sound base for another delta.
 ///
-/// The base proof is validated over the files the commit already claims to
-/// cover, so a legacy full snapshot or an incremental commit with a pending
-/// tail both qualify.  Every covered file must still be active; otherwise the
-/// commit indexes rows that were rewritten away and must be rebuilt.  A caller
-/// that needs coverage of the whole active set (query readiness) still uses
-/// [`lakesoul_text::text_cdc_incremental_ready`] with all active files.
+/// Non-CDC callers use [`text_base_ready`] instead.  Kept as the CDC-specific
+/// entry point because the CDC rebuild path treats a false proof as a
+/// correctness failure that must be repaired even in `rebuild_mode = none`.
 pub(crate) fn text_cdc_base_ready(
     view: &IndexCommitView<TextSplitEntry>,
     active_files: &[String],
@@ -561,36 +601,54 @@ async fn build_text_shard(
     }
     // Compaction: once the accumulated delta history of a shard
     // outweighs its compacted base, rebuild it from all active files
-    // into a single fresh split.  For CDC shards the same drift rule
-    // applies to delta documents, and the mutation sidecar's distinct
-    // stale keys are compared with the live document count so that
-    // delete-only histories also compact.  Analyzer changes, an
-    // unusable CDC base proof, and a fresh shard always force a full
-    // rebuild; a `rebuild_mode = none` CDC shard still repairs an
-    // unusable proof because correctness cannot be restored by
-    // appending another delta.
-    // The drift ratio comes from the commit already resolved above,
-    // so the rebuild decision costs no extra metadata round trip; only
-    // the CDC stale-key check reads the mutation sidecar.
-    let mut cdc_rebuild = false;
-    if ctx.cdc_mode && !config_mismatch {
+    // into a single fresh split.  The drift rule applies to both CDC and
+    // non-CDC shards; when a mutation chain exists, its distinct stale
+    // keys are also compared with the live document count so that
+    // delete-only and empty-text histories compact even though they add
+    // no delta documents.
+    //
+    // Analyzer changes, an unusable base proof, and a corrupt mutation
+    // chain force a rebuild.  CDC shards always repair an unusable proof
+    // because their query path fails closed; non-CDC shards repair one
+    // in auto mode (healing legacy overlapping chains and active-file
+    // rewrites), and always repair a corrupt chain because appending to
+    // it cannot restore a loadable chain.  A fresh shard is rebuilt by
+    // `plan_shard_build` regardless.
+    // The drift ratio comes from the commit already resolved above, so
+    // the rebuild decision costs no extra metadata round trip; only the
+    // mutation stale-key check reads the sidecar.
+    let mut proof_rebuild = false;
+    let mut stale_rebuild = false;
+    if !config_mismatch {
         match resolved.as_ref() {
-            None => cdc_rebuild = true,
+            None => {
+                // plan_shard_build turns a missing commit into a rebuild;
+                // keep the CDC flag for parity with the previous path.
+                proof_rebuild = ctx.cdc_mode;
+            }
             Some(view) => {
                 let active_files = full_shard_files.as_deref().unwrap_or(&[]);
-                let base_ready =
-                    text_cdc_base_ready(view, active_files, ctx.cdc_column.as_deref());
-                if !base_ready {
-                    cdc_rebuild = true;
-                } else {
+                let check_base =
+                    ctx.cdc_mode || (ctx.auto_rebuild && !active_files.is_empty());
+                if check_base {
+                    let base_ready = if ctx.cdc_mode {
+                        text_cdc_base_ready(view, active_files, ctx.cdc_column.as_deref())
+                    } else {
+                        text_base_ready(view, active_files, None)
+                    };
+                    if !base_ready {
+                        proof_rebuild = true;
+                    }
+                }
+                if !proof_rebuild {
                     // Validate the existing chain before extending it.
                     // A missing or corrupt sidecar must not be appended
                     // to even when `rebuild_mode = none`: that would
                     // commit a delta whose parent cannot be loaded, and
-                    // every query would fail closed until a full
-                    // rebuild.  Auto mode also reuses this loaded state
-                    // for the stale-key consolidation check below, so
-                    // the extra read is not on the benchmark's hot path.
+                    // every query would fall back until a full rebuild.
+                    // Auto mode also reuses this loaded state for the
+                    // stale-key consolidation check below, so the extra
+                    // read is not on the benchmark's hot path.
                     let istore = IndexStore::new(
                         ctx.store.clone(),
                         prefix.trim_end_matches('/').to_string(),
@@ -610,13 +668,23 @@ async fn build_text_shard(
                                     index = %prefix,
                                     "cannot load text mutation chain; rebuilding shard: {error}"
                                 );
-                                cdc_rebuild = true;
+                                proof_rebuild = true;
                                 None
                             }
                         },
-                        None => None,
+                        None => {
+                            if view.mutation_records != 0 {
+                                warn!(
+                                    index = %prefix,
+                                    "text mutation chain has {} records but no head; rebuilding shard",
+                                    view.mutation_records
+                                );
+                                proof_rebuild = true;
+                            }
+                            None
+                        }
                     };
-                    if !cdc_rebuild
+                    if !proof_rebuild
                         && ctx.auto_rebuild
                         && full_shard_files
                             .as_ref()
@@ -628,7 +696,7 @@ async fn build_text_shard(
                             &view.segments,
                             ctx.management.max_delta_ratio,
                         ) {
-                            cdc_rebuild = true;
+                            stale_rebuild = true;
                         } else if let Some(state) = &mutation_state {
                             // At or above the ratio: at the default
                             // ratio of 1.0 this fires when every
@@ -643,7 +711,7 @@ async fn build_text_shard(
                             // inserts live only in deltas, so such a
                             // shard re-establishes a base instead of
                             // growing splits forever.
-                            cdc_rebuild = live_docs > 0
+                            stale_rebuild = live_docs > 0
                                 && state.entry_count() as f32 / live_docs as f32
                                     >= ctx.management.max_delta_ratio;
                         }
@@ -652,22 +720,7 @@ async fn build_text_shard(
             }
         }
     }
-    let should_rebuild = if config_mismatch {
-        true
-    } else if ctx.cdc_mode {
-        cdc_rebuild
-    } else {
-        ctx.auto_rebuild
-            && full_shard_files
-                .as_ref()
-                .is_some_and(|files| !files.is_empty())
-            && resolved.as_ref().is_some_and(|view| {
-                lakesoul_text::drift_exceeds_threshold(
-                    &view.segments,
-                    ctx.management.max_delta_ratio,
-                )
-            })
-    };
+    let should_rebuild = config_mismatch || proof_rebuild || stale_rebuild;
     // The heal-from-scratch fallback below must read the whole shard,
     // not just the new files of a delta build.
     let rebuild_files = full_shard_files
@@ -756,14 +809,27 @@ async fn build_text_shard(
     // sidecar so a lost race does not accumulate orphan `.split`
     // objects until the GC grace window expires.
     let mut cleanup_splits = false;
-    let commit_result: Result<bool> = if commit_mode == CommitMode::Delta && ctx.cdc_mode
+    // A CDC delta always publishes a mutation sidecar (including
+    // delete-only/empty-text deltas).  A non-CDC overlapping delta does too:
+    // its raw keys hide superseded copies in earlier splits.  Non-CDC
+    // mutation keys without a split (an all-empty-text delta) are left as a
+    // pending tail instead of committing an uncovered mutation chain.
+    let mutation_delta = ctx.cdc_mode
+        || (!outcome.mutation_keys.is_empty() && !outcome.new_splits.is_empty());
+    let delta_kind = if ctx.cdc_mode {
+        "CDC"
+    } else {
+        "mutation-backed"
+    };
+    let commit_result: Result<bool> = if commit_mode == CommitMode::Delta
+        && mutation_delta
     {
         if outcome.new_splits.is_empty() && outcome.mutation_keys.is_empty() {
             Ok(false)
         } else {
             match plan.base.as_ref() {
                 None => Err(report!(
-                    "CDC text delta commit at '{prefix}' is missing its base commit"
+                    "{delta_kind} text delta commit at '{prefix}' is missing its base commit"
                 )),
                 Some(base) => {
                     let revision = base.version + 1;
@@ -847,7 +913,7 @@ async fn build_text_shard(
                                         cleanup_mutation = None;
                                     }
                                     report!(
-                                        "failed to commit CDC text delta at '{prefix}': {error}"
+                                        "failed to commit {delta_kind} text delta at '{prefix}': {error}"
                                     )
                                 })
                         }

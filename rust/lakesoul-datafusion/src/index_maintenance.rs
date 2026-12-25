@@ -23,7 +23,7 @@ use lakesoul_metadata::MetaDataClientRef;
 use lakesoul_metadata::index_catalog::IndexCommitView;
 use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_text::TextSplitEntry;
-use lakesoul_vector::rabitq::mutation::load_state;
+use lakesoul_vector::rabitq::mutation::{MutationState, load_state};
 use lakesoul_vector::rabitq::segment::IndexStore;
 use object_store::ObjectStore;
 use rootcause::compat::boxed_error::IntoBoxedError;
@@ -462,20 +462,22 @@ pub async fn text_target_health_with_options(
 
 /// Pending text-index shards for deferred maintenance.
 ///
-/// Non-CDC shards are pending when any active file is not covered.  A CDC
-/// shard is pending for its uncovered active files when its commit is a sound
-/// base: one CDC-visible snapshot, or a base plus mutation-backed delta splits
-/// covering the commit's own file set.  A legacy or structurally unusable CDC
-/// commit returns the full active file set so the builder performs a full
-/// rebuild.  A commit whose analyzer header differs from the current
-/// configuration is pending as a full shard rebuild even when every active
-/// file is already covered.
+/// A shard is pending for its uncovered active files when its commit is a
+/// sound base: one exact-cover snapshot, a clean append-only chain, or a base
+/// plus mutation-backed delta splits covering the commit's own file set.  CDC
+/// and non-CDC overlapping plain upserts share the mutation-backed shape.  A
+/// legacy or structurally unusable commit returns the full active file set so
+/// the builder performs a full rebuild; non-CDC shards only do that
+/// proactively in `auto` mode, while CDC shards must always repair the proof.
+/// A commit whose analyzer header differs from the current configuration is
+/// pending as a full shard rebuild even when every active file is already
+/// covered.
 ///
-/// Even a fully covered mutation-backed CDC shard is pending when its mutation
+/// Even a fully covered mutation-backed shard is pending when its mutation
 /// chain cannot be loaded (sidecar missing, truncated, or structurally
 /// invalid).  This lets the maintenance worker proactively heal a broken
 /// chain on the next pass instead of waiting for a new write or a query to
-/// fail closed.  The chain is only read for shards that have no uncovered
+/// fall back.  The chain is only read for shards that have no uncovered
 /// files; a shard with a pending tail is already rebuilt and the builder
 /// validates the chain before appending to it.
 async fn pending_for_text_column(
@@ -486,23 +488,26 @@ async fn pending_for_text_column(
     object_store_options: &SecretMap,
 ) -> HashMap<String, (Vec<String>, u64)> {
     let expected = config.to_text_index_config();
-    // Read the chain from the same store the builder writes.  A failure to
-    // construct it is logged lazily by the chain check so shards without a
-    // chain can still be inspected.
-    let store: Option<Arc<dyn ObjectStore>> = if cdc_column.is_some() {
+    // Read the chain from the same store the builder writes.  Both CDC and
+    // non-CDC overlapping deltas carry mutation chains, so the store is
+    // needed regardless of the table's CDC mode.  A failure to construct it
+    // is logged lazily by the chain check so shards without a chain can
+    // still be inspected.
+    let store: Option<Arc<dyn ObjectStore>> = if all_files.is_empty() {
+        None
+    } else {
         match crate::index::store_for_files(&all_files[0], object_store_options) {
             Ok(store) => Some(store),
             Err(error) => {
                 warn!(
                     column = %config.column,
-                    "failed to open the text index object store; mutation-backed CDC shards will be rebuilt: {error}"
+                    "failed to open the text index object store; mutation-backed shards will be rebuilt: {error}"
                 );
                 None
             }
         }
-    } else {
-        None
     };
+    let auto_rebuild = config.management.rebuild_mode.eq_ignore_ascii_case("auto");
     let mut pending: HashMap<String, (Vec<String>, u64)> = HashMap::new();
     for (prefix, files) in
         group_files_by_shard(all_files, IndexKind::Text, &config.column)
@@ -516,28 +521,49 @@ async fn pending_for_text_column(
                         "text index analyzer configuration changed; rebuilding the shard"
                     );
                     files.clone()
-                } else if cdc_column.is_some() {
-                    if !crate::text_index::text_cdc_base_ready(&view, &files, cdc_column)
-                    {
+                } else {
+                    // CDC shards always repair a bad proof.  Non-CDC shards
+                    // repair one in auto mode: this heals legacy overlapping
+                    // chains and active-file rewrites, while `rebuild_mode =
+                    // none` keeps its append-only contract (a corrupt chain
+                    // is still healed below because appending cannot load it).
+                    let base_ready = if cdc_column.is_some() {
+                        crate::text_index::text_cdc_base_ready(&view, &files, cdc_column)
+                    } else if auto_rebuild {
+                        crate::text_index::text_base_ready(&view, &files, None)
+                    } else {
+                        true
+                    };
+                    if !base_ready {
                         files.clone()
                     } else {
                         let missing = pending_shard_files(&files, &view.segments);
-                        if missing.is_empty()
-                            && view.mutation_head.is_some()
-                            && !text_mutation_chain_usable(store.as_ref(), &prefix, &view)
+                        if missing.is_empty() {
+                            // A fully covered shard still needs repair when its
+                            // mutation chain cannot be loaded: maintenance must
+                            // heal the chain proactively rather than leaving
+                            // every query to fall back until the next write.
+                            // Auto compaction remains write-triggered (the
+                            // builder checks drift and stale keys before
+                            // appending); a read-only health check must not
+                            // report a proven, query-ready shard as pending just
+                            // because it is eligible for a future compaction.
+                            match load_text_mutation_state(store.as_ref(), &prefix, &view)
                                 .await
-                        {
-                            warn!(
-                                index = %prefix,
-                                "text mutation chain is unusable; rebuilding the shard"
-                            );
-                            files.clone()
+                            {
+                                Ok(_) => missing,
+                                Err(error) => {
+                                    warn!(
+                                        index = %prefix,
+                                        "text mutation chain is unusable; rebuilding the shard: {error}"
+                                    );
+                                    files.clone()
+                                }
+                            }
                         } else {
                             missing
                         }
                     }
-                } else {
-                    pending_shard_files(&files, &view.segments)
                 }
             }
             Err(error) => {
@@ -552,33 +578,42 @@ async fn pending_for_text_column(
     pending
 }
 
-/// Whether the mutation chain named by a CDC text commit can be loaded at the
-/// commit's version.  A commit without a chain needs no sidecar.  Any
-/// structural error or missing object is treated as unusable so maintenance
-/// rebuilds the whole shard from current active files.
-async fn text_mutation_chain_usable(
+/// Load the mutation chain named by a text commit at the commit's version.
+///
+/// A commit without a chain or record reports `Ok(None)`.  A head without
+/// records, a commit with records but no head, a missing store, or any
+/// structural error is an error so maintenance rebuilds the whole shard from
+/// current active files instead of trusting a broken chain.
+async fn load_text_mutation_state(
     store: Option<&Arc<dyn ObjectStore>>,
     prefix: &str,
     view: &IndexCommitView<TextSplitEntry>,
-) -> bool {
+) -> std::result::Result<Option<MutationState>, String> {
     let Some(head) = view.mutation_head.as_deref() else {
-        return view.mutation_records == 0;
+        return if view.mutation_records == 0 {
+            Ok(None)
+        } else {
+            Err(format!(
+                "commit lists {} mutation records without a head",
+                view.mutation_records
+            ))
+        };
     };
     if view.mutation_records == 0 {
-        return false;
+        return Err("commit has a mutation head but zero records".to_string());
     }
     let Some(store) = store else {
-        return false;
+        return Err("no object store available to load the mutation chain".to_string());
     };
     let istore = IndexStore::new(store.clone(), prefix.trim_end_matches('/').to_string());
-    match load_state(&istore, Some(head), view.mutation_records, view.version).await {
-        Ok(_) => true,
-        Err(error) => {
+    load_state(&istore, Some(head), view.mutation_records, view.version)
+        .await
+        .map(Some)
+        .map_err(|error| {
             debug!(
                 index = %prefix,
                 "text mutation chain failed validation: {error}"
             );
-            false
-        }
-    }
+            format!("text mutation chain failed validation: {error}")
+        })
 }

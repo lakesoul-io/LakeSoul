@@ -18,7 +18,8 @@ use std::sync::Arc;
 use lakesoul_common::IndexKind;
 use lakesoul_text::{
     DEFAULT_WRITER_MEMORY_BUDGET, TextError, TextIndexConfig, TextSplitEntry,
-    TextSplitMode, TextSplitWriter, splits_form_clean_chain, write_split,
+    TextSplitMode, TextSplitWriter, splits_form_clean_chain,
+    text_mutation_incremental_ready, write_split,
 };
 use object_store::ObjectStore;
 use rootcause::report;
@@ -42,10 +43,12 @@ pub struct TextBuildOutcome {
     /// New splits only: the delta split of an incremental build, or the
     /// replacement splits of a rebuild.
     pub new_splits: Vec<TextSplitEntry>,
-    /// CDC delta primary keys whose older indexed copies must be invalidated
-    /// by the commit mutation chain.  Includes delete tombstones and rows
-    /// whose text is empty, in addition to rows that produced documents.
-    /// Empty for full rebuilds and non-CDC builds.
+    /// Primary keys whose older indexed copies must be invalidated by the
+    /// commit mutation chain.  For a CDC delta this includes delete tombstones
+    /// and rows whose text is empty; for a non-CDC overlapping delta it is
+    /// every primary key in the delta (a superset of the keys that actually
+    /// exist in earlier splits).  Empty for full rebuilds and append-only
+    /// clean-chain deltas.
     pub mutation_keys: Vec<u64>,
 }
 
@@ -180,6 +183,32 @@ impl TextShardIndexBuilder {
                     .segments_as::<TextSplitEntry>()
                     .is_ok_and(|splits| splits_form_clean_chain(&splits)),
             };
+        // A non-CDC overlapping delta may start or extend a mutation chain
+        // only when the base commit is dead-document-free (a clean chain or a
+        // single trusted snapshot) or already carries a valid mutation chain.
+        // Appending mutation keys to a legacy overlapping chain without a
+        // sidecar would let the new proof trust those older stale documents.
+        let base_allows_mutation = match &self.base {
+            Some(base) => match base.segments_as::<TextSplitEntry>() {
+                Ok(splits) if base.mutation_head.is_some() => {
+                    let covered: Vec<String> = splits
+                        .iter()
+                        .flat_map(|split| split.data_files.iter().cloned())
+                        .collect();
+                    text_mutation_incremental_ready(
+                        &splits,
+                        &covered,
+                        None,
+                        base.mutation_head.as_deref(),
+                        base.mutation_records,
+                        base.version,
+                    )
+                }
+                Ok(splits) => splits_form_clean_chain(&splits) || splits.len() == 1,
+                Err(_) => false,
+            },
+            _ => false,
+        };
         let mut base_membership: Option<Arc<CachedTextShard>> = None;
         if clean_chain && let Some(base) = &self.base {
             let identity = store_identity(&self.store, Some(&self.object_store_options));
@@ -256,6 +285,19 @@ impl TextShardIndexBuilder {
                 }
             }
         };
+        // A non-CDC delta that failed the clean-chain proof (an existing key
+        // was touched, the input was unordered, or the previous chain was
+        // already mutation-backed) publishes mutation keys for every primary
+        // key in the delta, including rows whose text became empty and
+        // therefore produced no document.  The commit records those keys in
+        // the mutation chain, and the query collector hides older copies
+        // before top-k, mirroring the CDC path for plain upsert tables.
+        let mutation_keys =
+            if !cdc_mode && self.base.is_some() && !clean_chain && base_allows_mutation {
+                self.read_pk_ids().await?
+            } else {
+                Vec::new()
+            };
         // Coverage bookkeeping: the split indexes exactly these data files.
         split.data_files = self.file_paths.clone();
         split.cdc_visibility_complete = self.cdc_column.is_some();
@@ -266,13 +308,14 @@ impl TextShardIndexBuilder {
             index_prefix,
             docs = split.num_docs,
             bytes = split.file_size,
+            mutation_keys = mutation_keys.len(),
             "text index split built"
         );
         Ok(TextBuildOutcome {
             index_prefix,
             header,
             new_splits: vec![split],
-            mutation_keys: Vec::new(),
+            mutation_keys,
         })
     }
 
@@ -506,6 +549,33 @@ impl TextShardIndexBuilder {
                 report!("failed to finish text index split at '{index_prefix}': {error}")
             })?;
         Ok(StreamingAttempt::Built(split))
+    }
+
+    /// Read every primary key in the delta files, including rows whose text
+    /// is empty and rows that CDC delete filtering would drop.  Non-CDC
+    /// overlapping deltas need the raw key set to hide older index copies.
+    fn read_pk_ids<'a>(&'a self) -> LocalBoxFuture<'a, Result<Vec<u64>>> {
+        let future: LocalBoxFuture<'a, Result<Vec<u64>>> =
+            Box::pin(Self::read_pk_ids_impl(self));
+        future
+    }
+
+    async fn read_pk_ids_impl(&self) -> Result<Vec<u64>> {
+        let batches = read_shard_batches_with_cdc(
+            &self.file_paths,
+            std::slice::from_ref(&self.pk_column),
+            std::slice::from_ref(&self.config.column_name),
+            &self.object_store_options,
+            self.default_fs.as_deref(),
+            None,
+            false,
+        )
+        .await?;
+        let mut ids = Vec::new();
+        for batch in &batches {
+            ids.extend(collect_pk_ids(batch, &self.pk_column)?);
+        }
+        Ok(ids)
     }
 
     fn read_documents<'a>(&'a self) -> LocalBoxFuture<'a, Result<Vec<(u64, String)>>> {

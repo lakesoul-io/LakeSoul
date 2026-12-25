@@ -809,6 +809,505 @@ async fn text_index_compacts_drifted_shards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_cdc_empty_text_update_stays_pending_and_catches_up() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_non_cdc_empty_pending";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[
+            (1, "apple one"),
+            (2, "banana two"),
+            (3, "uniqueemerald three"),
+            (4, "date four"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    // Updating a row to empty text produces no document, so the delta cannot
+    // publish a split.  It stays a pending tail: no empty split is added to
+    // the index, and queries must still hide the base document for key 3.
+    table.execute_upsert(batch(&[(3, "")])).await.unwrap();
+    assert_eq!(
+        catch_up_text_index(&client, table_name).await,
+        0,
+        "an empty-text-only delta has no split to publish"
+    );
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "the pending empty update must not grow the index"
+    );
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 1);
+    assert!(
+        view.mutation_head.is_none() && view.mutation_records == 0,
+        "no mutation chain is published without a split"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let match_ids = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') order by id limit 20"
+        )
+    };
+    let exact_match_ids = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 20"
+        )
+    };
+    for term in ["uniqueemerald", "apple", "banana", "date"] {
+        assert_eq!(
+            query_ids(&ctx, &match_ids(term)).await,
+            query_ids(&ctx, &exact_match_ids(term)).await,
+            "pending empty-text tail must hide superseded rows for '{term}'"
+        );
+    }
+    assert!(
+        query_ids(&ctx, &match_ids("uniqueemerald"))
+            .await
+            .is_empty(),
+        "the emptied row must not match its old body"
+    );
+
+    // A later non-empty write catches up both pending files.  The mutation
+    // chain covers the empty-text key as well as the new row, so the old base
+    // document stays hidden and the shard becomes index-only again.
+    table
+        .execute_upsert(batch(&[(5, "uniqueemerald five")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 2);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 2);
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(
+        view.mutation_head.is_some() && view.mutation_records > 0,
+        "catching up a pending empty-text update must publish mutation keys"
+    );
+    assert!(
+        lakesoul_text::text_mutation_incremental_ready(
+            &view.segments,
+            &active,
+            None,
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "the mutation chain must cover the base and both pending data files"
+    );
+    let ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let exact_ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    for term in ["uniqueemerald", "apple", "banana"] {
+        assert_eq!(
+            query_ids_in_order(&ctx, &ordered(term)).await,
+            query_ids_in_order(&ctx, &exact_ordered(term)).await,
+            "mutation-backed catch-up must rank exactly for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &match_ids("uniqueemerald")).await,
+        vec![5],
+        "only the new non-empty row remains for the emptied term"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_non_cdc_mutation_empty_tail";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[
+            (1, "apple one"),
+            (2, "banana two"),
+            (3, "uniqueemerald three"),
+            (4, "date four"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    // Build a mutation-backed prefix: overlap the clean base with two updates
+    // and one insert.
+    table
+        .execute_upsert(batch(&[
+            (1, "apple one revised"),
+            (2, "banana two revised"),
+            (5, "elder five"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 2);
+    assert!(view.mutation_head.is_some() && view.mutation_records > 0);
+
+    // An empty-text-only update stays pending: no split is written, so the
+    // mutation-backed prefix must still be proven over its covered files for
+    // the pending-tail hybrid path.
+    table.execute_upsert(batch(&[(3, "")])).await.unwrap();
+    assert_eq!(catch_up_text_index(&client, table_name).await, 0);
+    assert_eq!(
+        split_count(table_name),
+        2,
+        "the pending empty update must not grow the index"
+    );
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let pending = lakesoul_common::index::pending_shard_files(&active, &view.segments);
+    let covered: Vec<String> = active
+        .iter()
+        .filter(|file| !pending.contains(*file))
+        .cloned()
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        lakesoul_text::text_mutation_incremental_ready(
+            &view.segments,
+            &covered,
+            None,
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "the mutation-backed prefix must be proven over its covered files"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let match_ids = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') order by id limit 20"
+        )
+    };
+    let exact_match_ids = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 20"
+        )
+    };
+    for term in ["apple", "banana", "uniqueemerald", "date", "elder"] {
+        assert_eq!(
+            query_ids(&ctx, &match_ids(term)).await,
+            query_ids(&ctx, &exact_match_ids(term)).await,
+            "pending empty-text tail over a mutation prefix must hide stale rows for '{term}'"
+        );
+    }
+    assert_eq!(query_ids(&ctx, &match_ids("apple")).await, vec![1]);
+    assert_eq!(query_ids(&ctx, &match_ids("banana")).await, vec![2]);
+    assert_eq!(query_ids(&ctx, &match_ids("elder")).await, vec![5]);
+    assert!(
+        query_ids(&ctx, &match_ids("uniqueemerald"))
+            .await
+            .is_empty(),
+        "the emptied row must not match its old body"
+    );
+    let ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let exact_ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    for term in ["apple", "banana", "elder"] {
+        assert_eq!(
+            query_ids_in_order(&ctx, &ordered(term)).await,
+            query_ids_in_order(&ctx, &exact_ordered(term)).await,
+            "pending mutation prefix ordering must match exact ranking for '{term}'"
+        );
+    }
+    // Wide projections materialise full rows from the mutation-backed prefix
+    // and the exact tail; stale base bodies must never leak into the result.
+    let wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let exact_wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    for term in ["apple", "banana", "elder"] {
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term)).await,
+            query_id_bodies(&ctx, &exact_wide(term)).await,
+            "pending mutation prefix wide results must match exact rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_id_bodies(&ctx, &wide("apple")).await,
+        vec![(1, "apple one revised".to_string())],
+        "the stale base body must be replaced by the latest body"
+    );
+
+    // A later non-empty write catches up the empty pending file together with
+    // the new row, and the chain covers every active file again.
+    table
+        .execute_upsert(batch(&[(6, "newterm six")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let view = latest_text_commit(&client, table_name).await;
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert_eq!(view.segments.len(), 3);
+    assert!(
+        lakesoul_text::text_mutation_incremental_ready(
+            &view.segments,
+            &active,
+            None,
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "catch-up must cover the base, the mutation delta, and both pending files"
+    );
+    assert_eq!(
+        query_ids(&ctx, &match_ids("newterm")).await,
+        vec![6],
+        "the later non-empty write becomes visible after catch-up"
+    );
+    assert!(
+        query_ids(&ctx, &match_ids("uniqueemerald"))
+            .await
+            .is_empty()
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_cdc_mutation_stale_ratio_compacts_without_doc_drift() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_non_cdc_stale_compaction";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, String)> = (1u64..=20)
+        .map(|id| (id, format!("oldterm row{id}")))
+        .collect();
+    let base_refs: Vec<(u64, &str)> = base_rows
+        .iter()
+        .map(|(id, text)| (*id, text.as_str()))
+        .collect();
+    table.execute_upsert(batch(&base_refs)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    // Round 1 clears ten base rows and adds one new document.  Delta documents
+    // are only 1/20 of the base, so the document drift ratio is far below the
+    // default 1.0 threshold; the mutation stale-key ratio is 11/21.
+    let mut first: Vec<(u64, String)> =
+        (1u64..=10).map(|id| (id, String::new())).collect();
+    first.push((100, "newterm alpha".to_string()));
+    let first_refs: Vec<(u64, &str)> = first
+        .iter()
+        .map(|(id, text)| (*id, text.as_str()))
+        .collect();
+    table.execute_upsert(batch(&first_refs)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        2,
+        "first delta must append one split"
+    );
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 2);
+    assert!(
+        view.mutation_head.is_some() && view.mutation_records > 0,
+        "the overlapping delta must publish a mutation chain"
+    );
+
+    // Round 2 clears the remaining ten base rows and adds one new document.
+    // The mutation chain now has 22 distinct keys for 22 live documents, but
+    // the crossing write itself only sees the pre-commit 11/21 ratio.  The
+    // next write sees stale-key consolidation while delta docs are only 2/20
+    // of the base, so the rebuild is driven by stale keys rather than drift.
+    let mut second: Vec<(u64, String)> =
+        (11u64..=20).map(|id| (id, String::new())).collect();
+    second.push((101, "newterm beta".to_string()));
+    let second_refs: Vec<(u64, &str)> = second
+        .iter()
+        .map(|(id, text)| (*id, text.as_str()))
+        .collect();
+    table.execute_upsert(batch(&second_refs)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    // The delta build compares the pre-commit chain against the pre-commit
+    // live corpus, so the crossing write itself appends a delta.  A covered,
+    // query-ready shard is not reported pending; the next write sees the stale
+    // ratio of 22/22 and compacts before appending.
+    assert_eq!(
+        catch_up_text_index(&client, table_name).await,
+        0,
+        "a covered shard stays caught up until the next write triggers compaction"
+    );
+    table
+        .execute_upsert(batch(&[
+            (100, "newterm alpha revised"),
+            (102, "newterm gamma"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("text index commit");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "stale mutation keys must consolidate a non-CDC shard even when delta docs are few"
+    );
+    assert_eq!(
+        view.segments[0].num_docs, 3,
+        "the rebuild drops the twenty emptied rows and keeps all three new documents"
+    );
+    assert!(
+        view.segments[0].clean_chain,
+        "a full rebuild with no overlapping rows establishes a clean chain"
+    );
+    assert!(
+        view.mutation_head.is_none() && view.mutation_records == 0,
+        "compaction must clear the mutation chain"
+    );
+    assert!(
+        view.generation >= 2,
+        "stale-key compaction publishes a new generation"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    assert!(
+        query_ids(
+            &ctx,
+            &format!("select id from {base} where text_match(body, 'oldterm') order by id limit 50")
+        )
+        .await
+        .is_empty(),
+        "compaction must remove all superseded oldterm documents"
+    );
+    let ordered = format!(
+        "select id from {base} where text_match(body, 'newterm') \
+         order by text_score(body, 'newterm') desc limit 10"
+    );
+    let exact_ordered = format!(
+        "select id from {base} where text_match(body, 'newterm') and id >= 1 \
+         order by text_score(body, 'newterm') desc limit 10"
+    );
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'newterm') order by id limit 10"
+            )
+        )
+        .await,
+        vec![100, 101, 102],
+        "all three new documents survive compaction"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered).await,
+        query_ids_in_order(&ctx, &exact_ordered).await,
+        "post-compaction ordering must match the exact live ranking"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_text_search_orders_by_bm25() {
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
     let table_name = "text_search_sql_order";
@@ -4579,6 +5078,21 @@ async fn clean_multi_split_append_only_is_index_only_and_overlap_invalidates_cha
         &active,
         None
     ));
+    assert!(
+        view.mutation_head.is_some() && view.mutation_records > 0,
+        "an overlapping non-CDC delta must publish a mutation chain"
+    );
+    assert!(
+        lakesoul_text::text_mutation_incremental_ready(
+            &view.segments,
+            &active,
+            None,
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "clean prefix plus mutation-backed delta must cover every active file"
+    );
     for term in ["apple banana", "banana", "cherry", "date"] {
         let fast = query_ids(
             &ctx,
@@ -4620,6 +5134,14 @@ async fn clean_multi_split_append_only_is_index_only_and_overlap_invalidates_cha
         .await,
         vec![202]
     );
+    for (term, k) in [("apple banana", 5), ("banana", 6), ("cherry", 4)] {
+        let fast = query_ids_in_order(&ctx, &ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            fast, exact,
+            "mutation-backed non-CDC index-only must match exact ranking for '{term}'"
+        );
+    }
 
     // An update to empty text produces no new document for that key, but it
     // still makes the base split's document stale.  The raw-PK check must
@@ -4640,6 +5162,25 @@ async fn clean_multi_split_append_only_is_index_only_and_overlap_invalidates_cha
     assert!(
         !view.segments[4].clean_chain,
         "an update to empty text must invalidate the clean chain via its raw PK"
+    );
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(
+        view.mutation_head.is_some() && view.mutation_records > 0,
+        "empty-text overlap must extend the mutation chain"
+    );
+    assert!(
+        lakesoul_text::text_mutation_incremental_ready(
+            &view.segments,
+            &active,
+            None,
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "mutation chain must cover the empty-text update's data file"
     );
     let apple_ids = query_ids(
         &ctx,
@@ -4703,6 +5244,10 @@ async fn clean_multi_split_append_only_is_index_only_and_overlap_invalidates_cha
     assert!(
         view.segments[0].clean_chain,
         "full rebuild from merged visible rows must be clean"
+    );
+    assert!(
+        view.mutation_head.is_none() && view.mutation_records == 0,
+        "a full rebuild must clear the non-CDC mutation chain"
     );
     assert_eq!(
         view.segments[0].num_docs, 141,

@@ -61,7 +61,7 @@ use lakesoul_io::text::verify::TEXT_SCORE_FIELD;
 use lakesoul_metadata::index_catalog::IndexCatalog;
 use lakesoul_text::{
     TextIndexConfig, TextSplitEntry, splits_cover_exactly_for,
-    text_cdc_incremental_ready, text_index_only_cover,
+    text_cdc_incremental_ready, text_index_only_cover, text_mutation_incremental_ready,
 };
 
 use super::vector_search_exec::{
@@ -87,17 +87,18 @@ struct ReaderConfig {
     /// healthy+pending hybrid carries an empty tail.
     prefix_tail: Option<PrefixTail>,
     /// The bucket is fully covered by a mutation-free index or by a
-    /// mutation-backed CDC incremental commit and can join a mixed
-    /// healthy+pending hybrid as an empty-tail participant.
+    /// mutation-backed incremental commit (CDC or non-CDC overlapping plain
+    /// upserts) and can join a mixed healthy+pending hybrid as an empty-tail
+    /// participant.
     hybrid_healthy: bool,
     /// A healthy bucket proves dead-document-free coverage after mutation
     /// filtering for the PK/score index-only fast path: either
     /// `text_index_only_cover` (a single exact split, or a clean append-only
-    /// non-CDC multi-split chain), or a CDC commit whose mutation chain
-    /// (`text_cdc_incremental_ready`) hides stale base documents before
+    /// non-CDC multi-split chain), or a commit whose mutation chain
+    /// (`text_mutation_incremental_ready`) hides stale base documents before
     /// top-k.  A wide projection may only reuse the index-only ranking for
     /// healthy participants when this holds; a legacy/overlapping non-CDC
-    /// multi-split bucket without the clean proof still needs full-row
+    /// multi-split bucket without either proof still needs full-row
     /// rescoring even though its files are exactly partitioned.
     healthy_index_only: bool,
     /// The reader configuration is the PK/score index-only fast path.  A
@@ -1398,8 +1399,22 @@ impl LakeSoulTextSearchExec {
                     // current change column: either one CDC-visible snapshot
                     // split, or a base plus mutation-backed deltas whose
                     // mutation chain filters stale base documents before top-k
-                    // (`text_cdc_incremental_ready`).  Non-CDC prefixes keep the
-                    // single/multi-split exact-cover rules.
+                    // (`text_cdc_incremental_ready`).  A non-CDC mutation-backed
+                    // prefix has the same stale-document problem on overlapping
+                    // plain upserts and uses the shared mutation proof; an
+                    // append-only or legacy prefix keeps the exact-cover rules.
+                    let mutation_prefix = !covered.is_empty()
+                        && cdc_column.is_none()
+                        && view.mutation_head.is_some()
+                        && view.mutation_records > 0
+                        && text_mutation_incremental_ready(
+                            &view.segments,
+                            &covered,
+                            None,
+                            view.mutation_head.as_deref(),
+                            view.mutation_records,
+                            view.version,
+                        );
                     let prefix_proof = if cdc_column.is_some() {
                         !covered.is_empty()
                             && text_cdc_incremental_ready(
@@ -1410,6 +1425,8 @@ impl LakeSoulTextSearchExec {
                                 view.mutation_records,
                                 view.version,
                             )
+                    } else if mutation_prefix {
+                        true
                     } else {
                         splits_cover_exactly_for(&view.segments, &covered, None)
                     };
@@ -1427,23 +1444,22 @@ impl LakeSoulTextSearchExec {
                             .collect::<Vec<_>>();
                         if tail.len() == pending.len() {
                             // A mutation-free single exact-cover split has no
-                            // dead documents; a CDC mutation-backed prefix has
-                            // stale base documents but the collector filters
-                            // them through the mutation chain before top-k.
-                            // Either way the prefix can keep the PK/score
-                            // index-only reader schema and be scored against the
-                            // shared hybrid statistics.  A non-CDC multi-split
-                            // prefix qualifies only when every split carries the
-                            // append-only clean-chain proof; legacy/overlapping
-                            // prefixes still read full rows because their older
-                            // splits may hold dead documents.  A mixed full-row
-                            // rebuild (hybrid_participant) opts out for exact
-                            // full-row rescoring.
-                            let prefix_clean = if cdc_column.is_some() {
-                                true
-                            } else {
-                                text_index_only_cover(&view.segments, &covered, None)
-                            };
+                            // dead documents; a mutation-backed prefix (CDC or
+                            // non-CDC overlapping plain upsert) has stale base
+                            // documents but the collector filters them through
+                            // the mutation chain before top-k.  Either way the
+                            // prefix can keep the PK/score index-only reader
+                            // schema and be scored against the shared hybrid
+                            // statistics.  A non-CDC append-only prefix
+                            // qualifies only when every split carries the
+                            // clean-chain proof; a legacy overlapping prefix
+                            // without a mutation chain still reads full rows
+                            // because its older splits may hold dead documents.
+                            // A mixed full-row rebuild (hybrid_participant) opts
+                            // out for exact full-row rescoring.
+                            let prefix_clean = cdc_column.is_some()
+                                || mutation_prefix
+                                || text_index_only_cover(&view.segments, &covered, None);
                             prefix_index_only = !hybrid_participant
                                 && ordered_reader_schema.is_some()
                                 && prefix_clean;
@@ -1477,16 +1493,16 @@ impl LakeSoulTextSearchExec {
                 }
                 index_only_eligible = false;
             } else {
-                // A mutation-free exact-cover commit, or a CDC commit whose
+                // A mutation-free exact-cover commit, or a mutation-backed
+                // commit (CDC or non-CDC overlapping plain upsert) whose
                 // mutation chain lets the collector hide stale base documents
                 // before top-k.  Both can rank index-only for narrow queries
                 // and materialise only the global top-k rows for wide ones.
-                let mutation_cover = cdc_column.is_some()
-                    && view.mutation_head.is_some()
+                let mutation_cover = view.mutation_head.is_some()
                     && view.mutation_records > 0
-                    && text_index_cdc_proof_ready(
-                        &file_uris,
+                    && text_mutation_incremental_ready(
                         &view.segments,
+                        &file_uris,
                         cdc_column,
                         view.mutation_head.as_deref(),
                         view.mutation_records,
@@ -1506,12 +1522,12 @@ impl LakeSoulTextSearchExec {
                 {
                     // This bucket can participate in a mixed healthy+pending
                     // hybrid when another bucket has a pending tail, and an
-                    // all-healthy wide query may rank it index-only.  A
-                    // disjoint but overlapping non-CDC multi-split chain keeps
-                    // `healthy_index_only = false` and stays on the full-row
-                    // path; CDC mutation-bearing commits are covered because
-                    // the index-only collector applies their mutation chain
-                    // before top-k.
+                    // all-healthy wide query may rank it index-only.  A legacy
+                    // overlapping non-CDC multi-split chain without a mutation
+                    // chain keeps `healthy_index_only = false` and stays on the
+                    // full-row path; mutation-bearing commits (CDC or non-CDC)
+                    // are covered because the index-only collector applies
+                    // their mutation chain before top-k.
                     hybrid_healthy = true;
                     healthy_index_only =
                         text_index_only_cover(&view.segments, &file_uris, cdc_column)
@@ -1555,16 +1571,16 @@ impl LakeSoulTextSearchExec {
                     text_index_only_cover(&view.segments, &file_uris, cdc_column);
                 let no_mutations =
                     view.mutation_head.is_none() && view.mutation_records == 0;
-                // A CDC commit with mutation-backed delta splits is exact too:
-                // every active file is covered and the collector filters the
+                // A commit with mutation-backed delta splits (CDC or
+                // non-CDC overlapping plain upserts) is exact too: every
+                // active file is covered and the collector filters the
                 // mutation chain before top-k, so PK/score rows need no
                 // full-row verification.
-                let mutation_cover = cdc_column.is_some()
-                    && view.mutation_head.is_some()
+                let mutation_cover = view.mutation_head.is_some()
                     && view.mutation_records > 0
-                    && text_index_cdc_proof_ready(
-                        &file_uris,
+                    && text_mutation_incremental_ready(
                         &view.segments,
+                        &file_uris,
                         cdc_column,
                         view.mutation_head.as_deref(),
                         view.mutation_records,

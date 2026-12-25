@@ -324,6 +324,103 @@ pub fn text_cdc_incremental_ready(
     true
 }
 
+/// Whether `splits` prove that an incremental commit covers `active_files`
+/// exactly, either as a clean/trusted base chain or as mutation-backed delta
+/// splits appended to one.
+///
+/// CDC commits are delegated to [`text_cdc_incremental_ready`] unchanged.
+/// A non-CDC commit has no change column, so an overlapping plain upsert can
+/// only be trusted when the commit carries a mutation chain: the chain hides
+/// every stale copy of a rewritten key before top-k, exactly like the CDC
+/// path.  The chain's splits are the contiguous non-clean suffix; a single
+/// leading non-clean split may serve as a trusted exact-cover base snapshot.
+/// The prefix before that suffix must be dead-document-free by the existing
+/// append-only rules: every split carries [`TextSplitEntry::clean_chain`], or
+/// the prefix is a single exact-cover split (the legacy trust already used by
+/// [`text_index_only_cover`]).  Every mutation-backed delta must be non-clean,
+/// carry a birth revision between one and the resolved commit, and the union
+/// of all splits must partition `active_files` without overlap.  The builder
+/// only starts a mutation chain on top of a clean/trusted base or an
+/// already-proven mutation chain, so a legacy overlapping chain without a
+/// sidecar cannot be misclassified as mutation-backed.
+///
+/// The caller still has to load and apply the mutation chain for document
+/// validity; this proof only establishes that the sidecar is structurally
+/// required and that no active file is missing from the commit.
+pub fn text_mutation_incremental_ready(
+    splits: &[TextSplitEntry],
+    active_files: &[String],
+    cdc_column: Option<&str>,
+    mutation_head: Option<&str>,
+    mutation_records: u32,
+    commit_version: u64,
+) -> bool {
+    if let Some(column) = cdc_column {
+        return text_cdc_incremental_ready(
+            splits,
+            active_files,
+            Some(column),
+            mutation_head,
+            mutation_records,
+            commit_version,
+        );
+    }
+    if splits.is_empty() || active_files.is_empty() {
+        return false;
+    }
+    if mutation_head.is_none() || mutation_records == 0 {
+        return false;
+    }
+    if !splits.iter().all(|split| split.matches_cdc_column(None)) {
+        return false;
+    }
+    let Some(first_dirty) = splits.iter().position(|split| !split.clean_chain) else {
+        return false;
+    };
+    // The base prefix is every split before the first mutation-backed delta.
+    // A single leading dirty split is also accepted as a trusted snapshot: a
+    // full non-CDC rebuild with unordered input does not set `clean_chain`, yet
+    // `text_index_only_cover` already trusts it as an exact-cover snapshot.
+    // The builder only starts a mutation chain on top of a clean/trusted base
+    // or an already-proven mutation chain, so an old overlapping chain without
+    // a sidecar is never admitted here.
+    let mutation_start = first_dirty.max(1);
+    if mutation_start >= splits.len() {
+        return false;
+    }
+    let base = &splits[..mutation_start];
+    if base.len() > 1 && !splits_form_clean_chain(base) {
+        return false;
+    }
+    if base
+        .iter()
+        .any(|split| split.data_files.is_empty() || split.birth_version > commit_version)
+    {
+        return false;
+    }
+    if splits[mutation_start..].iter().any(|split| {
+        split.clean_chain
+            || split.data_files.is_empty()
+            || split.birth_version == 0
+            || split.birth_version > commit_version
+    }) {
+        return false;
+    }
+    let mut active = std::collections::HashSet::with_capacity(active_files.len());
+    if !active_files.iter().all(|file| active.insert(file.as_str())) {
+        return false;
+    }
+    let mut covered = std::collections::HashSet::with_capacity(active_files.len());
+    for split in splits {
+        for file in &split.data_files {
+            if !active.contains(file.as_str()) || !covered.insert(file.as_str()) {
+                return false;
+            }
+        }
+    }
+    covered == active
+}
+
 /// Whether every split in a commit carries the append-only clean-chain proof.
 ///
 /// The flag is recorded per split in commit order (base first, deltas after).
@@ -1570,6 +1667,146 @@ mod tests {
             None
         ));
         assert!(!splits_form_clean_chain(&[]));
+    }
+
+    #[test]
+    fn non_cdc_mutation_cover_requires_a_trusted_base_and_a_dirty_suffix() {
+        let active = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let entry = |files: &[&str], clean: bool, birth: u64| TextSplitEntry {
+            split_id: "s".to_string(),
+            filename: "s.split".to_string(),
+            num_docs: 1,
+            file_size: 2,
+            format_version: SPLIT_FORMAT_VERSION,
+            data_files: files.iter().map(|file| file.to_string()).collect(),
+            cdc_visibility_complete: false,
+            cdc_delta: false,
+            birth_version: birth,
+            cdc_change_column: None,
+            clean_chain: clean,
+        };
+        let base = entry(&["a", "b"], true, 1);
+        let delta = entry(&["c"], false, 2);
+        let ready = |splits: &[TextSplitEntry],
+                     active: &[String],
+                     head: Option<&str>,
+                     records: u32,
+                     commit: u64| {
+            text_mutation_incremental_ready(splits, active, None, head, records, commit)
+        };
+        assert!(
+            ready(&[base.clone(), delta.clone()], &active, Some("m"), 1, 2),
+            "clean base plus a mutation-backed delta is exact"
+        );
+        assert!(!ready(&[base.clone(), delta.clone()], &active, None, 0, 2));
+        assert!(!ready(
+            &[base.clone(), delta.clone()],
+            &active,
+            Some("m"),
+            0,
+            2
+        ));
+        assert!(!ready(
+            &[base.clone(), delta.clone()],
+            &active,
+            Some("m"),
+            1,
+            1
+        ));
+        // A clean append-only delta after a clean base is not a mutation
+        // suffix; the clean-chain proof owns that shape instead.
+        assert!(!ready(
+            &[base.clone(), entry(&["c"], true, 2)],
+            &active,
+            Some("m"),
+            1,
+            2
+        ));
+        // A mutation delta whose birth is zero or in the future is rejected.
+        assert!(!ready(
+            &[base.clone(), entry(&["c"], false, 0)],
+            &active,
+            Some("m"),
+            1,
+            2
+        ));
+        assert!(!ready(
+            &[base.clone(), entry(&["c"], false, 3)],
+            &active,
+            Some("m"),
+            1,
+            2
+        ));
+        // File coverage must be exact and disjoint.
+        assert!(!ready(
+            &[base.clone(), delta.clone()],
+            &["a".to_string(), "b".to_string()],
+            Some("m"),
+            1,
+            2
+        ));
+        assert!(!ready(
+            &[
+                base.clone(),
+                entry(&["b"], false, 2),
+                entry(&["c"], false, 3),
+            ],
+            &active,
+            Some("m"),
+            2,
+            3
+        ));
+        // Multiple clean appends may precede the mutation suffix.
+        let appended = entry(&["c"], true, 2);
+        let mutation = entry(&["d"], false, 3);
+        let active_four = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "d".to_string(),
+        ];
+        assert!(ready(
+            &[base.clone(), appended, mutation.clone()],
+            &active_four,
+            Some("m"),
+            1,
+            3
+        ));
+        // A single trusted snapshot base may be followed by mutation deltas
+        // even though its `clean_chain` flag is false (unordered full rebuild).
+        let dirty_base = entry(&["a", "b"], false, 1);
+        assert!(ready(
+            &[dirty_base.clone(), delta.clone()],
+            &active,
+            Some("m"),
+            1,
+            2
+        ));
+        // A lone dirty base or a mutation head with no dirty suffix is not
+        // an incremental mutation proof.
+        assert!(!ready(
+            &[dirty_base.clone(), entry(&["c"], true, 2)],
+            &active,
+            Some("m"),
+            1,
+            2
+        ));
+        assert!(!ready(
+            std::slice::from_ref(&base),
+            &["a".to_string(), "b".to_string()],
+            Some("m"),
+            1,
+            2
+        ));
+        // CDC commits delegate to the CDC proof and reject non-CDC splits.
+        assert!(!text_mutation_incremental_ready(
+            &[base.clone(), delta.clone()],
+            &active,
+            Some("op"),
+            Some("m"),
+            1,
+            2
+        ));
     }
 
     #[test]
