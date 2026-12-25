@@ -941,8 +941,18 @@ impl SubscriptionMetadata {
         source_schema: &str,
         source_table: &str,
         lsn: u64,
+        rows_estimated: Option<u64>,
+        bytes_estimated: Option<u64>,
     ) -> Result<()> {
         let lsn = lsn.to_string();
+        let rows_estimated = rows_estimated
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| report!("snapshot row estimate is too large"))?;
+        let bytes_estimated = bytes_estimated
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| report!("snapshot byte estimate is too large"))?;
         let now = now_ms();
         let updated = self
             .client
@@ -952,11 +962,23 @@ impl SubscriptionMetadata {
                      snapshot_lsn = $4::text::numeric, \
                      snapshot_started_at = $5, \
                      snapshot_completed_at = null, \
+                     snapshot_rows_done = 0, \
+                     snapshot_rows_estimated = $6, \
+                     snapshot_bytes_done = 0, \
+                     snapshot_bytes_estimated = $7, \
                      last_error = null, updated_at = $5 \
                  where subscription_id = $1 and source_schema = $2 \
                    and source_table = $3",
                 QueryType::RW,
-                &[&subscription_id, &source_schema, &source_table, &lsn, &now],
+                &[
+                    &subscription_id,
+                    &source_schema,
+                    &source_table,
+                    &lsn,
+                    &now,
+                    &rows_estimated,
+                    &bytes_estimated,
+                ],
             )
             .await
             .map_err(|error| report!("start subscription snapshot: {error}"))?;
@@ -965,6 +987,122 @@ impl SubscriptionMetadata {
                 "subscription table definition {source_schema}.{source_table} disappeared"
             );
         }
+        Ok(())
+    }
+
+    pub async fn set_mysql_snapshot_table_started(
+        &self,
+        subscription_id: &str,
+        source_schema: &str,
+        source_table: &str,
+        rows_estimated: Option<u64>,
+        bytes_estimated: Option<u64>,
+    ) -> Result<()> {
+        let rows_estimated = rows_estimated
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| report!("snapshot row estimate is too large"))?;
+        let bytes_estimated = bytes_estimated
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| report!("snapshot byte estimate is too large"))?;
+        let now = now_ms();
+        let updated = self
+            .client
+            .execute(
+                "update subscription.tables \
+                 set snapshot_state = 'copying', \
+                     snapshot_started_at = $4, \
+                     snapshot_completed_at = null, \
+                     snapshot_rows_done = 0, \
+                     snapshot_rows_estimated = $5, \
+                     snapshot_bytes_done = 0, \
+                     snapshot_bytes_estimated = $6, \
+                     last_error = null, updated_at = $4 \
+                 where subscription_id = $1 and source_schema = $2 \
+                   and source_table = $3",
+                QueryType::RW,
+                &[
+                    &subscription_id,
+                    &source_schema,
+                    &source_table,
+                    &now,
+                    &rows_estimated,
+                    &bytes_estimated,
+                ],
+            )
+            .await
+            .map_err(|error| report!("start MySQL table snapshot: {error}"))?;
+        if updated == 0 {
+            bail!(
+                "subscription table definition {source_schema}.{source_table} disappeared"
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn set_mysql_snapshot_table_done(
+        &self,
+        subscription_id: &str,
+        source_schema: &str,
+        source_table: &str,
+    ) -> Result<()> {
+        let now = now_ms();
+        let updated = self
+            .client
+            .execute(
+                "update subscription.tables \
+                 set snapshot_state = 'done', \
+                     snapshot_completed_at = $4, \
+                     last_error = null, updated_at = $4 \
+                 where subscription_id = $1 and source_schema = $2 \
+                   and source_table = $3",
+                QueryType::RW,
+                &[&subscription_id, &source_schema, &source_table, &now],
+            )
+            .await
+            .map_err(|error| report!("finish MySQL table snapshot: {error}"))?;
+        if updated == 0 {
+            bail!(
+                "subscription table definition {source_schema}.{source_table} disappeared"
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn update_snapshot_progress(
+        &self,
+        subscription_id: &str,
+        source_schema: &str,
+        source_table: &str,
+        rows_done: u64,
+        bytes_done: u64,
+    ) -> Result<()> {
+        let rows_done = i64::try_from(rows_done)
+            .map_err(|_| report!("snapshot row count is too large"))?;
+        let bytes_done = i64::try_from(bytes_done)
+            .map_err(|_| report!("snapshot byte count is too large"))?;
+        let now = now_ms();
+        self.client
+            .execute(
+                "update subscription.tables \
+                 set snapshot_rows_done = greatest(snapshot_rows_done, $4), \
+                     snapshot_bytes_done = greatest(snapshot_bytes_done, $5), \
+                     updated_at = $6 \
+                 where subscription_id = $1 and source_schema = $2 \
+                   and source_table = $3 and snapshot_state = 'copying'",
+                QueryType::RW,
+                &[
+                    &subscription_id,
+                    &source_schema,
+                    &source_table,
+                    &rows_done,
+                    &bytes_done,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(|error| report!("update subscription snapshot progress: {error}"))?;
         Ok(())
     }
 
@@ -1065,6 +1203,17 @@ impl SubscriptionMetadata {
     }
 
     pub async fn update_progress(&self, subscription_id: &str, lsn: u64) -> Result<()> {
+        self.update_progress_with_lag(subscription_id, lsn, None, None)
+            .await
+    }
+
+    pub async fn update_progress_with_lag(
+        &self,
+        subscription_id: &str,
+        lsn: u64,
+        last_commit_at: Option<i64>,
+        last_applied_at: Option<i64>,
+    ) -> Result<()> {
         let lsn = lsn.to_string();
         let now = now_ms();
         let updated = self
@@ -1072,13 +1221,73 @@ impl SubscriptionMetadata {
             .execute(
                 "update subscription.progress \
                  set processed_lsn = greatest(processed_lsn, $2::text::numeric), \
+                     last_commit_at = coalesce($4, last_commit_at), \
+                     last_applied_at = coalesce($5, last_applied_at), \
                      updated_at = $3 \
                  where subscription_id = $1",
                 QueryType::RW,
-                &[&subscription_id, &lsn, &now],
+                &[
+                    &subscription_id,
+                    &lsn,
+                    &now,
+                    &last_commit_at,
+                    &last_applied_at,
+                ],
             )
             .await
             .map_err(|error| report!("update subscription progress: {error}"))?;
+        if updated == 0 {
+            bail!("subscription progress row for {subscription_id} disappeared");
+        }
+        Ok(())
+    }
+
+    pub async fn update_mysql_progress_lag(
+        &self,
+        subscription_id: &str,
+        last_commit_at: Option<i64>,
+        last_applied_at: Option<i64>,
+    ) -> Result<()> {
+        let now = now_ms();
+        let updated = self
+            .client
+            .execute(
+                "update subscription.progress \
+                 set last_commit_at = coalesce($2, last_commit_at), \
+                     last_applied_at = coalesce($3, last_applied_at), \
+                     updated_at = $4 \
+                 where subscription_id = $1",
+                QueryType::RW,
+                &[&subscription_id, &last_commit_at, &last_applied_at, &now],
+            )
+            .await
+            .map_err(|error| report!("update MySQL subscription lag: {error}"))?;
+        if updated == 0 {
+            bail!("subscription progress row for {subscription_id} disappeared");
+        }
+        Ok(())
+    }
+
+    pub async fn update_source_metrics(
+        &self,
+        subscription_id: &str,
+        source_position: Option<&str>,
+        sampled_at: i64,
+        lag_bytes: Option<i64>,
+    ) -> Result<()> {
+        let updated = self
+            .client
+            .execute(
+                "update subscription.progress \
+                 set source_position = coalesce($2, source_position), \
+                     source_position_sampled_at = $3, \
+                     lag_bytes = $4 \
+                 where subscription_id = $1",
+                QueryType::RW,
+                &[&subscription_id, &source_position, &sampled_at, &lag_bytes],
+            )
+            .await
+            .map_err(|error| report!("update subscription source metrics: {error}"))?;
         if updated == 0 {
             bail!("subscription progress row for {subscription_id} disappeared");
         }
@@ -1105,7 +1314,9 @@ impl SubscriptionMetadata {
         let updated = transaction
             .execute(
                 "update subscription.subscriptions \
-                 set state = $2, last_error = $3, updated_at = $4 \
+                 set state = $2, last_error = $3, updated_at = $4, \
+                     streaming_started_at = case when $2 = 'streaming' then $4 \
+                                                 else streaming_started_at end \
                  where subscription_id = $1",
                 &[&subscription_id, &state, &error, &now],
             )

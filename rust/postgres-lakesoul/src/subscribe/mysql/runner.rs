@@ -5,6 +5,7 @@
 //! MySQL subscription runner: snapshot -> binlog -> LakeSoul.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use lakesoul_metadata::MetaDataClientRef;
 use rootcause::{bail, report};
@@ -19,8 +20,13 @@ use super::sink::MySqlTableSink;
 use super::snapshot::{SnapshotOptions, run_snapshot, run_snapshot_parallel};
 use crate::Result;
 use crate::subscribe::SnapshotMode;
+use crate::subscribe::metrics::{MySqlStatusMetrics, spawn_mysql_status_reporter};
 use crate::subscribe::schema::TargetOptions;
 use crate::subscribe::state::{MySqlStateRecord, SubscriptionMetadata};
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
 
 pub async fn run(
     config: MySqlSubscribeConfig,
@@ -114,6 +120,15 @@ pub async fn run(
         metadata
             .set_mysql_snapshot_state(&config.subscription_id, "done")
             .await?;
+        for table in &config.tables {
+            metadata
+                .set_mysql_snapshot_table_done(
+                    &config.subscription_id,
+                    &table.source_schema,
+                    &table.source_table,
+                )
+                .await?;
+        }
         metadata
             .update_mysql_stream_offset(
                 &config.subscription_id,
@@ -127,6 +142,15 @@ pub async fn run(
                 "MySQL snapshot is marked done but every target table is empty; \
                  resnapshot is required"
             );
+        }
+        for table in &config.tables {
+            metadata
+                .set_mysql_snapshot_table_done(
+                    &config.subscription_id,
+                    &table.source_schema,
+                    &table.source_table,
+                )
+                .await?;
         }
         offset = state
             .stream_offset
@@ -174,7 +198,17 @@ pub async fn run(
             .set_state(&config.subscription_id, "snapshotting", None)
             .await?;
         let snapshot_result = if config.snapshot_parallelism <= 1 {
-            run_snapshot(&pool, &opts, &source, plans, sequence, &snapshot_options).await
+            run_snapshot(
+                &pool,
+                &opts,
+                &source,
+                plans,
+                sequence,
+                &snapshot_options,
+                &metadata,
+                &config.subscription_id,
+            )
+            .await
         } else {
             match run_snapshot_parallel(
                 &pool,
@@ -185,6 +219,8 @@ pub async fn run(
                 &snapshot_options,
                 &meta,
                 &target_options,
+                &metadata,
+                &config.subscription_id,
             )
             .await
             {
@@ -200,6 +236,23 @@ pub async fn run(
                 metadata
                     .set_mysql_snapshot_state(&config.subscription_id, "failed")
                     .await?;
+                let text = crate::subscribe::sanitized_error(&error, &config.source_url);
+                for table in &config.tables {
+                    if let Err(state_error) = metadata
+                        .set_snapshot_failed(
+                            &config.subscription_id,
+                            &table.source_schema,
+                            &table.source_table,
+                            &text,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            %state_error,
+                            "failed to record MySQL table snapshot failure"
+                        );
+                    }
+                }
                 return Err(error);
             }
         };
@@ -235,6 +288,22 @@ pub async fn run(
         .set_state(&config.subscription_id, "streaming", None)
         .await?;
     let mut last_offset = Some(offset);
+    let metrics = {
+        let initial = last_offset
+            .as_ref()
+            .expect("MySQL stream offset was initialized above");
+        Arc::new(MySqlStatusMetrics::new(
+            initial.binlog_file.clone(),
+            initial.binlog_pos,
+        ))
+    };
+    let _status_reporter = spawn_mysql_status_reporter(
+        pool.clone(),
+        config.subscription_id.clone(),
+        metadata.clone(),
+        Arc::clone(&metrics),
+    );
+    let mut last_commit_at: Option<i64> = None;
     let mut shutdown = Box::pin(super::super::runner::shutdown_signal());
     let mut interval = tokio::time::interval(config.commit_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -265,6 +334,8 @@ pub async fn run(
                     &mut last_offset,
                     &metadata,
                     &config.subscription_id,
+                    last_commit_at,
+                    &metrics,
                 ).await?;
             }
             batch = reader.next_batch(config.commit_interval) => {
@@ -272,6 +343,7 @@ pub async fn run(
                     continue;
                 };
                 apply_batch(&mut sinks, &batch)?;
+                last_commit_at = Some(batch.commit_timestamp_ms);
                 last_offset = Some(batch.offset.clone());
                 if let Some(ddl) = batch.ddl.as_deref() {
                     if let Some((database, table)) =
@@ -291,6 +363,8 @@ pub async fn run(
                         &mut last_offset,
                         &metadata,
                         &config.subscription_id,
+                        last_commit_at,
+                        &metrics,
                     ).await?;
                     handle_ddl(
                         ddl,
@@ -305,6 +379,17 @@ pub async fn run(
                         &target_options,
                         &meta,
                     ).await?;
+                    if let Some(offset) = last_offset.as_ref() {
+                        let applied_at = now_ms();
+                        metadata
+                            .update_mysql_progress_lag(
+                                &config.subscription_id,
+                                last_commit_at,
+                                Some(applied_at),
+                            )
+                            .await?;
+                        metrics.set_processed(offset.binlog_file.clone(), offset.binlog_pos);
+                    }
                     continue;
                 }
                 if sinks.values().any(|sink| sink.should_flush(config.commit_rows)) {
@@ -314,6 +399,8 @@ pub async fn run(
                         &mut last_offset,
                         &metadata,
                         &config.subscription_id,
+                        last_commit_at,
+                        &metrics,
                     ).await?;
                 } else if batch.changes.is_empty() {
                     // A transaction touched only unmapped tables. Its position
@@ -324,6 +411,8 @@ pub async fn run(
                         &mut last_offset,
                         &metadata,
                         &config.subscription_id,
+                        last_commit_at,
+                        &metrics,
                     ).await?;
                 }
             }
@@ -336,6 +425,8 @@ pub async fn run(
         &mut last_offset,
         &metadata,
         &config.subscription_id,
+        last_commit_at,
+        &metrics,
     )
     .await?;
     metadata
@@ -455,13 +546,17 @@ fn sink_for<'a>(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_all(
     sinks: &mut HashMap<(String, String), MySqlTableSink>,
     sequence: &mut u64,
     last_offset: &mut Option<MySqlOffset>,
     metadata: &SubscriptionMetadata,
     subscription_id: &str,
+    last_commit_at: Option<i64>,
+    metrics: &MySqlStatusMetrics,
 ) -> Result<()> {
+    let previous_offset = last_offset.clone();
     for sink in sinks.values_mut() {
         if sink.is_empty() {
             continue;
@@ -475,6 +570,17 @@ async fn flush_all(
         metadata
             .update_mysql_stream_offset(subscription_id, &offset.to_json()?, *sequence)
             .await?;
+        if previous_offset.as_ref() != Some(offset) {
+            let applied_at = now_ms();
+            metadata
+                .update_mysql_progress_lag(
+                    subscription_id,
+                    last_commit_at,
+                    Some(applied_at),
+                )
+                .await?;
+            metrics.set_processed(offset.binlog_file.clone(), offset.binlog_pos);
+        }
     }
     Ok(())
 }

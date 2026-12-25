@@ -331,16 +331,21 @@ copy. Source session settings `statement_timeout=0`, `DateStyle=ISO`,
 
 The definition and progress live in the metadata PostgreSQL under the
 `subscription` schema. `script/meta_init.sql` creates it for a new deployment;
-an existing 4.0 database gets it from
+an existing 4.0 database gets the schema and status metrics columns from
 `script/metadata-migrations/V4000001__release_4_1_0.sql`. The worker only
 verifies that the schema is installed and never creates it at runtime.
 
 | Table | Purpose |
 | --- | --- |
-| `subscription.subscriptions` | slot, publication, source URL, state (`starting`/`snapshotting`/`streaming`/`stopped`/`disabled`/`error`), `enabled`, batch settings, target DDL options (`auto_create`, `schema_evolution`, `warehouse_prefix`, `cdc_column`), supervisor pid/log, last error |
-| `subscription.tables` | source table + relation OID, target namespace/table + table id, primary key, `data_lsn`, `snapshot_state`, `snapshot_mode`, `snapshot_lsn`, snapshot timestamps |
-| `subscription.progress` | subscription-level `processed_lsn`, including transactions that touched no mapped table |
+| `subscription.subscriptions` | slot, publication, source URL, state (`starting`/`snapshotting`/`streaming`/`stopped`/`disabled`/`error`), `enabled`, batch settings, target DDL options (`auto_create`, `schema_evolution`, `warehouse_prefix`, `cdc_column`), supervisor pid/log, last error, `streaming_started_at` |
+| `subscription.tables` | source table + relation OID, target namespace/table + table id, primary key, `data_lsn`, `snapshot_state`, `snapshot_mode`, `snapshot_lsn`, snapshot timestamps, snapshot row/byte progress and estimates |
+| `subscription.progress` | subscription-level `processed_lsn`, including transactions that touched no mapped table; source position/lag sample and last applied transaction timestamps |
 | `subscription.mysql_state` | MySQL GTID/binlog position, snapshot boundary and stream sequence |
+
+The endpoint exposes read-only `lakesoul_subscriptions()` and
+`lakesoul_subscription_tables()` SQL functions for state, snapshot progress and
+replication lag. The metadata columns back those functions and remain available
+for direct administration.
 
 The target table's commit ids remain the authoritative data watermark; the
 metadata rows add identity checks and record idle progress. `data_lsn` is

@@ -113,6 +113,9 @@ mod sql_compat;
 #[path = "contracts/storage_contract.rs"]
 mod storage_contract;
 
+#[path = "contracts/subscription_status_contract.rs"]
+mod subscription_status_contract;
+
 #[path = "contracts/time_travel_contract.rs"]
 mod time_travel_contract;
 

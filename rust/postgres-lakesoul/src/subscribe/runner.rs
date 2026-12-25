@@ -17,6 +17,7 @@ use pg_walstream::{
 use rootcause::{bail, report};
 
 use super::decode::KeyValue;
+use super::metrics::{PgStatusMetrics, spawn_pg_status_reporter};
 use super::plan::{RowState, TablePlan};
 use super::schema::{self, TargetOptions};
 use super::sink::TableSink;
@@ -24,6 +25,14 @@ use super::source;
 use super::state::{SubscriptionMetadata, SubscriptionRecord};
 use super::{SubscribeConfig, ordinary_url, replication_url};
 use crate::Result;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn record_metrics(metrics: &PgStatusMetrics, processed_lsn: u64) {
+    metrics.set_processed_lsn(processed_lsn);
+}
 
 pub(crate) async fn create_stream(
     config: &SubscribeConfig,
@@ -64,6 +73,13 @@ pub async fn run(
     let cancellation = CancellationToken::new();
     let mut events = stream.into_stream(cancellation.clone());
     events.update_applied_lsn(processed_watermark);
+    let metrics = Arc::new(PgStatusMetrics::new(processed_watermark));
+    let _status_reporter = spawn_pg_status_reporter(
+        config.source_url.clone(),
+        subscription_id.clone(),
+        metadata.clone(),
+        Arc::clone(&metrics),
+    );
 
     let mut ticker = tokio::time::interval(config.commit_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -73,6 +89,7 @@ pub async fn run(
     let mut latest_lsn = processed_watermark;
     let mut processed_lsn = processed_watermark;
     let mut persisted_progress = processed_watermark;
+    let mut latest_commit_at: Option<i64> = None;
     let mut transactions = 0u64;
 
     tracing::info!(
@@ -96,13 +113,25 @@ pub async fn run(
                         &metadata,
                         &subscription_id,
                         latest_lsn,
+                        latest_commit_at,
+                        &metrics,
                         &mut processed_lsn,
                         &mut persisted_progress,
                     ).await?;
                 } else if processed_lsn > persisted_progress {
-                    metadata.update_progress(&subscription_id, processed_lsn).await?;
+                    let applied_at = now_ms();
+                    metadata
+                        .update_progress_with_lag(
+                            &subscription_id,
+                            processed_lsn,
+                            latest_commit_at,
+                            Some(applied_at),
+                        )
+                        .await?;
+                    record_metrics(&metrics, processed_lsn);
                     persisted_progress = processed_lsn;
                 }
+                metrics.set_processed_lsn(processed_lsn);
                 events.update_applied_lsn(processed_lsn);
             }
             event = events.next() => {
@@ -174,10 +203,13 @@ pub async fn run(
                             columns,
                             current_tx.is_empty(),
                             latest_lsn,
+                            latest_commit_at,
+                            &metrics,
                             &mut processed_lsn,
                             &mut persisted_progress,
                         )
                         .await?;
+                        metrics.set_processed_lsn(processed_lsn);
                         events.update_applied_lsn(processed_lsn);
                     }
                     EventType::Truncate { tables, .. } => {
@@ -192,10 +224,15 @@ pub async fn run(
                             );
                         }
                     }
-                    EventType::Commit { commit_lsn, .. } => {
+                    EventType::Commit {
+                        commit_lsn,
+                        commit_timestamp,
+                        ..
+                    } => {
                         let lsn = commit_lsn.value();
                         if lsn > processed_watermark {
                             transactions += 1;
+                            latest_commit_at = Some(commit_timestamp.timestamp_millis());
                             for (key, state) in current_tx.drain(..) {
                                 sink.apply(key, state);
                             }
@@ -218,11 +255,14 @@ pub async fn run(
                                 &metadata,
                                 &subscription_id,
                                 latest_lsn,
+                                latest_commit_at,
+                                &metrics,
                                 &mut processed_lsn,
                                 &mut persisted_progress,
                             ).await?;
                             events.update_applied_lsn(processed_lsn);
                         }
+                        metrics.set_processed_lsn(processed_lsn);
 
                         if config.max_transactions > 0
                             && transactions >= config.max_transactions
@@ -263,15 +303,24 @@ pub async fn run(
             &metadata,
             &subscription_id,
             latest_lsn,
+            latest_commit_at,
+            &metrics,
             &mut processed_lsn,
             &mut persisted_progress,
         )
         .await?;
     }
     if processed_lsn > persisted_progress {
+        let applied_at = now_ms();
         metadata
-            .update_progress(&subscription_id, processed_lsn)
+            .update_progress_with_lag(
+                &subscription_id,
+                processed_lsn,
+                latest_commit_at,
+                Some(applied_at),
+            )
             .await?;
+        record_metrics(&metrics, processed_lsn);
     }
     let stop_state = metadata.set_state(&subscription_id, "stopped", None).await;
     events.update_applied_lsn(processed_lsn);
@@ -346,6 +395,13 @@ pub async fn run_multi(
     let cancellation = CancellationToken::new();
     let mut events = stream.into_stream(cancellation.clone());
     events.update_applied_lsn(processed_watermark);
+    let metrics = Arc::new(PgStatusMetrics::new(processed_watermark));
+    let _status_reporter = spawn_pg_status_reporter(
+        config.source_url.clone(),
+        subscription_id.clone(),
+        metadata.clone(),
+        Arc::clone(&metrics),
+    );
 
     let mut ticker = tokio::time::interval(config.commit_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -355,6 +411,7 @@ pub async fn run_multi(
     let mut latest_lsn = processed_watermark;
     let mut processed_lsn = processed_watermark;
     let mut persisted_progress = processed_watermark;
+    let mut latest_commit_at: Option<i64> = None;
     let mut transactions = 0u64;
 
     tracing::info!(
@@ -380,13 +437,25 @@ pub async fn run_multi(
                         &metadata,
                         &subscription_id,
                         latest_lsn,
+                        latest_commit_at,
+                        &metrics,
                         &mut processed_lsn,
                         &mut persisted_progress,
                     ).await?;
                 } else if processed_lsn > persisted_progress {
-                    metadata.update_progress(&subscription_id, processed_lsn).await?;
+                    let applied_at = now_ms();
+                    metadata
+                        .update_progress_with_lag(
+                            &subscription_id,
+                            processed_lsn,
+                            latest_commit_at,
+                            Some(applied_at),
+                        )
+                        .await?;
+                    record_metrics(&metrics, processed_lsn);
                     persisted_progress = processed_lsn;
                 }
+                metrics.set_processed_lsn(processed_lsn);
                 events.update_applied_lsn(processed_lsn);
             }
             event = events.next() => {
@@ -478,10 +547,13 @@ pub async fn run_multi(
                                 columns,
                                 current_tx_has_table,
                                 latest_lsn,
+                                latest_commit_at,
+                                &metrics,
                                 &mut processed_lsn,
                                 &mut persisted_progress,
                             )
                             .await?;
+                            metrics.set_processed_lsn(processed_lsn);
                             events.update_applied_lsn(processed_lsn);
                         }
                     }
@@ -501,10 +573,15 @@ pub async fn run_multi(
                             }
                         }
                     }
-                    EventType::Commit { commit_lsn, .. } => {
+                    EventType::Commit {
+                        commit_lsn,
+                        commit_timestamp,
+                        ..
+                    } => {
                         let lsn = commit_lsn.value();
                         if lsn > processed_watermark {
                             transactions += 1;
+                            latest_commit_at = Some(commit_timestamp.timestamp_millis());
                             for (index, key, state) in current_tx.drain(..) {
                                 if lsn > table_watermarks[index] {
                                     sinks[index].apply(key, state);
@@ -531,11 +608,14 @@ pub async fn run_multi(
                                 &metadata,
                                 &subscription_id,
                                 latest_lsn,
+                                latest_commit_at,
+                                &metrics,
                                 &mut processed_lsn,
                                 &mut persisted_progress,
                             ).await?;
                             events.update_applied_lsn(processed_lsn);
                         }
+                        metrics.set_processed_lsn(processed_lsn);
 
                         if config.max_transactions > 0
                             && transactions >= config.max_transactions
@@ -575,15 +655,24 @@ pub async fn run_multi(
             &metadata,
             &subscription_id,
             latest_lsn,
+            latest_commit_at,
+            &metrics,
             &mut processed_lsn,
             &mut persisted_progress,
         )
         .await?;
     }
     if processed_lsn > persisted_progress {
+        let applied_at = now_ms();
         metadata
-            .update_progress(&subscription_id, processed_lsn)
+            .update_progress_with_lag(
+                &subscription_id,
+                processed_lsn,
+                latest_commit_at,
+                Some(applied_at),
+            )
             .await?;
+        record_metrics(&metrics, processed_lsn);
     }
     let stop_state = metadata.set_state(&subscription_id, "stopped", None).await;
     events.update_applied_lsn(processed_lsn);
@@ -612,6 +701,8 @@ async fn handle_relation_single(
     columns: &[RelationColumn],
     current_tx_empty: bool,
     latest_lsn: u64,
+    last_commit_at: Option<i64>,
+    metrics: &PgStatusMetrics,
     processed_lsn: &mut u64,
     persisted_progress: &mut u64,
 ) -> Result<()> {
@@ -642,6 +733,8 @@ async fn handle_relation_single(
             metadata,
             subscription_id,
             latest_lsn,
+            last_commit_at,
+            metrics,
             processed_lsn,
             persisted_progress,
         )
@@ -698,6 +791,8 @@ async fn handle_relation_multi(
     columns: &[RelationColumn],
     current_tx_has_table: bool,
     latest_lsn: u64,
+    last_commit_at: Option<i64>,
+    metrics: &PgStatusMetrics,
     processed_lsn: &mut u64,
     persisted_progress: &mut u64,
 ) -> Result<()> {
@@ -728,6 +823,8 @@ async fn handle_relation_multi(
         metadata,
         subscription_id,
         latest_lsn,
+        last_commit_at,
+        metrics,
         processed_lsn,
         persisted_progress,
     )
@@ -774,12 +871,15 @@ async fn handle_relation_multi(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_multi(
     sinks: &mut [TableSink],
     table_watermarks: &mut [u64],
     metadata: &SubscriptionMetadata,
     subscription_id: &str,
     latest_lsn: u64,
+    last_commit_at: Option<i64>,
+    metrics: &PgStatusMetrics,
     processed_lsn: &mut u64,
     persisted_progress: &mut u64,
 ) -> Result<()> {
@@ -802,9 +902,16 @@ async fn flush_multi(
     }
     if watermark > *processed_lsn {
         *processed_lsn = watermark;
+        let applied_at = now_ms();
         metadata
-            .update_progress(subscription_id, *processed_lsn)
+            .update_progress_with_lag(
+                subscription_id,
+                *processed_lsn,
+                last_commit_at,
+                Some(applied_at),
+            )
             .await?;
+        record_metrics(metrics, *processed_lsn);
         *persisted_progress = *processed_lsn;
     }
     Ok(())
@@ -814,12 +921,15 @@ fn is_target(config: &SubscribeConfig, schema: &str, table: &str) -> bool {
     schema == config.source_schema && table == config.source_table
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush(
     sink: &mut TableSink,
     config: &SubscribeConfig,
     metadata: &SubscriptionMetadata,
     subscription_id: &str,
     latest_lsn: u64,
+    last_commit_at: Option<i64>,
+    metrics: &PgStatusMetrics,
     processed_lsn: &mut u64,
     persisted_progress: &mut u64,
 ) -> Result<()> {
@@ -837,9 +947,16 @@ async fn flush(
             )
             .await?;
         *processed_lsn = (*processed_lsn).max(lsn);
+        let applied_at = now_ms();
         metadata
-            .update_progress(subscription_id, *processed_lsn)
+            .update_progress_with_lag(
+                subscription_id,
+                *processed_lsn,
+                last_commit_at,
+                Some(applied_at),
+            )
             .await?;
+        record_metrics(metrics, *processed_lsn);
         *persisted_progress = *processed_lsn;
     }
     Ok(())

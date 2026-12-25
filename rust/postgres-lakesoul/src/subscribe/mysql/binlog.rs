@@ -66,6 +66,8 @@ pub struct MySqlBatch {
     /// DDL that must be applied after `changes`. DDL implicitly commits, so it
     /// is always a batch boundary.
     pub ddl: Option<String>,
+    /// Source commit event timestamp in milliseconds.
+    pub commit_timestamp_ms: i64,
 }
 
 pub struct MySqlBinlogReader {
@@ -247,11 +249,12 @@ impl MySqlBinlogReader {
                     }
                     self.tx_open = true;
                 } else if trimmed.eq_ignore_ascii_case("COMMIT") {
-                    return Ok(Some(self.finish_transaction(None)));
+                    return Ok(Some(self.finish_transaction(None, timestamp_ms)));
                 } else if is_ddl(trimmed) {
                     // DDL implicitly commits. Deliver buffered row changes first,
                     // then the DDL in the same batch.
-                    let mut batch = self.finish_transaction(Some(trimmed.to_string()));
+                    let mut batch =
+                        self.finish_transaction(Some(trimmed.to_string()), timestamp_ms);
                     batch.ddl = Some(trimmed.to_string());
                     return Ok(Some(batch));
                 }
@@ -264,7 +267,7 @@ impl MySqlBinlogReader {
                 self.tx.extend(changes);
             }
             EventData::XidEvent(_) => {
-                return Ok(Some(self.finish_transaction(None)));
+                return Ok(Some(self.finish_transaction(None, timestamp_ms)));
             }
             EventData::RotateEvent(rotate) => {
                 self.binlog_file = sanitize_binlog_file_name(&rotate.name())?;
@@ -281,11 +284,14 @@ impl MySqlBinlogReader {
             EventData::PreviousGtidsEvent(_) => {}
             _ => {}
         }
-        let _ = timestamp_ms;
         Ok(None)
     }
 
-    fn finish_transaction(&mut self, ddl: Option<String>) -> MySqlBatch {
+    fn finish_transaction(
+        &mut self,
+        ddl: Option<String>,
+        timestamp_ms: u64,
+    ) -> MySqlBatch {
         let changes = std::mem::take(&mut self.tx);
         self.tx_open = false;
         if let Some(gtid) = self.active_gtid.take() {
@@ -300,6 +306,7 @@ impl MySqlBinlogReader {
             changes,
             offset,
             ddl,
+            commit_timestamp_ms: i64::try_from(timestamp_ms).unwrap_or(i64::MAX),
         }
     }
 }

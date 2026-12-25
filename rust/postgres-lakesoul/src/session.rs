@@ -1169,6 +1169,18 @@ impl PgSessionFactory {
                 Arc::new(crate::jobs::QueryResultSetsFunction::new(Arc::clone(jobs))),
             );
         }
+        context.register_udtf(
+            "lakesoul_subscriptions",
+            Arc::new(crate::subscribe::status::SubscriptionsFunction::new(
+                Arc::clone(&self.meta_client),
+            )),
+        );
+        context.register_udtf(
+            "lakesoul_subscription_tables",
+            Arc::new(crate::subscribe::status::SubscriptionTablesFunction::new(
+                Arc::clone(&self.meta_client),
+            )),
+        );
         // Index rebuild is a per-session function: it captures the
         // connection's database and the server's object-store options, which
         // a shared UDF in the base session cannot know.

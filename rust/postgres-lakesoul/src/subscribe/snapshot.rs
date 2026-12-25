@@ -29,6 +29,7 @@ use tokio_postgres::{Client, NoTls};
 
 use super::copy_text::{CopyTextDecoder, decode_line};
 use super::plan::{Op, RowState, TablePlan};
+use super::progress::{SnapshotCounters, SnapshotProgress};
 use super::sink::{build_batch, commit_outputs, write_files};
 use super::state::SubscriptionMetadata;
 use super::{SubscribeConfig, ordinary_url, runner};
@@ -82,14 +83,6 @@ pub async fn run_managed_snapshot(
         .ok_or_else(|| report!("initial snapshot has no exported snapshot name"))?
         .to_string();
     let consistent_point = snapshot.consistent_point().value();
-    metadata
-        .set_snapshot_started(
-            subscription_id,
-            &config.source_schema,
-            &config.source_table,
-            consistent_point,
-        )
-        .await?;
 
     tracing::info!(
         slot = %config.slot,
@@ -100,8 +93,16 @@ pub async fn run_managed_snapshot(
     );
 
     let table = qualified_table(plan);
-    let (outputs, total_rows, reader_count) =
-        copy_table(config, plan, &snapshot_name, &table).await?;
+    let (outputs, total_rows, reader_count) = copy_table(
+        config,
+        plan,
+        &snapshot_name,
+        &table,
+        metadata,
+        subscription_id,
+        consistent_point,
+    )
+    .await?;
     let file_count = outputs.len();
     if outputs.is_empty() {
         tracing::info!(
@@ -305,14 +306,6 @@ pub(crate) async fn run_table_snapshot(
         .ok_or_else(|| report!("temporary snapshot has no exported snapshot name"))?
         .to_string();
     let consistent_point = snapshot.consistent_point().value();
-    metadata
-        .set_snapshot_started(
-            subscription_id,
-            &plan.source.schema,
-            &plan.source.name,
-            consistent_point,
-        )
-        .await?;
     tracing::info!(
         slot = %temp_slot,
         lsn = consistent_point,
@@ -322,8 +315,16 @@ pub(crate) async fn run_table_snapshot(
     );
 
     let table = qualified_table(plan);
-    let (outputs, total_rows, reader_count) =
-        copy_table(config, plan, &snapshot_name, &table).await?;
+    let (outputs, total_rows, reader_count) = copy_table(
+        config,
+        plan,
+        &snapshot_name,
+        &table,
+        metadata,
+        subscription_id,
+        consistent_point,
+    )
+    .await?;
     let file_count = outputs.len();
     if outputs.is_empty() {
         tracing::info!(
@@ -403,11 +404,15 @@ fn qualified_table(plan: &TablePlan) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn copy_table(
     config: &SubscribeConfig,
     plan: &TablePlan,
     snapshot_name: &str,
     table: &str,
+    metadata: &SubscriptionMetadata,
+    subscription_id: &str,
+    consistent_point: u64,
 ) -> Result<(
     Vec<lakesoul_io::writer::async_writer::FlushOutput>,
     usize,
@@ -426,7 +431,18 @@ async fn copy_table(
         table,
     )
     .await?;
-    let pages = relation_pages(&all_clients[0], plan.source.relation_oid).await?;
+    let stats = relation_stats(&all_clients[0], plan.source.relation_oid).await?;
+    metadata
+        .set_snapshot_started(
+            subscription_id,
+            &plan.source.schema,
+            &plan.source.name,
+            consistent_point,
+            stats.rows_estimated,
+            stats.bytes_estimated,
+        )
+        .await?;
+    let pages = stats.pages;
     let reader_count = reader_count(pages, config.snapshot_parallelism);
     let clients = all_clients
         .into_iter()
@@ -441,15 +457,27 @@ async fn copy_table(
         );
     }
 
-    let tasks = clients.into_iter().zip(ranges).enumerate().map(
-        |(reader_index, (client, range))| {
-            let sql = copy_sql(plan, range);
-            async move { copy_range(client, sql, reader_index, config, plan).await }
-        },
+    let progress = SnapshotProgress::start(
+        metadata.clone(),
+        subscription_id.to_string(),
+        plan.source.schema.clone(),
+        plan.source.name.clone(),
     );
+    let counters = progress.counters();
+    let tasks =
+        clients.into_iter().zip(ranges).enumerate().map(
+            |(reader_index, (client, range))| {
+                let sql = copy_sql(plan, range);
+                let counters = Arc::clone(&counters);
+                async move {
+                    copy_range(client, sql, reader_index, config, plan, counters).await
+                }
+            },
+        );
     let results = try_join_all(tasks)
         .await
         .map_err(|error| report!("read initial snapshot: {error}"))?;
+    progress.finish().await;
 
     let mut outputs = Vec::new();
     let mut total_rows = 0usize;
@@ -499,17 +527,40 @@ fn validate_snapshot_table(snapshot: &Snapshot, plan: &TablePlan) -> Result<()> 
     Ok(())
 }
 
-/// Number of pages in the relation's main fork, read inside the snapshot
-/// transaction after the reader has taken its ACCESS SHARE lock.
-async fn relation_pages(client: &Client, oid: u32) -> Result<u64> {
+struct RelationStats {
+    pages: u64,
+    rows_estimated: Option<u64>,
+    bytes_estimated: Option<u64>,
+}
+
+/// Relation size and catalog row estimate, read inside the snapshot
+/// transaction after the reader has taken its ACCESS SHARE lock. The row
+/// estimate comes from `pg_class.reltuples` and may be stale or absent; the
+/// snapshot byte size is the main fork size.
+async fn relation_stats(client: &Client, oid: u32) -> Result<RelationStats> {
     let row = client
-        .query_one(&format!("select pg_relation_size({oid}::oid)"), &[])
+        .query_one(
+            &format!(
+                "select pg_relation_size({oid}::oid)::int8, \
+                        (select reltuples::float8 from pg_class where oid = {oid}::oid)"
+            ),
+            &[],
+        )
         .await
-        .map_err(|error| report!("read source relation size: {error}"))?;
+        .map_err(|error| report!("read source relation statistics: {error}"))?;
     let size: i64 = row.get(0);
     let size = u64::try_from(size)
         .map_err(|_| report!("source relation size {size} is negative"))?;
-    Ok(size.div_ceil(8192))
+    let rows: Option<f64> = row.get(1);
+    let rows_estimated = rows
+        .filter(|rows| rows.is_finite() && *rows > 0.0)
+        .map(|rows| rows.ceil() as u64);
+    let bytes_estimated = (size > 0).then_some(size);
+    Ok(RelationStats {
+        pages: size.div_ceil(8192),
+        rows_estimated,
+        bytes_estimated,
+    })
 }
 
 fn reader_count(pages: u64, requested: usize) -> usize {
@@ -634,6 +685,7 @@ async fn copy_range(
     reader_index: usize,
     config: &SubscribeConfig,
     plan: &TablePlan,
+    counters: Arc<SnapshotCounters>,
 ) -> Result<(Vec<lakesoul_io::writer::async_writer::FlushOutput>, usize)> {
     let (outputs, rows) = {
         let stream = client.copy_out(&sql).await.map_err(|error| {
@@ -641,7 +693,7 @@ async fn copy_range(
         })?;
         futures::pin_mut!(stream);
         let mut decoder = CopyTextDecoder::new();
-        let mut sink = SnapshotSink::new(config, plan);
+        let mut sink = SnapshotSink::new(config, plan, counters);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| {
                 report!("snapshot reader {reader_index} read COPY: {error}")
@@ -685,6 +737,7 @@ fn row_data(plan: &TablePlan, values: Vec<ColumnValue>) -> RowData {
 struct SnapshotSink<'a> {
     config: &'a SubscribeConfig,
     plan: &'a TablePlan,
+    counters: Arc<SnapshotCounters>,
     rows: Vec<RowState>,
     outputs: Vec<lakesoul_io::writer::async_writer::FlushOutput>,
     buffered_bytes: usize,
@@ -692,10 +745,15 @@ struct SnapshotSink<'a> {
 }
 
 impl<'a> SnapshotSink<'a> {
-    fn new(config: &'a SubscribeConfig, plan: &'a TablePlan) -> Self {
+    fn new(
+        config: &'a SubscribeConfig,
+        plan: &'a TablePlan,
+        counters: Arc<SnapshotCounters>,
+    ) -> Self {
         Self {
             config,
             plan,
+            counters,
             rows: Vec::new(),
             outputs: Vec::new(),
             buffered_bytes: 0,
@@ -705,7 +763,10 @@ impl<'a> SnapshotSink<'a> {
 
     async fn push(&mut self, data: &RowData) -> Result<()> {
         let state = self.plan.parse_row(data, Op::Insert, "snapshot")?;
-        self.buffered_bytes += state.values.iter().map(scalar_size).sum::<usize>();
+        let row_bytes = state.values.iter().map(scalar_size).sum::<usize>();
+        self.buffered_bytes += row_bytes;
+        self.counters
+            .add(1, u64::try_from(row_bytes).unwrap_or(u64::MAX));
         self.rows.push(state);
 
         if self.rows.len() >= self.config.snapshot_batch_rows

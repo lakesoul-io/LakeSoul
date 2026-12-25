@@ -251,7 +251,8 @@ create table if not exists subscription.subscriptions
     log_path              text,
     last_error            text,
     created_at            bigint not null,
-    updated_at            bigint not null
+    updated_at            bigint not null,
+    streaming_started_at  bigint
 );
 
 -- Pre-release development databases created before these options existed.
@@ -265,6 +266,8 @@ alter table if exists subscription.subscriptions
     add column if not exists warehouse_prefix text;
 alter table if exists subscription.subscriptions
     add column if not exists cdc_column text not null default 'rowKinds';
+alter table if exists subscription.subscriptions
+    add column if not exists streaming_started_at bigint;
 
 create table if not exists subscription.tables
 (
@@ -287,11 +290,24 @@ create table if not exists subscription.tables
     last_error          text,
     created_at          bigint not null,
     updated_at          bigint not null,
+    snapshot_rows_done      bigint not null default 0,
+    snapshot_rows_estimated bigint,
+    snapshot_bytes_done     bigint not null default 0,
+    snapshot_bytes_estimated bigint,
     primary key (subscription_id, source_schema, source_table),
     unique (subscription_id, target_namespace, target_table),
     -- Two subscriber processes must not write the same target table.
     unique (target_namespace, target_table)
 );
+
+alter table if exists subscription.tables
+    add column if not exists snapshot_rows_done bigint not null default 0;
+alter table if exists subscription.tables
+    add column if not exists snapshot_rows_estimated bigint;
+alter table if exists subscription.tables
+    add column if not exists snapshot_bytes_done bigint not null default 0;
+alter table if exists subscription.tables
+    add column if not exists snapshot_bytes_estimated bigint;
 
 create table if not exists subscription.progress
 (
@@ -299,8 +315,24 @@ create table if not exists subscription.progress
     processed_lsn    numeric(20, 0) not null default 0,
     updated_at       bigint not null,
     owner            text,
-    lease_expires_at bigint
+    lease_expires_at bigint,
+    source_position          text,
+    source_position_sampled_at bigint,
+    lag_bytes                bigint,
+    last_commit_at           bigint,
+    last_applied_at          bigint
 );
+
+alter table if exists subscription.progress
+    add column if not exists source_position text;
+alter table if exists subscription.progress
+    add column if not exists source_position_sampled_at bigint;
+alter table if exists subscription.progress
+    add column if not exists lag_bytes bigint;
+alter table if exists subscription.progress
+    add column if not exists last_commit_at bigint;
+alter table if exists subscription.progress
+    add column if not exists last_applied_at bigint;
 
 -- A MySQL position is a GTID set plus a binlog file/offset, so it lives in
 -- its own row. Target commit ids still carry a local sequence for ordering;
@@ -322,6 +354,18 @@ create table if not exists subscription.mysql_state
 
 alter table if exists subscription.mysql_state
     add column if not exists snapshot_rows bigint not null default 0;
+
+-- Older MySQL snapshots recorded completion only on subscription.mysql_state.
+update subscription.tables t
+set snapshot_state = 'done',
+    snapshot_completed_at = coalesce(t.snapshot_completed_at, m.updated_at),
+    last_error = null
+from subscription.mysql_state m
+join subscription.subscriptions s on s.subscription_id = m.subscription_id
+where t.subscription_id = m.subscription_id
+  and s.source_kind = 'mysql'
+  and m.snapshot_state = 'done'
+  and t.snapshot_state <> 'done';
 
 -- ---------------------------------------------------------------------------
 -- Federation: foreign servers, user mappings and foreign tables

@@ -152,6 +152,15 @@ pub(crate) async fn run(config: SubscribeConfig, meta: MetaDataClientRef) -> Res
     let record = if config.snapshot == SnapshotMode::None {
         record
     } else {
+        if record
+            .tables
+            .iter()
+            .any(|table| table.snapshot_state != "done")
+        {
+            metadata
+                .set_state(&config.subscription_id, "snapshotting", None)
+                .await?;
+        }
         let record =
             prepare_managed_snapshots(&config, &plans, record, &metadata).await?;
         for plan in &mut plans {
