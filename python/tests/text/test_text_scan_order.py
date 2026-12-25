@@ -246,6 +246,10 @@ def test_ordered_scan_matches_sql_and_hides_score() -> None:
         with_score = _ordered_scan(table, "apple", 2, scores=True).to_arrow_table()
         assert "__lakesoul_text_score" in with_score.column_names
         assert with_score.column("id").to_pylist() == _sql_ids(table, "apple", 2)
+        # Cross-bucket scores must use the same global BM25 statistics as SQL.
+        assert with_score.column("__lakesoul_text_score").to_pylist() == pytest.approx(
+            _sql_scores(table, "apple", 2)
+        )
     finally:
         table.drop()
         shutil.rmtree(table_path, ignore_errors=True)
@@ -266,8 +270,11 @@ def test_ordered_scan_batches_and_reader() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-def test_ordered_scan_to_daft_matches_sql() -> None:
-    table, table_path = _create_table("text_scan_order_daft", hash_bucket_num=1)
+@pytest.mark.parametrize("hash_bucket_num", [1, 2])
+def test_ordered_scan_to_daft_matches_sql(hash_bucket_num: int) -> None:
+    table, table_path = _create_table(
+        f"text_scan_order_daft_{hash_bucket_num}", hash_bucket_num=hash_bucket_num
+    )
     try:
         result = _ordered_scan(table, "apple", 3).to_daft().collect().to_arrow()
         assert result.column("id").to_pylist() == _sql_ids(table, "apple", 3)
@@ -278,6 +285,11 @@ def test_ordered_scan_to_daft_matches_sql() -> None:
         )
         assert with_score.column("id").to_pylist() == _sql_ids(table, "apple", 3)
         assert "__lakesoul_text_score" in with_score.column_names
+        # Daft shares the native reader; multi-bucket scores must match SQL's
+        # global BM25 statistics rather than per-bucket local statistics.
+        assert with_score.column("__lakesoul_text_score").to_pylist() == pytest.approx(
+            _sql_scores(table, "apple", 3)
+        )
     finally:
         table.drop()
         shutil.rmtree(table_path, ignore_errors=True)

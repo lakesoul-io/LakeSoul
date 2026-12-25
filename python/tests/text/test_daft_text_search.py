@@ -188,65 +188,93 @@ def test_text_search_drops_stale_rows() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+def _sql_text_ids_scores(table, query: str, limit: int) -> tuple[list[int], list[float]]:
+    literal = "'" + query.replace("'", "''") + "'"
+    sql = (
+        f'SELECT id, text_score(body, {literal}) AS "__lakesoul_text_score" '
+        f'FROM "lakesoul"."{NAMESPACE}"."{table.name}" '
+        f"WHERE text_match(body, {literal}) "
+        f"ORDER BY text_score(body, {literal}) DESC LIMIT {limit}"
+    )
+    rows = table.catalog.session().sql(sql)
+    return (
+        [int(value) for value in rows.column("id").to_pylist()],
+        [
+            float(value)
+            for value in rows.column("__lakesoul_text_score").to_pylist()
+        ],
+    )
+
+
 def test_text_search_returns_global_topk_in_order() -> None:
     """The result is the global top-k, best BM25 score first."""
     from lakesoul.daft import text_search
 
-    # A single shard so all documents share one BM25 statistics set.
-    table, table_path = _create_table("text_daft_order", hash_bucket_num=1)
-    try:
-        _write(
-            table,
-            [
-                (1, "apple apple apple"),
-                (2, "apple apple banana"),
-                (3, "apple banana banana"),
-                (4, "banana banana banana"),
-            ],
+    for hash_bucket_num in (1, 2, 4):
+        table, table_path = _create_table(
+            f"text_daft_order_{hash_bucket_num}", hash_bucket_num=hash_bucket_num
         )
-        assert text_search(table, "apple", top_k=2).collect().to_arrow().column(
-            "id"
-        ).to_pylist() == [1, 2]
-        assert text_search(table, "apple", top_k=3).collect().to_arrow().column(
-            "id"
-        ).to_pylist() == [1, 2, 3]
-        assert text_search(table, "apple", top_k=10).collect().to_arrow().column(
-            "id"
-        ).to_pylist() == [1, 2, 3]
-    finally:
-        table.drop()
-        shutil.rmtree(table_path, ignore_errors=True)
+        try:
+            _write(
+                table,
+                [
+                    (1, "apple apple apple"),
+                    (2, "apple apple banana"),
+                    (3, "apple banana banana"),
+                    (4, "banana banana banana"),
+                ],
+            )
+            # All buckets must rank with the query-wide BM25 statistics;
+            # per-bucket local statistics differ as soon as rows are split.
+            for top_k in (2, 3, 10):
+                expected, _ = _sql_text_ids_scores(table, "apple", top_k)
+                got = (
+                    text_search(table, "apple", top_k=top_k)
+                    .collect()
+                    .to_arrow()
+                    .column("id")
+                    .to_pylist()
+                )
+                assert got == expected, f"top_k={top_k}: {got} != {expected}"
+        finally:
+            table.drop()
+            shutil.rmtree(table_path, ignore_errors=True)
 
 
 def test_text_search_with_score_exposes_bm25() -> None:
     from lakesoul.daft import text_search
 
-    table, table_path = _create_table("text_daft_score", hash_bucket_num=1)
-    try:
-        _write(
-            table,
-            [
-                (1, "apple apple apple"),
-                (2, "apple apple banana"),
-                (3, "apple banana banana"),
-            ],
+    for hash_bucket_num in (1, 2, 4):
+        table, table_path = _create_table(
+            f"text_daft_score_{hash_bucket_num}", hash_bucket_num=hash_bucket_num
         )
-        scored = (
-            text_search(table, "apple", top_k=3, with_score=True).collect().to_arrow()
-        )
-        assert scored.column_names == ["id", "body", "__lakesoul_text_score"]
-        ids = scored.column("id").to_pylist()
-        scores = scored.column("__lakesoul_text_score").to_pylist()
-        assert ids == [1, 2, 3], ids
-        assert all(score > 0 for score in scores), scores
-        assert scores == sorted(scores, reverse=True), scores
+        try:
+            _write(
+                table,
+                [
+                    (1, "apple apple apple"),
+                    (2, "apple apple banana"),
+                    (3, "apple banana banana"),
+                ],
+            )
+            scored = (
+                text_search(table, "apple", top_k=3, with_score=True)
+                .collect()
+                .to_arrow()
+            )
+            assert scored.column_names == ["id", "body", "__lakesoul_text_score"]
+            ids = scored.column("id").to_pylist()
+            scores = scored.column("__lakesoul_text_score").to_pylist()
+            expected_ids, expected_scores = _sql_text_ids_scores(table, "apple", 3)
+            assert ids == expected_ids, ids
+            assert scores == pytest.approx(expected_scores), scores
 
-        # Scores are dropped unless explicitly requested.
-        plain = text_search(table, "apple", top_k=3).collect().to_arrow()
-        assert plain.column_names == ["id", "body"]
-    finally:
-        table.drop()
-        shutil.rmtree(table_path, ignore_errors=True)
+            # Scores are dropped unless explicitly requested.
+            plain = text_search(table, "apple", top_k=3).collect().to_arrow()
+            assert plain.column_names == ["id", "body"]
+        finally:
+            table.drop()
+            shutil.rmtree(table_path, ignore_errors=True)
 
 
 def test_text_search_validation() -> None:

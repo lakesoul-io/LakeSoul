@@ -623,12 +623,19 @@ def test_cdc_daft_deferred_maintenance_rebuilds_visible_text_index() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+@pytest.mark.parametrize("hash_bucket_num", [1, 2])
 def test_cdc_ordered_scores_match_verified_projection(
-    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    hash_bucket_num: int,
 ) -> None:
-    """CDC BM25 scores/order match the verified fallback path."""
+    """CDC BM25 scores/order match the verified fallback path.
+
+    A multi-bucket CDC table must score every bucket against the merged live
+    statistics, just like SQL; per-bucket local scores would drift.
+    """
     catalog = _catalog()
-    name = "text_cdc_score_parity"
+    name = f"text_cdc_score_parity_{hash_bucket_num}"
     table_path = f"/tmp/lakesoul_test/{name}"
     try:
         catalog.drop_table(name, if_exists=True)
@@ -640,7 +647,7 @@ def test_cdc_ordered_scores_match_verified_projection(
         path=f"file://{table_path}",
         schema=_schema(),
         primary_keys=["id"],
-        hash_bucket_num=1,
+        hash_bucket_num=hash_bucket_num,
         text_index=[{"column": "body", "tokenizer": "default"}],
         properties={
             "use_cdc": "true",
@@ -724,14 +731,17 @@ def test_cdc_ordered_scores_match_verified_projection(
             doc_id for doc_id, _ in fast_pairs
         ]
 
-        # SQL score projections keep the text column in the scan projection,
-        # so they are served by the verified path; IDs and BM25 scores must
-        # match the index-only results.
+        # SQL score projections use global index-only scoring and materialize
+        # the top-k current rows (wide-projection hybrid).  The materialized
+        # rows and their BM25 scores must match the index-only results, and no
+        # bucket may fall back to the exact whole-query scan.
         for sql in (score_sql, verified_sql):
             session = table.catalog.session(reuse=False)
             capfd.readouterr()
             rows = session.sql(sql).to_pylist()
-            assert "text_index_only" not in capfd.readouterr().err
+            profile = capfd.readouterr().err
+            assert "wide_materialized=true" in profile
+            assert "exact_fallback=false" in profile
             pairs = [(int(row["id"]), float(row["score"])) for row in rows]
             assert [doc_id for doc_id, _ in pairs] == [
                 doc_id for doc_id, _ in fast_pairs

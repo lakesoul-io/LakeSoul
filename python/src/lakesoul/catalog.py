@@ -13,7 +13,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -2751,7 +2751,35 @@ class LakeSoulScan:
 
     def to_scan_config(self) -> Any:
         self._require_unsupported_text_order("to_scan_config")
-        return self._scan_config()
+        return self._scan_config_with_text_stats()
+
+    def _scan_config_with_text_stats(self) -> Any:
+        """Resolve shared BM25 statistics for consumers that split by bucket.
+
+        Daft, Ray and Torch turn each scan partition into a separate native
+        reader task.  A per-bucket reader would otherwise score with that
+        bucket's local statistics, so compute the query-wide statistics once
+        here and pass them through ``text_search_global_stats``.  Python's own
+        ordered scan keeps computing them in the native multi-bucket reader.
+        """
+        scan_config = self._scan_config()
+        if not _text_search_uses_scores(scan_config.reader_options):
+            return scan_config
+        from lakesoul._lib._reader import _text_global_stats
+
+        partitions = scan_config.scan_partitions
+        global_stats = _text_global_stats(
+            [partition.files for partition in partitions],
+            [partition.primary_keys for partition in partitions],
+            [partition.partition_info for partition in partitions],
+            list(scan_config.object_store_options.items()),
+            list(scan_config.reader_options.items()),
+        )
+        if global_stats is None:
+            return scan_config
+        reader_options = dict(scan_config.reader_options)
+        reader_options["text_search_global_stats"] = global_stats
+        return replace(scan_config, reader_options=reader_options)
 
     def _raw_arrow_dataset(self) -> ds.Dataset:
         from lakesoul.arrow import lakesoul_dataset
@@ -2910,7 +2938,7 @@ class LakeSoulScan:
 
             read_columns = self._text_read_columns()
             dataframe = LakeSoulDataSource(
-                self._scan_config(),
+                self._scan_config_with_text_stats(),
                 columns=read_columns,
                 partition_columns=self._table.partition_by,
             ).read()

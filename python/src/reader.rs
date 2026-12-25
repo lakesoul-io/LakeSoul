@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchReader};
@@ -12,15 +13,19 @@ use datafusion_common::DataFusionError;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{StreamExt, stream::SelectAll};
 use lakesoul_common::IndexKind;
+use lakesoul_common::misc::SecretMap;
 use lakesoul_io::{
-    config::LakeSoulIOConfigBuilder,
+    config::{LakeSoulIOConfigBuilder, OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS},
     index::IndexLease,
     index::commit::ResolvedIndex,
+    object_store_metrics::MonitoredObjectStore,
     reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader},
 };
 use lakesoul_metadata::index_catalog::{IndexCatalog, VectorCatalog};
-use lakesoul_text::TextSplitEntry;
+use lakesoul_text::{CorpusStats, TextIndexConfig, TextSplitEntry, is_plain_query, query_terms};
 use lakesoul_vector::SegmentEntry;
+use object_store::ObjectStore;
+use object_store::local::LocalFileSystem;
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 
 use crate::Result;
@@ -32,6 +37,7 @@ pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     install_module("lakesoul._lib._reader", &m)?;
     m.add_function(wrap_pyfunction!(_sync_reader, &m)?)?;
     m.add_function(wrap_pyfunction!(_one_reader, &m)?)?;
+    m.add_function(wrap_pyfunction!(_text_global_stats, &m)?)?;
     Ok(())
 }
 
@@ -170,6 +176,202 @@ fn resolve_reader_shards(
     ))
 }
 
+/// One hash bucket of a native reader scan: its files, partition values, and
+/// the resolved index shards/leases the bucket's readers use.
+struct ResolvedBucket {
+    files: Vec<String>,
+    primary_keys: Vec<String>,
+    partition_info: Vec<(String, String)>,
+    shards: Vec<ResolvedIndex>,
+    leases: Vec<Arc<IndexLease>>,
+}
+
+/// Object store used to collect cross-bucket text statistics.
+///
+/// Mirrors the SQL executor's `store_for_files`: index shards live beside the
+/// table's data files, so the first data file selects S3 versus local storage.
+fn text_stats_store(
+    first_file: &str,
+    object_store_options: &[(String, String)],
+) -> Result<Arc<dyn ObjectStore>> {
+    if first_file.starts_with("s3://") || first_file.starts_with("s3a://") {
+        let options: HashMap<String, String> = object_store_options.iter().cloned().collect();
+        let store =
+            lakesoul_io::object_store::create_s3_store_from_options(&options).map_err(|error| {
+                rootcause::report!("failed to create object store for text statistics: {error}")
+            })?;
+        Ok(Arc::new(MonitoredObjectStore::new(Arc::new(store), "s3")))
+    } else {
+        Ok(Arc::new(MonitoredObjectStore::new(
+            Arc::new(LocalFileSystem::new()),
+            "local",
+        )))
+    }
+}
+
+/// Cross-bucket BM25 statistics for an ordered native text scan.
+///
+/// SQL scores every bucket of one query against the merged statistics of all
+/// its shards (the single query contract: global BM25 top-k).  Native readers
+/// are created per bucket, so without this option each bucket would score
+/// against its own corpus and the Python/Daft ordered scan would order rows
+/// differently from SQL as soon as a table has more than one bucket.
+///
+/// Returns `None` when the query does not need cross-bucket statistics, when
+/// the caller already supplied them, or when a bucket cannot supply one
+/// analyzer-compatible text shard (the existing per-bucket behavior then
+/// applies).  A single bucket is left untouched: its shard-local statistics
+/// already equal the query-wide statistics, and SQL keeps that path free of
+/// any extra statistics pass.  Statistics read errors propagate instead of
+/// silently scoring with local statistics.
+fn ordered_text_global_stats(
+    buckets: &[ResolvedBucket],
+    options: &Option<Vec<(String, String)>>,
+    object_store_options: &[(String, String)],
+) -> Result<Option<String>> {
+    use crate::index::option_value;
+
+    if option_value(options, OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS).is_some() {
+        return Ok(None);
+    }
+    let Some(query) = option_value(options, "text_search_query") else {
+        return Ok(None);
+    };
+    let ordered = option_value(options, "text_search_order_by")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        || option_value(options, "text_search_scores")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if !ordered || !is_plain_query(query) || buckets.len() <= 1 {
+        return Ok(None);
+    }
+    let Some(column) = option_value(options, "text_search_column") else {
+        return Ok(None);
+    };
+    let expected_tokenizer = option_value(options, "text_search_expected_tokenizer");
+    let expected_positions = option_value(options, "text_search_expected_positions");
+    let expected_stored = option_value(options, "text_search_expected_stored");
+
+    let mut config: Option<TextIndexConfig> = None;
+    for bucket in buckets {
+        if bucket.files.is_empty() || bucket.shards.len() != 1 {
+            return Ok(None);
+        }
+        let shard = &bucket.shards[0];
+        if !shard.is_kind(IndexKind::Text) {
+            return Ok(None);
+        }
+        let Ok(bucket_config) = serde_json::from_slice::<TextIndexConfig>(&shard.header) else {
+            return Ok(None);
+        };
+        if bucket_config.column_name != column
+            || expected_tokenizer.is_some_and(|value| value != bucket_config.tokenizer)
+            || expected_positions.is_some_and(|value| {
+                value.parse::<bool>().ok() != Some(bucket_config.with_positions)
+            })
+            || expected_stored
+                .is_some_and(|value| value.parse::<bool>().ok() != Some(bucket_config.stored))
+        {
+            return Ok(None);
+        }
+        match &config {
+            Some(first) if *first != bucket_config => return Ok(None),
+            Some(_) => {}
+            None => config = Some(bucket_config),
+        }
+    }
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    let Ok(terms) = query_terms(&config, query) else {
+        return Ok(None);
+    };
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    let Some(first_file) = buckets.iter().flat_map(|bucket| bucket.files.iter()).next() else {
+        return Ok(None);
+    };
+    let store = text_stats_store(first_file, object_store_options)?;
+    let mut store_options: HashMap<String, String> = object_store_options.iter().cloned().collect();
+    store_options
+        .entry("fs.s3a.path.style.access".to_string())
+        .or_insert_with(|| "true".to_string());
+    let identity = lakesoul_io::index::cache::store_identity(
+        &store,
+        Some(&SecretMap::from_map(store_options)),
+    );
+    let stats = lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
+        let lookups = buckets.iter().map(|bucket| {
+            lakesoul_io::text::search::shard_live_stats_with_identity(
+                &identity,
+                &store,
+                &bucket.shards[0],
+                &terms,
+            )
+        });
+        let mut stats = CorpusStats::default();
+        for shard in futures::future::join_all(lookups).await {
+            stats.merge(shard?);
+        }
+        Ok::<_, rootcause::Report>(stats)
+    })?;
+    if stats.num_docs == 0 {
+        return Ok(None);
+    }
+    serde_json::to_string(&stats).map(Some).map_err(|error| {
+        rootcause::report!("failed to encode cross-bucket text statistics: {error}")
+    })
+}
+
+/// Compute cross-bucket BM25 statistics for a set of scan buckets.
+///
+/// Daft runs one native reader per bucket; scoring each bucket with local
+/// statistics would order and score rows differently from SQL.  The Daft data
+/// source computes the query-wide statistics once with this helper and passes
+/// them to every task through `text_search_global_stats`, so each task keeps
+/// the shared global BM25 contract without materializing rows through Python.
+#[pyfunction]
+#[pyo3(signature = (file_urls,primary_keys,partition_info,oss_conf,options=None))]
+fn _text_global_stats(
+    file_urls: Vec<Vec<String>>,
+    primary_keys: Vec<Vec<String>>,
+    partition_info: Vec<Vec<(String, String)>>,
+    oss_conf: Vec<(String, String)>,
+    options: Option<Vec<(String, String)>>,
+) -> PyResult<Option<String>> {
+    if file_urls.len() != primary_keys.len() || file_urls.len() != partition_info.len() {
+        return Err(PyRuntimeError::new_err(format!(
+            "file_urls, primary_keys and partition_info must have the same length, got {}, {} and {}",
+            file_urls.len(),
+            primary_keys.len(),
+            partition_info.len()
+        )));
+    }
+    let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
+    let buckets = file_urls
+        .into_iter()
+        .zip(primary_keys)
+        .zip(partition_info)
+        .map(|((files, pks), part_info)| {
+            let (shards, leases) =
+                resolve_reader_shards(&files, &options, &[]).map_err(|error| {
+                    PyRuntimeError::new_err(format!("text statistics lease failed: {error}"))
+                })?;
+            Ok(ResolvedBucket {
+                files,
+                primary_keys: pks,
+                partition_info: part_info,
+                shards,
+                leases,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let stats = ordered_text_global_stats(&buckets, &options, &oss_conf)
+        .map_err(|error| PyRuntimeError::new_err(format!("text statistics failed: {error}")))?;
+    drop(buckets);
+    Ok(stats)
+}
+
 #[pyfunction]
 #[pyo3(signature = (batch_size,thread_num,schema,file_urls,primary_keys,partition_info,oss_conf,partition_schema=None,filter=None,options=None))]
 fn _sync_reader(
@@ -210,6 +412,7 @@ fn _sync_reader(
     let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
     let (shards, leases) = resolve_reader_shards(&file_urls, &options, &vector_columns)
         .map_err(|error| PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}")))?;
+
     let checked_vector = leases.iter().any(|lease| lease.is_checked());
     let config = builder
         .with_resolved_index_shards(shards)
@@ -269,34 +472,60 @@ fn _one_reader(
     // if a later reader fails, earlier readers (which may hold text or vector
     // index leases) drop in this error path and must be able to release them.
     let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
-    let readers = file_urls
+    let buckets = file_urls
         .into_iter()
         .zip(primary_keys)
         .zip(partition_info)
         .map(|((files, pks), part_info)| {
-            let builder = build_io_config_builder(
-                batch_size,
-                thread_num,
-                schema.clone(),
-                partition_schema.clone(),
-                files.clone(),
-                pks,
-                &part_info,
-                &oss_conf,
-                filter.clone(),
-                options.clone(),
-            );
             let (shards, leases) = resolve_reader_shards(&files, &options, &vector_columns)
                 .map_err(|error| {
                     PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
                 })?;
-            let config = builder
-                .with_resolved_index_shards(shards)
-                .with_index_leases(leases)
-                .build();
-            LakeSoulReader::new(config).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+            Ok(ResolvedBucket {
+                files,
+                primary_keys: pks,
+                partition_info: part_info,
+                shards,
+                leases,
+            })
         })
-        .collect::<PyResult<Vec<LakeSoulReader>>>()?;
+        .collect::<PyResult<Vec<_>>>()?;
+    // An ordered text scan over several buckets must score every bucket with
+    // the same cross-bucket BM25 statistics, exactly like the SQL executor;
+    // otherwise native/Python/Daft ordering drifts from SQL as soon as a
+    // table has more than one hash bucket.
+    let global_text_stats = ordered_text_global_stats(&buckets, &options, &oss_conf)
+        .map_err(|error| PyRuntimeError::new_err(format!("text statistics failed: {error}")))?;
+    let reader_options = match &global_text_stats {
+        Some(raw) => {
+            let mut opts = options.clone().unwrap_or_default();
+            opts.retain(|(key, _)| key != OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS);
+            opts.push((OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS.to_string(), raw.clone()));
+            Some(opts)
+        }
+        None => options.clone(),
+    };
+    let mut readers = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        let builder = build_io_config_builder(
+            batch_size,
+            thread_num,
+            schema.clone(),
+            partition_schema.clone(),
+            bucket.files,
+            bucket.primary_keys,
+            &bucket.partition_info,
+            &oss_conf,
+            filter.clone(),
+            reader_options.clone(),
+        );
+        let config = builder
+            .with_resolved_index_shards(bucket.shards)
+            .with_index_leases(bucket.leases)
+            .build();
+        readers
+            .push(LakeSoulReader::new(config).map_err(|e| PyRuntimeError::new_err(e.to_string()))?);
+    }
 
     let one = OneReader::try_new(schema, readers, runtime)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;

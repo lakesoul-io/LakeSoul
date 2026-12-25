@@ -75,12 +75,36 @@ pub fn run(
     poll_interval: Duration,
     lease_ttl: Duration,
 ) -> BoxFuture<'static, Result<()>> {
+    run_with_table_id(
+        meta,
+        object_store_options,
+        owner,
+        poll_interval,
+        lease_ttl,
+        None,
+    )
+}
+
+/// Run the standalone worker restricted to one metadata table when requested.
+///
+/// The long-running unified command exposes `--table-id` for every index kind,
+/// so text catch-up must honour the same scope as vector maintenance instead
+/// of silently continuing to scan unrelated tables.
+pub fn run_with_table_id(
+    meta: MetaDataClientRef,
+    object_store_options: SecretMap,
+    owner: String,
+    poll_interval: Duration,
+    lease_ttl: Duration,
+    table_id: Option<String>,
+) -> BoxFuture<'static, Result<()>> {
     let future: BoxFuture<'static, Result<()>> = Box::pin(run_impl(
         meta,
         object_store_options,
         owner,
         poll_interval,
         lease_ttl,
+        table_id,
     ));
     future
 }
@@ -144,6 +168,15 @@ where
 }
 
 async fn run_maintenance_async(args: MaintenanceArgs) -> Result<()> {
+    // Match `background_maintenance`: the long-running unified maintenance
+    // role must emit its startup/tick/warning logs so operators and e2e can
+    // observe it; `--once` keeps its stdout summary and logs to stderr.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .try_init();
     let owner = format!(
         "index-maintenance-{}-{}",
         std::process::id(),
@@ -216,12 +249,13 @@ async fn run_maintenance_async(args: MaintenanceArgs) -> Result<()> {
             warn!(%error, "vector maintenance loop stopped");
         }
     });
-    let text = run(
+    let text = run_with_table_id(
         client,
         SecretMap::from_map(options),
         owner,
         Duration::from_secs(5),
         Duration::from_secs(60),
+        args.table_id,
     )
     .await;
     vector_task.abort();
@@ -300,6 +334,7 @@ async fn run_impl(
     owner: String,
     poll_interval: Duration,
     lease_ttl: Duration,
+    table_id: Option<String>,
 ) -> Result<()> {
     // Preserve the original runner bootstrap: old databases and the legacy
     // fallback path need `maintenance.lease` to exist before the first tick.
@@ -337,7 +372,7 @@ async fn run_impl(
                             Arc::clone(&meta),
                             object_store_options.clone(),
                             owner.clone(),
-                            None,
+                            table_id.clone(),
                             TEXT_ONCE_MAX_CLAIMS,
                         )
                         .await
@@ -388,14 +423,20 @@ async fn run_impl(
                                 continue;
                             }
                         };
-                        for (table_id, namespace, table) in candidates {
+                        for (candidate_id, namespace, table) in candidates {
                             if heartbeat.as_ref().is_some_and(JoinHandle::is_finished) {
                                 owns_lease = false;
                                 break;
                             }
+                            if table_id
+                                .as_deref()
+                                .is_some_and(|wanted| wanted != candidate_id)
+                            {
+                                continue;
+                            }
                             if let Err(error) = build_table(
                                 Arc::clone(&meta),
-                                table_id.clone(),
+                                candidate_id.clone(),
                                 table.clone(),
                                 namespace.clone(),
                                 object_store_options.clone(),
@@ -696,11 +737,11 @@ async fn build_table(
     let started = std::time::Instant::now();
     let task_table_id = table_id.clone();
     let built = tokio::task::spawn_blocking(move || -> Result<usize> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| rootcause::report!("create runtime: {error}"))?;
-        let built = runtime
+        // Keep every connection's driver on the process-wide IO runtime: a
+        // per-build runtime would close pool connections it opened when the
+        // build ends, poisoning the pool for the concurrent vector task.
+        // See `execute_text_claim` for the full reasoning.
+        let built = lakesoul_io::session::GLOBAL_RUNTIME
             .block_on(async move {
                 let Some(table_info) = meta
                     .get_table_info_by_table_id(&task_table_id)
@@ -1153,11 +1194,15 @@ async fn execute_text_claim(
     let build_column = column.clone();
     let build_partition = claim.partition_desc.clone();
     let build = tokio::task::spawn_blocking(move || -> Result<usize> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| rootcause::report!("create runtime: {error}"))?;
-        let built = runtime
+        // Connections opened from the shared bb8 pool while this build runs
+        // are driven by whichever runtime is current here. A per-build
+        // runtime is dropped as soon as the build returns, closing any such
+        // connection while it is still present in the shared pool; the
+        // concurrent vector task then borrows it and fails with
+        // `postgres error: connection closed`. Reuse the process-wide IO
+        // runtime (the same runtime that drives vector claims) so every
+        // connection's driver outlives this bounded build.
+        let built = lakesoul_io::session::GLOBAL_RUNTIME
             .block_on(async move {
                 if full_rebuild {
                     lakesoul_datafusion::text_index::rebuild_text_index_target_for_table(
