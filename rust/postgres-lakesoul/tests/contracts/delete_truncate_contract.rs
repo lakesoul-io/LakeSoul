@@ -47,6 +47,102 @@ async fn text_index_pending_tail_delete_truncate_contract() -> Result<()> {
     .await
 }
 
+/// `DELETE ... RETURNING` plans the standard rewrite rather than the keyed
+/// path. It must still commit data only: the deferred text worker owns the
+/// rebuild, so no index artifacts may change inside the DELETE statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_index_delete_returning_stays_deferred_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move { text_index_delete_returning_stays_deferred(h).await })
+    })
+    .await
+}
+
+async fn text_index_delete_returning_stays_deferred(h: &Harness) -> Result<()> {
+    let table = "del_text_returning";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+             WITH (text_index_columns = '[{{\"column\":\"body\"}}]', \
+                   index_maintenance = 'deferred')"
+        ))
+        .await
+        .context("CREATE TABLE deferred text fixture for DELETE RETURNING")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 'apple pie'), (2, 'apple juice'), (3, 'banana bread')"
+        ))
+        .await
+        .context("INSERT deferred text fixture for DELETE RETURNING")?;
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must build the deferred text index"
+    );
+    let index_before = h
+        .table_file_bytes(table)
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.contains("_text_index"))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        !index_before.is_empty(),
+        "deferred catch-up must commit text index artifacts"
+    );
+
+    let rows = h
+        .lake
+        .query(
+            &format!("DELETE FROM {table} WHERE id = 1 RETURNING id"),
+            &[],
+        )
+        .await
+        .context("DELETE ... RETURNING on deferred text table")?;
+    ensure!(
+        rows.len() == 1 && rows[0].get::<_, i64>(0) == 1,
+        "DELETE RETURNING must report the deleted key"
+    );
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            == index_before,
+        "DELETE RETURNING must not publish text index artifacts before the worker"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![2],
+        "pending tail must hide the deleted key and keep key 2"
+    );
+    ensure!(
+        text_index_ids(h, table, "pie").await? == Vec::<i64>::new(),
+        "pending tail must hide the deleted key's old body"
+    );
+
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must catch up after DELETE RETURNING"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![2],
+        "rebuilt index must match the post-DELETE relation"
+    );
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            != index_before,
+        "worker catch-up must advance the text index artifacts"
+    );
+    eprintln!(
+        "PASS case=text-index-delete-returning deferred-write=ok pending-tail=ok worker-catchup=ok"
+    );
+    Ok(())
+}
+
 async fn text_index_pending_tail_delete_truncate(h: &Harness) -> Result<()> {
     let table = "del_text_deferred";
     h.lake
