@@ -118,7 +118,7 @@ fn init_logger() -> Result<TracingGuard> {
             // Tee'd into LAKESOUL_LOG_DIR for Loki: escape codes would end up
             // in the log store, so color only a real terminal.
             .with_ansi(std::io::stdout().is_terminal()),
-        JiffTime::beijing("%m-%d %T%.3f %Z"),
+        JiffTime::log_from_env(),
     )?)
 }
 
