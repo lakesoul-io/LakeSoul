@@ -7,6 +7,7 @@
 //! carries the column and the management knobs, the kind parameters
 //! (tokenizer/positions/stored) are flattened next to them.
 
+use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use lakesoul_common::IndexKind;
 use lakesoul_common::misc::SecretMap;
@@ -488,6 +489,452 @@ fn is_text_split_file(name: &str) -> bool {
     name.ends_with(".split")
 }
 
+/// Shared, immutable inputs for building one text index shard.
+///
+/// A shard has its own index prefix, commit history, and mutation chain, so
+/// multiple shards can be built without sharing mutable state.  The context is
+/// owned by `Arc` because a parallel shard build runs on a blocking worker
+/// thread with its own current-thread runtime.
+struct ShardBuildContext {
+    store: Arc<dyn ObjectStore>,
+    catalog: IndexCatalog<TextSplitEntry>,
+    config: TextIndexTableConfig,
+    config_for_build: lakesoul_text::TextIndexConfig,
+    pk_column: String,
+    object_store_options: HashMap<String, String>,
+    cdc_column: Option<String>,
+    cdc_mode: bool,
+    auto_rebuild: bool,
+    management: crate::index::config::IndexManagementConfig,
+    shard_all_files: Option<Arc<HashMap<String, Vec<String>>>>,
+}
+
+/// Build, commit, and optionally GC one text index shard.
+///
+/// Returns `Ok(1)` when a split was committed, `Ok(0)` when the shard needed
+/// no commit (for example a CDC shard whose active files are unavailable), and
+/// a formatted `Err` for a real build/commit failure.  The caller aggregates
+/// failures so one broken shard does not hide the others.
+async fn build_text_shard(
+    ctx: Arc<ShardBuildContext>,
+    partition_desc: String,
+    bucket: u32,
+    bucket_files: Vec<String>,
+) -> std::result::Result<usize, String> {
+    let prefix = lakesoul_io::index::prefix::shard_index_prefix(
+        &bucket_files,
+        IndexKind::Text,
+        &ctx.config.column,
+    );
+    let resolve_started = std::time::Instant::now();
+    let resolved = match ctx.catalog.resolve(&prefix).await {
+        Ok(view) => view,
+        Err(error) => {
+            return Err(format!(
+                "partition {partition_desc:?} bucket {bucket}: failed to resolve index: {error}"
+            ));
+        }
+    };
+    let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
+    // A commit built with a different analyzer must never receive a
+    // delta: that would mix tokenizers/positions/stored columns inside
+    // one shard.  Rebuild it from every active file instead, even when
+    // `rebuild_mode` is `none` and the source version did not change.
+    let config_mismatch = resolved
+        .as_ref()
+        .is_some_and(|view| !text_header_matches(view, &ctx.config_for_build));
+    let full_shard_files = ctx
+        .shard_all_files
+        .as_ref()
+        .and_then(|files| files.get(&prefix).cloned());
+    if config_mismatch && full_shard_files.is_none() {
+        return Err(format!(
+            "partition {partition_desc:?} bucket {bucket}: text analyzer configuration changed, but active shard files are unavailable for a full rebuild"
+        ));
+    }
+    if ctx.cdc_mode && full_shard_files.is_none() {
+        warn!(
+            index = %prefix,
+            "skipping CDC text index build: active shard files are unavailable"
+        );
+        return Ok(0);
+    }
+    // Compaction: once the accumulated delta history of a shard
+    // outweighs its compacted base, rebuild it from all active files
+    // into a single fresh split.  For CDC shards the same drift rule
+    // applies to delta documents, and the mutation sidecar's distinct
+    // stale keys are compared with the live document count so that
+    // delete-only histories also compact.  Analyzer changes, an
+    // unusable CDC base proof, and a fresh shard always force a full
+    // rebuild; a `rebuild_mode = none` CDC shard still repairs an
+    // unusable proof because correctness cannot be restored by
+    // appending another delta.
+    // The drift ratio comes from the commit already resolved above,
+    // so the rebuild decision costs no extra metadata round trip; only
+    // the CDC stale-key check reads the mutation sidecar.
+    let mut cdc_rebuild = false;
+    if ctx.cdc_mode && !config_mismatch {
+        match resolved.as_ref() {
+            None => cdc_rebuild = true,
+            Some(view) => {
+                let active_files = full_shard_files.as_deref().unwrap_or(&[]);
+                let base_ready =
+                    text_cdc_base_ready(view, active_files, ctx.cdc_column.as_deref());
+                if !base_ready {
+                    cdc_rebuild = true;
+                } else {
+                    // Validate the existing chain before extending it.
+                    // A missing or corrupt sidecar must not be appended
+                    // to even when `rebuild_mode = none`: that would
+                    // commit a delta whose parent cannot be loaded, and
+                    // every query would fail closed until a full
+                    // rebuild.  Auto mode also reuses this loaded state
+                    // for the stale-key consolidation check below, so
+                    // the extra read is not on the benchmark's hot path.
+                    let istore = IndexStore::new(
+                        ctx.store.clone(),
+                        prefix.trim_end_matches('/').to_string(),
+                    );
+                    let mutation_state = match view.mutation_head.as_deref() {
+                        Some(head) => match load_state(
+                            &istore,
+                            Some(head),
+                            view.mutation_records,
+                            view.version,
+                        )
+                        .await
+                        {
+                            Ok(state) => Some(state),
+                            Err(error) => {
+                                warn!(
+                                    index = %prefix,
+                                    "cannot load text mutation chain; rebuilding shard: {error}"
+                                );
+                                cdc_rebuild = true;
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    if !cdc_rebuild
+                        && ctx.auto_rebuild
+                        && full_shard_files
+                            .as_ref()
+                            .is_some_and(|files| !files.is_empty())
+                    {
+                        let live_docs: u64 =
+                            view.segments.iter().map(|split| split.num_docs).sum();
+                        if lakesoul_text::drift_exceeds_threshold(
+                            &view.segments,
+                            ctx.management.max_delta_ratio,
+                        ) {
+                            cdc_rebuild = true;
+                        } else if let Some(state) = &mutation_state {
+                            // At or above the ratio: at the default
+                            // ratio of 1.0 this fires when every
+                            // physical document's key has been mutated.
+                            // With a non-empty base that guarantees
+                            // stale base documents and reclaims
+                            // delete-only histories that produce no
+                            // delta documents.
+                            // `live_docs > 0` is the only guard: a
+                            // base that became empty (all rows
+                            // deleted) is still compacted once new
+                            // inserts live only in deltas, so such a
+                            // shard re-establishes a base instead of
+                            // growing splits forever.
+                            cdc_rebuild = live_docs > 0
+                                && state.entry_count() as f32 / live_docs as f32
+                                    >= ctx.management.max_delta_ratio;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let should_rebuild = if config_mismatch {
+        true
+    } else if ctx.cdc_mode {
+        cdc_rebuild
+    } else {
+        ctx.auto_rebuild
+            && full_shard_files
+                .as_ref()
+                .is_some_and(|files| !files.is_empty())
+            && resolved.as_ref().is_some_and(|view| {
+                lakesoul_text::drift_exceeds_threshold(
+                    &view.segments,
+                    ctx.management.max_delta_ratio,
+                )
+            })
+    };
+    // The heal-from-scratch fallback below must read the whole shard,
+    // not just the new files of a delta build.
+    let rebuild_files = full_shard_files
+        .clone()
+        .unwrap_or_else(|| bucket_files.clone());
+    let plan = plan_shard_build(
+        resolved.as_ref(),
+        should_rebuild,
+        full_shard_files,
+        bucket_files,
+    );
+    let mut builder = lakesoul_io::text::builder::TextShardIndexBuilder::new(
+        ctx.store.clone(),
+        ctx.config_for_build.clone(),
+        plan.files.clone(),
+        ctx.pk_column.clone(),
+        ctx.object_store_options.clone().into(),
+        None,
+    );
+    if let Some(cdc) = ctx.cdc_column.as_deref() {
+        builder = builder.with_cdc_column(cdc);
+    }
+    if let Some(view) = &plan.base {
+        builder =
+            builder.with_base(to_resolved_shard(&prefix, view).map_err(|error| {
+                format!("partition {partition_desc:?} bucket {bucket}: {error}")
+            })?);
+    }
+    let mut commit_mode = plan.mode;
+    let build_started = std::time::Instant::now();
+    let mut outcome = match builder.build().await {
+        Ok(outcome) => outcome,
+        Err(error) if commit_mode == CommitMode::Delta => {
+            // The resolved commit points at files that no longer
+            // exist; heal by rebuilding the shard from all of its
+            // active data files instead of failing the write.
+            warn!(
+                "incremental text index build for '{prefix}' failed ({error}); \
+                 rebuilding the shard from scratch"
+            );
+            commit_mode = CommitMode::Rebuild;
+            let mut fallback_builder =
+                lakesoul_io::text::builder::TextShardIndexBuilder::new(
+                    ctx.store.clone(),
+                    ctx.config_for_build.clone(),
+                    rebuild_files,
+                    ctx.pk_column.clone(),
+                    ctx.object_store_options.clone().into(),
+                    None,
+                );
+            if let Some(cdc) = ctx.cdc_column.as_deref() {
+                fallback_builder = fallback_builder.with_cdc_column(cdc);
+            }
+            match fallback_builder.build().await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return Err(format!(
+                        "partition {partition_desc:?} bucket {bucket}: {error}"
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            return Err(format!(
+                "partition {partition_desc:?} bucket {bucket}: {error}"
+            ));
+        }
+    };
+    let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
+    let commit_started = std::time::Instant::now();
+    // Stamp the commit revision on every new split before publishing.
+    // Query-side mutation filtering compares each split's birth
+    // revision with the latest mutation revision of a key; a full
+    // rebuild starts a new generation at version 1, and an incremental
+    // commit lands at the base version plus one.
+    let birth_version = match commit_mode {
+        CommitMode::Rebuild => 1,
+        CommitMode::Delta => plan.base.as_ref().map(|view| view.version + 1).unwrap_or(1),
+    };
+    for split in &mut outcome.new_splits {
+        split.birth_version = birth_version;
+    }
+    let mut cleanup_mutation: Option<String> = None;
+    // A definite CAS rollback also leaves every split written for the
+    // stale base unreferenced.  Delete them together with the mutation
+    // sidecar so a lost race does not accumulate orphan `.split`
+    // objects until the GC grace window expires.
+    let mut cleanup_splits = false;
+    let commit_result: Result<bool> = if commit_mode == CommitMode::Delta && ctx.cdc_mode
+    {
+        if outcome.new_splits.is_empty() && outcome.mutation_keys.is_empty() {
+            Ok(false)
+        } else {
+            match plan.base.as_ref() {
+                None => Err(report!(
+                    "CDC text delta commit at '{prefix}' is missing its base commit"
+                )),
+                Some(base) => {
+                    let revision = base.version + 1;
+                    let mutation = write_text_mutation(
+                        &ctx.store,
+                        &prefix,
+                        base.generation,
+                        base.mutation_head.as_deref(),
+                        base.mutation_records,
+                        base.version,
+                        revision,
+                        &outcome.mutation_keys,
+                    )
+                    .await;
+                    match mutation {
+                        Ok((mutation_head, mutation_records)) => {
+                            // If the commit loses its CAS race, the
+                            // sidecar written above is unreferenced.
+                            // Remember it so the error path can drop it
+                            // instead of leaving an orphan object in the
+                            // live generation's mutation directory.
+                            if mutation_head.as_deref() != base.mutation_head.as_deref() {
+                                cleanup_mutation = mutation_head.clone();
+                            }
+                            #[cfg(test)]
+                            let inject_conflict = {
+                                let conflict =
+                                    test_faults::take_text_delta_commit_conflict(&prefix);
+                                if conflict {
+                                    cleanup_mutation = mutation_head.clone();
+                                    cleanup_splits = true;
+                                }
+                                conflict
+                            };
+                            #[cfg(not(test))]
+                            let inject_conflict = false;
+                            let commit_outcome = if inject_conflict {
+                                Err::<(), LakeSoulMetaDataError>(
+                                    LakeSoulMetaDataError::IndexVersionConflict {
+                                        expected_generation: base.generation,
+                                        expected_version: base.version,
+                                        actual_generation: base.generation,
+                                        actual_version: base.version + 1,
+                                    },
+                                )
+                            } else {
+                                ctx.catalog
+                                    .commit_with_mutations(
+                                        &prefix,
+                                        &outcome.header,
+                                        &outcome.new_splits,
+                                        CommitMode::Delta,
+                                        (base.generation, base.version),
+                                        mutation_head,
+                                        mutation_records,
+                                    )
+                                    .await
+                                    .map(|_| ())
+                            };
+                            commit_outcome
+                                .map(|_| true)
+                                .map_err(|error| {
+                                    // A version conflict is a definite
+                                    // transaction rollback, so the
+                                    // sidecar written above is
+                                    // unreferenced and safe to drop.
+                                    // Other commit errors may be
+                                    // ambiguous (the transaction could
+                                    // have landed before the reply was
+                                    // lost); keep the sidecar because a
+                                    // committed head may reference it.
+                                    // Such an orphan is bounded and is
+                                    // reclaimed when the generation is
+                                    // dropped by a later rebuild/GC.
+                                    if matches!(
+                                        error,
+                                        LakeSoulMetaDataError::IndexVersionConflict { .. }
+                                    ) {
+                                        cleanup_splits = true;
+                                    } else {
+                                        cleanup_mutation = None;
+                                    }
+                                    report!(
+                                        "failed to commit CDC text delta at '{prefix}': {error}"
+                                    )
+                                })
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+        }
+    } else {
+        commit_if_non_empty(
+            &ctx.catalog,
+            &prefix,
+            &outcome.header,
+            &outcome.new_splits,
+            commit_mode,
+        )
+        .await
+    };
+    match commit_result {
+        Ok(true) => {}
+        Ok(false) => return Ok(0),
+        Err(error) => {
+            if let Some(key) = cleanup_mutation.take() {
+                let object = object_store::path::Path::from(format!(
+                    "{}/{}",
+                    prefix.trim_end_matches('/'),
+                    key
+                ));
+                if let Err(cleanup_error) = ctx.store.delete(&object).await {
+                    warn!(
+                        index = %prefix,
+                        "failed to clean up unreferenced text mutation '{key}': {cleanup_error}"
+                    );
+                }
+            }
+            if cleanup_splits {
+                for split in &outcome.new_splits {
+                    let object = object_store::path::Path::from(format!(
+                        "{}/{}",
+                        prefix.trim_end_matches('/'),
+                        split.filename
+                    ));
+                    if let Err(cleanup_error) = ctx.store.delete(&object).await {
+                        warn!(
+                            index = %prefix,
+                            split = %split.filename,
+                            "failed to clean up unreferenced text split '{}': {cleanup_error}",
+                            split.filename
+                        );
+                    }
+                }
+            }
+            return Err(format!(
+                "partition {partition_desc:?} bucket {bucket}: {error}"
+            ));
+        }
+    }
+    let commit_ms = commit_started.elapsed().as_secs_f64() * 1000.0;
+    let mut gc_ms = 0.0;
+    if ctx.management.gc_enabled && should_run_write_gc(ctx.management.gc_grace_seconds) {
+        let gc_started = std::time::Instant::now();
+        if let Err(error) = gc_shard_now(
+            &ctx.store,
+            &ctx.catalog,
+            &prefix,
+            Duration::from_secs(ctx.management.gc_grace_seconds),
+            ctx.management.gc_keep_generations,
+            &is_text_split_file,
+        )
+        .await
+        {
+            warn!("text index gc failed for '{prefix}': {error}");
+        }
+        gc_ms = gc_started.elapsed().as_secs_f64() * 1000.0;
+    }
+    debug!(
+        prefix = %prefix,
+        rebuilt = should_rebuild,
+        resolve_ms,
+        build_ms,
+        commit_ms,
+        gc_ms,
+        "text index shard updated"
+    );
+    Ok(1)
+}
+
 /// Build (or incrementally update) the text index for newly committed files
 /// of a write, then optionally garbage collect.
 ///
@@ -497,6 +944,8 @@ fn is_text_split_file(name: &str) -> bool {
 /// Stale splits are harmless for correctness (the reader verifies candidates
 /// against the current rows exactly) and are compacted away once the shard's
 /// delta history outweighs its compacted base (`max_delta_ratio`).
+/// Multiple shards are built concurrently with a bounded fan-out so a wide
+/// hash-bucketed table does not serialize independent shard commits.
 pub fn auto_build_text_index<'a>(
     configs: &'a [TextIndexTableConfig],
     primary_keys: &'a [String],
@@ -545,7 +994,7 @@ async fn auto_build_text_index_impl(
 
     let mut built = 0usize;
     for config in configs {
-        let management = &config.management;
+        let management = config.management.clone();
         let auto_rebuild = management.rebuild_mode.eq_ignore_ascii_case("auto");
         let config_for_build = config.to_text_index_config();
         // CDC shards may append delta splits: old versions are hidden by the
@@ -555,445 +1004,75 @@ async fn auto_build_text_index_impl(
         // drift/stale mutation history outweighs the live corpus and auto
         // compaction is enabled.  Files of each shard are also kept for that
         // rebuild decision.
-        let mut shard_all_files: Option<HashMap<String, Vec<String>>> =
-            if auto_rebuild || cdc_mode {
-                all_active_files
-                    .map(|all| group_files_by_shard(all, IndexKind::Text, &config.column))
-            } else {
-                None
-            };
+        let shard_all_files = all_active_files.map(|files| {
+            Arc::new(group_files_by_shard(files, IndexKind::Text, &config.column))
+        });
+        let context = Arc::new(ShardBuildContext {
+            store: store.clone(),
+            catalog: catalog.clone(),
+            config: config.clone(),
+            config_for_build,
+            pk_column: pk_column.clone(),
+            object_store_options: object_store_options.clone(),
+            cdc_column: cdc_column.map(str::to_string),
+            cdc_mode,
+            auto_rebuild,
+            management,
+            shard_all_files,
+        });
+        let shards = group_shard_files(partition_files);
         let mut failures: Vec<String> = Vec::new();
-        for shard in group_shard_files(partition_files) {
-            let (partition_desc, bucket, bucket_files) =
-                (shard.partition_desc, shard.bucket, shard.files);
-            let prefix = lakesoul_io::index::prefix::shard_index_prefix(
-                &bucket_files,
-                IndexKind::Text,
-                &config.column,
-            );
-            let resolve_started = std::time::Instant::now();
-            let resolved = match catalog.resolve(&prefix).await {
-                Ok(view) => view,
-                Err(error) => {
-                    failures.push(format!(
-                        "partition {partition_desc:?} bucket {bucket}: failed to resolve index: {error}"
-                    ));
-                    continue;
-                }
-            };
-            let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
-            // A commit built with a different analyzer must never receive a
-            // delta: that would mix tokenizers/positions/stored columns inside
-            // one shard.  Rebuild it from every active file instead, even when
-            // `rebuild_mode` is `none` and the source version did not change.
-            let config_mismatch = resolved
-                .as_ref()
-                .is_some_and(|view| !text_header_matches(view, &config_for_build));
-            if config_mismatch && shard_all_files.is_none() {
-                shard_all_files = all_active_files.map(|all| {
-                    group_files_by_shard(all, IndexKind::Text, &config.column)
-                });
-            }
-            let full_shard_files = shard_all_files
-                .as_ref()
-                .and_then(|files| files.get(&prefix).cloned());
-            if config_mismatch && full_shard_files.is_none() {
-                failures.push(format!(
-                    "partition {partition_desc:?} bucket {bucket}: text analyzer configuration changed, but active shard files are unavailable for a full rebuild"
-                ));
-                continue;
-            }
-            if cdc_mode && full_shard_files.is_none() {
-                warn!(
-                    index = %prefix,
-                    "skipping CDC text index build: active shard files are unavailable"
-                );
-                continue;
-            }
-            // Compaction: once the accumulated delta history of a shard
-            // outweighs its compacted base, rebuild it from all active files
-            // into a single fresh split.  For CDC shards the same drift rule
-            // applies to delta documents, and the mutation sidecar's distinct
-            // stale keys are compared with the live document count so that
-            // delete-only histories also compact.  Analyzer changes, an
-            // unusable CDC base proof, and a fresh shard always force a full
-            // rebuild; a `rebuild_mode = none` CDC shard still repairs an
-            // unusable proof because correctness cannot be restored by
-            // appending another delta.
-            // The drift ratio comes from the commit already resolved above,
-            // so the rebuild decision costs no extra catalog round trip; only
-            // the CDC stale-key check reads the mutation sidecar.
-            let mut cdc_rebuild = false;
-            if cdc_mode && !config_mismatch {
-                match resolved.as_ref() {
-                    None => cdc_rebuild = true,
-                    Some(view) => {
-                        let active_files = full_shard_files.as_deref().unwrap_or(&[]);
-                        let base_ready =
-                            text_cdc_base_ready(view, active_files, cdc_column);
-                        if !base_ready {
-                            cdc_rebuild = true;
-                        } else {
-                            // Validate the existing chain before extending it.
-                            // A missing or corrupt sidecar must not be appended
-                            // to even when `rebuild_mode = none`: that would
-                            // commit a delta whose parent cannot be loaded, and
-                            // every query would fail closed until a full
-                            // rebuild.  Auto mode also reuses this loaded state
-                            // for the stale-key consolidation check below, so
-                            // the extra read is not on the benchmark's hot path.
-                            let istore = IndexStore::new(
-                                store.clone(),
-                                prefix.trim_end_matches('/').to_string(),
-                            );
-                            let mutation_state = match view.mutation_head.as_deref() {
-                                Some(head) => match load_state(
-                                    &istore,
-                                    Some(head),
-                                    view.mutation_records,
-                                    view.version,
-                                )
-                                .await
-                                {
-                                    Ok(state) => Some(state),
-                                    Err(error) => {
-                                        warn!(
-                                            index = %prefix,
-                                            "cannot load text mutation chain; rebuilding shard: {error}"
-                                        );
-                                        cdc_rebuild = true;
-                                        None
-                                    }
-                                },
-                                None => None,
-                            };
-                            if !cdc_rebuild
-                                && auto_rebuild
-                                && full_shard_files
-                                    .as_ref()
-                                    .is_some_and(|files| !files.is_empty())
-                            {
-                                let live_docs: u64 = view
-                                    .segments
-                                    .iter()
-                                    .map(|split| split.num_docs)
-                                    .sum();
-                                if lakesoul_text::drift_exceeds_threshold(
-                                    &view.segments,
-                                    management.max_delta_ratio,
-                                ) {
-                                    cdc_rebuild = true;
-                                } else if let Some(state) = &mutation_state {
-                                    // At or above the ratio: at the default
-                                    // ratio of 1.0 this fires when every
-                                    // physical document's key has been mutated.
-                                    // With a non-empty base that guarantees
-                                    // stale base documents and reclaims
-                                    // delete-only histories that produce no
-                                    // delta documents.
-                                    // `live_docs > 0` is the only guard: a
-                                    // base that became empty (all rows
-                                    // deleted) is still compacted once new
-                                    // inserts live only in deltas, so such a
-                                    // shard re-establishes a base instead of
-                                    // growing splits forever.
-                                    cdc_rebuild = live_docs > 0
-                                        && state.entry_count() as f32 / live_docs as f32
-                                            >= management.max_delta_ratio;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let should_rebuild = if config_mismatch {
-                true
-            } else if cdc_mode {
-                cdc_rebuild
-            } else {
-                auto_rebuild
-                    && full_shard_files
-                        .as_ref()
-                        .is_some_and(|files| !files.is_empty())
-                    && resolved.as_ref().is_some_and(|view| {
-                        lakesoul_text::drift_exceeds_threshold(
-                            &view.segments,
-                            management.max_delta_ratio,
-                        )
-                    })
-            };
-            // The heal-from-scratch fallback below must read the whole shard,
-            // not just the new files of a delta build.
-            let rebuild_files = full_shard_files
-                .clone()
-                .unwrap_or_else(|| bucket_files.clone());
-            let plan = plan_shard_build(
-                resolved.as_ref(),
-                should_rebuild,
-                full_shard_files,
-                bucket_files,
-            );
-            let mut builder = lakesoul_io::text::builder::TextShardIndexBuilder::new(
-                store.clone(),
-                config_for_build.clone(),
-                plan.files.clone(),
-                pk_column.clone(),
-                object_store_options.clone().into(),
-                None,
-            );
-            if let Some(cdc) = cdc_column {
-                builder = builder.with_cdc_column(cdc);
-            }
-            if let Some(view) = &plan.base {
-                builder = builder.with_base(to_resolved_shard(&prefix, view)?);
-            }
-            let mut commit_mode = plan.mode;
-            let build_started = std::time::Instant::now();
-            let mut outcome = match builder.build().await {
-                Ok(outcome) => outcome,
-                Err(error) if commit_mode == CommitMode::Delta => {
-                    // The resolved commit points at files that no longer
-                    // exist; heal by rebuilding the shard from all of its
-                    // active data files instead of failing the write.
-                    warn!(
-                        "incremental text index build for '{prefix}' failed ({error}); \
-                         rebuilding the shard from scratch"
-                    );
-                    commit_mode = CommitMode::Rebuild;
-                    let mut fallback_builder =
-                        lakesoul_io::text::builder::TextShardIndexBuilder::new(
-                            store.clone(),
-                            config_for_build.clone(),
-                            rebuild_files,
-                            pk_column.clone(),
-                            object_store_options.clone().into(),
-                            None,
-                        );
-                    if let Some(cdc) = cdc_column {
-                        fallback_builder = fallback_builder.with_cdc_column(cdc);
-                    }
-                    match fallback_builder.build().await {
-                        Ok(outcome) => outcome,
-                        Err(error) => {
-                            failures.push(format!(
-                                "partition {partition_desc:?} bucket {bucket}: {error}"
-                            ));
-                            continue;
-                        }
-                    }
-                }
-                Err(error) => {
-                    failures.push(format!(
-                        "partition {partition_desc:?} bucket {bucket}: {error}"
-                    ));
-                    continue;
-                }
-            };
-            let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
-            let commit_started = std::time::Instant::now();
-            // Stamp the commit revision on every new split before publishing.
-            // Query-side mutation filtering compares each split's birth
-            // revision with the latest mutation revision of a key; a full
-            // rebuild starts a new generation at version 1, and an incremental
-            // commit lands at the base version plus one.
-            let birth_version = match commit_mode {
-                CommitMode::Rebuild => 1,
-                CommitMode::Delta => {
-                    plan.base.as_ref().map(|view| view.version + 1).unwrap_or(1)
-                }
-            };
-            for split in &mut outcome.new_splits {
-                split.birth_version = birth_version;
-            }
-            let mut cleanup_mutation: Option<String> = None;
-            // A definite CAS rollback also leaves every split written for the
-            // stale base unreferenced.  Delete them together with the mutation
-            // sidecar so a lost race does not accumulate orphan `.split`
-            // objects until the GC grace window expires.
-            let mut cleanup_splits = false;
-            let commit_result: Result<bool> = if commit_mode == CommitMode::Delta
-                && cdc_mode
-            {
-                if outcome.new_splits.is_empty() && outcome.mutation_keys.is_empty() {
-                    Ok(false)
-                } else {
-                    match plan.base.as_ref() {
-                        None => Err(report!(
-                            "CDC text delta commit at '{prefix}' is missing its base commit"
-                        )),
-                        Some(base) => {
-                            let revision = base.version + 1;
-                            let mutation = write_text_mutation(
-                                &store,
-                                &prefix,
-                                base.generation,
-                                base.mutation_head.as_deref(),
-                                base.mutation_records,
-                                base.version,
-                                revision,
-                                &outcome.mutation_keys,
-                            )
-                            .await;
-                            match mutation {
-                                Ok((mutation_head, mutation_records)) => {
-                                    // If the commit loses its CAS race, the
-                                    // sidecar written above is unreferenced.
-                                    // Remember it so the error path can drop it
-                                    // instead of leaving an orphan object in the
-                                    // live generation's mutation directory.
-                                    if mutation_head.as_deref()
-                                        != base.mutation_head.as_deref()
-                                    {
-                                        cleanup_mutation = mutation_head.clone();
-                                    }
-                                    #[cfg(test)]
-                                    let inject_conflict = {
-                                        let conflict =
-                                            test_faults::take_text_delta_commit_conflict(
-                                                &prefix,
-                                            );
-                                        if conflict {
-                                            cleanup_mutation = mutation_head.clone();
-                                            cleanup_splits = true;
-                                        }
-                                        conflict
-                                    };
-                                    #[cfg(not(test))]
-                                    let inject_conflict = false;
-                                    let commit_outcome = if inject_conflict {
-                                        Err::<(), LakeSoulMetaDataError>(
-                                            LakeSoulMetaDataError::IndexVersionConflict {
-                                                expected_generation: base.generation,
-                                                expected_version: base.version,
-                                                actual_generation: base.generation,
-                                                actual_version: base.version + 1,
-                                            },
-                                        )
-                                    } else {
-                                        catalog
-                                            .commit_with_mutations(
-                                                &prefix,
-                                                &outcome.header,
-                                                &outcome.new_splits,
-                                                CommitMode::Delta,
-                                                (base.generation, base.version),
-                                                mutation_head,
-                                                mutation_records,
-                                            )
-                                            .await
-                                            .map(|_| ())
-                                    };
-                                    commit_outcome
-                                        .map(|_| true)
-                                        .map_err(|error| {
-                                            // A version conflict is a definite
-                                            // transaction rollback, so the
-                                            // sidecar written above is
-                                            // unreferenced and safe to drop.
-                                            // Other commit errors may be
-                                            // ambiguous (the transaction could
-                                            // have landed before the reply was
-                                            // lost); keep the sidecar because a
-                                            // committed head may reference it.
-                                            // Such an orphan is bounded and is
-                                            // reclaimed when the generation is
-                                            // dropped by a later rebuild/GC.
-                                            if matches!(
-                                                error,
-                                                LakeSoulMetaDataError::IndexVersionConflict { .. }
-                                            ) {
-                                                cleanup_splits = true;
-                                            } else {
-                                                cleanup_mutation = None;
-                                            }
-                                            report!(
-                                                "failed to commit CDC text delta at '{prefix}': {error}"
-                                            )
-                                        })
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                    }
-                }
-            } else {
-                commit_if_non_empty(
-                    catalog,
-                    &prefix,
-                    &outcome.header,
-                    &outcome.new_splits,
-                    commit_mode,
-                )
-                .await
-            };
-            match commit_result {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    if let Some(key) = cleanup_mutation.take() {
-                        let object = object_store::path::Path::from(format!(
-                            "{}/{}",
-                            prefix.trim_end_matches('/'),
-                            key
-                        ));
-                        if let Err(cleanup_error) = store.delete(&object).await {
-                            warn!(
-                                index = %prefix,
-                                "failed to clean up unreferenced text mutation '{key}': {cleanup_error}"
-                            );
-                        }
-                    }
-                    if cleanup_splits {
-                        for split in &outcome.new_splits {
-                            let object = object_store::path::Path::from(format!(
-                                "{}/{}",
-                                prefix.trim_end_matches('/'),
-                                split.filename
-                            ));
-                            if let Err(cleanup_error) = store.delete(&object).await {
-                                warn!(
-                                    index = %prefix,
-                                    split = %split.filename,
-                                    "failed to clean up unreferenced text split '{}': {cleanup_error}",
-                                    split.filename
-                                );
-                            }
-                        }
-                    }
-                    failures.push(format!(
-                        "partition {partition_desc:?} bucket {bucket}: {error}"
-                    ));
-                    continue;
-                }
-            }
-            let commit_ms = commit_started.elapsed().as_secs_f64() * 1000.0;
-            built += 1;
-            let mut gc_ms = 0.0;
-            if management.gc_enabled && should_run_write_gc(management.gc_grace_seconds) {
-                let gc_started = std::time::Instant::now();
-                if let Err(error) = gc_shard_now(
-                    &store,
-                    catalog,
-                    &prefix,
-                    Duration::from_secs(management.gc_grace_seconds),
-                    management.gc_keep_generations,
-                    &is_text_split_file,
+        // A single shard keeps the original in-line path.  Multiple shards
+        // are independent prefixes with their own commits and mutation chains,
+        // so they can be built concurrently; cap the fan-out so a 16-bucket
+        // table does not flood the metadata pool or object store.
+        if shards.len() <= 1 {
+            for shard in shards {
+                match build_text_shard(
+                    Arc::clone(&context),
+                    shard.partition_desc,
+                    shard.bucket,
+                    shard.files,
                 )
                 .await
                 {
-                    warn!("text index gc failed for '{prefix}': {error}");
+                    Ok(count) => built += count,
+                    Err(failure) => failures.push(failure),
                 }
-                gc_ms = gc_started.elapsed().as_secs_f64() * 1000.0;
             }
-            debug!(
-                prefix = %prefix,
-                rebuilt = should_rebuild,
-                resolve_ms,
-                build_ms,
-                commit_ms,
-                gc_ms,
-                "text index shard updated"
-            );
+        } else {
+            let concurrency = std::thread::available_parallelism()
+                .map(|parallelism| parallelism.get())
+                .unwrap_or(2)
+                .clamp(2, 8);
+            // Shard futures run on the caller's runtime, so the metadata
+            // client's pooled connections stay on the runtime that created
+            // them.  This is cooperative concurrency: async file reads and
+            // metadata round trips overlap across shards, while Tantivy
+            // indexing stays on the polling task because the builder future
+            // is not `Send` (it cannot move to a `tokio::spawn` task, and a
+            // per-shard runtime would break shared pooled connections).
+            let results = futures::stream::iter(shards.into_iter().map(|shard| {
+                let context = Arc::clone(&context);
+                async move {
+                    build_text_shard(
+                        context,
+                        shard.partition_desc,
+                        shard.bucket,
+                        shard.files,
+                    )
+                    .await
+                }
+            }))
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+            for result in results {
+                match result {
+                    Ok(count) => built += count,
+                    Err(failure) => failures.push(failure),
+                }
+            }
         }
         if !failures.is_empty() {
             return Err(report!(
