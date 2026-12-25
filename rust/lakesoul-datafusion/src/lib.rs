@@ -115,6 +115,10 @@ pub fn create_lakesoul_session_config() -> Result<SessionConfig> {
         .options_mut()
         .extensions
         .insert(crate::udf::vector_search_marker::LakeSoulVectorSearchConfig::default());
+    session_config
+        .options_mut()
+        .extensions
+        .insert(datafusion_distributed_iceberg::IcebergConfig::default());
     Ok(session_config)
 }
 

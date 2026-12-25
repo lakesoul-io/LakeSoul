@@ -133,7 +133,10 @@ use datafusion_distributed::{
     DistributedExec, DistributedExt, DistributedLeafExec, NetworkBoundaryExt, Stage,
     Worker, display_plan_ascii,
 };
+use datafusion_distributed_iceberg_test_tools::FixtureCatalog;
 use futures::StreamExt;
+use iceberg::TableIdent;
+use iceberg::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::helpers::extract_hash_bucket_id;
@@ -153,6 +156,7 @@ use crate::distributed::{
 use crate::federation::external_file::{
     ExternalFileSpec, ExternalFileStoreConfig, ExternalFileTableProvider,
 };
+use crate::federation::iceberg::iceberg_table_provider;
 use crate::session::{
     ExecutionMemoryArgs, LakeSoulSessionFactory, LakeSoulSessionOptions,
 };
@@ -7706,6 +7710,245 @@ fn test_distributed_ivm_worker_failure_leaves_no_commit_and_retries() {
         workers.shutdown().await;
         Ok(())
     });
+}
+
+/// Read-only `iceberg_fdw` over an FS-layout warehouse must execute its
+/// Iceberg scan on distributed workers, with the scan plan and storage
+/// properties carried by the Iceberg plan codecs.
+#[test]
+fn test_iceberg_scan_runs_distributed() {
+    run_distributed_test(test_iceberg_scan_runs_distributed_inner());
+}
+
+async fn test_iceberg_scan_runs_distributed_inner() -> Result<()> {
+    let client = Arc::new(MetaDataClient::from_env().await?);
+    let (worker_urls, receipts, mut workers) = spawn_workers_with_task_recording(2).await;
+    let factory = distributed_factory_sized(client, worker_urls, 4, Some(1), false)?;
+
+    let fixtures = FixtureCatalog::try_new().await?;
+    let iceberg_schema = IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String))
+                .into(),
+        ])
+        .build()?;
+    let ident = TableIdent::from_strs(["db", "orders"])?;
+    let mut table = fixtures.table(ident, iceberg_schema).create().await?;
+    let arrow_schema = table.schema()?;
+    let mut append = table.append();
+    let mut expected_rows = Vec::new();
+    for group in 0..4i32 {
+        let ids: Vec<i32> = (0..3).map(|row| group * 3 + row).collect();
+        let names: Vec<String> = ids.iter().map(|id| format!("name-{id}")).collect();
+        for id in &ids {
+            if *id >= 2 {
+                expected_rows.push((*id, Some(format!("name-{id}"))));
+            }
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(Int32Array::from(ids)) as ArrayRef,
+                Arc::new(StringArray::from(names)) as ArrayRef,
+            ],
+        )?;
+        append = append.file(batch);
+    }
+    append.commit().await?;
+
+    let metadata_location = table.metadata_location()?.to_string();
+    let metadata_path = url::Url::parse(&metadata_location)
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "parse fixture metadata location {metadata_location:?}: {error}"
+            ))
+        })?
+        .to_file_path()
+        .map_err(|_| {
+            DataFusionError::Execution(format!(
+                "fixture metadata location is not a local file URL: {metadata_location:?}"
+            ))
+        })?;
+    let mut warehouse = metadata_path;
+    for _ in 0..4 {
+        // metadata file, metadata dir, table dir, namespace dir
+        if !warehouse.pop() {
+            return Err(DataFusionError::Execution(format!(
+                "fixture metadata location {metadata_location:?} is too shallow"
+            ))
+            .into());
+        }
+    }
+
+    let declared = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let server_options = BTreeMap::from([
+        ("catalog_type".to_string(), "fs".to_string()),
+        (
+            "warehouse".to_string(),
+            format!("file://{}", warehouse.display()),
+        ),
+    ]);
+    let table_options = BTreeMap::from([
+        ("namespace".to_string(), "db".to_string()),
+        ("table_name".to_string(), "orders".to_string()),
+    ]);
+    let provider =
+        iceberg_table_provider(&server_options, &table_options, declared, "orders")
+            .await?;
+
+    let context = factory.create_session(&LakeSoulSessionOptions::default())?;
+    let catalog = MemoryCatalogProvider::new();
+    let schema_provider = MemorySchemaProvider::new();
+    schema_provider.register_table("orders".to_string(), provider)?;
+    catalog.register_schema("public", Arc::new(schema_provider))?;
+    context.register_catalog("iceberg", Arc::new(catalog));
+
+    let sql = "SELECT id, name FROM iceberg.public.orders \
+                   WHERE id >= 2 ORDER BY id";
+    let plan = context.sql(sql).await?.create_physical_plan().await?;
+    assert!(
+        plan.is::<DistributedExec>(),
+        "Iceberg query must have distributed stages:\n{}",
+        display_plan_ascii(plan.as_ref(), false)
+    );
+
+    let before: Vec<usize> = receipts
+        .iter()
+        .map(|received| received.load(Ordering::SeqCst))
+        .collect();
+    let batches = tokio::time::timeout(Duration::from_secs(60), async {
+        context.sql(sql).await?.collect().await
+    })
+    .await
+    .map_err(|_| {
+        DataFusionError::Execution("distributed Iceberg query timed out".to_string())
+    })??;
+    let after: Vec<usize> = receipts
+        .iter()
+        .map(|received| received.load(Ordering::SeqCst))
+        .collect();
+    let per_worker: Vec<usize> = after
+        .iter()
+        .zip(&before)
+        .map(|(after, before)| after - before)
+        .collect();
+    assert!(
+        per_worker.iter().any(|count| *count > 0),
+        "Iceberg scan tasks must run on workers; per-worker tasks: {per_worker:?}"
+    );
+
+    let mut actual_rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let names = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            actual_rows.push((ids.value(row), Some(names.value(row).to_string())));
+        }
+    }
+    assert_eq!(actual_rows, expected_rows);
+    workers.shutdown().await;
+    Ok(())
+}
+
+/// A v3 Iceberg table with a Puffin deletion vector must apply the deletion
+/// vector on distributed workers, not only on the coordinator.
+#[test]
+fn test_iceberg_v3_deletion_vector_scan_runs_distributed() {
+    run_distributed_test(test_iceberg_v3_deletion_vector_scan_runs_distributed_inner());
+}
+
+async fn test_iceberg_v3_deletion_vector_scan_runs_distributed_inner() -> Result<()> {
+    let client = Arc::new(MetaDataClient::from_env().await?);
+    let (worker_urls, receipts, mut workers) = spawn_workers_with_task_recording(2).await;
+    let factory = distributed_factory_sized(client, worker_urls, 4, Some(1), false)?;
+
+    let dir = tempfile::tempdir().unwrap();
+    crate::federation::iceberg::test_support::write_v3_deletion_vector_table(dir.path())
+        .await;
+    let server_options = BTreeMap::from([
+        ("catalog_type".to_string(), "fs".to_string()),
+        (
+            "warehouse".to_string(),
+            format!("file://{}", dir.path().display()),
+        ),
+    ]);
+    let table_options = BTreeMap::from([
+        ("namespace".to_string(), "db".to_string()),
+        ("table_name".to_string(), "orders".to_string()),
+    ]);
+    let declared = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let provider =
+        iceberg_table_provider(&server_options, &table_options, declared, "orders")
+            .await?;
+
+    let context = factory.create_session(&LakeSoulSessionOptions::default())?;
+    let catalog = MemoryCatalogProvider::new();
+    let schema_provider = MemorySchemaProvider::new();
+    schema_provider.register_table("orders".to_string(), provider)?;
+    catalog.register_schema("public", Arc::new(schema_provider))?;
+    context.register_catalog("iceberg", Arc::new(catalog));
+
+    let sql = "SELECT id FROM iceberg.public.orders ORDER BY id";
+    let plan = context.sql(sql).await?.create_physical_plan().await?;
+    assert!(
+        plan.is::<DistributedExec>(),
+        "Iceberg v3 query must have distributed stages:\n{}",
+        display_plan_ascii(plan.as_ref(), false)
+    );
+    let before: Vec<usize> = receipts
+        .iter()
+        .map(|received| received.load(Ordering::SeqCst))
+        .collect();
+    let batches = tokio::time::timeout(Duration::from_secs(60), async {
+        context.sql(sql).await?.collect().await
+    })
+    .await
+    .map_err(|_| {
+        DataFusionError::Execution("distributed Iceberg v3 query timed out".to_string())
+    })??;
+    let after: Vec<usize> = receipts
+        .iter()
+        .map(|received| received.load(Ordering::SeqCst))
+        .collect();
+    let per_worker: Vec<usize> = after
+        .iter()
+        .zip(&before)
+        .map(|(after, before)| after - before)
+        .collect();
+    assert!(
+        per_worker.iter().any(|count| *count > 0),
+        "Iceberg v3 scan tasks must run on workers; per-worker tasks: {per_worker:?}"
+    );
+
+    let mut ids = Vec::new();
+    for batch in &batches {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        ids.extend(values.values().iter().copied());
+    }
+    assert_eq!(
+        ids,
+        vec![1, 3, 5],
+        "worker-side read must apply the Puffin deletion vector"
+    );
+    workers.shutdown().await;
+    Ok(())
 }
 
 /// Exercises the external-file FDW's distributed path against a real

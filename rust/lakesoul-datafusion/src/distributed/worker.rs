@@ -32,6 +32,9 @@ use datafusion::execution::memory_pool::MemoryPool;
 use datafusion_distributed::{
     DistributedExt, MemoryStatusMonitor, Worker, WorkerQueryContext, WorkerSessionBuilder,
 };
+use datafusion_distributed_iceberg::{
+    LazyIcebergDataSource, iceberg_desired_task_count, iceberg_scale_up,
+};
 
 use crate::cli::CoreArgs;
 use crate::distributed::DISTRIBUTED_PROTOCOL_VERSION;
@@ -58,7 +61,17 @@ impl WorkerSessionBuilder for LakeSoulWorkerSessionBuilder {
         }
         let mut builder = ctx
             .builder
-            .with_distributed_passthrough_headers(whitelisted_headers(&ctx.headers))?;
+            .with_distributed_passthrough_headers(whitelisted_headers(&ctx.headers))?
+            // Match the coordinator's Iceberg distributed scan hooks.
+            .with_distributed_desired_task_count_handler(iceberg_desired_task_count)
+            .with_distributed_scale_up_leaf_node_handler(iceberg_scale_up)
+            .with_distributed_work_unit_feed(
+                |plan: &datafusion::datasource::source::DataSourceExec| {
+                    plan.data_source()
+                        .downcast_ref::<LazyIcebergDataSource>()
+                        .map(LazyIcebergDataSource::feed)
+                },
+            );
         // Same codecs, in the same order, as the coordinator session: a plan
         // payload names the position of the codec that wrote it, so a worker
         // must resolve every position the coordinator can stamp. See

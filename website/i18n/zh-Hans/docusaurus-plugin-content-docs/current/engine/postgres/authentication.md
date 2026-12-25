@@ -283,4 +283,4 @@ federation server 和 foreign table 使用与普通表相同的域默认规则�
 - [工作空间与 RBAC](../../operations/workspace-and-rbac.md)
 - [运维](operations.md)
 - [后台查询](detached-queries.md)
-- [Federation](federation.md)
+- [Federation](federation/index.md)

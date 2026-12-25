@@ -196,6 +196,7 @@ impl lakesoul_ivm::ExternalSourceResolver for PgExternalSourceResolver {
         Box::pin(async move {
             self.federation
                 .provider_for_refresh(&source.database, &source.name)
+                .await
                 .map_err(|error| {
                     rootcause::report!(
                         "open external table {}: {error:?}",

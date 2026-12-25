@@ -33,6 +33,9 @@ use lakesoul_datafusion::federation::DialectKind;
 use lakesoul_datafusion::federation::external_file::{
     ExternalFileSpec, ExternalFileStoreConfig,
 };
+use lakesoul_datafusion::federation::iceberg::{
+    IcebergFdwServerConfig, iceberg_table_location,
+};
 
 use super::FederationRuntime;
 use super::metadata::{ForeignTableDefinition, ServerBackend};
@@ -164,6 +167,10 @@ impl FederationStatementHook {
                     ExternalFileStoreConfig::from_options(&options)
                         .map_err(|error| user_error("0A000", error.to_string()))?;
                 }
+                if resolved.backend == ServerBackend::Iceberg {
+                    IcebergFdwServerConfig::from_options(&options)
+                        .map_err(|error| user_error("0A000", error.to_string()))?;
+                }
                 let driver = resolved.driver;
                 if resolved.backend == ServerBackend::Adbc
                     && (driver.contains('/') || driver.contains('\\'))
@@ -209,12 +216,13 @@ impl FederationStatementHook {
                 } else {
                     user
                 };
-                if self.runtime.server_backend(&server)
-                    == Some(ServerBackend::ExternalFile)
-                    && !options.is_empty()
+                if matches!(
+                    self.runtime.server_backend(&server),
+                    Some(ServerBackend::ExternalFile | ServerBackend::Iceberg)
+                ) && !options.is_empty()
                 {
                     return Err(feature_not_supported(
-                        "external file servers use server-level credentials; \
+                        "external file and iceberg servers use server-level credentials; \
                          CREATE USER MAPPING options are not supported"
                             .to_string(),
                     ));
@@ -268,15 +276,34 @@ impl FederationStatementHook {
                     ));
                 }
                 crate::acl::require_namespace_write(session_context, &self.database)?;
-                if self.runtime.server_backend(&server)
-                    == Some(ServerBackend::ExternalFile)
-                {
-                    let spec = ExternalFileSpec::parse(&options)
-                        .map_err(|error| user_error("0A000", error.to_string()))?;
-                    // An external-file table reads object-store files directly,
-                    // past the SQL planner and the S3 proxy. Refuse a path that
-                    // belongs to a table whose rows or columns the caller may
-                    // not read directly.
+                // External-file and Iceberg foreign tables read object-store
+                // files directly, past the SQL planner and the S3 proxy.
+                // Refuse a path that belongs to a table whose rows or columns
+                // the caller may not read directly.
+                let direct_read_path = match self.runtime.server_backend(&server) {
+                    Some(ServerBackend::ExternalFile) => {
+                        let spec = ExternalFileSpec::parse(&options)
+                            .map_err(|error| user_error("0A000", error.to_string()))?;
+                        Some(spec.url.to_string())
+                    }
+                    Some(ServerBackend::Iceberg) => {
+                        let server_definition =
+                            self.runtime.server_definition(&server).ok_or_else(|| {
+                                user_error(
+                                    "42704",
+                                    format!("server {server:?} does not exist"),
+                                )
+                            })?;
+                        iceberg_table_location(
+                            &server_definition.options,
+                            &options,
+                            &local_name,
+                        )
+                        .map_err(|error| user_error("0A000", error.to_string()))?
+                    }
+                    _ => None,
+                };
+                if let Some(path) = direct_read_path {
                     let domain = session_context
                         .state()
                         .config()
@@ -288,7 +315,6 @@ impl FederationStatementHook {
                     if let (Some(domain), Some(acl)) =
                         (domain, crate::acl::pg_acl(session_context))
                     {
-                        let path = spec.url.to_string();
                         let restricted = acl
                             .entry()
                             .direct_access_restricted_by_path(&path, &domain)
@@ -298,7 +324,7 @@ impl FederationStatementHook {
                             return Err(user_error(
                                 "42501",
                                 format!(
-                                    "permission denied: external-file path \
+                                    "permission denied: direct-read foreign table path \
                                      {path:?} is not directly readable by this \
                                      user (table ACL, row-level security or \
                                      column privileges)"
@@ -502,7 +528,7 @@ impl FederationStatementHook {
                 } else {
                     Err(feature_not_supported(format!(
                         "extension {name:?} is not available; use adbc_fdw, \
-                         postgres_fdw or external_file_wrapper"
+                         postgres_fdw, external_file_wrapper or iceberg_fdw"
                     )))
                 }
             }
@@ -512,7 +538,7 @@ impl FederationStatementHook {
                 } else {
                     Err(feature_not_supported(format!(
                         "extension {name:?} is not available; use adbc_fdw, \
-                         postgres_fdw or external_file_wrapper"
+                         postgres_fdw, external_file_wrapper or iceberg_fdw"
                     )))
                 }
             }
@@ -524,6 +550,7 @@ fn is_fdw_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("adbc_fdw")
         || name.eq_ignore_ascii_case("postgres_fdw")
         || name.eq_ignore_ascii_case("external_file_wrapper")
+        || name.eq_ignore_ascii_case("iceberg_fdw")
 }
 
 struct ResolvedServer {
@@ -538,6 +565,7 @@ struct ResolvedServer {
 /// ADBC driver. `adbc_fdw` is the generic wrapper and requires an explicit
 /// `driver` option. `external_file_wrapper` is a DataFusion `ListingTable`
 /// backend; its `driver` and `dialect` are internal placeholders.
+/// `iceberg_fdw` is the read-only Iceberg FS-catalog backend.
 fn resolve_server_driver(
     wrapper: &str,
     options: &BTreeMap<String, String>,
@@ -555,11 +583,23 @@ fn resolve_server_driver(
             dialect: DialectKind::Generic,
         });
     }
+    if wrapper.eq_ignore_ascii_case("iceberg_fdw") {
+        if options.contains_key("driver") || options.contains_key("dialect") {
+            return Err(feature_not_supported(
+                "iceberg_fdw does not take driver or dialect options".to_string(),
+            ));
+        }
+        return Ok(ResolvedServer {
+            backend: ServerBackend::Iceberg,
+            driver: "iceberg".to_string(),
+            dialect: DialectKind::Generic,
+        });
+    }
     let is_postgres = wrapper.eq_ignore_ascii_case("postgres_fdw");
     if !is_postgres && !wrapper.eq_ignore_ascii_case("adbc_fdw") {
         return Err(feature_not_supported(format!(
             "foreign data wrapper {wrapper:?} is not supported; use adbc_fdw, \
-             postgres_fdw or external_file_wrapper"
+             postgres_fdw, external_file_wrapper or iceberg_fdw"
         )));
     }
     let driver = match options.get("driver") {
@@ -1387,6 +1427,51 @@ mod tests {
         assert_eq!(resolved.backend, ServerBackend::ExternalFile);
         assert_eq!(resolved.driver, "external_file");
         assert_eq!(resolved.dialect, DialectKind::Generic);
+
+        let resolved = resolve_server_driver("iceberg_fdw", &BTreeMap::new())
+            .expect("iceberg wrapper");
+        assert_eq!(resolved.backend, ServerBackend::Iceberg);
+        assert_eq!(resolved.driver, "iceberg");
+        assert_eq!(resolved.dialect, DialectKind::Generic);
+    }
+
+    #[test]
+    fn iceberg_fdw_rejects_driver_and_dialect_options() {
+        let mut options = BTreeMap::new();
+        options.insert("driver".to_string(), "postgresql".to_string());
+        assert!(resolve_server_driver("iceberg_fdw", &options).is_err());
+        let options = BTreeMap::from([("dialect".to_string(), "postgres".to_string())]);
+        assert!(resolve_server_driver("iceberg_fdw", &options).is_err());
+    }
+
+    #[test]
+    fn parses_iceberg_foreign_table() {
+        let statement = parse_statement(
+            "CREATE FOREIGN TABLE public.orders (id bigint, name text) \
+             SERVER iceberg_warehouse \
+             OPTIONS (namespace 'db', table_name 'orders')",
+        )
+        .unwrap();
+        let FederationStatement::CreateForeignTable {
+            schema,
+            server,
+            options,
+            ..
+        } = statement
+        else {
+            panic!("expected CREATE FOREIGN TABLE");
+        };
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(server, "iceberg_warehouse");
+        assert_eq!(options.get("namespace").map(String::as_str), Some("db"));
+        assert_eq!(
+            options.get("table_name").map(String::as_str),
+            Some("orders")
+        );
+        assert!(
+            parse_statement("CREATE EXTENSION iceberg_fdw").is_ok(),
+            "iceberg_fdw extension should be recognized"
+        );
     }
 
     #[test]
