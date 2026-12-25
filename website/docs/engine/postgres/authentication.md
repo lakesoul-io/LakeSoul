@@ -145,7 +145,7 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtyp
 export LAKESOUL_PG_USERNAME=lakesoul_test
 export LAKESOUL_PG_PASSWORD=lakesoul_test
 
-postgres-lakesoul token --user alice --group team_a --ttl 1h
+lakesoul token --user alice --group team_a --ttl 1h
 ```
 
 `token` prints only the token. In an RBAC deployment it reads the
@@ -157,7 +157,7 @@ legacy offline behaviour. `--ttl` takes a number with an optional unit, `s`,
 ## Connect
 
 ```sh
-PGPASSWORD=$(postgres-lakesoul token --user alice --group team_a --ttl 1h) \
+PGPASSWORD=$(lakesoul token --user alice --group team_a --ttl 1h) \
   psql -h 127.0.0.1 -p 5432 -U alice -d default
 ```
 

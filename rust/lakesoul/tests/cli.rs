@@ -37,6 +37,7 @@ fn top_level_help_lists_the_roles() {
         "subscribe",
         "index_maintenance",
         "subscription_runner",
+        "token",
     ] {
         assert!(stdout.contains(role), "missing {role} in:\n{stdout}");
     }
@@ -111,4 +112,47 @@ fn top_level_version_reports_the_build_identity() {
     let (code, stdout, stderr) = output(&["--version"]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("commit="), "{stdout}");
+}
+
+#[test]
+fn token_help_comes_from_the_token_parser() {
+    let (code, stdout, stderr) = output(&["token", "--help"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("lakesoul token"), "{stdout}");
+    for flag in ["--user", "--group", "--ttl"] {
+        assert!(stdout.contains(flag), "missing {flag} in:\n{stdout}");
+    }
+}
+
+#[test]
+fn token_rejects_missing_required_arguments() {
+    let (code, stdout, stderr) = output(&["token", "--user", "alice"]);
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("--group"), "{stderr}");
+}
+
+#[test]
+fn token_command_reaches_metadata_validation() {
+    let output = lakesoul()
+        .args([
+            "token", "--user", "alice", "--group", "team_a", "--ttl", "5m",
+        ])
+        .env_remove("lakesoul_home")
+        .env_remove("LAKESOUL_PG_SECONDARY_URL")
+        .env(
+            "LAKESOUL_PG_URL",
+            "jdbc:postgresql://127.0.0.1:1/offline_metadata",
+        )
+        .env("LAKESOUL_PG_USERNAME", "offline_user")
+        .env("LAKESOUL_PG_PASSWORD", "offline_password")
+        .output()
+        .expect("run lakesoul token");
+    assert!(
+        !output.status.success(),
+        "token issuance must fail when the user directory cannot be read"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a failed validation must not print a token"
+    );
 }

@@ -115,7 +115,7 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtyp
 export LAKESOUL_PG_USERNAME=lakesoul_test
 export LAKESOUL_PG_PASSWORD=lakesoul_test
 
-postgres-lakesoul token --user alice --group team_a --ttl 1h
+lakesoul token --user alice --group team_a --ttl 1h
 ```
 
 `token` 只输出 token 本身。在 RBAC 部署中它会先查询 `domain_user` 用户目录，拒绝为不存在的用户签发；没有该表的旧 metadata 库仍保持离线签发行为。`--ttl` 接受数字加可选单位 `s`、`m`、`h`、`d`（如 `90`、`15m`、`1h`、`7d`），省略单位表示秒。
@@ -123,7 +123,7 @@ postgres-lakesoul token --user alice --group team_a --ttl 1h
 ## 连接
 
 ```sh
-PGPASSWORD=$(postgres-lakesoul token --user alice --group team_a --ttl 1h) \
+PGPASSWORD=$(lakesoul token --user alice --group team_a --ttl 1h) \
   psql -h 127.0.0.1 -p 5432 -U alice -d default
 ```
 
