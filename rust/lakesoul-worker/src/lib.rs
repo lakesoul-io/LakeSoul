@@ -158,7 +158,7 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
                     // Tee'd into LAKESOUL_LOG_DIR for Loki: escape codes would
                     // end up in the log store, so color only a real terminal.
                     .with_ansi(std::io::stdout().is_terminal()),
-                JiffTime::beijing("%m-%d %T%.3f %Z"),
+                JiffTime::log_from_env(),
             )?);
             // Dynamic log level: edit LAKESOUL_LOG_FILTER_FILE and
             // `kill -HUP <pid>`.

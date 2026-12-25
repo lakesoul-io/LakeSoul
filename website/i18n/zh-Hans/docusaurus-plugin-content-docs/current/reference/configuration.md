@@ -77,6 +77,7 @@ Python SDK 构建索引时读取 `LAKESOUL_OBJECT_STORE_*`；见[向量索引配
 | 变量 | 含义 |
 | --- | --- |
 | `RUST_LOG` | 日志过滤器，例如 `info` 或 `lakesoul_io=debug` |
+| `LAKESOUL_LOG_TIME_ZONE` | PostgreSQL 端点和 worker 日志时间戳使用的 IANA 时区，例如 `Asia/Shanghai`；默认 UTC |
 | `LAKESOUL_LOG_DIR` | 接收日志副本的目录 |
 | `LAKESOUL_LOG_FILTER_FILE` | `SIGHUP` 时重新加载过滤器的文件 |
 

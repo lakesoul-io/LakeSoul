@@ -214,7 +214,31 @@ cargo run -p lakesoul -- pg_endpoint -p 6543 \
 | `OTEL_TRACES_SAMPLER_ARG` | LakeSoul | Head sampling ratio in `[0,1]`, default `1.0` (parent-based). Any other value — `0,01` included — fails tracing initialization instead of silently sampling everything |
 | `OTEL_TRACES_EXPORTER=none` / `OTEL_SDK_DISABLED=true` | LakeSoul | Disable trace export |
 | `LAKESOUL_LOG_FILTER_FILE` | LakeSoul | Filter file re-read on `SIGHUP`; must be set at startup for runtime changes |
+| `LAKESOUL_LOG_TIME_ZONE` | `lakesoul pg_endpoint`, `lakesoul worker` | IANA time zone for log timestamps, e.g. `Asia/Shanghai`; unset or empty means UTC. See [Log timestamps](#log-timestamps) |
 | `LAKESOUL_LOG_DIR` | `rust/justfile`, Alloy | Directory the recipes tee stdout into and Alloy tails; default `/tmp/lakesoul/logs` |
+
+## Log timestamps
+
+`lakesoul pg_endpoint` and `lakesoul worker` stamp log lines in RFC 3339 with
+milliseconds, in UTC regardless of `TZ`. `LAKESOUL_LOG_TIME_ZONE` selects
+another zone for these timestamps only; SQL session time zones are unaffected:
+
+| `LAKESOUL_LOG_TIME_ZONE` | Timestamp |
+|---|---|
+| unset | `2026-12-22T07:12:18.796Z` |
+| `Asia/Shanghai` | `2026-12-22T15:12:18.796+08:00` |
+
+The variable is read once at startup and takes an IANA name, not an offset such
+as `+08:00`. Names other than `UTC` need the system time zone database (the
+`tzdata` package, which minimal images may lack). If the name cannot be
+resolved, the process prints one warning to stderr and logs in UTC.
+
+**Migrating log parsers.** Earlier versions wrote `12-22 15:12:18.796 +08`:
+fixed UTC+8, no year, and three space-separated fields. The timestamp is now a
+single field, so parsers that split on spaces must shift the following fields
+by two, and those that assumed UTC+8 must use the `Z` or numeric offset.
+Setting `LAKESOUL_LOG_TIME_ZONE=Asia/Shanghai` keeps the old wall-clock time,
+but not the old layout.
 
 ## Runtime log level (SIGHUP)
 
@@ -229,8 +253,8 @@ echo 'info' > "$LAKESOUL_LOG_FILTER_FILE"
 # turn SQL logging on, then off again
 echo 'info,lakesoul_sql=debug' > "$LAKESOUL_LOG_FILTER_FILE"
 kill -HUP "$(pgrep -f 'lakesoul pg_endpoint' | head -1)"
-# 17:11:09 INFO reloaded log filter after SIGHUP filter=info,lakesoul_sql=debug
-# 17:11:10 DEBUG executing SQL (simple query) query_id=2 sql=select 2;
+# 2026-12-22T17:11:09.120Z INFO reloaded log filter after SIGHUP filter=info,lakesoul_sql=debug
+# 2026-12-22T17:11:10.348Z DEBUG executing SQL (simple query) query_id=2 sql=select 2;
 
 echo 'info' > "$LAKESOUL_LOG_FILTER_FILE"
 kill -HUP "$(pgrep -f 'lakesoul pg_endpoint' | head -1)"

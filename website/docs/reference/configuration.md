@@ -78,6 +78,7 @@ The full flag table is in [PostgreSQL operations](../engine/postgres/operations.
 | Variable | Meaning |
 | --- | --- |
 | `RUST_LOG` | Log filter, e.g. `info` or `lakesoul_io=debug` |
+| `LAKESOUL_LOG_TIME_ZONE` | IANA time zone for PostgreSQL endpoint and worker log timestamps, e.g. `Asia/Shanghai`; default UTC |
 | `LAKESOUL_LOG_DIR` | Directory that receives a copy of the logs |
 | `LAKESOUL_LOG_FILTER_FILE` | File read on `SIGHUP` to reload the filter |
 
