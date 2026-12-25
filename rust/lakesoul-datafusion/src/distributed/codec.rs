@@ -85,6 +85,8 @@ use crate::datasource::file_format::{InsertOnly, LakeSoulCommitExec, LakeSoulWri
 use crate::datasource::upsert_exec::{UpsertExec, UpsertMode};
 use crate::federation::external_file::{ExternalFileScanCodec, ExternalFileWriteCodec};
 use crate::write_mode::ConflictMode;
+use datafusion_distributed_iceberg::{EagerIcebergCodec, LazyIcebergCodec};
+use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 
 /// Wire-format version of the LakeSoul extension payloads
 /// ([`LakeSoulScanExecProto`] and [`LakeSoulWriteExecProto`]).
@@ -688,8 +690,9 @@ const MAX_WRITE_ID_LEN: usize = 64;
 /// position 5 the IVM refresh codec when the `ivm` feature is enabled, then
 /// [`ExternalFileScanCodec`], [`ExternalFileWriteCodec`], [`UpsertExecCodec`],
 /// [`NativeBatchProbeCodec`] for vector probes,
-/// [`crate::udf::json::JsonUdfCodec`] for JSON scalar functions, and
-/// [`super::compaction::CompactionCodec`] for bucket compaction. A worker
+/// [`crate::udf::json::JsonUdfCodec`] for JSON scalar functions,
+/// [`super::compaction::CompactionCodec`] for bucket compaction, and
+/// [`LazyIcebergCodec`]/[`EagerIcebergCodec`] for distributed Iceberg scans. A worker
 /// registers a different list either fails to decode a stage or would hand a
 /// payload to the wrong codec, so the list is part of the wire generation
 /// ([`CODEC_VERSION`]).
@@ -714,6 +717,18 @@ pub fn user_codecs() -> Vec<Arc<dyn PhysicalExtensionCodec>> {
     // Appended: the position of every existing codec stays stable.
     codecs.push(Arc::new(crate::udf::json::JsonUdfCodec));
     codecs.push(Arc::new(super::compaction::CompactionCodec));
+    // Read-only distributed Iceberg scans (iceberg_fdw).
+    let iceberg_runtime = crate::federation::iceberg::iceberg_runtime();
+    let storage_factory: Arc<dyn iceberg::io::StorageFactory> =
+        Arc::new(OpenDalResolvingStorageFactory::new());
+    codecs.push(Arc::new(LazyIcebergCodec::new(
+        Arc::clone(&storage_factory),
+        iceberg_runtime.clone(),
+    )));
+    codecs.push(Arc::new(EagerIcebergCodec::new(
+        storage_factory,
+        iceberg_runtime,
+    )));
     codecs
 }
 

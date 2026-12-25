@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Distributed execution of ADBC and external-file foreign-table scans.
+//! Distributed execution of ADBC, external-file and Iceberg foreign-table
+//! scans.
 //!
 //! An ADBC foreign scan is intentionally one partition; an external-file scan is
 //! a self-contained distributed leaf carrying its object-store configuration. A plan whose stages are all
@@ -11,8 +12,13 @@
 //! assigned to one worker while the rest of the plan stays distributed. The
 //! coordinator and workers resolve a server key to a cached ADBC pool; the plan
 //! payload carries only that key, SQL and schema, never credentials.
+//! Iceberg foreign scans carry their Iceberg `FileIO` storage properties in the
+//! scan plan, including storage credentials, and use the distributed Iceberg
+//! plan codecs; workers read data files directly without loading federation or
+//! catalog metadata.
 
 pub mod external_file;
+pub mod iceberg;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

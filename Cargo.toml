@@ -104,6 +104,11 @@ datafusion-datasource-parquet = { version = "56" }
 datafusion-substrait = { version = "56" }
 # LakeSoul fork branch: Range shuffle support for IVM bucket co-location.
 datafusion-distributed = { git = "https://github.com/lakesoul-io/datafusion-distributed.git", branch = "lakesoul-ivm-range-shuffle-df56" }
+datafusion-distributed-iceberg = { git = "https://github.com/lakesoul-io/datafusion-distributed.git", branch = "lakesoul-ivm-range-shuffle-df56" }
+# Iceberg read-only FDW: one iceberg-rust revision shared with datafusion-distributed-iceberg.
+iceberg = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07", default-features = false, features = ["opendal-fs", "opendal-s3"] }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust.git", rev = "90e454aa51863afd0ad70dd92cf0a2aed1995e07" }
 datafusion-proto = { version = "56" }
 # One fork revision for every PG-wire consumer. Keep the features here so the
 # endpoint and the compatibility visitor cannot drift onto different revisions.

@@ -29,6 +29,10 @@ datafusion-proto = { workspace = true }
 datafusion-datasource = { workspace = true }
 http = { workspace = true }
 datafusion-distributed = { workspace = true }
+datafusion-distributed-iceberg = { workspace = true }
+iceberg = { workspace = true }
+iceberg-storage-opendal = { workspace = true }
+iceberg-catalog-rest = { workspace = true }
 # arrow
 arrow = { workspace = true }
 arrow-cast = { workspace = true }
@@ -94,6 +98,9 @@ downcast-rs = "2"
 lakesoul-metadata = { path = "../lakesoul-metadata", features = ["test-utils"] }
 ctor = "0.4"
 tempfile.workspace = true
+datafusion-distributed-iceberg-test-tools = { git = "https://github.com/lakesoul-io/datafusion-distributed.git", branch = "lakesoul-ivm-range-shuffle-df56" }
+roaring = "0.11"
+crc32fast = "1.5"
 # Captures the write-path metrics in the unit tests.
 metrics-exporter-prometheus = { workspace = true }
 # The W3C propagator used by the global text-map propagator normally installed
