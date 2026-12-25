@@ -910,7 +910,7 @@ Off by default: the startup `user` is trusted and the handshake completes on the
 # Mint a token (prints only the token). In an RBAC deployment it checks the
 # domain_user directory and therefore needs metadata connectivity; a legacy
 # metadata database without that table keeps the old offline signing path.
-export PGPASSWORD=$(postgres-lakesoul token --user alice --group team_a --ttl 1h)
+export PGPASSWORD=$(lakesoul token --user alice --group team_a --ttl 1h)
 psql "host=127.0.0.1 port=5432 user=alice dbname=default"
 ```
 

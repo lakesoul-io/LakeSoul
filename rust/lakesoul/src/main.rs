@@ -8,7 +8,8 @@
 //! is the distributed worker, `lakesoul subscribe` is a logical-replication
 //! subscriber, `lakesoul index_maintenance` maintains text, vector and CDC
 //! indexes, `lakesoul subscription_runner` supervises subscriber processes,
-//! and `lakesoul background_maintenance` runs compaction and cleanup.
+//! `lakesoul background_maintenance` runs compaction and cleanup, and
+//! `lakesoul token` prints a LakeSoul JWT.
 
 use std::ffi::OsString;
 
@@ -49,6 +50,9 @@ enum Command {
     /// Run compaction and cleanup together.
     #[command(name = "background_maintenance", disable_help_flag = true)]
     BackgroundMaintenance(Passthrough),
+    /// Print a LakeSoul JWT for connecting to a server started with `--jwt-auth`.
+    #[command(name = "token", disable_help_flag = true)]
+    Token(Passthrough),
 }
 
 /// Arguments after the role subcommand, passed unchanged to the role's own
@@ -106,6 +110,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 passthrough.args,
             )
         }
+        Command::Token(passthrough) => run_token("lakesoul token", passthrough.args),
     }
 }
 
@@ -147,6 +152,18 @@ where
         .map_err(|error| error.to_string().into())
 }
 
+fn run_token<I, T>(
+    bin_name: &str,
+    args: I,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    postgres_lakesoul::run_token_with_args(bin_name, args)
+        .map_err(|error| error.to_string().into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +197,19 @@ mod tests {
     fn legacy_maintenance_commands_are_not_accepted() {
         assert!(Cli::try_parse_from(["lakesoul", "index_runner"]).is_err());
         assert!(Cli::try_parse_from(["lakesoul", "vector_maintenance"]).is_err());
+    }
+
+    #[test]
+    fn token_receives_its_arguments() {
+        let args = ["--user", "alice", "--group", "team_a", "--ttl", "15m"];
+        let cli =
+            Cli::try_parse_from(["lakesoul", "token"].into_iter().chain(args)).unwrap();
+        let Command::Token(passthrough) = cli.command else {
+            panic!("expected token command");
+        };
+        assert_eq!(
+            passthrough.args,
+            args.into_iter().map(OsString::from).collect::<Vec<_>>()
+        );
     }
 }

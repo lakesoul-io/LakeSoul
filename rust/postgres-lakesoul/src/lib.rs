@@ -415,8 +415,21 @@ struct TokenArgs {
     ttl: std::time::Duration,
 }
 
+/// Parser for the standalone `token` subcommand, used by the merged `lakesoul`
+/// binary as `lakesoul token ...`.
+#[derive(Parser)]
+#[command(
+    name = "token",
+    about = "Print a LakeSoul JWT for connecting to a server started with --jwt-auth",
+    version = lakesoul_build_info::VERSION_WITH_COMMIT
+)]
+struct TokenCli {
+    #[command(flatten)]
+    args: TokenArgs,
+}
+
 /// Prints one token on stdout and nothing else, so it can be captured as
-/// `PGPASSWORD=$(postgres-lakesoul token ...)`.
+/// `PGPASSWORD=$(lakesoul token ...)` (or `postgres-lakesoul token ...`).
 ///
 /// The signing secret comes from the metadata settings. An RBAC deployment
 /// keeps its users in `domain_user`, so minting also connects once to validate
@@ -440,6 +453,13 @@ async fn print_token(args: &TokenArgs) -> Result<()> {
         .map_err(|error| rootcause::report!("{error}"))?;
     println!("{token}");
     Ok(())
+}
+
+fn print_token_sync(args: &TokenArgs) -> Result<()> {
+    let rt = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(print_token(args))
 }
 
 impl Cli {
@@ -953,6 +973,24 @@ where
     run_cli(cli)
 }
 
+/// Parse and run only the `token` subcommand under `bin_name`.
+///
+/// The merged `lakesoul` binary routes `lakesoul token ...` here; the
+/// standalone `postgres-lakesoul` CLI also keeps its existing `token`
+/// subcommand.
+pub fn run_token_with_args<I, T>(bin_name: &str, args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let argv =
+        std::iter::once(OsString::from(bin_name)).chain(args.into_iter().map(Into::into));
+    let command = TokenCli::command().name(bin_name.to_string());
+    let matches = command.get_matches_from(argv);
+    let cli = TokenCli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    print_token_sync(&cli.args)
+}
+
 /// Parse and run only a logical-replication subscriber. The `subscribe`
 /// subcommand implies the `--subscribe` flag of the endpoint CLI.
 pub fn run_subscriber_with_args<I, T>(bin_name: &str, args: I) -> Result<()>
@@ -1006,10 +1044,7 @@ where
 
 fn run_cli(cli: Cli) -> Result<()> {
     if let Some(Command::Token(args)) = &cli.command {
-        let rt = runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        return rt.block_on(print_token(args));
+        return print_token_sync(args);
     }
     let worker_threads = if cli.is_subscriber() {
         // The initial snapshot decodes N COPY streams and builds Arrow batches
@@ -1215,6 +1250,42 @@ mod cli_probe_tests {
             .is_err()
         );
         assert!(Cli::try_parse_from(["pg", "token", "--user", "a"]).is_err());
+    }
+
+    #[test]
+    fn merged_token_subcommand_parses_its_own_arguments() {
+        let cli = TokenCli::try_parse_from([
+            "lakesoul token",
+            "--user",
+            "alice",
+            "--group",
+            "team_a",
+            "--ttl",
+            "15m",
+        ])
+        .expect("parse");
+        assert_eq!(cli.args.user, "alice");
+        assert_eq!(cli.args.group, "team_a");
+        assert_eq!(cli.args.ttl, std::time::Duration::from_secs(900));
+
+        let cli =
+            TokenCli::try_parse_from(["lakesoul token", "--user", "a", "--group", "g"])
+                .expect("parse");
+        assert_eq!(cli.args.ttl, std::time::Duration::from_secs(3600));
+
+        assert!(
+            TokenCli::try_parse_from([
+                "lakesoul token",
+                "--user",
+                "a",
+                "--group",
+                "g",
+                "--ttl",
+                "0",
+            ])
+            .is_err()
+        );
+        assert!(TokenCli::try_parse_from(["lakesoul token", "--user", "a"]).is_err());
     }
 
     #[test]
