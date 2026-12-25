@@ -17,7 +17,7 @@ snapshot.
 | Capability | What it gives you | Start here |
 | --- | --- | --- |
 | **PostgreSQL front end** | `psql`, JDBC, `pgx`, `pg_catalog`, DDL, DML, transactions, upserts and queries executed by the engine | [PostgreSQL](postgres/overview.md) |
-| **Federated query** | ADBC foreign tables and S3 external files, joined with local tables in one plan | [Foreign tables](postgres/federation.md) |
+| **Federated query** | ADBC, S3 external-file and Iceberg foreign tables, joined with local tables in one plan | [Foreign tables](postgres/federation/index.md) |
 | **CDC subscriptions** | PostgreSQL logical replication and MySQL binlog into LakeSoul CDC tables | [Subscriptions](postgres/subscription.md) |
 | **Incremental SQL** | `INSERT ... SELECT` that reads only new commits and writes only changed rows | [Incremental SQL](incremental-sql/overview.md) |
 | **Vector search** | pgvector-compatible SQL over lake-resident IVF + RaBitQ indexes | [Vector search](vector-search/quickstart.md) |
