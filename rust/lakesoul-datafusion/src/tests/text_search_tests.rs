@@ -57,6 +57,16 @@ fn text_configs() -> Vec<crate::text_index::TextIndexTableConfig> {
     }]
 }
 
+fn text_configs_with_management(
+    rebuild_mode: &str,
+    max_delta_ratio: f32,
+) -> Vec<crate::text_index::TextIndexTableConfig> {
+    let mut configs = text_configs();
+    configs[0].management.rebuild_mode = rebuild_mode.to_string();
+    configs[0].management.max_delta_ratio = max_delta_ratio;
+    configs
+}
+
 fn batch(rows: &[(u64, &str)]) -> RecordBatch {
     let ids: Vec<u64> = rows.iter().map(|(id, _)| *id).collect();
     let texts: Vec<&str> = rows.iter().map(|(_, text)| *text).collect();
@@ -1519,7 +1529,7 @@ async fn text_target_health_requires_cdc_exact_cover() {
     .unwrap();
     assert!(
         !health.is_caught_up() && health.pending_shards == 1,
-        "CDC target needs a visible exact-cover split: {health:?}"
+        "CDC target is pending until covered by a CDC proof: {health:?}"
     );
     let built =
         crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
@@ -1545,8 +1555,9 @@ async fn text_target_health_requires_cdc_exact_cover() {
         "CDC build must prove the current active files: {health:?}"
     );
 
-    // Additional CDC versions are not covered until rebuilt into one visible
-    // exact-cover split, and only then does the health gate pass.
+    // Additional CDC versions are not covered until maintenance appends an
+    // incremental delta (or consolidates a snapshot), and only then does the
+    // health gate pass.
     table
         .execute_upsert(cdc_batch(&[(1, "cherry tart", "update")]))
         .await
@@ -1588,7 +1599,7 @@ async fn text_target_health_requires_cdc_exact_cover() {
     .unwrap();
     assert!(
         health.is_caught_up(),
-        "rebuilt CDC split must satisfy the health gate: {health:?}"
+        "caught-up CDC proof must satisfy the health gate: {health:?}"
     );
 
     let _ = client.drop_table(table_name, "default").await;
@@ -6596,14 +6607,35 @@ async fn sql_text_search_cdc_builds_visible_proof_across_multiple_files() {
         .expect("text index commit");
     assert_eq!(
         view.segments.len(),
-        1,
-        "CDC writes must rebuild into one exact-cover split"
+        2,
+        "CDC writes append one mutation-backed delta to the base split"
     );
-    assert!(view.segments[0].cdc_visibility_complete);
-    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
+    let base_split = &view.segments[0];
+    assert!(base_split.cdc_visibility_complete);
+    assert!(!base_split.cdc_delta);
+    assert_eq!(base_split.cdc_change_column.as_deref(), Some("op"));
+    let delta_split = &view.segments[1];
+    assert!(!delta_split.cdc_visibility_complete);
+    assert!(delta_split.cdc_delta);
+    assert_eq!(delta_split.cdc_change_column.as_deref(), Some("op"));
+    assert_eq!(
+        delta_split.birth_version, view.version,
+        "delta split must be born at the commit revision"
+    );
     assert!(
-        view.segments[0].covers_exactly_for(&files, Some("op")),
-        "rebuilt CDC split must cover the new active file set"
+        view.mutation_head.is_some() && view.mutation_records > 0,
+        "delta commit must publish the mutation chain"
+    );
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "base plus mutation-backed delta must cover every active file"
     );
 
     for (term, expected) in [
@@ -7075,7 +7107,7 @@ async fn sql_create_table_accepts_deferred_off_and_rejects_other_maintenance() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
+async fn deferred_cdc_text_index_catches_up_incrementally_once() {
     use lakesoul_common::IndexKind;
     use lakesoul_io::index::prefix::shard_index_prefix;
 
@@ -7148,7 +7180,7 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
     )
     .await
     .unwrap();
-    assert_eq!(again, 0, "a CDC-covered shard must not be rebuilt again");
+    assert_eq!(again, 0, "a CDC-ready shard must not be rebuilt again");
 
     // Update/delete/insert while deferred: no write-path index change.
     table
@@ -7172,7 +7204,7 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
     )
     .await
     .unwrap();
-    assert!(built > 0, "pending CDC update was not rebuilt");
+    assert!(built > 0, "pending CDC update was not caught up");
     let files = client
         .get_data_files_by_table_name(table_name, "default")
         .await
@@ -7183,10 +7215,25 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
         .await
         .unwrap()
         .expect("text index commit");
-    assert_eq!(view.segments.len(), 1);
+    assert_eq!(
+        view.segments.len(),
+        2,
+        "the deferred CDC catch-up appends one delta split"
+    );
     assert!(view.segments[0].cdc_visibility_complete);
-    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
-    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
+    assert!(view.segments[1].cdc_delta);
+    assert!(view.mutation_head.is_some() && view.mutation_records > 0);
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "base plus delta must prove coverage of every active file"
+    );
 
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
@@ -7258,9 +7305,10 @@ async fn deferred_cdc_all_delete_publishes_covered_empty_split() {
         .unwrap();
     let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
 
-    // Delete every visible row. The rebuild has no indexable documents, but it
-    // must still publish a CDC-covered empty split so pending maintenance stops
-    // and the exact-cover fast path can answer with no hits.
+    // Delete every visible row.  The incremental build has no indexable
+    // documents, but it must still publish an empty CDC delta split so the
+    // commit covers the new tombstone files, pending maintenance stops, and
+    // the mutation chain hides the old base documents.
     table
         .execute_upsert(cdc_batch(&[
             (1, "apple pie", "delete"),
@@ -7275,7 +7323,10 @@ async fn deferred_cdc_all_delete_publishes_covered_empty_split() {
     )
     .await
     .unwrap();
-    assert!(built > 0, "all-delete CDC update must rebuild the shard");
+    assert!(
+        built > 0,
+        "all-delete CDC update must append an empty CDC delta"
+    );
     files = client
         .get_data_files_by_table_name(table_name, "default")
         .await
@@ -7285,14 +7336,33 @@ async fn deferred_cdc_all_delete_publishes_covered_empty_split() {
         .await
         .unwrap()
         .expect("empty CDC split must be committed");
-    assert_eq!(view.segments.len(), 1);
-    assert_eq!(view.segments[0].num_docs, 0);
-    assert!(view.segments[0].cdc_visibility_complete);
-    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
-    assert!(
-        view.segments[0].covers_exactly_for(&files, Some("op")),
-        "empty CDC split must cover every active tombstone file"
+    assert_eq!(view.segments.len(), 2);
+    assert_eq!(view.segments[0].num_docs, 2);
+    assert_eq!(view.segments[1].num_docs, 0);
+    assert!(view.segments[1].cdc_delta);
+    assert!(!view.segments[1].cdc_visibility_complete);
+    assert_eq!(view.segments[1].cdc_change_column.as_deref(), Some("op"));
+    assert_eq!(
+        view.segments[1].birth_version, view.version,
+        "empty delta must be born at the commit revision"
     );
+    let covered_files: Vec<String> = view
+        .segments
+        .iter()
+        .flat_map(|split| split.data_files.iter().cloned())
+        .collect();
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &covered_files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "empty CDC delta must record every active tombstone file"
+    );
+    assert_eq!(&covered_files, &files);
 
     let again = crate::index_maintenance::build_pending_indices(
         client.clone(),
@@ -7337,7 +7407,10 @@ async fn deferred_cdc_all_delete_publishes_covered_empty_split() {
     )
     .await
     .unwrap();
-    assert!(built > 0, "insert after all-delete must rebuild the shard");
+    assert!(
+        built > 0,
+        "insert after all-delete must publish the recovered shard"
+    );
     files = client
         .get_data_files_by_table_name(table_name, "default")
         .await
@@ -7347,10 +7420,21 @@ async fn deferred_cdc_all_delete_publishes_covered_empty_split() {
         .await
         .unwrap()
         .expect("recovered CDC split");
+    // The delete-only delta produced no documents, but its mutation chain
+    // marks every physical base document stale.  The next CDC catch-up sees
+    // the stale ratio at 1.0 and consolidates into one clean full snapshot.
     assert_eq!(view.segments.len(), 1);
     assert_eq!(view.segments[0].num_docs, 1);
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert!(!view.segments[0].cdc_delta);
     assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
-    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
+    assert_eq!(view.segments[0].birth_version, 1);
+    assert!(
+        view.segments[0].covers_exactly_for(&files, Some("op")),
+        "consolidated snapshot must cover every active file, including tombstones"
+    );
+    assert_eq!(view.mutation_head, None);
+    assert_eq!(view.mutation_records, 0);
     let sql = format!(
         "select id from {base} where text_match(body, 'date') \
          order by text_score(body, 'date') desc limit 10"
@@ -7478,6 +7562,10 @@ async fn cdc_proof_identity_invalidates_after_change_column_update() {
     );
     assert!(!view.segments[0].covers_exactly_for(&files, Some("op")));
     assert!(view.segments[0].covers_exactly_for(&files, Some("op2")));
+    assert!(
+        view.mutation_head.is_none() && view.mutation_records == 0,
+        "a CDC identity rebuild must clear the old mutation chain"
+    );
 
     let again = crate::index_maintenance::build_pending_indices(
         client.clone(),
@@ -7655,6 +7743,2173 @@ async fn stale_cdc_proof_query_falls_back_to_exact_visible_rows() {
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_text_index_tracks_multi_round_tombstones_and_reinserts() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_incremental_rounds";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple apple apple", "insert"),
+            (2, "banana bread", "insert"),
+            (3, "apple juice", "insert"),
+            (4, "cherry tart", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by id limit 50"
+        )
+    };
+    let exact_filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 50"
+        )
+    };
+    let wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by id limit 50"
+        )
+    };
+    let exact_wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 50"
+        )
+    };
+
+    // Round 1: delete key 1 (whose stale body would win BM25), update key 2,
+    // insert key 5.  The delta split is born at revision 2 and the base split
+    // stays untouched.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple apple apple", "delete"),
+            (2, "cherry crumble", "update"),
+            (5, "apple scone", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("first incremental CDC commit");
+    assert_eq!(view.segments.len(), 2);
+    assert_eq!(view.segments[0].birth_version, 1);
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert_eq!(
+        view.segments[1].birth_version, view.version,
+        "the delta split is born at its commit revision"
+    );
+    assert!(view.segments[1].cdc_delta);
+    assert_eq!(view.mutation_records, 1);
+    assert!(view.mutation_head.is_some());
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "round 1 base plus delta must prove full coverage"
+    );
+    for term in [
+        "apple", "banana", "bread", "cherry", "crumble", "juice", "scone", "tart",
+    ] {
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            query_ids(&ctx, &exact_filter(term)).await,
+            "round 1 visible match set differs from the exact scan for '{term}'"
+        );
+    }
+    assert_eq!(query_ids(&ctx, &filter("apple")).await, vec![3, 5]);
+    assert_eq!(query_ids(&ctx, &filter("banana")).await, Vec::<u64>::new());
+    assert_eq!(query_ids(&ctx, &filter("cherry")).await, vec![2, 4]);
+    assert_eq!(query_ids(&ctx, &filter("crumble")).await, vec![2]);
+    assert_eq!(query_ids(&ctx, &filter("scone")).await, vec![5]);
+    assert_eq!(query_ids(&ctx, &filter("juice")).await, vec![3]);
+    assert_eq!(query_ids(&ctx, &filter("tart")).await, vec![4]);
+
+    // The stale base document for key 1 ("apple apple apple", the shortest
+    // and highest-tf match) must be filtered before the per-split top-k, so
+    // it cannot occupy the single limit slot.
+    let top = query_ids_in_order(&ctx, &ordered("apple", 1)).await;
+    assert_eq!(top.len(), 1, "top-1 must return one live row: {top:?}");
+    assert_ne!(top[0], 1, "the deleted base row leaked through top-k");
+    assert!(
+        top[0] == 3 || top[0] == 5,
+        "top-1 must be a live apple row: {top:?}"
+    );
+    assert_eq!(
+        query_ids(&ctx, &filter("apple")).await,
+        vec![3, 5],
+        "filter-only path must hide the stale base apple rows"
+    );
+    for term in ["apple", "cherry"] {
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term)).await,
+            query_id_bodies(&ctx, &exact_wide(term)).await,
+            "round 1 wide rows differ from exact rows for '{term}'"
+        );
+    }
+
+    // Round 2: empty key 3, delete key 2, update key 5 and re-insert key 1.
+    // The re-insert shares its key with a stale base document, so the
+    // mutation revision must invalidate the base copy while keeping the new
+    // delta document visible exactly once.
+    table
+        .execute_upsert(cdc_batch(&[
+            (3, "", "update"),
+            (2, "cherry crumble", "delete"),
+            (5, "banana muffin", "update"),
+            (1, "apple reinsert", "insert"),
+            (6, "date cake", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("second incremental CDC commit");
+    assert_eq!(
+        view.segments.len(),
+        3,
+        "two CDC rounds append two delta splits to the base"
+    );
+    assert_eq!(
+        view.segments
+            .iter()
+            .map(|split| split.birth_version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert!(view.segments[1].cdc_delta);
+    assert!(view.segments[2].cdc_delta);
+    assert_eq!(view.mutation_records, 2);
+    assert!(view.mutation_head.is_some());
+    assert_eq!(
+        view.segments[2].birth_version, view.version,
+        "the second delta split is born at its commit revision"
+    );
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "round 2 base plus both deltas must prove full coverage"
+    );
+
+    for term in [
+        "apple", "banana", "bread", "cherry", "crumble", "juice", "scone", "tart",
+        "date", "cake", "reinsert", "muffin",
+    ] {
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            query_ids(&ctx, &exact_filter(term)).await,
+            "round 2 visible match set differs from the exact scan for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &filter("apple")).await,
+        vec![1],
+        "re-inserted key 1 is the only current apple row"
+    );
+    assert_eq!(
+        query_ids(&ctx, &filter("banana")).await,
+        vec![5],
+        "key 5's second update hides its earlier apple scone text; deleted key 2 stays hidden"
+    );
+    assert_eq!(
+        query_ids(&ctx, &filter("cherry")).await,
+        vec![4],
+        "key 2's cherry update was deleted in round 2"
+    );
+    for term in ["bread", "crumble", "juice", "scone", "pie"] {
+        assert!(
+            query_ids(&ctx, &filter(term)).await.is_empty(),
+            "stale/deleted text resurfaced for '{term}'"
+        );
+    }
+    assert_eq!(query_ids(&ctx, &filter("date")).await, vec![6]);
+    assert_eq!(query_ids(&ctx, &filter("reinsert")).await, vec![1]);
+    assert_eq!(query_ids(&ctx, &filter("tart")).await, vec![4]);
+
+    // One current row per key, with the current body; stale base and delta
+    // versions must not duplicate the re-inserted/deleted keys.
+    assert_eq!(
+        query_id_bodies(&ctx, &wide("apple")).await,
+        vec![(1, "apple reinsert".to_string())]
+    );
+    assert_eq!(
+        query_id_bodies(&ctx, &wide("banana")).await,
+        vec![(5, "banana muffin".to_string())]
+    );
+    for term in ["apple", "banana", "cherry", "date", "tart"] {
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term)).await,
+            query_id_bodies(&ctx, &exact_wide(term)).await,
+            "round 2 wide rows differ from exact rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered("apple", 10)).await,
+        vec![1]
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered("banana", 10)).await,
+        vec![5]
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered("cherry", 10)).await,
+        vec![4]
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_text_index_tracks_negative_int64_primary_keys() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_incremental_i64";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_int64_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_int64_batch(&[
+            (-5, "apple pie", "insert"),
+            (-1, "banana bread", "insert"),
+            (3, "cherry tart", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+
+    // Update one negative key, delete another, and insert a new negative key.
+    // `u64` index/mutation keys must round-trip the signed primary key without
+    // colliding or losing its sign.
+    table
+        .execute_upsert(cdc_int64_batch(&[
+            (-5, "date cake", "update"),
+            (-1, "banana bread", "delete"),
+            (-2, "apple scone", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("signed-key incremental CDC commit");
+    assert_eq!(view.segments.len(), 2);
+    assert!(view.segments[1].cdc_delta);
+    assert_eq!(view.segments[1].birth_version, view.version);
+    assert!(view.mutation_head.is_some() && view.mutation_records > 0);
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "signed-key base plus delta must prove full coverage"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id > -100 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by id limit 50"
+        )
+    };
+    for term in [
+        "apple", "banana", "bread", "cherry", "date", "cake", "pie", "tart",
+    ] {
+        let mut actual = query_ids_i64_in_order(&ctx, &ordered(term, 10)).await;
+        actual.sort_unstable();
+        let mut expected = query_ids_i64_in_order(&ctx, &exact_ordered(term, 10)).await;
+        expected.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "signed-key incremental match set differs from exact for '{term}'"
+        );
+    }
+    let mut apple = query_ids_i64_in_order(&ctx, &ordered("apple", 10)).await;
+    apple.sort_unstable();
+    assert_eq!(
+        apple,
+        vec![-2],
+        "the updated negative key is hidden; the new negative key is visible"
+    );
+    let mut date = query_ids_i64_in_order(&ctx, &ordered("date", 10)).await;
+    date.sort_unstable();
+    assert_eq!(date, vec![-5]);
+    let mut cherry = query_ids_i64_in_order(&ctx, &ordered("cherry", 10)).await;
+    cherry.sort_unstable();
+    assert_eq!(cherry, vec![3]);
+    assert!(
+        query_ids_i64_in_order(&ctx, &ordered("banana", 10))
+            .await
+            .is_empty(),
+        "the deleted negative key must not surface"
+    );
+    assert!(
+        query_ids_i64_in_order(&ctx, &ordered("bread", 10))
+            .await
+            .is_empty(),
+        "the deleted negative key's old text must not surface"
+    );
+    assert_eq!(
+        query_id_bodies_i64(&ctx, &wide("apple")).await,
+        vec![(-2, "apple scone".to_string())]
+    );
+    assert_eq!(
+        query_id_bodies_i64(&ctx, &wide("date")).await,
+        vec![(-5, "date cake".to_string())]
+    );
+    assert_eq!(
+        query_id_bodies_i64(&ctx, &wide("cherry")).await,
+        vec![(3, "cherry tart".to_string())]
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_multi_bucket_queries_match_exact() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_incremental_4b";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, String, &str)> = (1u64..=16)
+        .map(|id| (id, format!("shared legacy old{id}"), "insert"))
+        .collect();
+    let base_rows: Vec<(u64, &str, &str)> = base_rows
+        .iter()
+        .map(|(id, body, op)| (*id, body.as_str(), *op))
+        .collect();
+    table.execute_upsert(cdc_batch(&base_rows)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let bucket_files = |files: &[String]| {
+        let mut buckets: std::collections::BTreeMap<u32, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for file in files {
+            let bucket = lakesoul_io::helpers::extract_hash_bucket_id(file)
+                .expect("hash bucket id");
+            buckets.entry(bucket).or_default().push(file.clone());
+        }
+        buckets
+    };
+    let base_buckets = bucket_files(&files);
+    assert_eq!(
+        base_buckets.len(),
+        4,
+        "the base rows must populate all four hash buckets"
+    );
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let bucket_prefixes: std::collections::BTreeMap<u32, String> = base_buckets
+        .iter()
+        .map(|(bucket, bucket_files)| {
+            (
+                *bucket,
+                shard_index_prefix(bucket_files, IndexKind::Text, "body"),
+            )
+        })
+        .collect();
+    for (bucket, prefix) in &bucket_prefixes {
+        let view = catalog
+            .resolve(prefix)
+            .await
+            .unwrap()
+            .expect("base CDC split");
+        assert_eq!(view.segments.len(), 1, "bucket {bucket} base");
+    }
+
+    // Update every odd key and delete every even key (tombstones keep the old
+    // body), then insert two new keys.  Every base key is mutated, so the
+    // shared "legacy" posting list contains only stale documents afterwards.
+    let mut round: Vec<(u64, String, &str)> = Vec::new();
+    for id in 1u64..=16 {
+        if id % 2 == 1 {
+            round.push((id, format!("shared current live{id}"), "update"));
+        } else {
+            round.push((id, format!("shared legacy old{id}"), "delete"));
+        }
+    }
+    round.push((17, "shared fresh new17".to_string(), "insert"));
+    round.push((18, "shared fresh new18".to_string(), "insert"));
+    let round: Vec<(u64, &str, &str)> = round
+        .iter()
+        .map(|(id, body, op)| (*id, body.as_str(), *op))
+        .collect();
+    table.execute_upsert(cdc_batch(&round)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let after_buckets = bucket_files(&files);
+    assert_eq!(after_buckets.len(), 4);
+    for (bucket, prefix) in &bucket_prefixes {
+        let bucket_files = after_buckets
+            .get(bucket)
+            .unwrap_or_else(|| panic!("bucket {bucket} has no active files"));
+        let view = catalog
+            .resolve(prefix)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("bucket {bucket} incremental commit"));
+        assert_eq!(
+            view.segments.len(),
+            2,
+            "bucket {bucket} must append one delta split"
+        );
+        assert_eq!(
+            view.segments
+                .iter()
+                .map(|split| split.birth_version)
+                .collect::<Vec<_>>(),
+            vec![1, view.version],
+            "bucket {bucket} birth revisions"
+        );
+        assert!(view.segments[1].cdc_delta);
+        assert!(view.mutation_head.is_some());
+        assert_eq!(view.mutation_records, 1);
+        assert!(
+            lakesoul_text::text_cdc_incremental_ready(
+                &view.segments,
+                bucket_files,
+                Some("op"),
+                view.mutation_head.as_deref(),
+                view.mutation_records,
+                view.version,
+            ),
+            "bucket {bucket} must prove incremental coverage"
+        );
+    }
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by id limit 50"
+        )
+    };
+    let exact_filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 50"
+        )
+    };
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by id limit 50"
+        )
+    };
+    let exact_wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 50"
+        )
+    };
+
+    // All base documents are stale: no current row contains "legacy".
+    for term in ["legacy", "current", "fresh", "shared"] {
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            query_ids(&ctx, &exact_filter(term)).await,
+            "multi-bucket match set differs from exact for '{term}'"
+        );
+    }
+    assert!(
+        query_ids(&ctx, &filter("legacy")).await.is_empty(),
+        "stale base documents leaked from an incremental bucket"
+    );
+    let mut live_ids: Vec<u64> = (1u64..=15).filter(|id| id % 2 == 1).collect();
+    live_ids.extend([17, 18]);
+    assert_eq!(query_ids(&ctx, &filter("shared")).await, live_ids);
+    assert_eq!(
+        query_ids(&ctx, &filter("current")).await,
+        (1u64..=15).filter(|id| id % 2 == 1).collect::<Vec<_>>()
+    );
+    assert_eq!(query_ids(&ctx, &filter("fresh")).await, vec![17, 18]);
+
+    // The stale base documents for every key match "shared" as well; a small
+    // top-k must still contain only live rows from all buckets.
+    let top = query_ids_in_order(&ctx, &ordered("shared", 5)).await;
+    assert_eq!(top.len(), 5, "multi-bucket top-k row count: {top:?}");
+    assert!(
+        top.iter().all(|id| live_ids.contains(id)),
+        "stale base rows occupied the multi-bucket top-k: {top:?}"
+    );
+    let all = query_ids(&ctx, &ordered("shared", 50)).await;
+    assert_eq!(
+        all, live_ids,
+        "ordered multi-bucket query must return every live row once"
+    );
+    for term in ["shared", "current", "fresh"] {
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term)).await,
+            query_id_bodies(&ctx, &exact_wide(term)).await,
+            "multi-bucket wide rows differ from exact for '{term}'"
+        );
+    }
+    let shared_bodies = query_id_bodies(&ctx, &wide("shared")).await;
+    assert_eq!(shared_bodies.len(), live_ids.len());
+    for (id, body) in &shared_bodies {
+        let expected = if *id <= 16 {
+            format!("shared current live{id}")
+        } else {
+            format!("shared fresh new{id}")
+        };
+        assert_eq!(
+            body, &expected,
+            "multi-bucket wide query returned a stale body for id {id}"
+        );
+    }
+    assert!(
+        query_ids_in_order(&ctx, &ordered("legacy", 10))
+            .await
+            .is_empty(),
+        "stale-only term must not surface in any bucket"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_delete_and_reinsert_of_delta_born_key() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_delta_born_key";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "legacy apple", "insert"),
+            (2, "legacy banana", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+
+    // Round 1: key 5 is born in a delta split (not present in the base).
+    table
+        .execute_upsert(cdc_batch(&[(5, "delta apple", "insert")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.segments.len(), 2);
+    assert_eq!(view.segments[1].birth_version, view.version);
+    assert_eq!(
+        query_ids(&ctx, &search("delta", 10)).await,
+        vec![5],
+        "delta-born key must be visible"
+    );
+
+    // Round 2: delete the delta-born key.  Its only physical document lives
+    // in the earlier delta, so the new mutation revision must hide a delta
+    // document, not just a base document.
+    table
+        .execute_upsert(cdc_batch(&[(5, "delta apple", "delete")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(
+        view.segments.len(),
+        3,
+        "deleting a delta-born key appends an empty delta"
+    );
+    assert_eq!(view.segments[2].num_docs, 0);
+    assert_eq!(view.segments[2].birth_version, view.version);
+    assert_eq!(view.mutation_records, 2);
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "delta-born deletion must still prove full coverage"
+    );
+    for term in ["delta", "apple", "legacy", "banana"] {
+        assert_eq!(
+            query_ids(&ctx, &search(term, 10)).await,
+            query_ids(&ctx, &exact_search(term, 10)).await,
+            "match set differs from exact for '{term}' after delta-born delete"
+        );
+    }
+    assert!(
+        query_ids(&ctx, &search("delta", 10)).await.is_empty(),
+        "deleted delta-born key must not surface from its old delta split"
+    );
+    assert_eq!(query_ids(&ctx, &search("apple", 10)).await, vec![1]);
+
+    // Round 3: reinsert the same key.  The current document must appear once,
+    // and the old delta and base copies must stay hidden.
+    table
+        .execute_upsert(cdc_batch(&[(5, "delta apple reinserted", "insert")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.segments.len(), 4);
+    assert_eq!(
+        view.segments
+            .iter()
+            .map(|split| split.birth_version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(view.mutation_records, 3);
+    assert!(lakesoul_text::text_cdc_incremental_ready(
+        &view.segments,
+        &files,
+        Some("op"),
+        view.mutation_head.as_deref(),
+        view.mutation_records,
+        view.version,
+    ));
+    let mut reinserted = query_ids_in_order(&ctx, &search("delta", 10)).await;
+    reinserted.sort_unstable();
+    assert_eq!(
+        reinserted,
+        vec![5],
+        "reinserted key must appear exactly once"
+    );
+    assert_eq!(
+        query_id_bodies(
+            &ctx,
+            &format!(
+                "select id, body from {base} where text_match(body, 'delta') \
+                 order by id limit 10"
+            )
+        )
+        .await,
+        vec![(5, "delta apple reinserted".to_string())]
+    );
+    assert_eq!(query_ids(&ctx, &search("reinserted", 10)).await, vec![5]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_mixed_healthy_and_pending_buckets_queries_match_exact() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_inc_mixed";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, String, &str)> = (1u64..=60)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => "apple banana",
+                1 => "apple bread",
+                _ => "apple tart",
+            };
+            (id, body.to_string(), "insert")
+        })
+        .collect();
+    let base_rows: Vec<(u64, &str, &str)> = base_rows
+        .iter()
+        .map(|(id, body, op)| (*id, body.as_str(), *op))
+        .collect();
+    table.execute_upsert(cdc_batch(&base_rows)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 4);
+
+    // Round 1: one incremental CDC delta across the touched buckets.  One
+    // bucket receives no new files and keeps its single healthy base split.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "cherry tart", "update"),
+            (2, "banana bread", "delete"),
+            (500, "apple banana", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let after_round1 = split_count(table_name);
+    assert!(
+        after_round1 > 4,
+        "round 1 must append delta splits to the touched buckets"
+    );
+
+    // Round 2 stays pending: its buckets carry a mutation-backed incremental
+    // prefix.  The pending-tail hybrid currently requires mutation-free
+    // prefixes, so those buckets fall back to exact scans while untouched
+    // incremental buckets keep their index paths.
+    table
+        .execute_upsert(cdc_batch(&[
+            (3, "elder flower", "update"),
+            (4, "elder flower", "update"),
+            (5, "apple tart", "delete"),
+            (600, "elder flower", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        after_round1,
+        "deferred writes must not add index splits"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by id limit 100"
+        )
+    };
+    let exact_filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 100"
+        )
+    };
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by id limit 100"
+        )
+    };
+    let exact_wide = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 100"
+        )
+    };
+
+    for term in ["apple", "banana", "bread", "tart", "cherry", "elder"] {
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            query_ids(&ctx, &exact_filter(term)).await,
+            "mixed healthy/pending CDC match set differs from exact for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term)).await,
+            query_id_bodies(&ctx, &exact_wide(term)).await,
+            "mixed healthy/pending CDC wide rows differ from exact for '{term}'"
+        );
+    }
+    assert_eq!(query_ids(&ctx, &filter("cherry")).await, vec![1]);
+    assert_eq!(query_ids(&ctx, &filter("elder")).await, vec![3, 4, 600]);
+    assert_eq!(
+        query_id_bodies(&ctx, &wide("elder")).await,
+        vec![
+            (3, "elder flower".to_string()),
+            (4, "elder flower".to_string()),
+            (600, "elder flower".to_string()),
+        ]
+    );
+    assert!(
+        !query_ids(&ctx, &filter("apple")).await.contains(&2),
+        "round-1 deleted prefix key must stay hidden"
+    );
+    assert!(
+        !query_ids(&ctx, &filter("apple")).await.contains(&5),
+        "pending-deleted key must stay hidden"
+    );
+    assert!(
+        !query_ids(&ctx, &filter("tart")).await.contains(&3),
+        "pending update must hide the old tart body of key 3"
+    );
+    assert!(
+        !query_ids(&ctx, &filter("banana")).await.contains(&4),
+        "pending update must hide the old banana body of key 4"
+    );
+    let top = query_ids_in_order(&ctx, &ordered("apple", 5)).await;
+    assert_eq!(top.len(), 5, "mixed top-k row count: {top:?}");
+    let exact_top = query_ids_in_order(&ctx, &exact_filter("apple")).await;
+    assert!(
+        top.iter().all(|id| exact_top.contains(id)),
+        "stale rows occupied the mixed top-k: {top:?}"
+    );
+
+    // Catch up the pending round; every bucket must now be incremental or a
+    // clean base and the queries must stay exact.
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut buckets: std::collections::BTreeMap<u32, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for file in &files {
+        let bucket =
+            lakesoul_io::helpers::extract_hash_bucket_id(file).expect("bucket id");
+        buckets.entry(bucket).or_default().push(file.clone());
+    }
+    assert_eq!(buckets.len(), 4);
+    for (bucket, bucket_files) in &buckets {
+        let prefix = shard_index_prefix(bucket_files, IndexKind::Text, "body");
+        let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+        assert!(
+            lakesoul_text::text_cdc_incremental_ready(
+                &view.segments,
+                bucket_files,
+                Some("op"),
+                view.mutation_head.as_deref(),
+                view.mutation_records,
+                view.version,
+            ),
+            "bucket {bucket} must be query-ready after catch-up"
+        );
+    }
+    for term in ["apple", "banana", "bread", "tart", "cherry", "elder"] {
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            query_ids(&ctx, &exact_filter(term)).await,
+            "caught-up mixed CDC match set differs from exact for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term)).await,
+            query_id_bodies(&ctx, &exact_wide(term)).await,
+            "caught-up mixed CDC wide rows differ from exact for '{term}'"
+        );
+    }
+    assert_eq!(query_ids(&ctx, &filter("elder")).await, vec![3, 4, 600]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_index_rebuilds_on_analyzer_change() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_incremental_analyzer";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "cherry tart", "update"),
+            (2, "banana bread", "delete"),
+            (3, "apple scone", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("incremental CDC commit before analyzer change");
+    assert_eq!(view.segments.len(), 2);
+    assert!(view.mutation_head.is_some());
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let apple = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &apple).await, vec![3]);
+
+    // Change only the analyzer.  Data files and the CDC identity stay the
+    // same; the incremental chain must not be reused under the new analyzer.
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let mut new_configs = text_configs();
+    new_configs[0].params.tokenizer = "default".to_string();
+    let mut properties: serde_json::Value =
+        serde_json::from_str(&table_info.properties).unwrap();
+    properties["text_index_columns"] = serde_json::Value::String(
+        crate::text_index::text_index_columns_to_json(&new_configs),
+    );
+    client
+        .update_table_properties(&table_info.table_id, &properties.to_string())
+        .await
+        .unwrap();
+
+    // Before maintenance catches up, the stale header must force the exact
+    // path; the query still sees only current rows.
+    let ctx_changed =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(
+        query_ids_in_order(&ctx_changed, &apple).await,
+        vec![3],
+        "stale-analyzer query must fall back to exact visible rows"
+    );
+
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("rebuilt commit after analyzer change");
+    let header: lakesoul_text::TextIndexConfig =
+        serde_json::from_slice(&view.header).unwrap();
+    assert_eq!(header.tokenizer, "default");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "analyzer change must rebuild into one snapshot split"
+    );
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert!(!view.segments[0].cdc_delta);
+    assert_eq!(view.segments[0].birth_version, 1);
+    assert!(
+        view.segments[0].covers_exactly_for(&files, Some("op")),
+        "rebuilt snapshot must cover every active file"
+    );
+    assert_eq!(
+        view.mutation_head, None,
+        "a full rebuild must clear the mutation chain"
+    );
+    assert_eq!(view.mutation_records, 0);
+    assert_eq!(query_ids_in_order(&ctx_changed, &apple).await, vec![3]);
+    let cherry = format!(
+        "select id from {base} where text_match(body, 'cherry') \
+         order by text_score(body, 'cherry') desc limit 10"
+    );
+    assert_eq!(query_ids_in_order(&ctx_changed, &cherry).await, vec![1]);
+    assert!(
+        query_ids_in_order(
+            &ctx_changed,
+            &format!(
+                "select id from {base} where text_match(body, 'banana') \
+                 order by text_score(body, 'banana') desc limit 10"
+            )
+        )
+        .await
+        .is_empty(),
+        "deleted rows must stay hidden after the analyzer rebuild"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// Number of mutation checkpoint objects under a table.
+fn mutation_checkpoint_count(table_name: &str) -> usize {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("default")
+        .join(table_name)
+        .join("_text_index");
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().ends_with(".checkpoint") {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Number of mutation sidecar objects (deltas and checkpoints) under a table.
+fn mutation_sidecar_count(table_name: &str) -> usize {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("default")
+        .join(table_name)
+        .join("_text_index");
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().contains("_mutations")
+                && (path.to_string_lossy().ends_with(".delta")
+                    || path.to_string_lossy().ends_with(".checkpoint"))
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Remove every mutation sidecar object under a table, simulating a lost or
+/// corrupted chain without touching data files or the catalog commit.
+fn remove_mutation_sidecars(table_name: &str) -> usize {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("default")
+        .join(table_name)
+        .join("_text_index");
+    let mut removed = 0usize;
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().contains("_mutations")
+                && (path.to_string_lossy().ends_with(".delta")
+                    || path.to_string_lossy().ends_with(".checkpoint"))
+            {
+                std::fs::remove_file(&path).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_mutation_chain_checkpoints_across_rounds() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_checkpoint_chain";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // `none` disables drift/stale consolidation so the chain reaches the
+    // 32-record checkpoint threshold in one generation.
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs_with_management("none", 1.0),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "base apple zero", "insert"),
+            (2, "base banana", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+
+    // 32 deltas: revisions 2..=33, records = 32, no checkpoint yet.
+    for round in 0..32u64 {
+        let body = format!("round{round} apple live");
+        table
+            .execute_upsert(cdc_batch(&[(1, body.as_str(), "update")]))
+            .await
+            .unwrap();
+        assert!(
+            catch_up_text_index(&client, table_name).await > 0,
+            "round {round} was not caught up"
+        );
+    }
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.segments.len(), 33);
+    assert_eq!(view.mutation_records, 32);
+    assert!(view.mutation_head.is_some());
+    assert_eq!(mutation_checkpoint_count(table_name), 0);
+    assert_eq!(mutation_sidecar_count(table_name), 32);
+    assert!(lakesoul_text::text_cdc_incremental_ready(
+        &view.segments,
+        &files,
+        Some("op"),
+        view.mutation_head.as_deref(),
+        view.mutation_records,
+        view.version,
+    ));
+
+    // Round 33 hits the 32-record threshold: the builder merges the chain
+    // into a single checkpoint (records = 1).
+    table
+        .execute_upsert(cdc_batch(&[(1, "round32 apple live", "update")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.segments.len(), 34);
+    assert_eq!(
+        view.mutation_records, 1,
+        "the 33rd delta must merge the chain into one checkpoint"
+    );
+    assert!(view.mutation_head.is_some());
+    assert_eq!(mutation_checkpoint_count(table_name), 1);
+
+    // Round 34 appends a delta whose parent is the checkpoint (records = 2).
+    // Query filtering must still see every earlier mutation across that
+    // checkpoint boundary.
+    table
+        .execute_upsert(cdc_batch(&[(1, "round33 apple live", "update")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.segments.len(), 35);
+    assert_eq!(view.mutation_records, 2);
+    assert!(
+        view.mutation_head
+            .as_deref()
+            .is_some_and(|head| head.ends_with(".delta")),
+        "the tail after a checkpoint must be a delta"
+    );
+    assert!(lakesoul_text::text_cdc_incremental_ready(
+        &view.segments,
+        &files,
+        Some("op"),
+        view.mutation_head.as_deref(),
+        view.mutation_records,
+        view.version,
+    ));
+
+    let current = "round33 apple live";
+    let body = format!(
+        "select id, body from {base} where text_match(body, 'apple') \
+         order by id limit 10"
+    );
+    assert_eq!(
+        query_id_bodies(&ctx, &body).await,
+        vec![(1, current.to_string())],
+        "the active row must resolve across a checkpointed mutation chain"
+    );
+    for term in ["apple", "banana", "round0", "round31", "round32", "round33"] {
+        assert_eq!(
+            query_ids(&ctx, &search(term, 10)).await,
+            query_ids(&ctx, &exact_search(term, 10)).await,
+            "match set differs from exact for '{term}' across checkpoint"
+        );
+    }
+    assert_eq!(query_ids(&ctx, &search("apple", 10)).await, vec![1]);
+    assert_eq!(
+        query_ids(&ctx, &search("base", 10)).await,
+        vec![2],
+        "only the untouched base row 2 keeps its base body"
+    );
+    assert!(
+        query_ids(&ctx, &search("zero", 10)).await.is_empty(),
+        "the superseded base body of key 1 must be hidden after 34 updates"
+    );
+    assert!(
+        query_ids(&ctx, &search("round31", 10)).await.is_empty(),
+        "the superseded delta before the checkpoint must be hidden"
+    );
+    assert!(
+        query_ids(&ctx, &search("round32", 10)).await.is_empty(),
+        "the superseded checkpointed document must be hidden"
+    );
+    assert_eq!(query_ids(&ctx, &search("round33", 10)).await, vec![1]);
+    let top = query_ids_in_order(&ctx, &search("apple", 1)).await;
+    assert_eq!(top, vec![1], "stale revisions must not win a small top-k");
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_missing_mutation_chain_rebuilds_even_in_none_mode() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_missing_chain";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // `none` disables drift/stale consolidation.  A missing chain must still
+    // force a rebuild before any new delta is appended to it.
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs_with_management("none", 1.0),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "base apple", "insert"),
+            (2, "base banana", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(cdc_batch(&[(1, "delta apple", "update")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.segments.len(), 2);
+    assert_eq!(view.mutation_records, 1);
+    assert_eq!(mutation_sidecar_count(table_name), 1);
+
+    // Lose the sidecar.  The commit still points at it; a query would fail
+    // closed, and the next maintenance pass must not extend the broken chain.
+    assert_eq!(remove_mutation_sidecars(table_name), 1);
+    assert_eq!(mutation_sidecar_count(table_name), 0);
+
+    table
+        .execute_upsert(cdc_batch(&[(2, "delta banana", "update")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "a missing chain must be healed by rebuilding a full snapshot"
+    );
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert!(!view.segments[0].cdc_delta);
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
+    assert!(
+        view.mutation_head.is_none() && view.mutation_records == 0,
+        "the rebuilt snapshot must not carry the broken mutation chain"
+    );
+    assert_eq!(mutation_sidecar_count(table_name), 0);
+    assert!(lakesoul_text::text_cdc_incremental_ready(
+        &view.segments,
+        &files,
+        Some("op"),
+        view.mutation_head.as_deref(),
+        view.mutation_records,
+        view.version,
+    ));
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    for term in ["apple", "banana", "base", "delta"] {
+        assert_eq!(
+            query_ids(&ctx, &search(term, 10)).await,
+            query_ids(&ctx, &exact_search(term, 10)).await,
+            "match set differs from exact for '{term}' after chain rebuild"
+        );
+    }
+    assert_eq!(
+        query_id_bodies(
+            &ctx,
+            &format!("select id, body from {base} order by id limit 10")
+        )
+        .await,
+        vec![
+            (1, "delta apple".to_string()),
+            (2, "delta banana".to_string()),
+        ]
+    );
+    assert!(query_ids(&ctx, &search("base", 10)).await.is_empty());
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_empty_base_rebases_after_reinserts() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_empty_base";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let mut configs = text_configs_with_management("auto", 1.0);
+    configs[0].management.gc_grace_seconds = 0;
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &configs,
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "base alpha", "insert"),
+            (2, "base beta", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    // Delete every row, then write once more so the next catch-up consolidates
+    // the fully mutated base into an empty snapshot (a zero-document base).
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "base alpha", "delete"),
+            (2, "base beta", "delete"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(cdc_batch(&[(2, "base beta", "delete")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let prefix = {
+        let files = client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap();
+        shard_index_prefix(&files, IndexKind::Text, "body")
+    };
+    let empty_base = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(
+        empty_base.segments.len(),
+        1,
+        "the empty snapshot must replace the delete history"
+    );
+    assert_eq!(empty_base.segments[0].num_docs, 0);
+    assert!(empty_base.segments[0].cdc_visibility_complete);
+    assert!(
+        empty_base.mutation_head.is_none(),
+        "the empty snapshot must clear the mutation chain"
+    );
+
+    // New rows now live only in a delta on top of the empty base.
+    table
+        .execute_upsert(cdc_batch(&[
+            (3, "gamma delta", "insert"),
+            (4, "gamma echo", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let two_splits = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(two_splits.segments.len(), 2);
+    assert!(two_splits.segments[0].cdc_visibility_complete);
+    assert_eq!(two_splits.segments[0].num_docs, 0);
+    assert!(two_splits.segments[1].cdc_delta);
+    assert_eq!(two_splits.segments[1].num_docs, 2);
+    assert!(two_splits.mutation_head.is_some() && two_splits.mutation_records > 0);
+
+    // The next write must re-base this shard: without a base document count
+    // the stale ratio still sees every live delta row as mutated, so the
+    // empty-base + delta splits collapse into one fresh snapshot.
+    table
+        .execute_upsert(cdc_batch(&[(3, "gamma changed", "update")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let rebased = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(
+        rebased.segments.len(),
+        1,
+        "an empty base must still consolidate once live rows accumulate in deltas"
+    );
+    assert_eq!(rebased.segments[0].birth_version, 1);
+    assert_eq!(rebased.segments[0].num_docs, 2);
+    assert!(
+        rebased.segments[0].covers_exactly_for(
+            &client
+                .get_data_files_by_table_name(table_name, "default")
+                .await
+                .unwrap(),
+            Some("op")
+        )
+    );
+    assert!(
+        rebased.mutation_head.is_none() && rebased.mutation_records == 0,
+        "re-basing must clear the mutation chain"
+    );
+    assert_eq!(mutation_sidecar_count(table_name), 0);
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    assert_eq!(query_ids(&ctx, &search("gamma", 10)).await, vec![3, 4]);
+    assert!(query_ids(&ctx, &search("base", 10)).await.is_empty());
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_rebuild_reclaims_mutation_sidecars() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_mutation_gc";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // Immediate write-path GC so the test can observe reclamation without
+    // waiting for a grace period or an explicit maintenance sweep.
+    let mut configs = text_configs_with_management("auto", 1.0);
+    configs[0].management.gc_grace_seconds = 0;
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &configs,
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "legacy apple", "insert"),
+            (2, "legacy banana", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(mutation_sidecar_count(table_name), 0);
+
+    // Delete every key: the empty CDC delta still carries a mutation chain so
+    // the indexed base documents become invisible.  At the default stale
+    // ratio the *next* build sees a fully mutated base and consolidates.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "legacy apple", "delete"),
+            (2, "legacy banana", "delete"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(
+        mutation_sidecar_count(table_name),
+        1,
+        "delete-only delta must publish one mutation sidecar"
+    );
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let search = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    assert!(
+        query_ids(&ctx, &search("legacy", 10)).await.is_empty(),
+        "the delete-only incremental delta must hide the whole base"
+    );
+
+    // The next write consolidates the fully mutated base into a fresh
+    // generation.  GC then reclaims the previous generation's split and
+    // mutation sidecar; the new snapshot carries no mutation chain.
+    table
+        .execute_upsert(cdc_batch(&[
+            (3, "fresh cherry", "insert"),
+            (4, "fresh date", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("consolidated CDC text commit");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "consolidation must publish one snapshot split"
+    );
+    assert_eq!(view.segments[0].birth_version, 1);
+    assert_eq!(view.segments[0].num_docs, 2);
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
+    assert_eq!(
+        view.mutation_head, None,
+        "consolidation must clear the mutation chain"
+    );
+    assert_eq!(view.mutation_records, 0);
+    assert_eq!(
+        mutation_sidecar_count(table_name),
+        0,
+        "GC must reclaim mutation sidecars of the dropped generation"
+    );
+    assert!(
+        query_ids(&ctx, &search("legacy", 10)).await.is_empty(),
+        "old generation rows must not surface after consolidation"
+    );
+    assert_eq!(query_ids(&ctx, &search("fresh", 10)).await, vec![3, 4]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_incremental_text_index_consolidates_drift_and_respects_none_mode() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+
+    // --- auto mode: accumulated delta documents trigger one full rebuild ---
+    let table_name = "text_search_cdc_compact_auto";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs_with_management("auto", 1.0),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by id limit 50"
+        )
+    };
+    let exact_filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 50"
+        )
+    };
+
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple", "insert"),
+            (2, "banana", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+
+    // Two insert rounds: delta documents equal the base size, which does not
+    // yet exceed max_delta_ratio = 1.0, so both rounds stay incremental.
+    table
+        .execute_upsert(cdc_batch(&[(3, "cherry", "insert"), (4, "date", "insert")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(cdc_batch(&[
+            (5, "elderberry", "insert"),
+            (6, "fig", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("incremental commits before drift");
+    assert_eq!(view.segments.len(), 3, "two rounds stay incremental");
+    assert_eq!(view.mutation_records, 2);
+    assert!(view.mutation_head.is_some());
+    assert_eq!(
+        view.segments
+            .iter()
+            .map(|split| split.birth_version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    // The third round sees 4 delta documents against a 2-document base
+    // (ratio 2.0 > 1.0) and consolidates the whole active set into one clean
+    // snapshot, clearing the mutation chain.
+    table
+        .execute_upsert(cdc_batch(&[
+            (7, "grape", "insert"),
+            (8, "honeydew", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("consolidated CDC commit");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "drift above max_delta_ratio must compact the shard"
+    );
+    assert_eq!(view.segments[0].num_docs, 8);
+    assert!(view.segments[0].cdc_visibility_complete);
+    assert!(!view.segments[0].cdc_delta);
+    assert_eq!(view.segments[0].birth_version, 1);
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op"));
+    assert_eq!(view.mutation_head, None);
+    assert_eq!(view.mutation_records, 0);
+    assert!(
+        view.segments[0].covers_exactly_for(&files, Some("op")),
+        "consolidated snapshot must cover every active file"
+    );
+    for term in [
+        "apple",
+        "banana",
+        "cherry",
+        "date",
+        "elderberry",
+        "fig",
+        "grape",
+        "honeydew",
+    ] {
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            query_ids(&ctx, &exact_filter(term)).await,
+            "consolidated match set differs from exact for '{term}'"
+        );
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            vec![term_id(term)],
+            "each current row must be visible exactly once for '{term}'"
+        );
+    }
+
+    // After consolidation the chain restarts: the next round is a delta on
+    // top of the clean snapshot, born at the new revision.
+    table
+        .execute_upsert(cdc_batch(&[(9, "kiwi", "insert"), (10, "lemon", "insert")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("post-consolidation delta");
+    assert_eq!(view.segments.len(), 2);
+    assert!(view.segments[1].cdc_delta);
+    assert_eq!(view.segments[1].birth_version, view.version);
+    assert_eq!(view.mutation_records, 1);
+    assert_eq!(query_ids(&ctx, &filter("kiwi")).await, vec![9]);
+    assert_eq!(query_ids(&ctx, &filter("lemon")).await, vec![10]);
+    assert_eq!(query_ids(&ctx, &filter("apple")).await, vec![1]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // --- none mode: delete-only histories and drift never auto-compact ---
+    let table_name = "text_search_cdc_compact_none";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs_with_management("none", 1.0),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by id limit 50"
+        )
+    };
+    let exact_filter = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 50"
+        )
+    };
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple", "insert"),
+            (2, "banana", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple", "delete"),
+            (2, "banana", "delete"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    table
+        .execute_upsert(cdc_batch(&[
+            (3, "cherry", "insert"),
+            (4, "date", "insert"),
+            (5, "elderberry", "insert"),
+            (6, "fig", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    // Even a later round whose drift and stale ratio reach the auto-rebuild
+    // threshold must append a delta: rebuild_mode = none disables automatic
+    // consolidation.
+    table
+        .execute_upsert(cdc_batch(&[(7, "grape", "insert")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("none-mode incremental history");
+    assert_eq!(
+        view.segments.len(),
+        4,
+        "none mode must keep appending deltas past the auto-rebuild threshold"
+    );
+    assert_eq!(
+        view.segments
+            .iter()
+            .map(|split| split.birth_version)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    assert!(view.mutation_head.is_some());
+    assert_eq!(view.mutation_records, 3);
+    assert!(
+        lakesoul_text::text_cdc_incremental_ready(
+            &view.segments,
+            &files,
+            Some("op"),
+            view.mutation_head.as_deref(),
+            view.mutation_records,
+            view.version,
+        ),
+        "none-mode history must keep a valid incremental coverage proof"
+    );
+    for term in [
+        "apple",
+        "banana",
+        "cherry",
+        "date",
+        "elderberry",
+        "fig",
+        "grape",
+    ] {
+        assert_eq!(
+            query_ids(&ctx, &filter(term)).await,
+            query_ids(&ctx, &exact_filter(term)).await,
+            "none-mode match set differs from exact for '{term}'"
+        );
+    }
+    for term in ["apple", "banana"] {
+        assert!(
+            query_ids(&ctx, &filter(term)).await.is_empty(),
+            "delete-only base rows must stay hidden in none mode"
+        );
+    }
+    for (term, id) in [
+        ("cherry", 3),
+        ("date", 4),
+        ("elderberry", 5),
+        ("fig", 6),
+        ("grape", 7),
+    ] {
+        assert_eq!(query_ids(&ctx, &filter(term)).await, vec![id]);
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// Map a term used by the compaction test to its v1 row id.
+fn term_id(term: &str) -> u64 {
+    match term {
+        "apple" => 1,
+        "banana" => 2,
+        "cherry" => 3,
+        "date" => 4,
+        "elderberry" => 5,
+        "fig" => 6,
+        "grape" => 7,
+        "honeydew" => 8,
+        _ => panic!("unknown term {term}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

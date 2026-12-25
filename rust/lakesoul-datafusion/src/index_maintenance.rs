@@ -325,7 +325,8 @@ async fn build_pending_indices_for_table_impl(
 ///
 /// The maintenance worker records a target as complete only after this check
 /// reports that every active shard is covered by a commit with the current
-/// analyzer header and (for CDC tables) a CDC-visible exact-cover proof.
+/// analyzer header and (for CDC tables) a CDC coverage proof: either one
+/// CDC-visible snapshot split or a base snapshot plus mutation-backed deltas.
 /// A partition with no active files is healthy: the empty shard is covered by
 /// construction rather than by a stale commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,12 +425,14 @@ pub async fn text_target_health(
 
 /// Pending text-index shards for deferred maintenance.
 ///
-/// Non-CDC shards are pending when any active file is not covered. CDC
-/// shards additionally require the existing commit to be a single split that
-/// covers every active file and was built from CDC-visible rows; legacy or
-/// delta-split commits are rebuilt from the full active file set.  A commit
-/// whose analyzer header differs from the current configuration is pending as
-/// a full shard rebuild even when every active file is already covered.
+/// Non-CDC shards are pending when any active file is not covered.  A CDC
+/// shard is pending for its uncovered active files when its commit is a sound
+/// base: one CDC-visible snapshot, or a base plus mutation-backed delta splits
+/// covering the commit's own file set.  A legacy or structurally unusable CDC
+/// commit returns the full active file set so the builder performs a full
+/// rebuild.  A commit whose analyzer header differs from the current
+/// configuration is pending as a full shard rebuild even when every active
+/// file is already covered.
 async fn pending_for_text_column(
     catalog: &lakesoul_metadata::index_catalog::IndexCatalog<TextSplitEntry>,
     all_files: &[String],
@@ -451,11 +454,11 @@ async fn pending_for_text_column(
                     );
                     files.clone()
                 } else if cdc_column.is_some() {
-                    let proven = view.mutation_head.is_none()
-                        && view.mutation_records == 0
-                        && view.segments.len() == 1
-                        && view.segments[0].covers_exactly_for(&files, cdc_column);
-                    if proven { Vec::new() } else { files.clone() }
+                    if crate::text_index::text_cdc_base_ready(&view, &files, cdc_column) {
+                        pending_shard_files(&files, &view.segments)
+                    } else {
+                        files.clone()
+                    }
                 } else {
                     pending_shard_files(&files, &view.segments)
                 }

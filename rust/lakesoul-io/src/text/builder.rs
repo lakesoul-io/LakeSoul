@@ -31,6 +31,7 @@ use crate::index::prefix::shard_index_prefix;
 use crate::index::reader::{read_shard_batches_with_cdc, stream_shard_batches_with_cdc};
 use crate::text::reader::{collect_pk_ids, collect_text_documents};
 use crate::text::search::{CachedTextShard, open_cached_shard};
+use crate::vector::reader::filter_cdc_delete_rows;
 
 /// Splits produced by a build, for the caller to commit.
 #[derive(Debug, Clone)]
@@ -41,6 +42,11 @@ pub struct TextBuildOutcome {
     /// New splits only: the delta split of an incremental build, or the
     /// replacement splits of a rebuild.
     pub new_splits: Vec<TextSplitEntry>,
+    /// CDC delta primary keys whose older indexed copies must be invalidated
+    /// by the commit mutation chain.  Includes delete tombstones and rows
+    /// whose text is empty, in addition to rows that produced documents.
+    /// Empty for full rebuilds and non-CDC builds.
+    pub mutation_keys: Vec<u64>,
 }
 
 impl TextBuildOutcome {
@@ -71,9 +77,11 @@ pub struct TextShardIndexBuilder {
     object_store_options: SecretMap,
     default_fs: Option<String>,
     base: Option<ResolvedIndex>,
-    /// CDC change column. When present, rows are read through the CDC-aware
-    /// merge-on-read path with delete tombstones filtered, and the produced
-    /// split records `cdc_visibility_complete = true`.
+    /// CDC change column.  For a full rebuild rows are read through the
+    /// CDC-aware merge-on-read path with delete tombstones filtered, and the
+    /// produced split records `cdc_visibility_complete = true`.  For a delta
+    /// build the raw events are read with tombstones preserved as mutation
+    /// keys and the split records `cdc_delta = true`.
     cdc_column: Option<String>,
 }
 
@@ -104,11 +112,12 @@ impl TextShardIndexBuilder {
         self
     }
 
-    /// Build from CDC-visible rows: filter delete tombstones after
-    /// merge-on-read and mark the split as CDC visibility complete.
-    ///
-    /// This requires a full shard rebuild over the complete active file set.
-    /// Combining it with [`Self::with_base`] is rejected by [`Self::build`].
+    /// Enable CDC semantics.  Without [`Self::with_base`] this builds a full
+    /// CDC-visible snapshot over the complete active file set and marks the
+    /// split `cdc_visibility_complete`.  With [`Self::with_base`] this reads
+    /// raw CDC delta events, returns every touched primary key as a mutation
+    /// key and marks the new split `cdc_delta`; stale copies in earlier splits
+    /// are hidden by the commit mutation chain.
     pub fn with_cdc_column(mut self, cdc_column: impl Into<String>) -> Self {
         let column = cdc_column.into();
         let column = column.trim();
@@ -141,15 +150,8 @@ impl TextShardIndexBuilder {
     }
 
     async fn build_impl(self) -> Result<TextBuildOutcome> {
-        // CDC proof is only valid for a full rebuild over the complete active
-        // file set. A delta build on top of an existing commit cannot retract
-        // old versions or delete tombstones, so reject the combination here
-        // instead of relying on every caller to choose the right commit mode.
         if self.base.is_some() && self.cdc_column.is_some() {
-            return Err(report!(
-                "CDC text index builds must be full shard rebuilds: \
-                 with_base cannot be combined with with_cdc_column"
-            ));
+            return self.build_cdc_delta().await;
         }
         let index_prefix = self.index_prefix();
         let header = serde_json::to_vec(&self.config).map_err(|error| {
@@ -167,8 +169,9 @@ impl TextShardIndexBuilder {
         // itself (strictly increasing, unique current rows from merge-on-read).
         // A delta can only extend it when the previous chain is clean and the
         // new files do not touch any key already in the earlier splits.  CDC
-        // builds never qualify: deletes and old versions are not retractable by
-        // appending a split.
+        // full rebuilds never qualify (deletes and old versions are not
+        // retractable by appending a split), and CDC deltas take
+        // `build_cdc_delta`, which relies on the mutation chain instead.
         let cdc_mode = self.cdc_column.is_some();
         let mut clean_chain = !cdc_mode
             && match &self.base {
@@ -209,6 +212,7 @@ impl TextShardIndexBuilder {
                             index_prefix,
                             header,
                             new_splits: Vec::new(),
+                            mutation_keys: Vec::new(),
                         });
                     }
                 }
@@ -231,6 +235,7 @@ impl TextShardIndexBuilder {
                                 index_prefix,
                                 header,
                                 new_splits: Vec::new(),
+                                mutation_keys: Vec::new(),
                             });
                         }
                     }
@@ -254,6 +259,7 @@ impl TextShardIndexBuilder {
         // Coverage bookkeeping: the split indexes exactly these data files.
         split.data_files = self.file_paths.clone();
         split.cdc_visibility_complete = self.cdc_column.is_some();
+        split.cdc_delta = false;
         split.cdc_change_column = self.cdc_column.clone();
         split.clean_chain = clean_chain;
         info!(
@@ -266,19 +272,115 @@ impl TextShardIndexBuilder {
             index_prefix,
             header,
             new_splits: vec![split],
+            mutation_keys: Vec::new(),
         })
     }
 
-    /// Publish an empty split for a CDC full rebuild whose visible rows have
-    /// no indexable text.
+    /// Build a CDC delta split from raw events and collect every touched key.
+    ///
+    /// Raw events (including delete tombstones) are read with merge-on-read
+    /// applied.  Every non-null primary key becomes a mutation key, so old
+    /// copies of deleted, updated, or emptied rows are masked across all
+    /// earlier splits.  Documents are built only from rows that survive CDC
+    /// delete filtering.  Delete-only or empty-text deltas still publish an
+    /// empty split so the commit's file coverage stays exact.
+    async fn build_cdc_delta(self) -> Result<TextBuildOutcome> {
+        let index_prefix = self.index_prefix();
+        let header = serde_json::to_vec(&self.config).map_err(|error| {
+            report!("failed to serialize text index config: {}", error)
+        })?;
+        let cdc_column = self
+            .cdc_column
+            .clone()
+            .ok_or_else(|| report!("CDC text delta build requires a change column"))?;
+        info!(
+            index_prefix,
+            column = %self.config.column_name,
+            files = self.file_paths.len(),
+            "building CDC delta text index split"
+        );
+        let batches = read_shard_batches_with_cdc(
+            &self.file_paths,
+            std::slice::from_ref(&self.pk_column),
+            std::slice::from_ref(&self.config.column_name),
+            &self.object_store_options,
+            self.default_fs.as_deref(),
+            Some(cdc_column.clone()),
+            false,
+        )
+        .await?;
+        let mut mutation_keys = std::collections::BTreeSet::new();
+        let mut documents: Vec<(u64, String)> = Vec::new();
+        for batch in &batches {
+            // Source keys come from every source row (delete tombstones
+            // included) so they mask older indexed copies.
+            mutation_keys.extend(collect_pk_ids(batch, &self.pk_column).map_err(
+                |error| report!("failed to extract CDC delta primary keys: {error}"),
+            )?);
+            let visible = filter_cdc_delete_rows(batch, &cdc_column)?;
+            documents.extend(collect_text_documents(
+                &visible,
+                &self.pk_column,
+                &self.config.column_name,
+            )?);
+        }
+        let mut split = if documents.is_empty() {
+            match self.build_empty_split(&index_prefix).await? {
+                Some(split) => split,
+                None => {
+                    return Ok(TextBuildOutcome {
+                        index_prefix,
+                        header,
+                        new_splits: Vec::new(),
+                        mutation_keys: mutation_keys.into_iter().collect(),
+                    });
+                }
+            }
+        } else {
+            write_split(
+                &self.store,
+                &index_prefix,
+                &self.config,
+                &documents,
+                DEFAULT_WRITER_MEMORY_BUDGET,
+            )
+            .await
+            .map_err(|error| {
+                report!(
+                    "failed to write CDC delta text index split at '{index_prefix}': {error}"
+                )
+            })?
+        };
+        split.data_files = self.file_paths.clone();
+        split.cdc_visibility_complete = false;
+        split.cdc_delta = true;
+        split.cdc_change_column = Some(cdc_column);
+        split.clean_chain = false;
+        info!(
+            index_prefix,
+            docs = split.num_docs,
+            bytes = split.file_size,
+            mutation_keys = mutation_keys.len(),
+            "CDC delta text index split built"
+        );
+        Ok(TextBuildOutcome {
+            index_prefix,
+            header,
+            new_splits: vec![split],
+            mutation_keys: mutation_keys.into_iter().collect(),
+        })
+    }
+
+    /// Publish an empty split for a CDC build (full snapshot or delta) whose
+    /// visible rows have no indexable text.
     ///
     /// The split still records the complete active file set and the CDC proof
     /// identity, so exact-cover checks stop treating the shard as pending and
-    /// the fast path can answer with an empty result. Without this, an
-    /// all-delete shard has no split to cover its active tombstone files and
-    /// deferred maintenance would rebuild it on every cycle. Non-CDC builds
-    /// keep the historical "no split for no documents" behaviour, which their
-    /// delta/compaction accounting operates on.
+    /// the fast path can answer with an empty result.  A delta's raw keys are
+    /// recorded in the mutation chain separately, so its empty split only has
+    /// to keep file coverage exact.  Non-CDC builds keep the historical "no
+    /// split for no documents" behaviour, which their delta/compaction
+    /// accounting operates on.
     async fn build_empty_split(
         &self,
         index_prefix: &str,

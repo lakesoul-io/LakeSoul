@@ -37,8 +37,8 @@ pub use search::{
 pub use split::{
     DEFAULT_WRITER_MEMORY_BUDGET, ENV_SPLIT_CACHE_DIR, SPLIT_FORMAT_VERSION, SplitCache,
     TextSplitEntry, TextSplitMode, TextSplitWriter, drift_exceeds_threshold,
-    splits_cover_exactly_for, splits_form_clean_chain, text_index_only_cover,
-    write_split,
+    splits_cover_exactly_for, splits_form_clean_chain, text_cdc_incremental_ready,
+    text_index_only_cover, write_split,
 };
 pub use tokenizer::{SUPPORTED_TOKENIZERS, is_supported, register_tokenizers};
 pub use verify::{

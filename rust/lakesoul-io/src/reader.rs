@@ -1244,11 +1244,13 @@ impl Iterator for SyncSendableMutableLakeSoulReader {
     }
 }
 
-/// Return PK/score candidates directly from the index when a bucket has one
-/// immutable split covering every active data file, for CDC tables built from
-/// CDC-visible rows, the index header matches the caller's analyzer, and the
-/// query is an ordered, unfiltered PK/score projection. Any deviation falls
-/// back to verified row reading.
+/// Return PK/score candidates directly from the index when a bucket's splits
+/// cover every active data file under the clean-chain proof, or for CDC tables
+/// under the CDC snapshot / mutation-backed incremental proof, the index header
+/// matches the caller's analyzer, and the query is an ordered, unfiltered
+/// PK/score projection.  Mutation-backed candidates are filtered through the
+/// commit's mutation chain before top-k.  Any deviation falls back to verified
+/// row reading.
 #[allow(clippy::too_many_arguments)]
 fn text_index_only_stream(
     io_config: &LakeSoulIOConfig,
@@ -1302,23 +1304,36 @@ fn text_index_only_stream(
     if shards.len() != 1 || !shards[0].is_kind(lakesoul_common::IndexKind::Text) {
         return Ok(None);
     }
-    // Mutation/delete chains require merge-on-read verification. Text commits
-    // are split-based today; keep this guard explicit so the fast path cannot
-    // silently outgrow its exact-cover assumptions.
-    if shards[0].mutation_head.is_some() || shards[0].mutation_records != 0 {
-        return Ok(None);
-    }
     let Ok(splits) = shards[0].segments_as::<lakesoul_text::TextSplitEntry>() else {
         return Ok(None);
     };
     // Exact cover: a single split must have been built from every active file
     // of this bucket with the reader's CDC visibility identity; a multi-split
     // commit is trusted only when every split carries the non-CDC append-only
-    // clean-chain proof and the splits exactly cover the active files. Only
-    // then does the index row set equal the reader's visible snapshot.
+    // clean-chain proof and the splits exactly cover the active files.  A CDC
+    // commit may instead append mutation-backed delta splits to a full base:
+    // the collector applies the mutation chain before top-k, so the candidate
+    // rows are exactly the visible rows at this snapshot.  Only then does the
+    // index row set equal the reader's visible snapshot.
     let cdc_column = io_config.cdc_column();
     let cdc_column = (!cdc_column.is_empty()).then_some(cdc_column.as_str());
-    if !lakesoul_text::text_index_only_cover(&splits, io_config.files_slice(), cdc_column)
+    let mutation_cover = cdc_column.is_some()
+        && shards[0].mutation_head.is_some()
+        && shards[0].mutation_records > 0
+        && lakesoul_text::text_cdc_incremental_ready(
+            &splits,
+            io_config.files_slice(),
+            cdc_column,
+            shards[0].mutation_head.as_deref(),
+            shards[0].mutation_records,
+            shards[0].version,
+        );
+    if !mutation_cover
+        && !lakesoul_text::text_index_only_cover(
+            &splits,
+            io_config.files_slice(),
+            cdc_column,
+        )
     {
         return Ok(None);
     }

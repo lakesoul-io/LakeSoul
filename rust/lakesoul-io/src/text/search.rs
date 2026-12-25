@@ -12,6 +12,10 @@ use lakesoul_text::{
     CorpusStats, PreparedTextIndex, SplitCache, TextError, TextHit, TextSplitEntry,
     is_plain_query, merge_hits,
 };
+use lakesoul_vector::rabitq::mutation::{
+    MutationState, load_state as load_mutation_state,
+};
+use lakesoul_vector::rabitq::segment::IndexStore;
 use object_store::ObjectStore;
 
 use crate::Result as IoResult;
@@ -22,6 +26,7 @@ use crate::config::{
 use crate::index::Candidate;
 use crate::index::cache::{self, IndexCacheEntry};
 use crate::index::commit::ResolvedIndex;
+use crate::index::mutation::text_mutation_key;
 use crate::index::options::SearchRequest;
 use crate::index::prefix::derive_index_prefixes;
 
@@ -38,6 +43,14 @@ pub struct CachedTextShard {
     /// commit, so repeated multi-split and `shard_stats` calls do not rescan
     /// term dictionaries.
     stats_cache: Mutex<HashMap<Vec<String>, Arc<CorpusStats>>>,
+    /// Mutation chain of the commit, empty for mutation-free commits.  The
+    /// cache entry is keyed by commit id, so the chain is immutable for this
+    /// shard snapshot.
+    mutation: Arc<MutationState>,
+    /// Birth revision of each prepared split, in the same order.  A document
+    /// is visible only when its split was born at or after the key's latest
+    /// mutation revision.
+    birth_versions: Vec<u64>,
 }
 
 /// Bound the per-shard statistics cache; a long-lived shard is still
@@ -211,10 +224,20 @@ pub(crate) async fn search_resolved_shard_with_identity_stats_filtered(
     };
 
     let mut hits: Vec<TextHit> = Vec::new();
-    for prepared in &entry.prepared {
-        let split_hits = if let Some(excluded) = excluded {
-            let excluded = Arc::clone(excluded);
-            let filter = move |pk: u64| !excluded.contains(&pk);
+    for (split_index, prepared) in entry.prepared.iter().enumerate() {
+        let birth_version = entry.birth_versions.get(split_index).copied().unwrap_or(0);
+        let mutation = Arc::clone(&entry.mutation);
+        let has_mutation = !mutation.is_empty();
+        let split_hits = if has_mutation || excluded.is_some() {
+            let excluded = excluded.cloned();
+            let filter = move |pk: u64| {
+                if let Some(excluded) = &excluded
+                    && excluded.contains(&pk)
+                {
+                    return false;
+                }
+                !has_mutation || mutation.is_valid(&text_mutation_key(pk), birth_version)
+            };
             match &global_stats {
                 Some(stats) => prepared.search_with_stats_filtered(
                     query,
@@ -356,11 +379,40 @@ pub(crate) async fn open_cached_shard(
     let prefix = resolved.index_prefix.trim_end_matches('/').to_string();
     let cache_prefix = prefix.clone();
     let commit_id = resolved.commit_id;
+    let mutation_head = resolved.mutation_head.clone();
+    let mutation_records = resolved.mutation_records;
+    let commit_version = resolved.version;
     cache::get_or_load(identity, IndexKind::Text, &prefix, commit_id, move || {
         let store = store.clone();
         let prefix = cache_prefix.clone();
         let splits = splits.clone();
+        let mutation_head = mutation_head.clone();
         async move {
+            if mutation_head.is_some() != (mutation_records > 0) {
+                return Err(TextError::Invalid(format!(
+                    "inconsistent text mutation chain at '{prefix}': head present={}, records={mutation_records}",
+                    mutation_head.is_some()
+                )));
+            }
+            let mutation = if mutation_head.is_some() {
+                let istore = IndexStore::new(store.clone(), prefix.clone());
+                load_mutation_state(
+                    &istore,
+                    mutation_head.as_deref(),
+                    mutation_records,
+                    commit_version,
+                )
+                .await
+                .map_err(|error| {
+                    TextError::Invalid(format!(
+                        "invalid text mutation chain at '{prefix}': {error}"
+                    ))
+                })?
+            } else {
+                MutationState::new(commit_version, 0, Vec::new())
+            };
+            let birth_versions: Vec<u64> =
+                splits.iter().map(|split| split.birth_version).collect();
             let split_cache = SplitCache::from_env();
             let mut prepared = Vec::with_capacity(splits.len());
             let mut bytes = 0usize;
@@ -374,6 +426,8 @@ pub(crate) async fn open_cached_shard(
                 prepared,
                 bytes,
                 stats_cache: Mutex::new(HashMap::new()),
+                mutation: Arc::new(mutation),
+                birth_versions,
             })
         }
     })

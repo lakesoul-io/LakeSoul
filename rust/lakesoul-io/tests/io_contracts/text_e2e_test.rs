@@ -40,6 +40,57 @@ fn batch(rows: &[(u64, &str)]) -> RecordBatch {
     .unwrap()
 }
 
+fn cdc_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("op", DataType::Utf8, true),
+    ]))
+}
+
+fn cdc_batch(rows: &[(u64, &str, &str)]) -> RecordBatch {
+    let ids: Vec<u64> = rows.iter().map(|(id, _, _)| *id).collect();
+    let texts: Vec<&str> = rows.iter().map(|(_, text, _)| *text).collect();
+    let ops: Vec<&str> = rows.iter().map(|(_, _, op)| *op).collect();
+    RecordBatch::try_new(
+        cdc_schema(),
+        vec![
+            Arc::new(UInt64Array::from(ids)) as ArrayRef,
+            Arc::new(StringArray::from(texts)) as ArrayRef,
+            Arc::new(StringArray::from(ops)) as ArrayRef,
+        ],
+    )
+    .unwrap()
+}
+
+async fn write_with_schema(
+    prefix: &str,
+    schema: SchemaRef,
+    batch: &RecordBatch,
+) -> Vec<String> {
+    let config = LakeSoulIOConfig::builder()
+        .with_prefix(prefix.to_string())
+        .with_schema(schema)
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_thread_num(1)
+        .with_batch_size(8)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    writer.write_record_batch(batch.clone()).await.unwrap();
+    writer
+        .flush_and_close()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|output| output.file_path)
+        .collect()
+}
+
+async fn write_cdc(prefix: &str, batch: &RecordBatch) -> Vec<String> {
+    write_with_schema(prefix, cdc_schema(), batch).await
+}
+
 async fn write(prefix: &str, batch: &RecordBatch) -> Vec<String> {
     let config = LakeSoulIOConfig::builder()
         .with_prefix(prefix.to_string())
@@ -100,22 +151,105 @@ async fn build_split(index_prefix: &str, files: Vec<String>) -> ResolvedIndex {
 }
 
 #[tokio::test]
-async fn cdc_builder_rejects_base_incremental_commit() {
+async fn cdc_delta_builder_collects_mutation_keys_and_filters_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().to_string_lossy().into_owned();
+    let index_prefix = format!("{prefix}/_text_index/body/-5/0");
+    let base_files = write_cdc(
+        &prefix,
+        &cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+            (4, "date cake", "insert"),
+        ]),
+    )
+    .await;
+    let base_outcome = TextShardIndexBuilder::new(
+        Arc::new(LocalFileSystem::new()),
+        config(),
+        base_files.clone(),
+        "id".to_string(),
+        SecretMap::new(),
+        None,
+    )
+    .with_cdc_column("op")
+    .build()
+    .await
+    .unwrap();
+    assert_eq!(
+        base_outcome.index_prefix.trim_end_matches('/'),
+        index_prefix.trim_end_matches('/')
+    );
+    assert_eq!(base_outcome.new_splits.len(), 1);
+    let base_split = &base_outcome.new_splits[0];
+    assert!(base_split.cdc_visibility_complete);
+    assert!(!base_split.cdc_delta);
+    assert_eq!(base_split.cdc_change_column.as_deref(), Some("op"));
+    assert_eq!(base_split.data_files, base_files);
+    assert!(base_outcome.mutation_keys.is_empty());
     let base = ResolvedIndex {
         kind: IndexKind::Text,
-        index_prefix: "idx/body".to_string(),
+        index_prefix: base_outcome.index_prefix.clone(),
         commit_id: 1,
         generation: 1,
         version: 1,
-        header: serde_json::to_vec(&config()).unwrap(),
-        segments: serde_json::json!([]),
+        header: base_outcome.header.clone(),
+        segments: base_outcome.segments_json().unwrap(),
         mutation_head: None,
         mutation_records: 0,
     };
-    let error = TextShardIndexBuilder::new(
+
+    // One raw CDC delta: update an existing key, delete a key, insert a new
+    // key and update another key to empty text.  Delete tombstones and empty
+    // rows produce no document but every touched key must become a mutation.
+    let delta_files = write_cdc(
+        &prefix,
+        &cdc_batch(&[
+            (1, "cherry tart", "update"),
+            (2, "banana bread", "delete"),
+            (3, "elderberry pie", "insert"),
+            (4, "", "update"),
+        ]),
+    )
+    .await;
+    let delta_outcome = TextShardIndexBuilder::new(
         Arc::new(LocalFileSystem::new()),
         config(),
-        vec!["data.parquet".to_string()],
+        delta_files.clone(),
+        "id".to_string(),
+        SecretMap::new(),
+        None,
+    )
+    .with_cdc_column("op")
+    .with_base(base.clone())
+    .build()
+    .await
+    .unwrap();
+    assert_eq!(delta_outcome.mutation_keys, vec![1, 2, 3, 4]);
+    assert_eq!(delta_outcome.new_splits.len(), 1);
+    let delta_split = &delta_outcome.new_splits[0];
+    assert_eq!(
+        delta_split.num_docs, 2,
+        "only visible non-empty rows are indexed"
+    );
+    assert!(delta_split.cdc_delta);
+    assert!(!delta_split.cdc_visibility_complete);
+    assert_eq!(delta_split.cdc_change_column.as_deref(), Some("op"));
+    assert_eq!(delta_split.data_files, delta_files);
+    assert!(!delta_split.clean_chain);
+    assert_eq!(
+        delta_split.birth_version, 0,
+        "the commit caller stamps the revision"
+    );
+
+    // A delete-only delta still publishes an empty coverage split and the
+    // tombstone key so the mutation chain can hide the base document.
+    let delete_files =
+        write_cdc(&prefix, &cdc_batch(&[(3, "elderberry pie", "delete")])).await;
+    let delete_outcome = TextShardIndexBuilder::new(
+        Arc::new(LocalFileSystem::new()),
+        config(),
+        delete_files.clone(),
         "id".to_string(),
         SecretMap::new(),
         None,
@@ -124,11 +258,14 @@ async fn cdc_builder_rejects_base_incremental_commit() {
     .with_base(base)
     .build()
     .await
-    .unwrap_err();
-    assert!(
-        error.to_string().contains("full shard rebuilds"),
-        "unexpected error: {error}"
-    );
+    .unwrap();
+    assert_eq!(delete_outcome.mutation_keys, vec![3]);
+    assert_eq!(delete_outcome.new_splits.len(), 1);
+    let empty_split = &delete_outcome.new_splits[0];
+    assert_eq!(empty_split.num_docs, 0);
+    assert!(empty_split.cdc_delta);
+    assert!(!empty_split.cdc_visibility_complete);
+    assert_eq!(empty_split.data_files, delete_files);
 }
 
 async fn read_ids(
