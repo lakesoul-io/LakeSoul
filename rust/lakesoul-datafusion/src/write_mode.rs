@@ -497,8 +497,9 @@ pub struct StagedWrite {
     /// `None` for an append-only write: its files are disjoint from every other
     /// writer's, so no version can conflict.
     pub expected: Option<Vec<lakesoul_metadata_proto::entity::PartitionInfo>>,
-    /// Rows written per partition, for the index maintenance that runs after
-    /// the block commits.
+    /// Rows written per partition, recorded alongside the staged commit for
+    /// write accounting.  Index maintenance is deferred and does not consume
+    /// this from the write path.
     pub rows: Vec<(String, u64)>,
 }
 

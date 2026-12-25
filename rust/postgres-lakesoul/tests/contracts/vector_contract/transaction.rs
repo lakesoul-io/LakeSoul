@@ -7,14 +7,16 @@
 //!
 //! A transaction stages files, then `COMMIT` publishes the data for deferred
 //! vector maintenance. An explicit maintenance pass publishes the new vector
-//! index. Text indexes continue to build on `COMMIT`.
+//! index. Text indexes are also deferred: `COMMIT` publishes data only and the
+//! text maintenance worker catches the published files up afterwards.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::support::Harness;
 use crate::support::vector::{ANN_TABLE, TEXT_TABLE, corpus_vector};
+use crate::support::{Harness, compare};
+use lakesoul_common::IndexKind;
 
 pub async fn run(h: &Harness) -> Result<()> {
     run_deferred_index_after_commit(h).await?;
@@ -107,10 +109,23 @@ async fn run_deferred_index_after_commit(h: &Harness) -> Result<()> {
     Ok(())
 }
 
-/// Two statements of one block may write one partition; `COMMIT` builds the
-/// text index over every file they published, not just the last statement's.
+/// Two statements of one block may write one partition; `COMMIT` publishes
+/// data only, so the deferred text worker must build the index over every file
+/// they published, not just the last statement's. The stale index plus pending
+/// tail must answer correctly before that catch-up, and the relevance route
+/// must serve both rows afterwards.
 async fn run_two_statement_text_index(h: &Harness) -> Result<()> {
     let table = TEXT_TABLE;
+    let index_dir = h
+        .warehouse_dir
+        .join(&h.lake_namespace)
+        .join(table)
+        .join(IndexKind::Text.directory());
+    let before = index_files(&index_dir)?;
+    assert!(
+        !before.is_empty(),
+        "{table}: fixture maintenance must have published a text index"
+    );
     let lake = h.connect_lake().await?;
     lake.batch_execute("BEGIN").await.context("BEGIN")?;
     lake.execute(
@@ -126,6 +141,13 @@ async fn run_two_statement_text_index(h: &Harness) -> Result<()> {
     .await
     .context("the second statement stages into the same partition")?;
     lake.batch_execute("COMMIT").await.context("COMMIT")?;
+    assert_eq!(
+        index_files(&index_dir)?,
+        before,
+        "{table}: COMMIT leaves text publication to deferred maintenance"
+    );
+
+    // The pending tail already answers the deterministic ordered query.
     let rows = lake
         .query(
             &format!(
@@ -140,10 +162,58 @@ async fn run_two_statement_text_index(h: &Harness) -> Result<()> {
         .iter()
         .map(|row| row.get::<_, i64>(0))
         .collect::<Vec<_>>();
-    assert_eq!(ids, vec![5, 6], "the index covers both statements' files");
+    assert_eq!(
+        ids,
+        vec![5, 6],
+        "COMMIT publishes both statements' rows for the pending tail"
+    );
+
+    let built = h.catch_up_text_index(table).await?;
+    assert!(
+        built > 0,
+        "{table}: deferred maintenance must catch up BOTH statements' files, built {built}"
+    );
+    let after = index_files(&index_dir)?;
+    assert_ne!(
+        after, before,
+        "{table}: maintenance must index the files COMMIT published"
+    );
+
+    let score_sql = format!(
+        "SELECT id FROM public.{table} WHERE text_match(body, 'kiwi') \
+         ORDER BY text_score(body, 'kiwi') DESC LIMIT 10"
+    );
+    let rows = lake
+        .query(&score_sql, &[])
+        .await
+        .context("relevance text search after catch-up")?;
+    let mut ids = rows
+        .iter()
+        .map(|row| row.get::<_, i64>(0))
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![5, 6],
+        "the caught-up index covers both statements' files"
+    );
+    let explanation = compare::simple(&lake, &format!("EXPLAIN VERBOSE {score_sql}"))
+        .await
+        .context("EXPLAIN relevance text search after catch-up")?;
+    let plan = explanation
+        .rows
+        .iter()
+        .filter(|row| row.first().and_then(Option::as_deref) == Some("physical_plan"))
+        .filter_map(|row| row.get(1).and_then(Option::as_deref))
+        .collect::<Vec<_>>();
+    assert_eq!(plan.len(), 1, "expected one physical plan, got {plan:?}");
+    assert!(
+        plan[0].contains("LakeSoulTextSearchExec"),
+        "relevance query must use the text index route: {plan:?}"
+    );
     eprintln!(
         "sql-compat case=two-statement-text-index table={table} ids={ids:?} \
-         outcome=both-indexed"
+         outcome=deferred-catch-up-covers-both"
     );
     Ok(())
 }

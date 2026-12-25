@@ -80,13 +80,15 @@ batch = pa.record_batch(
 docs.write_arrow(batch)
 ```
 
-`write_arrow` updates the configured text index after the data commit.
-`write_daft` also maintains it automatically; `write_ray` does **not** build
-secondary indexes, so call `build_text_index()` after a Ray write. To skip
-maintenance for one write, pass `auto_build_index=False`:
+`write_arrow` commits data only: automatic text maintenance is deferred to the
+unified background worker (`lakesoul index_maintenance`), which catches up the
+text index after the commit. `write_daft` and `write_ray` behave the same way,
+and `auto_build_index` is kept only for source compatibility. To publish the
+index immediately without a worker, call `build_text_index()`:
 
 ```python
-docs.write_arrow(batch, auto_build_index=False)
+docs.write_arrow(batch)
+docs.build_text_index()  # explicit synchronous build; the worker also catches up
 ```
 
 ## 3. Search

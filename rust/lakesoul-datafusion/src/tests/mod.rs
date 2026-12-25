@@ -196,7 +196,7 @@ pub(crate) async fn create_table_with_file_format(
 ///
 /// The configuration is validated against the table schema and primary
 /// keys *before* any metadata is created. An optional maintenance mode is
-/// persisted for the deferred worker; it does not enable write-inline builds.
+/// persisted for the deferred worker; writes never build index shards.
 #[allow(dead_code)] // used for test
 pub(crate) async fn create_table_with_vector_index_mode(
     client: MetaDataClientRef,
@@ -252,8 +252,30 @@ pub(crate) async fn create_table_with_vector_index(
     .await
 }
 
+/// Catch up every pending text-index shard of a table, as the background
+/// maintenance worker does after a deferred write.
+///
+/// Automatic text maintenance is deferred-only, so a test that expects a
+/// published index after `execute_upsert` calls this explicitly.  The return
+/// value is the number of shards built.
+#[allow(dead_code)] // used for tests
+pub(crate) async fn catch_up_text_index(
+    client: &MetaDataClientRef,
+    table_name: &str,
+) -> usize {
+    crate::index_maintenance::build_pending_indices(
+        std::sync::Arc::clone(client),
+        table_name,
+        "default",
+    )
+    .await
+    .expect("text index catch-up")
+}
+
 /// Create a LakeSoul table that declares text indexes through the
-/// `text_index_columns` table property, so writes auto-build the indexes.
+/// `text_index_columns` table property. Automatic maintenance is
+/// deferred-only: writers commit data and callers use [`catch_up_text_index`]
+/// (or the maintenance worker) to publish the shards.
 ///
 /// The configuration is validated against the table schema and primary
 /// keys *before* any metadata is created.
@@ -275,7 +297,8 @@ pub(crate) async fn create_table_with_text_index(
 }
 
 /// Like [`create_table_with_text_index`], with an explicit
-/// `index_maintenance` table property (`deferred` skips inline builds).
+/// `index_maintenance` table property.  The default and `deferred` use
+/// deferred automatic maintenance; `off` opts out.
 pub(crate) async fn create_table_with_text_index_mode(
     client: MetaDataClientRef,
     table_name: &str,
@@ -305,7 +328,8 @@ pub(crate) async fn create_table_with_text_index_mode(
 
 /// Create a CDC-enabled table that declares a text index.
 ///
-/// The change column is `op`; writes auto-build the CDC-visible text index.
+/// The change column comes from the config's `cdc_column` option (default
+/// `op`); automatic maintenance is deferred-only.
 #[allow(dead_code)] // used for test
 pub(crate) async fn create_cdc_table_with_text_index(
     client: MetaDataClientRef,
@@ -324,7 +348,8 @@ pub(crate) async fn create_cdc_table_with_text_index(
 }
 
 /// Like [`create_cdc_table_with_text_index`], with an explicit
-/// `index_maintenance` property (`deferred` skips inline text builds).
+/// `index_maintenance` property.  The default and `deferred` use deferred
+/// automatic maintenance; `off` opts out.
 #[allow(dead_code)] // used for test
 pub(crate) async fn create_cdc_table_with_text_index_mode(
     client: MetaDataClientRef,
@@ -340,6 +365,12 @@ pub(crate) async fn create_cdc_table_with_text_index_mode(
     )?;
     let text_index_columns = (!text_index_configs.is_empty())
         .then(|| crate::text_index::text_index_columns_to_json(text_index_configs));
+    let configured_cdc_column = config.cdc_column();
+    let cdc_column = if configured_cdc_column.is_empty() {
+        "op".to_string()
+    } else {
+        configured_cdc_column
+    };
     create_table_inner(
         client,
         table_name,
@@ -348,7 +379,7 @@ pub(crate) async fn create_cdc_table_with_text_index_mode(
         Some(text_index_columns.unwrap_or_default()),
         index_maintenance.map(str::to_string),
         None,
-        Some("op"),
+        Some(cdc_column.as_str()),
     )
     .await
 }

@@ -17,7 +17,7 @@
 //! * `ALTER [COLUMN] name DROP NOT NULL` on a non-key column;
 //! * `SET (option = value, ...)` / `RESET (option, ...)` for supported table
 //!   options that leave the physical layout intact, including the Vortex
-//!   writer options and `index_maintenance` (inline, deferred or off). Vector
+//!   writer options and `index_maintenance` (deferred or off). Vector
 //!   maintenance is automatic for a declared index; there is no separate
 //!   opt-in switch.
 //!

@@ -4,17 +4,21 @@
 
 //! Text index search: load a shard's splits and merge their BM25 top-k.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use lakesoul_common::IndexKind;
-use lakesoul_text::tantivy::Index;
 use lakesoul_text::{
-    PreparedTextIndex, SplitCache, TextError, TextHit, TextSplitEntry, merge_hits,
+    CorpusStats, PreparedTextIndex, SplitCache, TextError, TextHit, TextSplitEntry,
+    is_plain_query, merge_hits,
 };
 use object_store::ObjectStore;
 
 use crate::Result as IoResult;
-use crate::config::LakeSoulIOConfig;
+use crate::config::{
+    LakeSoulIOConfig, OPTION_KEY_TEXT_SEARCH_EXCLUDED_PKS,
+    OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS,
+};
 use crate::index::Candidate;
 use crate::index::cache::{self, IndexCacheEntry};
 use crate::index::commit::ResolvedIndex;
@@ -24,11 +28,51 @@ use crate::index::prefix::derive_index_prefixes;
 /// Opened splits of one index shard commit, kept by the shared index cache.
 pub struct CachedTextShard {
     pub commit_id: i64,
-    /// Open indexes, also used for corpus statistics that need every segment.
-    pub indexes: Vec<Index>,
-    /// The same splits with reusable reader snapshots and fast-field columns.
+    /// Splits with reusable reader snapshots and fast-field columns. Corpus
+    /// statistics are collected from these same snapshots, so no split is
+    /// opened twice.
     pub prepared: Vec<PreparedTextIndex>,
     pub bytes: usize,
+    /// Inclusive corpus statistics keyed by the sorted query terms. Queries
+    /// repeat common terms, and a shard's statistics are immutable for one
+    /// commit, so repeated multi-split and `shard_stats` calls do not rescan
+    /// term dictionaries.
+    stats_cache: Mutex<HashMap<Vec<String>, Arc<CorpusStats>>>,
+}
+
+/// Bound the per-shard statistics cache; a long-lived shard is still
+/// replaced on the next commit.
+const STATS_CACHE_ENTRIES: usize = 64;
+
+impl CachedTextShard {
+    fn stats_for_terms(
+        &self,
+        terms: &[String],
+    ) -> lakesoul_text::Result<Arc<CorpusStats>> {
+        let mut key = terms.to_vec();
+        key.sort();
+        key.dedup();
+        if let Some(stats) = self
+            .stats_cache
+            .lock()
+            .expect("text stats cache poisoned")
+            .get(&key)
+        {
+            return Ok(stats.clone());
+        }
+
+        let mut stats = CorpusStats::default();
+        for prepared in &self.prepared {
+            stats.merge(prepared.collect_stats(&key)?);
+        }
+        let stats = Arc::new(stats);
+        let mut cache = self.stats_cache.lock().expect("text stats cache poisoned");
+        if cache.len() >= STATS_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, stats.clone());
+        Ok(stats)
+    }
 }
 
 impl IndexCacheEntry for CachedTextShard {
@@ -80,6 +124,59 @@ pub(crate) async fn search_resolved_shard_with_identity(
     top_k: usize,
     analyzer: Option<&str>,
 ) -> IoResult<Vec<Candidate>> {
+    search_resolved_shard_with_identity_and_stats(
+        identity, store, resolved, query, top_k, analyzer, None,
+    )
+    .await
+}
+
+/// Like [`search_resolved_shard_with_identity`], optionally scoring every
+/// split with caller-supplied cross-shard BM25 statistics.  The SQL executor
+/// passes one corpus-wide statistics set when a query spans several buckets;
+/// otherwise multi-split plain queries compute the shard's own statistics and
+/// single-split queries keep Tantivy's local statistics untouched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_resolved_shard_with_identity_and_stats(
+    identity: &str,
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    query: &str,
+    top_k: usize,
+    analyzer: Option<&str>,
+    supplied_stats: Option<&CorpusStats>,
+) -> IoResult<Vec<Candidate>> {
+    search_resolved_shard_with_identity_stats_filtered(
+        identity,
+        store,
+        resolved,
+        query,
+        top_k,
+        analyzer,
+        supplied_stats,
+        None,
+    )
+    .await
+}
+
+/// Like [`search_resolved_shard_with_identity_and_stats`], additionally
+/// excluding primary keys before each split truncates its top-k.
+///
+/// The prefix+tail touched-set fast path passes the tail's touched primary
+/// keys here so stale prefix documents never occupy a top-k slot.  The filter
+/// is applied inside the Tantivy collector, before truncation, for both plain
+/// and explicit-syntax queries (see
+/// [`lakesoul_text::PreparedTextIndex::search_with_stats_filtered`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn search_resolved_shard_with_identity_stats_filtered(
+    identity: &str,
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    query: &str,
+    top_k: usize,
+    analyzer: Option<&str>,
+    supplied_stats: Option<&CorpusStats>,
+    excluded: Option<&Arc<HashSet<u64>>>,
+) -> IoResult<Vec<Candidate>> {
     if !resolved.is_kind(IndexKind::Text) {
         return Err(rootcause::report!(
             "resolved index '{}' is not a text index",
@@ -88,19 +185,56 @@ pub(crate) async fn search_resolved_shard_with_identity(
     }
     let entry = open_cached_shard(identity, store, resolved).await?;
 
+    // Multi-split plain queries need one BM25 statistics set for every split;
+    // otherwise scores depend on which split a document happened to land in.
+    // A single split already is its own corpus, so keep that path untouched
+    // unless the caller supplied cross-shard statistics.
+    let global_stats = if !is_plain_query(query) {
+        None
+    } else if let Some(stats) = supplied_stats {
+        Some(Arc::new(stats.clone()))
+    } else if entry.prepared.len() > 1 {
+        let terms = entry.prepared[0]
+            .query_terms(query, analyzer)
+            .map_err(|error| text_search_error(resolved, error))?;
+        if terms.is_empty() {
+            None
+        } else {
+            Some(
+                entry
+                    .stats_for_terms(&terms)
+                    .map_err(|error| text_search_error(resolved, error))?,
+            )
+        }
+    } else {
+        None
+    };
+
     let mut hits: Vec<TextHit> = Vec::new();
     for prepared in &entry.prepared {
-        hits.extend(
-            prepared
-                .search_with(query, top_k, analyzer)
-                .map_err(|error| {
-                    rootcause::report!(
-                        "text search failed at '{}': {}",
-                        resolved.index_prefix,
-                        error
-                    )
-                })?,
-        );
+        let split_hits = if let Some(excluded) = excluded {
+            let excluded = Arc::clone(excluded);
+            let filter = move |pk: u64| !excluded.contains(&pk);
+            match &global_stats {
+                Some(stats) => prepared.search_with_stats_filtered(
+                    query,
+                    top_k,
+                    analyzer,
+                    stats.as_ref(),
+                    filter,
+                ),
+                None => prepared.search_with_filter(query, top_k, analyzer, filter),
+            }
+        } else {
+            match &global_stats {
+                Some(stats) => {
+                    prepared.search_with_stats(query, top_k, analyzer, stats.as_ref())
+                }
+                None => prepared.search_with(query, top_k, analyzer),
+            }
+        }
+        .map_err(|error| text_search_error(resolved, error))?;
+        hits.extend(split_hits);
     }
     let merged = merge_hits(hits, top_k);
     tracing::info!(
@@ -113,6 +247,17 @@ pub(crate) async fn search_resolved_shard_with_identity(
         .into_iter()
         .map(|hit| Candidate::scored(hit.id, hit.score))
         .collect())
+}
+
+fn text_search_error(
+    resolved: &ResolvedIndex,
+    error: lakesoul_text::TextError,
+) -> rootcause::Report {
+    rootcause::report!(
+        "text search failed at '{}': {}",
+        resolved.index_prefix,
+        error
+    )
 }
 
 /// Store identity of callers that only hold the store handle (the public
@@ -133,31 +278,76 @@ pub async fn shard_stats(
     resolved: &ResolvedIndex,
     terms: &[String],
 ) -> IoResult<lakesoul_text::CorpusStats> {
+    let identity = fallback_store_identity(store);
+    shard_stats_with_identity(&identity, store, resolved, terms).await
+}
+
+/// Like [`shard_stats`], with the explicit store identity of the reader
+/// path.  The SQL executor uses this so cross-shard statistics reuse the same
+/// cached shard snapshots the readers are about to search.
+pub async fn shard_stats_with_identity(
+    identity: &str,
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    terms: &[String],
+) -> IoResult<lakesoul_text::CorpusStats> {
     if !resolved.is_kind(IndexKind::Text) {
         return Err(rootcause::report!(
             "resolved index '{}' is not a text index",
             resolved.index_prefix
         ));
     }
-    let identity = fallback_store_identity(store);
-    let entry = open_cached_shard(&identity, store, resolved).await?;
-    let mut stats = lakesoul_text::CorpusStats::default();
-    for index in &entry.indexes {
-        stats.merge(lakesoul_text::collect_index_stats(index, terms).map_err(
-            |error| {
-                rootcause::report!(
-                    "failed to collect text index statistics at '{}': {}",
-                    resolved.index_prefix,
-                    error
-                )
-            },
-        )?);
+    let entry = open_cached_shard(identity, store, resolved).await?;
+    let stats = entry.stats_for_terms(terms).map_err(|error| {
+        rootcause::report!(
+            "failed to collect text index statistics at '{}': {}",
+            resolved.index_prefix,
+            error
+        )
+    })?;
+    Ok((*stats).clone())
+}
+
+/// Whether any of `ids` occurs in a text index shard (all of its splits).
+///
+/// The SQL prefix+tail hybrid calls this before merging indexed prefix
+/// candidates with an unindexed tail.  Any overlap means the tail may have
+/// updated or deleted a document the shard still contains; the hybrid then
+/// falls back to the exact scan so stale prefix rows or stale statistics can
+/// never decide the global top-k.
+pub async fn shard_contains_any_ids(
+    identity: &str,
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    ids: &[u64],
+) -> IoResult<bool> {
+    if !resolved.is_kind(IndexKind::Text) {
+        return Err(rootcause::report!(
+            "resolved index '{}' is not a text index",
+            resolved.index_prefix
+        ));
     }
-    Ok(stats)
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let entry = open_cached_shard(identity, store, resolved).await?;
+    for prepared in &entry.prepared {
+        let found = prepared.contains_any_ids(ids).map_err(|error| {
+            rootcause::report!(
+                "failed to check text index membership at '{}': {}",
+                resolved.index_prefix,
+                error
+            )
+        })?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Open (or reuse from the shared cache) every split of a text shard.
-async fn open_cached_shard(
+pub(crate) async fn open_cached_shard(
     identity: &str,
     store: &Arc<dyn ObjectStore>,
     resolved: &ResolvedIndex,
@@ -172,20 +362,18 @@ async fn open_cached_shard(
         let splits = splits.clone();
         async move {
             let split_cache = SplitCache::from_env();
-            let mut indexes = Vec::with_capacity(splits.len());
             let mut prepared = Vec::with_capacity(splits.len());
             let mut bytes = 0usize;
             for split in &splits {
                 let index = split_cache.open(&store, &prefix, split).await?;
                 prepared.push(PreparedTextIndex::open(&index)?);
-                indexes.push(index);
                 bytes += split.file_size as usize;
             }
             Ok::<CachedTextShard, TextError>(CachedTextShard {
                 commit_id,
-                indexes,
                 prepared,
                 bytes,
+                stats_cache: Mutex::new(HashMap::new()),
             })
         }
     })
@@ -219,11 +407,15 @@ pub async fn search_matching_shards(
         query,
         top_k,
         resolved_shards,
+        None,
+        None,
     )
     .await
 }
 
-/// Like [`search_matching_shards`], with an explicit store identity.
+/// Like [`search_matching_shards`], with an explicit store identity,
+/// optional cross-shard BM25 statistics, and optional excluded primary keys
+/// applied before top-k truncation.
 #[allow(clippy::too_many_arguments)]
 async fn search_matching_shards_with_identity(
     identity: &str,
@@ -234,6 +426,8 @@ async fn search_matching_shards_with_identity(
     query: &str,
     top_k: usize,
     resolved_shards: &[ResolvedIndex],
+    global_stats: Option<&CorpusStats>,
+    excluded: Option<&Arc<HashSet<u64>>>,
 ) -> IoResult<Vec<Candidate>> {
     let prefixes =
         derive_index_prefixes(file_paths, table_prefix, IndexKind::Text, text_column);
@@ -251,8 +445,17 @@ async fn search_matching_shards_with_identity(
             normalized
         ));
     };
-    search_resolved_shard_with_identity(identity, store, resolved, query, top_k, None)
-        .await
+    search_resolved_shard_with_identity_stats_filtered(
+        identity,
+        store,
+        resolved,
+        query,
+        top_k,
+        None,
+        global_stats,
+        excluded,
+    )
+    .await
 }
 
 /// Run the text search selected by a parsed [`SearchRequest`].
@@ -266,6 +469,24 @@ pub async fn search_request(
     // the cache identity so two stores that serve the same index prefix do not
     // share a loaded shard.
     let identity = cache::store_identity(store, Some(io_config.object_store_options()));
+    // Cross-shard statistics are an internal reader option written by the SQL
+    // executor; an unreadable value must not silently change scoring, so it
+    // drops back to the shard-local path instead of failing the query.
+    let global_stats = io_config
+        .option(OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS)
+        .and_then(|raw| match serde_json::from_str::<CorpusStats>(&raw) {
+            Ok(stats) => Some(stats),
+            Err(error) => {
+                tracing::warn!(%error, "ignoring invalid text global statistics");
+                None
+            }
+        });
+    // The SQL prefix+tail touched-set fast path passes tail-touched primary
+    // keys so the prefix collector can exclude stale documents before top-k.
+    // The option is internal (never a user query parameter); an unreadable
+    // value fails the search so the caller can fall back to exact scanning
+    // instead of silently returning unfiltered candidates.
+    let excluded = parse_excluded_primary_keys(io_config)?;
     search_matching_shards_with_identity(
         &identity,
         store,
@@ -275,6 +496,84 @@ pub async fn search_request(
         &request.query,
         request.top_k,
         io_config.resolved_index_shards_slice(),
+        global_stats.as_ref(),
+        excluded.as_ref(),
     )
     .await
+}
+
+/// Parse the internal tail-touched primary-key exclusion option.
+///
+/// An empty or absent value means no exclusion.  Malformed values are errors:
+/// returning unfiltered candidates could expose stale prefix versions, while
+/// the hybrid caller turns this error into an exact fallback.
+fn parse_excluded_primary_keys(
+    io_config: &LakeSoulIOConfig,
+) -> IoResult<Option<Arc<HashSet<u64>>>> {
+    let Some(raw) = io_config.option(OPTION_KEY_TEXT_SEARCH_EXCLUDED_PKS) else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut excluded = HashSet::new();
+    for value in raw.split(',') {
+        let value = value.trim();
+        let id = value.parse::<u64>().map_err(|error| {
+            rootcause::report!(
+                "invalid text search excluded primary key '{}': {}",
+                value,
+                error
+            )
+        })?;
+        excluded.insert(id);
+    }
+    Ok(Some(Arc::new(excluded)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LakeSoulIOConfigBuilder;
+
+    fn config_with_excluded(raw: &str) -> LakeSoulIOConfig {
+        LakeSoulIOConfigBuilder::new()
+            .with_option(
+                OPTION_KEY_TEXT_SEARCH_EXCLUDED_PKS.to_string(),
+                raw.to_string(),
+            )
+            .build()
+    }
+
+    #[test]
+    fn parses_tail_touched_excluded_primary_keys() {
+        assert!(
+            parse_excluded_primary_keys(&LakeSoulIOConfigBuilder::new().build())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_excluded_primary_keys(&config_with_excluded("  "))
+                .unwrap()
+                .is_none()
+        );
+        let parsed = parse_excluded_primary_keys(&config_with_excluded("3, 1,3, 2"))
+            .unwrap()
+            .unwrap();
+        let mut ids: Vec<u64> = parsed.iter().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn malformed_excluded_primary_keys_fail_instead_of_returning_unfiltered() {
+        let error = parse_excluded_primary_keys(&config_with_excluded("1,not-a-key"))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid text search excluded primary key"),
+            "unexpected error: {error}"
+        );
+    }
 }

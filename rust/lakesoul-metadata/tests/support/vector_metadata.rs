@@ -21,6 +21,14 @@ pub(crate) fn security_ddl() -> &'static str {
     )
 }
 
+/// DDL for the internal per-column text maintenance queue added by V4000002.
+#[allow(dead_code)]
+pub(crate) fn text_queue_ddl() -> &'static str {
+    include_str!(
+        "../../../../script/metadata-migrations/V4000002__text_maintenance_queue.sql"
+    )
+}
+
 fn migration_section(start: &str, end: &str) -> &'static str {
     RELEASE_MIGRATION
         .split_once(start)

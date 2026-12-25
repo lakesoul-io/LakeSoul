@@ -84,10 +84,8 @@ use rootcause::compat::boxed_error::IntoBoxedError;
 
 use super::super::physical_planner::LakeSoulPhysicalPlanner;
 use super::super::update::{RuntimeSubqueryGuard, SnapshotMode};
-use crate::catalog::LakeSoulProviderOptions;
 use crate::datasource::file_format::{
-    CommittedFile, LakeSoulWriteExec, PartitionedFile, collect_reports, maintain_indexes,
-    remove_files,
+    CommittedFile, LakeSoulWriteExec, PartitionedFile, collect_reports, remove_files,
 };
 use crate::datasource::table_provider::LakeSoulTableProvider;
 use crate::distributed::planner::{local_key_scan_session, plan_contains_subquery};
@@ -801,7 +799,6 @@ pub async fn execute_delete(
     } else {
         // Once publication starts, its task owns the files. A cancelled
         // client request must not interrupt publication or its cleanup.
-        let index_files = index_files(&commits, &rows);
         let client = Arc::clone(&provider.client);
         let commit = TransactionTableCommit {
             table_info: (*table_info).clone(),
@@ -824,32 +821,9 @@ pub async fn execute_delete(
         .await
         .map_err(|error| DataFusionError::External(Box::new(error)))?;
         match result {
-            Ok(_) => {
-                // A rewrite replaces a partition's file set, so index
-                // maintenance must see the surviving files, not the files the
-                // commit retired. The commit already happened; an index
-                // failure is reported but cannot roll it back.
-                let object_store_options =
-                    LakeSoulProviderOptions::from_session(&state).object_store_options;
-                let table_name =
-                    format!("{}.{}", table_info.table_namespace, table_info.table_name);
-                if let Err(error) = maintain_indexes(
-                    &provider.client,
-                    &table_info,
-                    &primary_keys,
-                    &object_store_options,
-                    &index_files,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        table = %table_name,
-                        %error,
-                        "DELETE was published but index maintenance failed"
-                    );
-                }
-                Ok(deleted)
-            }
+            // Index maintenance is deferred-only: the worker observes the new
+            // active-file set after the rewrite commit and catches up later.
+            Ok(_) => Ok(deleted),
             Err(error) => Err(metadata_error(error)),
         }
     }
@@ -1238,33 +1212,6 @@ fn fixed_target_plan(
             "DELETE analysis did not produce a single target scan".to_string(),
         )),
     }
-}
-
-/// The active files and row counts of each rewritten partition.
-fn index_files(
-    commits: &[DataCommitInfo],
-    rows: &[(String, u64)],
-) -> HashMap<String, (Vec<String>, u64)> {
-    let row_counts = rows
-        .iter()
-        .map(|(partition, rows)| (partition.as_str(), *rows))
-        .collect::<HashMap<_, _>>();
-    commits
-        .iter()
-        .map(|commit| {
-            let files = commit
-                .file_ops
-                .iter()
-                .filter(|op| op.file_op == FileOp::Add as i32)
-                .map(|op| op.path.clone())
-                .collect::<Vec<_>>();
-            let rows = row_counts
-                .get(commit.partition_desc.as_str())
-                .copied()
-                .unwrap_or(0);
-            (commit.partition_desc.clone(), (files, rows))
-        })
-        .collect()
 }
 
 fn update_commit(

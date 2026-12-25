@@ -27,12 +27,13 @@
 //!
 //! [`indexed_update_contract`] runs on the vector suite, whose `vector_ann`
 //! table already carries a committed IVF+RaBitQ index and whose `vector_text_ann`
-//! table carries a committed `text_match` index: after an `UPDATE` moves one
-//! row, the new vector/text must be searchable through the physical index
-//! route and the superseded value must not pull the row back. The expected
-//! top-k is independent float64 math over the expected live corpus, and the
-//! index artifacts must advance while the committed data files keep their
-//! bytes.
+//! table carries a committed `text_match` index: an `UPDATE` commits data only
+//! and leaves index publication to deferred maintenance. The pending tail and
+//! the later maintenance pass must make the new vector/text searchable through
+//! the relevance route while the superseded value no longer pulls the row back;
+//! the index artifacts must advance while the committed data files keep their
+//! bytes. The expected vector top-k is independent float64 math over the
+//! expected live corpus.
 //!
 //! Refusals cover the tables LakeSoul cannot update — CDC tables (identified
 //! by their effective properties: `use_cdc = true` or a declared change
@@ -64,6 +65,7 @@ use crate::support::vector::{
 };
 use crate::support::{Harness, compare};
 use lakesoul_common::IndexKind;
+use lakesoul_metadata::text_maintenance::{TextMaintenanceState, text_target};
 
 /// SQLSTATE for a statement the front end refuses to execute.
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
@@ -2392,7 +2394,12 @@ async fn indexed_vector_update(h: &Harness) -> Result<()> {
     Ok(())
 }
 
-/// A post-publication index error must not turn into data-file rollback.
+/// A deferred index-maintenance failure must not turn into data-file rollback.
+///
+/// Vector and text indexes are both maintained by the worker now: an UPDATE on
+/// either indexed table must commit data and stay readable when its subsequent
+/// maintenance fails, and the failed text target must remain pending in backoff
+/// and recover on a later worker pass.
 async fn index_maintenance_failure_keeps_committed_update(h: &Harness) -> Result<()> {
     let id = table_id(h, ANN_TABLE).await?;
     let commits_before = committed_commits(h, &id).await?;
@@ -2477,9 +2484,194 @@ async fn index_maintenance_failure_keeps_committed_update(h: &Harness) -> Result
         &commit_file_paths(h, &id).await?,
         "post-publication index error",
     )?;
+
+    // The same deferred contract for the text index: the UPDATE commits data
+    // and stays readable while text maintenance fails, and a later pass must
+    // recover the failed target.
+    let text_id = table_id(h, TEXT_TABLE).await?;
+    let text_commits_before = committed_commits(h, &text_id).await?;
+    let text_files_before = h.table_file_bytes(TEXT_TABLE).await?;
+    let text_data_before =
+        select_files(&text_files_before, IndexKind::Text.directory(), false);
+    let text_index_before =
+        select_files(&text_files_before, IndexKind::Text.directory(), true);
+    ensure!(
+        !text_index_before.is_empty(),
+        "the text fixture must have committed index artifacts before the failure"
+    );
+    let text_directory = h
+        .warehouse_dir
+        .join(&h.lake_namespace)
+        .join(TEXT_TABLE)
+        .join(IndexKind::Text.directory());
+    let text_saved = text_directory.with_file_name("saved-text-index");
+    std::fs::rename(&text_directory, &text_saved)?;
+    if let Err(error) =
+        std::fs::write(&text_directory, b"block text index writes, not data writes")
+    {
+        std::fs::rename(&text_saved, &text_directory)?;
+        return Err(error.into());
+    }
+    let text_update = h
+        .lake
+        .execute(
+            &format!("UPDATE {TEXT_TABLE} SET body = 'fig jam' WHERE id = 2"),
+            &[],
+        )
+        .await;
+    let text_maintenance = h.run_text_index_worker(TEXT_TABLE).await;
+    // Restore before inspecting the outcome. The harness removes the entire
+    // warehouse if the suite is cancelled while the fault is installed.
+    std::fs::remove_file(&text_directory)?;
+    std::fs::rename(&text_saved, &text_directory)?;
+    ensure_eq(
+        "text UPDATE rows while text index storage is blocked",
+        text_update?,
+        1,
+    )?;
+    let text_built = text_maintenance.context(
+        "deferred text maintenance must record its failure on the queue, not \
+         abort the worker pass",
+    )?;
+    ensure_eq(
+        "deferred text maintenance builds nothing while index storage is blocked",
+        text_built,
+        0,
+    )?;
+
+    ensure_eq(
+        "text index failure occurs after data publication",
+        committed_commits(h, &text_id).await?,
+        text_commits_before + 1,
+    )?;
+    ensure_eq(
+        "text index failure retains every row",
+        lake_i64(h, &format!("SELECT count(*) FROM {TEXT_TABLE}")).await?,
+        4,
+    )?;
+    let fig_route = text_score_query("fig");
+    let banana_route = text_score_query("banana");
+    ensure_eq(
+        "committed text update remains visible while maintenance fails",
+        lake_ids(h, &text_query("fig")).await?,
+        vec![2],
+    )?;
+    ensure_eq(
+        "superseded text is hidden while maintenance fails",
+        lake_ids(h, &text_query("banana")).await?,
+        Vec::<i64>::new(),
+    )?;
+    ensure_text_index_route(h, &fig_route, "text-failure-new-pending").await?;
+    ensure_eq(
+        "score route sees the committed text update while maintenance fails",
+        lake_ids(h, &fig_route).await?,
+        vec![2],
+    )?;
+    ensure_text_index_route(h, &banana_route, "text-failure-old-pending").await?;
+    ensure_eq(
+        "score route hides the superseded text while maintenance fails",
+        lake_ids(h, &banana_route).await?,
+        Vec::<i64>::new(),
+    )?;
+    ensure_previous_files_unchanged(
+        "text index failure retains previous data files",
+        &text_data_before,
+        &select_files(
+            &h.table_file_bytes(TEXT_TABLE).await?,
+            IndexKind::Text.directory(),
+            false,
+        ),
+    )?;
+    ensure_committed_files_exist(
+        h,
+        &commit_file_paths(h, &text_id).await?,
+        "post-publication text index error",
+    )?;
+
+    // The failed target is durably in backoff; catch-up must recover it.
+    let target = text_target("body")?;
+    let partitions = h.meta().get_all_partition_info(&text_id).await?;
+    let mut backoff = 0usize;
+    for partition in &partitions {
+        if let Some(status) = h
+            .meta()
+            .text_maintenance_status(&text_id, &partition.partition_desc, &target)
+            .await?
+            && status.state == TextMaintenanceState::Backoff
+        {
+            backoff += 1;
+            ensure!(
+                status
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|error| !error.is_empty()),
+                "a failed text target must record why maintenance failed: {status:?}"
+            );
+            ensure!(
+                status.completed_source_version < partition.version,
+                "a failed text target must not advance its completed watermark: {status:?}"
+            );
+        }
+    }
+    ensure!(
+        backoff > 0,
+        "failed deferred text maintenance must leave a durable backoff target"
+    );
+
+    let recovered = h.catch_up_text_index(TEXT_TABLE).await?;
+    ensure!(
+        recovered > 0,
+        "deferred text maintenance must recover after the fault is cleared, \
+         built {recovered}"
+    );
+    ensure_eq(
+        "recovered text maintenance retains exactly one commit",
+        committed_commits(h, &text_id).await?,
+        text_commits_before + 1,
+    )?;
+    let text_files_after = h.table_file_bytes(TEXT_TABLE).await?;
+    ensure_previous_files_unchanged(
+        "recovered text maintenance retains data files",
+        &text_data_before,
+        &select_files(&text_files_after, IndexKind::Text.directory(), false),
+    )?;
+    ensure!(
+        select_files(&text_files_after, IndexKind::Text.directory(), true)
+            != text_index_before,
+        "recovered text maintenance must publish changed index artifacts"
+    );
+    ensure_text_index_route(h, &fig_route, "text-failure-new-recovered").await?;
+    ensure_eq(
+        "recovered index serves the new term",
+        lake_ids(h, &fig_route).await?,
+        vec![2],
+    )?;
+    ensure_text_index_route(h, &banana_route, "text-failure-old-recovered").await?;
+    ensure_eq(
+        "recovered index hides the superseded term",
+        lake_ids(h, &banana_route).await?,
+        Vec::<i64>::new(),
+    )?;
+    let partitions = h.meta().get_all_partition_info(&text_id).await?;
+    for partition in &partitions {
+        let status = h
+            .meta()
+            .text_maintenance_status(&text_id, &partition.partition_desc, &target)
+            .await?
+            .context("text target row after recovery")?;
+        ensure!(
+            status.state == TextMaintenanceState::Idle
+                && status.completed_source_version == partition.version
+                && status.attempts == 0
+                && status.last_error.is_none(),
+            "recovered text target must be idle at the current version: {status:?}"
+        );
+    }
+
     eprintln!(
-        "PASS case=update-index-maintenance-failure update=committed maintenance=failed \
-         data-commits=+1 new-vector=visible rows=retained committed-files=retained"
+        "PASS case=update-index-maintenance-failure update=committed \
+         maintenance=failed data-commits=+1 new-vector=visible rows=retained \
+         committed-files=retained text-backoff=recorded text-recovered=true"
     );
     Ok(())
 }
@@ -2487,10 +2679,11 @@ async fn index_maintenance_failure_keeps_committed_update(h: &Harness) -> Result
 /// A committed text index must follow the updated text.
 ///
 /// The fixture holds `(1, 'apple pie'), (2, 'banana bread'), (3, 'cherry
-/// tart'), (4, 'apple juice')` with one `text_match` index over `body`. After
-/// moving row 1 to `elderberry pie`, `elderberry` must become findable through
-/// the text index route (a stale index has no candidate at all) and `apple`
-/// must keep only the untouched row.
+/// tart'), (4, 'apple juice')` with one caught-up `text_match` index over
+/// `body`. After moving row 1 to `elderberry pie`, the write commits data only:
+/// the old index commit plus the pending update must answer correctly, and
+/// after the deferred worker catches up the changed artifacts must serve the
+/// relevance route for both the new and the superseded term.
 async fn indexed_text_update(h: &Harness) -> Result<()> {
     let files_before = h.table_file_bytes(TEXT_TABLE).await?;
     let data_before = select_files(&files_before, IndexKind::Text.directory(), false);
@@ -2501,13 +2694,15 @@ async fn indexed_text_update(h: &Harness) -> Result<()> {
     );
 
     let apple = text_query("apple");
-    ensure_text_index_route(h, &apple, "indexed-text-before").await?;
+    let apple_route = text_score_query("apple");
+    ensure_text_index_route(h, &apple_route, "indexed-text-before").await?;
     ensure_eq(
         "pre-update apple rows",
         lake_ids(h, &apple).await?,
         vec![1, 4],
     )?;
     let elderberry = text_query("elderberry");
+    let elderberry_route = text_score_query("elderberry");
     ensure_eq(
         "new term matches nothing before the update",
         lake_ids(h, &elderberry).await?,
@@ -2524,19 +2719,62 @@ async fn indexed_text_update(h: &Harness) -> Result<()> {
         .context("indexed text UPDATE")?;
     ensure_eq("indexed text UPDATE rows", rows, 1)?;
 
-    ensure_text_index_route(h, &elderberry, "indexed-text-new").await?;
+    // Deferred maintenance: the UPDATE commits data and must not rewrite the
+    // index in the write path.
+    ensure_eq(
+        "UPDATE leaves text index artifacts unchanged until maintenance",
+        select_files(
+            &h.table_file_bytes(TEXT_TABLE).await?,
+            IndexKind::Text.directory(),
+            true,
+        ),
+        index_before.clone(),
+    )?;
+    // The stale index commit plus the pending update must already answer
+    // correctly: the superseded `apple` row is hidden and the new
+    // `elderberry` row is found from the exact pending tail.
+    ensure_text_index_route(h, &elderberry_route, "indexed-text-new-pending").await?;
+    ensure_eq(
+        "updated row matches its new term before maintenance",
+        lake_ids(h, &elderberry_route).await?,
+        vec![1],
+    )?;
+    ensure_text_index_route(h, &apple_route, "indexed-text-old-pending").await?;
+    ensure_eq(
+        "apple hides the superseded row before maintenance",
+        lake_ids(h, &apple_route).await?,
+        vec![4],
+    )?;
+
+    let built = h.catch_up_text_index(TEXT_TABLE).await?;
+    ensure!(
+        built > 0,
+        "deferred text maintenance must catch up the updated row, built {built}"
+    );
+
+    ensure_text_index_route(h, &elderberry_route, "indexed-text-new").await?;
     ensure_eq(
         "updated row matches its new term",
         lake_ids(h, &elderberry).await?,
         vec![1],
     )?;
+    ensure_eq(
+        "updated row matches its new term via the score route",
+        lake_ids(h, &elderberry_route).await?,
+        vec![1],
+    )?;
 
     // A stale candidate for the old term must be removed by the exec's exact
     // predicate above the scan, not returned as a hit.
-    ensure_text_index_route(h, &apple, "indexed-text-old").await?;
+    ensure_text_index_route(h, &apple_route, "indexed-text-old").await?;
     ensure_eq(
         "apple keeps only the untouched row",
         lake_ids(h, &apple).await?,
+        vec![4],
+    )?;
+    ensure_eq(
+        "apple keeps only the untouched row via the score route",
+        lake_ids(h, &apple_route).await?,
         vec![4],
     )?;
 
@@ -2548,13 +2786,13 @@ async fn indexed_text_update(h: &Harness) -> Result<()> {
     )?;
     ensure!(
         select_files(&files_after, IndexKind::Text.directory(), true) != index_before,
-        "the UPDATE must publish changed text index artifacts; the index \
+        "deferred maintenance must publish changed text index artifacts; the index \
          subtree is byte-identical"
     );
 
     eprintln!(
         "PASS case=indexed-text-update id=1 apple->elderberry new-term=indexed \
-         superseded=not-returned index-artifacts=advanced"
+         superseded=not-returned index-artifacts=advanced pending-tail=exact"
     );
     Ok(())
 }
@@ -2982,11 +3220,23 @@ fn ann_query(query: &str, k: usize) -> String {
     )
 }
 
-/// `text_match` query over the text-indexed fixture, ordered for determinism.
+/// `text_match` query over the text-indexed fixture, ordered deterministically.
+/// `ORDER BY id` is not a relevance order, so it is served by the exact scan,
+/// Sort and Limit; use [`text_score_query`] when asserting the index route.
 fn text_query(term: &str) -> String {
     format!(
         "SELECT id FROM public.{TEXT_TABLE} \
          WHERE text_match(body, '{term}') ORDER BY id LIMIT 10"
+    )
+}
+
+/// `text_match` query with a relevance-ordered top-k: the shape the text index
+/// serves. Ties are possible in the fixture, so callers compare id sets.
+fn text_score_query(term: &str) -> String {
+    format!(
+        "SELECT id FROM public.{TEXT_TABLE} \
+         WHERE text_match(body, '{term}') \
+         ORDER BY text_score(body, '{term}') DESC LIMIT 10"
     )
 }
 

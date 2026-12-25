@@ -55,10 +55,11 @@ SQL by the `vector_index_columns` / `text_index_columns` options.
 | --- | --- | --- |
 | `vector_index_columns` | JSON array | Vector index declarations, e.g. `'[{"column":"embedding","dim":8}]'` |
 | `text_index_columns` | JSON array | Text index declarations, e.g. `'[{"column":"body"}]'` |
-| `index_maintenance` | `inline`, `deferred` | `deferred` commits data only and leaves index builds to the background runner |
+| `index_maintenance` | `deferred`, `off` | `deferred` commits data only and leaves index builds to the background runner (default); `off` disables automatic maintenance |
 
-`index_maintenance` defaults to `inline`: writes build or update the affected
-index shards after the data commit. With `deferred`, writes commit data only.
+`index_maintenance` defaults to `deferred`: writes commit data only, and the
+unified background runner catches up pending text and vector shards. `off` is
+the only automatic-maintenance opt-out.
 
 ### Insert vectors
 
@@ -94,9 +95,10 @@ CREATE INDEX docs_body_idx ON docs USING gin (body);
   identifies an index by `(table, column)`, so `DROP INDEX name` and
   `REINDEX INDEX name` are not available. Use
   `lakesoul_drop_vector_index` to drop a vector index.
-- On an `inline` table, `CREATE INDEX` builds the index over existing rows
-  before returning. On a `deferred` table it stores the declaration and the
-  background runner builds it.
+- On a table with `index_maintenance = 'deferred'`, `CREATE INDEX` stores the
+  declaration and the background runner builds it. On a table with the default
+  (no property) or `off`, the explicit `CREATE INDEX` statement builds the index
+  over existing rows before returning.
 
 `CREATE INDEX` infers the kind from the column when `USING` is omitted:
 a float-list column declares a vector index and a `text` column declares a text
@@ -133,12 +135,14 @@ even though they are invoked as `SELECT` functions.
 
 ## Background index maintenance
 
-Vector indexes declared with `vector_index_columns` are maintained automatically
-by one unified process: writes commit data files only, and the worker publishes
-verified source proofs, performs catch-up, bounded same-generation consolidation,
-ratio retraining and automatic GC. `index_maintenance = 'off'` is the only
-table-level opt-out. Text indexes stay `inline` unless the table sets
-`index_maintenance = 'deferred'`, which defers text catch-up to the same worker.
+Text and vector indexes are maintained automatically by one unified process:
+writes commit data files only, and the worker publishes verified source proofs,
+performs text catch-up, bounded same-generation consolidation, ratio retraining
+and automatic GC. `index_maintenance = 'off'` is the only table-level automatic
+maintenance opt-out; the default and `deferred` both defer text and vector
+catch-up to the worker. Explicit `REINDEX TABLE`, `lakesoul_rebuild_index`, and
+`CREATE INDEX` on a non-deferred table remain synchronous maintenance entry
+points; they are not part of the upsert/compaction write path.
 
 - `lakesoul pg_endpoint --index-maintenance-executor local` starts and supervises
   one `lakesoul index_maintenance` child. This is the all-in-one default.
@@ -146,9 +150,12 @@ table-level opt-out. Text indexes stay `inline` unless the table sets
   The Helm chart's `indexMaintenance.mode=runner` runs
   `lakesoul index_maintenance`; `coordinator` uses the local child, and `off`
   disables background index maintenance.
-- Vector work is coordinated through the durable `maintenance_queue`; deferred
-  text catch-up holds a lease in `maintenance.lease`, so several coordinators
-  and runners do not duplicate work.
+- Vector work is coordinated through the durable `maintenance_queue`; text
+  catch-up uses the durable per-column `public.text_maintenance_queue` (added by
+  `V4000002`). On a database where that table is not yet installed, the new
+  binary falls back to the legacy deferred scan; while the table exists, each
+  text runner pass also holds the shared `maintenance.lease`, so several
+  coordinators/runners and any old-version runner do not duplicate work.
 
 To run the unified worker yourself, start one or more
 `lakesoul index_maintenance` processes with the same metadata and object-store
@@ -163,10 +170,23 @@ explicit build) publishes a verified source proof, the planner keeps the exact
 ordered scan instead of requesting the proof-gated index-only path. If a build
 fails, the declaration stays unavailable and the exact scan keeps answering (or
 the candidate/exact path uses an existing coverage-only index). Text search on a
-not-yet-built deferred declaration reports that the index is not built until the
-worker has built it.
+not-yet-built declaration is still correct: queries fall back to exact scan or
+the pending-tail hybrid until the worker has built the index.
 
 The lease table is created by `script/meta_init.sql`.
+
+### Rolling upgrades
+
+- Old binaries ignore `public.text_maintenance_queue` and keep their legacy
+  deferred scan plus `maintenance.lease`; new binaries on a database without the
+  new table fall back to the same scan, so the worker can be started before or
+  after the metadata migration.
+- Old text workers select only tables that explicitly carry
+  `index_maintenance = 'deferred'`. During a mixed-version window where old
+  workers must catch up new writes, set that property explicitly on the table;
+  declarations that omit it (the default) or carry historical values are caught
+  up by the new worker. Deploy the new `lakesoul index_maintenance` runner
+  together with the new writers.
 
 ## Refused forms
 

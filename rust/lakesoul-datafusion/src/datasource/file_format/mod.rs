@@ -14,4 +14,4 @@ pub use metadata_format::LakeSoulMetaDataFormat;
 pub use text_search_exec::LakeSoulTextSearchExec;
 pub use vector_search_exec::LakeSoulVectorSearchExec;
 pub(crate) use write_exec::{CommittedFile, PartitionedFile, collect_reports};
-pub use write_exec::{LakeSoulCommitExec, LakeSoulWriteExec, maintain_indexes};
+pub use write_exec::{LakeSoulCommitExec, LakeSoulWriteExec};

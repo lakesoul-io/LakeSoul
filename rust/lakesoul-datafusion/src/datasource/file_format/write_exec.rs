@@ -7,7 +7,8 @@
 //! [`LakeSoulWriteExec`] writes the input's record batches to object storage
 //! and returns one *report* per written file. [`LakeSoulCommitExec`] drains
 //! those reports and publishes the statement with exactly one metadata
-//! commit, then runs the post-commit index maintenance.
+//! commit.  Index maintenance is deferred-only: the maintenance worker builds
+//! text and vector indexes after the commit, never this write path.
 //!
 //! The split is what makes a distributed write possible: the write node only
 //! needs the table metadata that is serialized with the plan, so it can run on
@@ -497,29 +498,11 @@ fn describe_metrics() {
     });
 }
 
-fn record_index_build(
-    index_type: &'static str,
-    started: std::time::Instant,
-    result: &DFResult<usize>,
-) {
-    let outcome = if result.is_ok() { "success" } else { "error" };
-    metrics::histogram!(
-        INDEX_BUILD_DURATION_SECONDS,
-        "index_type" => index_type,
-        "outcome" => outcome,
-    )
-    .record(started.elapsed().as_secs_f64());
-    if let Ok(built) = result {
-        metrics::counter!(INDEX_BUILT_SHARDS_TOTAL, "index_type" => index_type)
-            .increment(*built as u64);
-    }
-}
-
 /// Records *metadata* commit latency and partitions, marking the commit
 /// failed when it is dropped without [`WriteCommitMetrics::success`].
 ///
-/// Only the publication calls belong inside: writing files before and
-/// building indexes after are separate phases with their own metrics, and
+/// Only the publication calls belong inside: writing files happens before,
+/// and index maintenance runs in the background worker with its own metrics, and
 /// their failures must not be reported as metadata-commit failures.
 struct WriteCommitMetrics {
     started: std::time::Instant,
@@ -1282,9 +1265,10 @@ impl ExecutionPlan for LakeSoulWriteExec {
 
 /// Publishes the files reported by a [`LakeSoulWriteExec`].
 ///
-/// This node stays on the coordinator: it owns the metadata client, the
-/// snapshot captured at plan time, and the index maintenance. It drains every
-/// report partition, then commits the whole statement exactly once.
+/// This node stays on the coordinator: it owns the metadata client and the
+/// snapshot captured at plan time. It drains every report partition, then
+/// commits the whole statement exactly once; index maintenance is deferred to
+/// the background worker and is not part of the write path.
 pub struct LakeSoulCommitExec {
     /// Report stream produced by the write node (or a network boundary in
     /// front of a distributed write stage).
@@ -1715,7 +1699,7 @@ async fn wait_for_commit(
     original_table: Arc<TableInfo>,
     table_name: String,
     primary_keys: Vec<String>,
-    object_store_options: SecretMap,
+    _object_store_options: SecretMap,
     partitioned_file_path_and_row_count: PartitionedFile,
     cancelled: Option<Arc<AtomicBool>>,
     commit_guard: Option<CommitGuard>,
@@ -1819,10 +1803,9 @@ async fn wait_for_commit(
         return Ok(count);
     }
     // Timed and finalized around the publication alone: the file writers
-    // above and the index maintenance below are not part of the metadata
-    // commit, and index outcomes have their own metrics. A staged write never
-    // reaches this point - `COMMIT` publishes it - so it records no commit
-    // metric instead of being counted as a failed one.
+    // above are not part of the metadata commit. A staged write never reaches
+    // this point - `COMMIT` publishes it - so it records no commit metric
+    // instead of being counted as a failed one.
     let mut commit_metrics = WriteCommitMetrics::start();
     commit_metrics.record_partitions(partitioned_file_path_and_row_count.len() as u64);
 
@@ -2014,182 +1997,11 @@ async fn wait_for_commit(
     );
     commit_metrics.success();
 
-    // The index builders take the historical `(paths, rows)` view: an index
-    // entry only needs to know which files belong to a partition, not how the
-    // commit records each of them.
-    let index_files: HashMap<String, (Vec<String>, u64)> =
-        partitioned_file_path_and_row_count
-            .iter()
-            .map(|(partition_desc, (files, rows))| {
-                (
-                    partition_desc.clone(),
-                    (files.iter().map(|file| file.path.clone()).collect(), *rows),
-                )
-            })
-            .collect();
-    maintain_indexes(
-        &client,
-        &original_table,
-        &primary_keys,
-        &object_store_options,
-        &index_files,
-    )
-    .await?;
+    // Automatic index maintenance is deferred-only: the data commit above is
+    // the whole write path.  Text/vector maintenance workers reconcile the
+    // published active-file set asynchronously, so a write never blocks on a
+    // full-shard index build and the data format stays unchanged.
     Ok(count)
-}
-
-/// Builds or incrementally updates the vector and text indexes over files that
-/// were just published.
-///
-/// The write path runs this inline once its own commit returned; a transaction
-/// block runs it once `COMMIT` published every staged statement, with the
-/// files grouped per partition. Both give the same shards: the builders read
-/// the published active-file set, not the caller's statement.
-pub async fn maintain_indexes(
-    client: &MetaDataClientRef,
-    table_info: &TableInfo,
-    primary_keys: &[String],
-    object_store_options: &SecretMap,
-    index_files: &HashMap<String, (Vec<String>, u64)>,
-) -> DFResult<()> {
-    // Text index maintenance still runs in the writer.  Vector index
-    // maintenance is deferred-only: the write path commits data and the
-    // maintenance worker publishes the vector index later, so nothing below
-    // touches vector shards.  Re-fetch the table info by id so properties
-    // changed after plan construction apply and a same-named table in another
-    // PostgreSQL schema can never be selected.  The native builder's future is
-    // not Send, so it is driven on the blocking pool via the global runtime.
-    let Some(fresh_info) = client
-        .get_table_info_by_table_id(&table_info.table_id)
-        .await
-        .map_err(|error| DataFusionError::External(Box::new(error)))?
-    else {
-        return Ok(());
-    };
-    let table_name = format!("{}.{}", fresh_info.table_namespace, fresh_info.table_name);
-    let maintenance = serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(
-        &fresh_info.properties,
-    )
-    .ok();
-    let maintenance_mode = maintenance
-        .as_ref()
-        .and_then(|properties| properties.index_maintenance.as_deref());
-    let deferred =
-        maintenance_mode.is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
-    let automatic_off =
-        maintenance_mode.is_some_and(|mode| mode.eq_ignore_ascii_case("off"));
-    let text_configs =
-        crate::text_index::parse_text_index_from_table_properties(&fresh_info.properties)
-            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
-
-    // A deferred table commits data only; the embedder builds the pending
-    // shards out of band from the recorded data-file coverage (see
-    // lakesoul_common::index::pending_shard_files). `off` opts out of all
-    // automatic index maintenance, including inline text builds.
-    if deferred || automatic_off {
-        debug!(
-            mode = maintenance_mode,
-            "index maintenance disabled or deferred for {}", &table_name
-        );
-        return Ok(());
-    }
-
-    // Vector index maintenance is deferred-only: the write path commits data
-    // and never builds or rebuilds the vector index.  The maintenance worker
-    // publishes it asynchronously from the recorded coverage; queries fall
-    // back to the exact scan until a source proof marks the index available.
-    if crate::vector_index::parse_vector_index_from_table_properties(
-        &fresh_info.properties,
-    )
-    .map(|configs| !configs.is_empty())
-    .unwrap_or(false)
-    {
-        debug!(
-            table_name,
-            "vector index maintenance is deferred; the worker owns catch-up and consolidation"
-        );
-    }
-
-    // Only the text index is maintained by the writer.  It still needs the
-    // active file list for its auto-rebuild policy; CDC text indexes always
-    // rebuild touched shards from the complete active snapshot. Tables without
-    // a configured text index are untouched, even when they use CDC.
-    let text_index_configured = !text_configs.is_empty() && !primary_keys.is_empty();
-    let wants_text_rebuild = text_index_configured
-        && text_configs
-            .iter()
-            .any(|c| c.management.rebuild_mode.eq_ignore_ascii_case("auto"));
-    let cdc_column = text_index_configured
-        .then(|| {
-            crate::text_index::cdc_column_from_table_properties(&fresh_info.properties)
-        })
-        .flatten();
-    let needs_full_files = wants_text_rebuild || cdc_column.is_some();
-    let active_files: Option<Vec<String>> = if needs_full_files {
-        client
-            .get_data_files_by_table_id(&fresh_info.table_id)
-            .await
-            .ok()
-    } else {
-        None
-    };
-
-    let text_index_files = (*index_files).clone();
-    let text_primary_keys = primary_keys.to_vec();
-    let text_object_store_options = (*object_store_options).clone();
-    let text_client = Arc::clone(client);
-    let text_config_count = text_configs.len();
-    let cdc_column_for_build = cdc_column.clone();
-    let text_build = async {
-        if text_configs.is_empty() || text_primary_keys.is_empty() {
-            return Ok(0usize);
-        }
-        let active = if needs_full_files { active_files } else { None };
-        let started = std::time::Instant::now();
-        let span = tracing::Span::current();
-        let built = tokio::task::spawn_blocking(move || {
-            let _entered = span.enter();
-            lakesoul_io::session::GLOBAL_RUNTIME.block_on(
-                crate::text_index::auto_build_text_index(
-                    &text_configs,
-                    &text_primary_keys,
-                    &text_object_store_options,
-                    &text_index_files,
-                    active.as_deref(),
-                    cdc_column_for_build.as_deref(),
-                    &text_client.index_catalog::<lakesoul_text::TextSplitEntry>(
-                        lakesoul_common::IndexKind::Text,
-                    ),
-                ),
-            )
-        })
-        .await
-        .map_err(|error| {
-            DataFusionError::Execution(format!(
-                "text index auto build task failed: {error}"
-            ))
-        })
-        .and_then(|built| {
-            built.map_err(|report| DataFusionError::External(report.into_boxed_error()))
-        });
-        record_index_build("text", started, &built);
-        let built = built?;
-        debug!(
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "auto-built {built} text index shard(s) for {}", &table_name
-        );
-        tracing::Span::current().record("built_shard_count", built as u64);
-        Ok::<usize, DataFusionError>(built)
-    }
-    .instrument(tracing::info_span!(
-        "text_index_maintenance",
-        config_count = text_config_count,
-        rebuild = wants_text_rebuild,
-        built_shard_count = tracing::field::Empty,
-    ));
-    text_build.await?;
-
-    Ok(())
 }
 
 /// Marks a statement's write as cancelled when its result stream is dropped.

@@ -1380,21 +1380,19 @@ impl LakeSoulTableProvider {
             .or_else(|| cmd.options.get("append_only"))
             .cloned();
 
-        // Secondary index maintenance mode. `deferred` makes writes commit
-        // data only; the background runner builds the pending shards.
+        // Secondary index maintenance is deferred-only: writes commit data
+        // and the background runner builds pending text/vector shards.
+        // `off` opts a table out; the default is deferred.
         let index_maintenance = cmd
             .options
             .get("format.index_maintenance")
             .or_else(|| cmd.options.get("index_maintenance"))
-            .cloned();
+            .map(|value| value.to_ascii_lowercase());
         if let Some(value) = &index_maintenance
-            && !matches!(
-                value.to_ascii_lowercase().as_str(),
-                "inline" | "deferred" | "off"
-            )
+            && !matches!(value.as_str(), "deferred" | "off")
         {
             return Err(report!(
-                "invalid index_maintenance option '{value}': expects inline, deferred or off"
+                "invalid index_maintenance option '{value}': expects deferred or off"
             ));
         }
         // Vector background maintenance is the default whenever a vector index

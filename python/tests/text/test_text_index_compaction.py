@@ -2,14 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Automatic text index compaction across the Python write paths.
+"""Deferred text-index delta compaction across the Python write paths.
 
-Every delta build appends one split; once a shard's delta history outweighs
-its compacted base (``max_delta_ratio``), the shard is rebuilt from its full
-active file list into a single split, dropping superseded documents.  These
-tests cover the sync ``write_arrow`` path, the distributed ``write_daft``
-path, the management knobs, and the manual ``build_text_index(rebuild=True)``
-entry.
+Every delta maintenance pass appends one split; once a shard's delta history
+outweighs its compacted base (``max_delta_ratio``), the shard is rebuilt from
+its full active file list into a single split, dropping superseded documents.
+Data writes commit data only: these tests assert no text shard is published by
+a write, then simulate the deferred worker's ``incremental_build_index``
+catch-up (delta build + compaction) for both the sync ``write_arrow`` and the
+distributed ``write_daft`` paths.  They also cover the management knobs and
+the manual ``build_text_index(rebuild=True)`` entry.
 
 Requires a live PostgreSQL metadata store.
 """
@@ -18,11 +20,13 @@ from __future__ import annotations
 
 import os
 import shutil
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
 from lakesoul import LakeSoulCatalog
+from lakesoul import index as _index
 
 NAMESPACE = "default"
 
@@ -87,12 +91,45 @@ def _stats(table: object) -> tuple[int, int, int, int] | None:
     return text_index_stats(files, "body")
 
 
+def _text_index_files(table: object) -> list[str]:
+    """Files under the table's ``_text_index`` directory."""
+    root = Path(str(table.path).removeprefix("file://")) / "_text_index"
+    if not root.exists():
+        return []
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()
+    )
+
+
+def _maintain_after_write(table: object, result: object) -> None:
+    """Run the deferred worker's per-write text catch-up (delta + compaction)."""
+    _index.incremental_build_index("text", table=table, file_infos=list(result.files))
+
+
 def _write(table: object, rows: list[tuple[int, str]]) -> None:
-    table.write_arrow(_table(rows))
+    """Commit data only, verify no text shard is published, then catch up."""
+    before = _text_index_files(table)
+    result = table.write_arrow(_table(rows))
+    assert _text_index_files(table) == before, (
+        "write_arrow must commit data only; no text index shard may be published"
+    )
+    _maintain_after_write(table, result)
 
 
-def test_arrow_write_compacts_drifted_shard() -> None:
-    """Repeated upserts compact the shard into a single split."""
+def _write_daft(table: object, rows: list[tuple[int, str]]) -> None:
+    """Commit Daft data only, verify no text shard, then catch up."""
+    import daft
+
+    before = _text_index_files(table)
+    result = table.write_daft(daft.from_arrow(_table(rows)))
+    assert _text_index_files(table) == before, (
+        "write_daft must commit data only; no text index shard may be published"
+    )
+    _maintain_after_write(table, result)
+
+
+def test_arrow_deferred_maintenance_compacts_drifted_shard() -> None:
+    """Repeated upserts compact the shard on deferred catch-up."""
     from lakesoul.daft import text_search
 
     table, table_path = _create_table("text_compact_arrow")
@@ -104,7 +141,7 @@ def test_arrow_write_compacts_drifted_shard() -> None:
         assert _stats(table)[0:2] == (1, 2)
 
         # The third write's delta makes stale/base = (3-1)/1 > 1.0, so the
-        # post-write compaction rebuilds the shard from all active files.
+        # deferred catch-up compacts the shard from all active files.
         _write(table, [(1, "date cake")])
         after = _stats(table)
         assert after is not None
@@ -129,16 +166,14 @@ def test_arrow_write_compacts_drifted_shard() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-def test_daft_write_compacts_drifted_shard() -> None:
-    """The distributed write path compacts as well."""
-    import daft
-
+def test_daft_deferred_maintenance_compacts_drifted_shard() -> None:
+    """The distributed write path relies on the same deferred compaction."""
     from lakesoul.daft import text_search
 
     table, table_path = _create_table("text_compact_daft")
     try:
         for text in ("apple pie", "cherry tart", "date cake"):
-            table.write_daft(daft.from_arrow(_table([(1, text)])))
+            _write_daft(table, [(1, text)])
         after = _stats(table)
         assert after is not None
         generation, splits, base_docs, total_docs = after

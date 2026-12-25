@@ -51,10 +51,10 @@ CREATE TABLE docs (
 | --- | --- | --- |
 | `vector_index_columns` | JSON 数组 | 向量索引声明，例如 `'[{"column":"embedding","dim":8}]'` |
 | `text_index_columns` | JSON 数组 | 文本索引声明，例如 `'[{"column":"body"}]'` |
-| `index_maintenance` | `inline`、`deferred` | `deferred` 只提交数据，索引交给后台 runner 构建 |
+| `index_maintenance` | `deferred`、`off` | `deferred` 只提交数据，索引交给后台 runner 构建（默认）；`off` 关闭自动维护 |
 
-`index_maintenance` 默认是 `inline`：写入提交数据后立即构建或更新受影响的
-索引分片。设为 `deferred` 时，写入只提交数据。
+`index_maintenance` 默认是 `deferred`：写入只提交数据，文本与向量索引由统一后台
+runner 补齐。`off` 是唯一的自动维护关闭开关。
 
 ### 写入向量
 
@@ -85,8 +85,9 @@ CREATE INDEX docs_body_idx ON docs USING gin (body);
 - 索引名只为客户端兼容而接受，不会存储。LakeSoul 用 `(table, column)`
   标识索引，因此不支持 `DROP INDEX name` 和 `REINDEX INDEX name`；删除向量
   索引用 `lakesoul_drop_vector_index`。
-- `inline` 表上，`CREATE INDEX` 返回前会构建已有数据的索引；`deferred` 表只
-  保存声明，由后台 runner 构建。
+- `index_maintenance = 'deferred'` 的表上，`CREATE INDEX` 只保存声明，由后台
+  runner 构建；默认（未设置该属性）或 `off` 的表上，显式 `CREATE INDEX` 在返回前
+  构建已有数据的索引。
 
 不写 `USING` 时，`CREATE INDEX` 按列类型推断：浮点列表列声明向量索引，
 `text` 列声明文本索引；其他类型会要求显式指定方法。
@@ -120,18 +121,21 @@ SELECT lakesoul_rebuild_index('docs', 'all');  -- all | vector | text
 
 ## 后台索引维护
 
-用 `vector_index_columns` 声明的向量索引由统一进程自动维护：写入只提交数据文件，
-worker 发布源覆盖证明，完成补建、有界同代合并、比例重训与自动 GC。`index_maintenance = 'off'`
-是唯一的表级关闭开关。文本索引默认仍为 `inline`；设置 `index_maintenance = 'deferred'`
-会把文本补建交给同一个 worker。
+文本与向量索引都由统一进程自动维护：写入只提交数据文件，worker 发布源覆盖证明，完成
+文本补建、有界同代合并、比例重训与自动 GC。`index_maintenance = 'off'` 是唯一的表级
+自动维护关闭开关；默认与 `deferred` 都会把文本和向量补建交给 worker。显式
+`REINDEX TABLE`、`lakesoul_rebuild_index`，以及非 deferred 表上的 `CREATE INDEX`
+仍是同步的运维入口，不属于 upsert/compaction 写路径。
 
 - `lakesoul pg_endpoint --index-maintenance-executor local` 会拉起并监督一个
   `lakesoul index_maintenance` 子进程；all-in-one 默认使用这个模式。
 - `--index-maintenance-executor external` 交给独立 Deployment；Helm 的
   `indexMaintenance.mode=runner` 会运行 `lakesoul index_maintenance`，`coordinator`
   使用本地子进程，`off` 关闭后台索引维护。
-- 向量任务通过持久化 `maintenance_queue` 协调；延迟文本补建在 `maintenance.lease`
-  中持有租约，因此多个 coordinator 和 runner 不会重复工作。
+- 向量任务通过持久化 `maintenance_queue` 协调；文本补建使用持久的按列队列表
+  `public.text_maintenance_queue`（由 `V4000002` 创建）。数据库尚未安装该表时，新二进制
+  回退到旧版 deferred scan；表存在时，文本 runner 每轮仍持有共享的 `maintenance.lease`，
+  因此多个 coordinator/runner 以及旧版本 runner 不会重复工作。
 
 要自己运行统一维护进程，可以启动一个或多个 `lakesoul index_maintenance` 进程，并给它们
 和端点相同的 metadata 与对象存储配置：
@@ -142,10 +146,19 @@ lakesoul index_maintenance --object-store-options /etc/lakesoul/object-store.jso
 
 新声明的向量索引初始不可用。worker（或显式构建）发布源覆盖证明前，planner 会保留精确
 排序扫描，而不是请求证明门控的 index-only 路径；构建失败时声明保持不可用，精确扫描继续
-返回正确结果（已有 coverage-only 索引时仍可走 candidate/exact 路径）。尚未构建的延迟文本
-索引会明确报告索引尚未构建，直到 worker 完成构建。
+返回正确结果（已有 coverage-only 索引时仍可走 candidate/exact 路径）。尚未构建的文本索引
+仍保证查询正确：worker 构建完成前，查询回退到精确扫描或 pending-tail 混合路径。
 
 租约表由 `script/meta_init.sql` 创建。
+
+### 滚动升级
+
+- 旧二进制不感知 `public.text_maintenance_queue`，继续使用旧版 deferred scan +
+  `maintenance.lease`；新二进制在未安装新表的数据库上也回退到同一 scan，因此 worker 可以
+  在元数据迁移之前或之后启动。
+- 旧文本 worker 只选择显式设置 `index_maintenance = 'deferred'` 的表。混合版本期间如需由
+  旧 worker 追平新写入，请显式设置该属性；未设置该属性（缺省）或带历史值的声明由新 worker
+  追平。请随新 writer 一起部署新的 `lakesoul index_maintenance` runner。
 
 ## 被拒绝的形式
 

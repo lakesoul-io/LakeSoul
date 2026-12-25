@@ -23,12 +23,14 @@ import os
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pyarrow as pa
 import pytest
 
 from lakesoul import LakeSoulCatalog
+from lakesoul import index as _index
 
 NAMESPACE = "default"
 
@@ -64,6 +66,26 @@ def _rows_table(rows: list[tuple[int, str]]) -> pa.Table:
     )
 
 
+def _text_index_files(table: object) -> list[str]:
+    """Files under the table's ``_text_index`` directory."""
+    root = Path(str(table.path).removeprefix("file://")) / "_text_index"
+    if not root.exists():
+        return []
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()
+    )
+
+
+def _write_and_maintain(table: object, rows: list[tuple[int, str]]) -> None:
+    """Commit data only, verify no text shard is published, then catch up."""
+    before = _text_index_files(table)
+    result = table.write_arrow(_rows_table(rows))
+    assert _text_index_files(table) == before, (
+        "write_arrow must commit data only; no text index shard may be published"
+    )
+    _index.incremental_build_index("text", table=table, file_infos=list(result.files))
+
+
 def _create_table(
     name: str, *, hash_bucket_num: int = 2, tokenizer: str = "default"
 ) -> tuple[object, str]:
@@ -82,20 +104,19 @@ def _create_table(
         hash_bucket_num=hash_bucket_num,
         text_index=[{"column": "body", "tokenizer": tokenizer}],
     )
-    table.write_arrow(
-        _rows_table(
-            [
-                (1, "apple apple apple pie"),
-                (2, "apple pie"),
-                (3, "apple tart"),
-                (4, "banana bread"),
-                (5, "apple banana"),
-                # Equal text => equal BM25 score; both entries must use the
-                # same primary-key tie-break.
-                (6, "apple pie"),
-                (7, "apple pie"),
-            ]
-        )
+    _write_and_maintain(
+        table,
+        [
+            (1, "apple apple apple pie"),
+            (2, "apple pie"),
+            (3, "apple tart"),
+            (4, "banana bread"),
+            (5, "apple banana"),
+            # Equal text => equal BM25 score; both entries must use the
+            # same primary-key tie-break.
+            (6, "apple pie"),
+            (7, "apple pie"),
+        ],
     )
     return table, table_path
 
@@ -466,16 +487,15 @@ def test_natural_language_punctuation_stays_on_or_path() -> None:
         text_index=[{"column": "body", "tokenizer": "default"}],
     )
     try:
-        table.write_arrow(
-            _rows_table(
-                [
-                    (1, "COVID-19 vaccine"),
-                    (2, "covid 19 vaccine"),
-                    (3, "banana"),
-                    (4, "apple pie"),
-                    (5, "banana pie"),
-                ]
-            )
+        _write_and_maintain(
+            table,
+            [
+                (1, "COVID-19 vaccine"),
+                (2, "covid 19 vaccine"),
+                (3, "banana"),
+                (4, "apple pie"),
+                (5, "banana pie"),
+            ],
         )
         # Hyphenated natural-language queries are tokenized as ordinary terms,
         # so "COVID-19" behaves like "COVID 19" rather than QueryParser syntax.
@@ -503,9 +523,7 @@ def test_ordered_scan_excludes_stale_rows_and_keeps_candidates_per_bucket() -> N
     )
     try:
         # Update a previously matching row so the index contains a stale entry.
-        table.write_arrow(
-            _rows_table([(3, "banana bread")]),
-        )
+        _write_and_maintain(table, [(3, "banana bread")])
         scanned = _ordered_scan(table, "apple", 2).to_arrow_table()
         ids = [int(value) for value in scanned.column("id").to_pylist()]
         assert 3 not in ids

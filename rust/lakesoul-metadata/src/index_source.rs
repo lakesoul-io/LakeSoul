@@ -282,6 +282,7 @@ macro_rules! trusted_vector_writer {
 pub(crate) enum VectorMetadataRelation {
     Source,
     Queue,
+    TextQueue,
 }
 
 pub(crate) async fn require_vector_metadata_writer(
@@ -306,16 +307,37 @@ pub(crate) async fn require_vector_metadata_writer(
             trusted_vector_writer!(),
             ", true"
         ),
+        // Text targets live in a separate owner-only relation so the legacy
+        // vector queue keeps its original key and old workers stay compatible.
+        // The new relation intentionally has no tenant grants: only the
+        // metadata owner (which runs the unified maintenance worker) may write
+        // it.  It reuses the existing fenced lease-token sequence.
+        VectorMetadataRelation::TextQueue => concat!(
+            "select ",
+            secured_queue_sequence!(),
+            " and exists (select 1 from pg_catalog.pg_class native \
+                join pg_catalog.pg_class derived on derived.relowner = native.relowner \
+                where native.oid = pg_catalog.to_regclass('public.table_info') \
+                  and native.oid = pg_catalog.to_regclass('table_info') \
+                  and derived.oid = pg_catalog.to_regclass('public.text_maintenance_queue') \
+                  and derived.oid = pg_catalog.to_regclass('text_maintenance_queue') \
+                  and derived.relkind = 'r' and derived.relpersistence = 'p' \
+                  and not exists (select 1 from pg_catalog.aclexplode(derived.relacl) acl \
+                      where acl.grantee <> native.relowner \
+                        and acl.privilege_type in ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER', 'REFERENCES'))), ",
+            trusted_vector_writer!(),
+            ", true"
+        ),
     };
     let row = tx.query_one(query, &[]).await?;
     if !row.try_get::<_, bool>(0)? {
         return Err(conflict(
-            "vector metadata requires the provisioned owner-only metadata schema (run meta_init.sql and the metadata migration runner)",
+            "metadata maintenance requires the provisioned owner-only metadata schema (run meta_init.sql and the metadata migration runner)",
         ));
     }
     if !row.try_get::<_, bool>(1)? {
         return Err(LakeSoulMetaDataError::Internal(
-            "vector maintenance requires the metadata owner or a BYPASSRLS service role"
+            "metadata maintenance requires the metadata owner or a BYPASSRLS service role"
                 .into(),
         ));
     }

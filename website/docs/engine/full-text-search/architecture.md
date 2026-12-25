@@ -108,21 +108,21 @@ overhead; multi-segment splits remain valid objects.
 ```text
 Data commit (write_arrow / write_daft / SQL INSERT / CDC)
   │
-  ├─ table declares text_index_columns and index_maintenance=inline (default)
-  │    └─ auto_build_text_index (lakesoul-datafusion)
-  │         ├─ group new files by (partition, bucket)
-  │         ├─ check whether delta/base exceeds max_delta_ratio
-  │         ├─ TextShardIndexBuilder (lakesoul-io)
-  │         │    ├─ merge-on-read row stream (current versions; CDC deletes filtered when configured)
-  │         │    ├─ strictly increasing unique keys? → TextSplitWriter::StrictlyIncreasing
-  │         │    │    otherwise fall back to TextSplitMode::Upsert (delete-before-add)
-  │         │    ├─ local Tantivy build → force one segment (default)
-  │         │    └─ streaming LSTX bundle → generic object_store multipart upload
-  │         ├─ IndexCatalog commit (Delta or Rebuild)
-  │         └─ best-effort GC after a successful commit, subject to config
-  │
-  └─ index_maintenance=deferred
-       └─ writes commit data only; the background maintenance process catches up pending text shards
+  └─ write path commits data files only (no index build, no index compaction)
+       │
+       └─ unified maintenance worker (lakesoul index_maintenance) or explicit build
+            ├─ group pending/active files by (partition, bucket, column)
+            ├─ decide delta vs full rebuild:
+            │    ├─ CDC table → rebuild touched shards from every active file
+            │    └─ delta/base drift exceeds max_delta_ratio → rebuild from every active file
+            ├─ TextShardIndexBuilder (lakesoul-io)
+            │    ├─ merge-on-read row stream (current versions; CDC deletes filtered when configured)
+            │    ├─ strictly increasing unique keys? → TextSplitWriter::StrictlyIncreasing
+            │    │    otherwise fall back to TextSplitMode::Upsert (delete-before-add)
+            │    ├─ local Tantivy build → force one segment (default)
+            │    └─ streaming LSTX bundle → generic object_store multipart upload
+            ├─ IndexCatalog commit (Delta or Rebuild)
+            └─ best-effort GC after a successful commit, subject to config
 ```
 
 Key points:
@@ -147,21 +147,22 @@ Key points:
 - **Streaming packaging.** LSTX files are read sequentially, CRC'd while
   streaming, and written via `object_store` multipart in fixed-size chunks; two
   full copies of the index never need to stay in memory.
-- **Rebuild scope.** `build_text_index(rebuild=True)` and auto triggers read all
-  active files of the shard; `rebuild_mode=none` only appends deltas for
-  non-CDC tables. CDC tables always rebuild each touched shard from its complete
-  active file set because delta splits cannot retract updates or delete
-  tombstones; automatic CDC maintenance rebuilds only the touched `(partition,
+- **Rebuild scope.** `build_text_index(rebuild=True)` and worker auto triggers
+  read all active files of the shard; `rebuild_mode=none` only appends deltas
+  for non-CDC tables. CDC tables always rebuild each touched shard from its
+  complete active file set because delta splits cannot retract updates or delete
+  tombstones; worker CDC maintenance rebuilds only the touched `(partition,
   bucket)` shards of the write (each from its full active files), while explicit
   `build_text_index` rebuilds every shard. Legacy or incremental CDC indexes,
   and CDC splits whose recorded change column differs from the table property,
   therefore stop using the fast path until rebuilt.
-- **Failure handling.** If an incremental build fails, the write path may rebuild
-  from active files; an index build/commit failure does not delete committed
-  data files and leaves the previous index readable. Automatic CDC maintenance
-  attempts every remaining touched partition and configured text column, then
-  reports all failures together; a failed shard keeps its older split and stays
-  on exact verification until a later rebuild succeeds.
+- **Failure handling.** Index builds run in the maintenance worker (or an
+  explicit build), never in the data write path; a build or index-commit failure
+  does not delete committed data files and leaves the previous index readable,
+  while the worker retries with backoff. Worker CDC maintenance attempts every
+  remaining touched partition and configured text column, then reports all
+  failures together; a failed shard keeps its older split and stays on exact
+  verification until a later rebuild succeeds.
 
 ## 4. Search flow
 

@@ -319,6 +319,20 @@ impl LakeSoulIOConfig {
         &self.options
     }
 
+    /// Return a copy with one runtime option added, without exposing a new
+    /// user-facing setting.  The SQL text executor uses this to hand the
+    /// cross-shard BM25 statistics to the per-bucket readers it launches.
+    pub fn with_runtime_option(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let mut options = self.options.into_inner();
+        options.insert(key.into(), value.into());
+        self.options = SecretMap::from_map(options);
+        self
+    }
+
     /// Returns the merge operators of the primary-key columns.
     ///
     /// The merge kernel reads them when it combines versions of one key; a

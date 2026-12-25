@@ -49,10 +49,11 @@ See [Configuration](configuration.md) for fields and defaults. Table creation
 validates the primary-key type, text-column type, tokenizer, and
 `max_delta_ratio`.
 
-`table.write_arrow(batch)` and `table.write_daft(...)` maintain text indexes
-after the data commit; `write_ray` does not, so call `build_text_index()` after a
-Ray write. Pass `auto_build_index=False` to skip automatic maintenance for one
-write.
+`table.write_arrow(batch)`, `table.write_daft(...)` and `table.write_ray(...)`
+commit data only; automatic text maintenance is deferred to the unified
+`lakesoul index_maintenance` worker. `auto_build_index` / `auto_build_vector_index`
+remain accepted for source compatibility and are no-ops. Call
+`build_text_index()` for an explicit synchronous build or rebuild.
 
 ### 2.2 Build or rebuild
 

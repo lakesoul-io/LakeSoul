@@ -6,7 +6,8 @@
 
 use crate::support;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use lakesoul_common::IndexKind;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn index_ddl_creates_and_rebuilds() -> Result<()> {
@@ -314,6 +315,166 @@ async fn index_ddl_creates_and_rebuilds() -> Result<()> {
             ensure!(
                 format!("{error:?}").contains("0A000"),
                 "unexpected RESET error: {error:?}"
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// `index_maintenance` is deferred-only: absent (default), `deferred`, and
+/// `off` are the accepted values, anything else is rejected as an invalid
+/// option value. `off` disables automatic maintenance only; an explicit
+/// `CREATE INDEX` still builds synchronously.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_maintenance_modes_and_off_explicit_build() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            for (table, mode) in [
+                ("im_default", None),
+                ("im_deferred", Some("deferred")),
+                ("im_off", Some("off")),
+            ] {
+                let maintenance = mode
+                    .map(|mode| format!(", index_maintenance = '{mode}'"))
+                    .unwrap_or_default();
+                h.lake
+                    .batch_execute(&format!(
+                        "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+                         WITH (text_index_columns = '[{{\"column\":\"body\"}}]'{maintenance})"
+                    ))
+                    .await
+                    .with_context(|| format!("create {table}"))?;
+            }
+            let properties = |table: &'static str| async move {
+                let row = h
+                    .reference
+                    .query_one(
+                        "SELECT properties FROM public.table_info \
+                         WHERE table_namespace = $1 AND table_name = $2",
+                        &[&h.lake_namespace, &table],
+                    )
+                    .await?;
+                Ok::<serde_json::Value, anyhow::Error>(row.try_get(0)?)
+            };
+            ensure!(
+                properties("im_default").await?.get("index_maintenance").is_none(),
+                "the default table must not store an index_maintenance property"
+            );
+            ensure!(
+                properties("im_deferred").await?["index_maintenance"] == "deferred",
+                "deferred must be stored verbatim"
+            );
+            ensure!(
+                properties("im_off").await?["index_maintenance"] == "off",
+                "off must be stored verbatim"
+            );
+
+            h.lake
+                .batch_execute("ALTER TABLE im_default SET (index_maintenance = 'deferred')")
+                .await?;
+            ensure!(
+                properties("im_default").await?["index_maintenance"] == "deferred",
+                "ALTER SET deferred must store the mode"
+            );
+            h.lake
+                .batch_execute("ALTER TABLE im_default SET (index_maintenance = 'off')")
+                .await?;
+            ensure!(
+                properties("im_default").await?["index_maintenance"] == "off",
+                "ALTER SET off must store the mode"
+            );
+            h.lake
+                .batch_execute("ALTER TABLE im_default RESET (index_maintenance)")
+                .await?;
+            ensure!(
+                properties("im_default").await?.get("index_maintenance").is_none(),
+                "ALTER RESET must restore the default"
+            );
+
+            for sql in [
+                "CREATE TABLE im_bad (id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+                 WITH (text_index_columns = '[{\"column\":\"body\"}]', \
+                       index_maintenance = 'invalid')",
+                "ALTER TABLE im_default SET (index_maintenance = 'invalid')",
+            ] {
+                let error = h
+                    .lake
+                    .batch_execute(sql)
+                    .await
+                    .expect_err("invalid index_maintenance must be refused");
+                ensure!(
+                    error
+                        .as_db_error()
+                        .is_some_and(|db| db.code().code() == "22023"
+                            && db.message().contains("expects deferred or off")),
+                    "unexpected invalid index_maintenance error for `{sql}`: {error:?}"
+                );
+            }
+
+            // `off` opts out of automatic maintenance, not out of an explicit
+            // CREATE INDEX build.
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE im_off_explicit (\
+                       id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+                     WITH (index_maintenance = 'off')",
+                )
+                .await?;
+            h.lake
+                .batch_execute(
+                    "INSERT INTO im_off_explicit VALUES \
+                     (1, 'apple pie'), (2, 'banana bread'), (3, 'apple juice')",
+                )
+                .await?;
+            h.lake
+                .execute(
+                    "CREATE INDEX im_off_explicit_text ON im_off_explicit \
+                     USING gin (body)",
+                    &[],
+                )
+                .await
+                .context("explicit CREATE INDEX on an off table")?;
+            let artifacts = h
+                .table_file_bytes("im_off_explicit")
+                .await?
+                .into_keys()
+                .filter(|path| path.contains(IndexKind::Text.directory()))
+                .collect::<Vec<_>>();
+            ensure!(
+                !artifacts.is_empty(),
+                "explicit CREATE INDEX must build text artifacts even when off"
+            );
+            let rows = h
+                .lake
+                .query(
+                    "SELECT id FROM im_off_explicit WHERE text_match(body, 'apple') \
+                     ORDER BY text_score(body, 'apple') DESC LIMIT 10",
+                    &[],
+                )
+                .await?;
+            let mut ids = rows
+                .iter()
+                .map(|row| row.get::<_, i64>(0))
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ensure!(
+                ids == vec![1, 3],
+                "explicitly built text index must serve the relevance route, got {ids:?}"
+            );
+            ensure!(
+                properties("im_off_explicit").await?["index_maintenance"] == "off",
+                "explicit CREATE INDEX must not change the opt-out"
+            );
+
+            for table in ["im_default", "im_deferred", "im_off", "im_off_explicit"] {
+                h.lake
+                    .batch_execute(&format!("DROP TABLE {table}"))
+                    .await?;
+            }
+            eprintln!(
+                "PASS case=index-maintenance-modes default=absent deferred=stored \
+                 off=stored invalid=22023 explicit-create=built"
             );
             Ok(())
         })

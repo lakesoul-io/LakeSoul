@@ -5952,16 +5952,18 @@ pub(crate) fn table_option(entry: &SqlOption) -> PgWireResult<(String, String)> 
         }
         "index_maintenance" => {
             let normalized = value.to_ascii_lowercase();
-            if !matches!(normalized.as_str(), "inline" | "deferred" | "off") {
-                return Err(user_error(
-                    INVALID_PARAMETER_VALUE,
-                    format!(
-                        "value \"{value}\" for option \"index_maintenance\" is \
-                         not valid (expects inline, deferred or off)"
-                    ),
-                ));
+            match normalized.as_str() {
+                "deferred" | "off" => normalized,
+                _ => {
+                    return Err(user_error(
+                        INVALID_PARAMETER_VALUE,
+                        format!(
+                            "value \"{value}\" for option \"index_maintenance\" is \
+                             not valid (expects deferred or off)"
+                        ),
+                    ));
+                }
             }
-            normalized
         }
         "vector_index_columns" | "text_index_columns" => {
             normalize_index_property(&name, &value)?

@@ -26,14 +26,15 @@ fn default_true() -> bool {
 }
 
 /// How the gateway schedules text indexing and its secondary-index runner.
+///
+/// Automatic text maintenance is deferred-only: writes commit data first, the
+/// gateway's background runner builds pending shards, and searches scan
+/// not-yet-indexed files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IndexBuildMode {
-    /// Build text index deltas before the write response returns (default).
+    /// Commit data only and run background index maintenance (default).
     #[default]
-    Inline,
-    /// Commit data only and start the gateway's background index runner.
-    /// Searches scan the not-yet-indexed data files exactly.
     Deferred,
 }
 
@@ -115,10 +116,9 @@ pub struct LakesoulConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct IndexDefaults {
-    /// `inline` builds text indexes before the write returns. Vector indexes
-    /// use deferred maintenance. `deferred` also defers text indexing and
-    /// starts the gateway's background runner every `index_build_interval_secs`.
-    /// Searches scan files that have yet to be indexed.
+    /// Automatic text/vector maintenance is deferred-only.  The gateway runs
+    /// its background runner every `index_build_interval_secs`; searches scan
+    /// files that have yet to be indexed.
     #[serde(default)]
     pub index_build: IndexBuildMode,
     /// Deferred index build period, seconds.

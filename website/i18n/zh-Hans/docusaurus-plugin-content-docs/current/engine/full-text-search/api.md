@@ -43,7 +43,7 @@ table = catalog.create_table(
 
 `text_index` 的参数与默认值见[配置](configuration.md)。建表时会校验主键类型、文本列类型、分词器和 `max_delta_ratio` 等字段。
 
-`table.write_arrow(batch)` 和 `table.write_daft(...)` 会在数据提交后自动维护文本索引；`write_ray` 不会，需要显式调用 `build_text_index()`。写入时可以传 `auto_build_index=False` 跳过自动维护。
+`table.write_arrow(batch)`、`table.write_daft(...)` 与 `table.write_ray(...)` 都只提交数据；自动文本维护由统一的 `lakesoul index_maintenance` worker 异步追平。`auto_build_index` / `auto_build_vector_index` 仅为源码兼容保留，已无效果。需要立即构建或重建时调用 `build_text_index()`。
 
 ### 2.2 构建或重建
 

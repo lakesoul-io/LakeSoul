@@ -310,9 +310,10 @@ def test_create_table_valid_config_creates_and_explicit_build(tmp_path) -> None:
 def test_sparse_write_preserves_omitted_vector_and_text_indexes(
     tmp_path, write_api: str, format: str
 ) -> None:
-    """Omitted indexed values survive; present text values auto-maintain."""
+    """Omitted indexed values survive; text maintenance is deferred."""
     import daft
 
+    from lakesoul import index as _index
     from lakesoul.daft import text_search, vector_search
 
     cat = _catalog()
@@ -358,14 +359,29 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
             if file.is_file()
         }
 
+    def run_text_worker(result) -> None:
+        """Simulate the deferred maintenance worker's text catch-up for a commit."""
+        file_infos = list(result.files)
+        for config in _index.table_index_configs(table, "text"):
+            column = config["column"]
+            column_files = [
+                info for info in file_infos if column in info.existing_columns
+            ]
+            if column_files:
+                _index.incremental_build_index(
+                    "text", table=table, file_infos=column_files, column=column
+                )
+
     try:
         result = write(initial)
         assert result.files
         assert all(
             set(file.existing_columns) == set(schema.names) for file in result.files
         )
-        # Vector maintenance is deferred; text indexes are still writer-maintained.
+        # Text maintenance is deferred: no text index is built inside the write.
+        assert index_files("text") == {}
         table.build_vector_index(column="vec")
+        run_text_worker(result)
         vector_files = index_files("vector")
         text_files = index_files("text")
         assert vector_files and text_files
@@ -382,6 +398,10 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
         assert all(
             set(file.existing_columns) == {"id", "value"} for file in result.files
         )
+        # No file carries ``body``, so deferred text maintenance leaves the
+        # text index unchanged.
+        assert index_files("text") == text_files
+        run_text_worker(result)
         assert index_files("vector") == vector_files
         assert index_files("text") == text_files
         expected = initial.to_pylist()
@@ -411,10 +431,13 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
         assert matches.column("body").to_pylist() == ["apple pie"]
         assert matches.column("value").to_pylist() == [100]
 
-        # A text-only contribution must still append its new text index delta.
-        write(
+        # A text-only contribution carries no vector; the write commits data
+        # only and deferred maintenance appends the new text delta.
+        result = write(
             pa.table({"id": pa.array([0], type=pa.uint64()), "body": ["cherry tart"]})
         )
+        assert index_files("text") == text_files
+        run_text_worker(result)
         assert index_files("vector") == vector_files
         assert index_files("text") != text_files
         matches = text_search(table, "cherry").collect().to_arrow()

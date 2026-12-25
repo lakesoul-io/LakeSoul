@@ -48,14 +48,13 @@ use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use futures::FutureExt;
-use lakesoul_datafusion::catalog::LakeSoulProviderOptions;
 use lakesoul_datafusion::write_mode::{
     LakeSoulDeferredCommit, StagedWrite, StagedWriteSink, WriteViolation,
 };
 use lakesoul_metadata::{
     LakeSoulMetaDataError, MetaDataClientRef, TransactionTableCommit,
 };
-use lakesoul_metadata_proto::entity::{CommitOp, FileOp};
+use lakesoul_metadata_proto::entity::FileOp;
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
 use pgwire::api::store::PortalStore;
@@ -643,8 +642,8 @@ impl StagedFiles {
     /// Called before the publication decides their fate, so an unwind inside
     /// the publication keeps them (GC collects what was never published)
     /// instead of deleting files a committed metadata transaction references.
-    /// The caller also needs the writes afterwards: index maintenance runs on
-    /// what they describe, after the files stopped being ours to delete.
+    /// The caller also needs the writes afterwards for commit bookkeeping
+    /// after the files stopped being ours to delete.
     pub(crate) fn into_parts(mut self) -> (SessionContext, Vec<StagedWrite>) {
         (self.context.clone(), self.writes.take().unwrap_or_default())
     }
@@ -1120,105 +1119,6 @@ impl LakeSoulTransactionHook {
         }
     }
 
-    /// Builds the indexes of every table the block published.
-    ///
-    /// The block is committed at this point, and its writes never ran the
-    /// inline maintenance of the write path, so it runs now on the published
-    /// file set. A failure here is logged and never turns a successful
-    /// `COMMIT` into an error: the data is published and readable, only the
-    /// acceleration structures are missing (a later rebuild recreates them).
-    async fn maintain_indexes(
-        writes: &[StagedWrite],
-        client: &MetaDataClientRef,
-        context: &SessionContext,
-    ) {
-        /// Everything one table's maintenance needs, gathered over the
-        /// block's statements.
-        struct Target {
-            table_info: lakesoul_metadata_proto::entity::TableInfo,
-            primary_keys: Vec<String>,
-            files: std::collections::HashMap<String, (Vec<String>, u64)>,
-        }
-
-        let mut targets: Vec<(String, Target)> = Vec::new();
-        for write in writes {
-            let index = match targets
-                .iter()
-                .position(|(table_id, _)| *table_id == write.table_info.table_id)
-            {
-                Some(index) => index,
-                None => {
-                    let (_, primary_keys) =
-                        lakesoul_metadata::transfusion::parse_table_info_partitions(
-                            &write.table_info.partitions,
-                        );
-                    targets.push((
-                        write.table_info.table_id.clone(),
-                        Target {
-                            table_info: (*write.table_info).clone(),
-                            primary_keys,
-                            files: Default::default(),
-                        },
-                    ));
-                    targets.len() - 1
-                }
-            };
-            let target = &mut targets[index].1;
-            // Index only newly written paths that survive the whole block.
-            // A rewrite replaces the entire partition, including earlier
-            // staged files and their row counts.
-            for commit in &write.data_commits {
-                let entry = target
-                    .files
-                    .entry(commit.partition_desc.clone())
-                    .or_default();
-                if commit.commit_op() == CommitOp::UpdateCommit {
-                    entry.0.clear();
-                    entry.1 = 0;
-                }
-                entry.0.extend(
-                    commit
-                        .file_ops
-                        .iter()
-                        .filter(|op| op.file_op() == FileOp::Add)
-                        .map(|op| op.path.clone()),
-                );
-            }
-            for (partition_desc, rows) in &write.rows {
-                if let Some((_, staged_rows)) = target.files.get_mut(partition_desc) {
-                    *staged_rows += *rows;
-                }
-            }
-        }
-        if targets.is_empty() {
-            return;
-        }
-        let object_store_options =
-            LakeSoulProviderOptions::from_session(&context.state()).object_store_options;
-        for (_, target) in targets {
-            let table = format!(
-                "{}.{}",
-                target.table_info.table_namespace, target.table_info.table_name
-            );
-            if let Err(error) =
-                lakesoul_datafusion::datasource::file_format::maintain_indexes(
-                    client,
-                    &target.table_info,
-                    &target.primary_keys,
-                    &object_store_options,
-                    &target.files,
-                )
-                .await
-            {
-                warn!(
-                    table = %table,
-                    %error,
-                    "index maintenance after COMMIT failed; the block is still committed"
-                );
-            }
-        }
-    }
-
     fn log_end(state: &TransactionState, outcome: &str) {
         debug!(
             isolation = ?state.isolation,
@@ -1476,16 +1376,10 @@ impl LakeSoulTransactionHook {
                     )
                 };
                 match publication.await {
-                    Ok(Ok(writes)) => {
+                    Ok(Ok(_writes)) => {
                         // Published, and the files are no longer ours to
-                        // delete. Index maintenance is cancellable: a cancel
-                        // here costs shards, never data.
-                        Self::maintain_indexes(
-                            &writes,
-                            &session.meta_client,
-                            &session.session.context,
-                        )
-                        .await;
+                        // delete.  Index maintenance is deferred-only; the
+                        // background worker reconciles the published files.
                         if has_views
                             && let Some(catalog) = crate::view_catalog::view_catalog(
                                 &session.session.context,

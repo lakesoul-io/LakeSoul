@@ -72,10 +72,11 @@ batch = pa.record_batch(
 docs.write_arrow(batch)
 ```
 
-`write_arrow` 在数据提交后自动为声明了文本索引的表构建或增量更新索引。`write_daft` 也会自动维护；`write_ray` **不会**自动构建二级索引，写入后需要显式调用 `build_text_index()`。如果这次写入不需要维护索引，可以传 `auto_build_index=False`：
+`write_arrow` 只提交数据：自动文本维护由统一的 `lakesoul index_maintenance` 后台 worker 在提交后追平。`write_daft` 与 `write_ray` 行为一致，`auto_build_index` 仅为源码兼容保留。若没有 worker 且需要立即发布索引，可显式调用 `build_text_index()`：
 
 ```python
-docs.write_arrow(batch, auto_build_index=False)
+docs.write_arrow(batch)
+docs.build_text_index()  # 显式同步构建；后台 worker 同样会追平
 ```
 
 ## 3. 检索

@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import os
 import shutil
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
 from lakesoul import LakeSoulCatalog
+from lakesoul import index as _index
 
 NAMESPACE = "default"
 
@@ -92,8 +94,29 @@ def _create_table(
     return table, table_path
 
 
+def _text_index_files(table) -> list[str]:
+    """Files under the table's ``_text_index`` directory."""
+    root = Path(str(table.path).removeprefix("file://")) / "_text_index"
+    if not root.exists():
+        return []
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()
+    )
+
+
+def _run_text_worker(table, result) -> None:
+    """Simulate the deferred maintenance worker's catch-up for one commit."""
+    _index.incremental_build_index("text", table=table, file_infos=list(result.files))
+
+
 def _write(table, rows: list[tuple[int, str]]) -> None:
-    table.write_arrow(_rows_table(rows))
+    """Commit data only, verify no text shard is published, then catch up."""
+    before = _text_index_files(table)
+    result = table.write_arrow(_rows_table(rows))
+    assert _text_index_files(table) == before, (
+        "write_arrow must commit data only; no text index shard may be published"
+    )
+    _run_text_worker(table, result)
 
 
 def test_daft_text_search_candidates() -> None:
@@ -266,16 +289,26 @@ def test_text_search_validation() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-def test_text_index_auto_builds_on_daft_write() -> None:
-    """write_daft builds the text index through the distributed UDF path."""
+def test_daft_write_is_deferred_and_explicit_maintenance_catches_up() -> None:
+    """write_daft commits data only; explicit distributed maintenance catches up."""
     import daft
 
     from lakesoul.daft import text_search
+    from lakesoul.daft.index_build import build_index_daft
 
     table, table_path = _create_table("text_daft_write")
     try:
-        dataframe = daft.from_arrow(_rows_table(ROWS))
-        table.write_daft(dataframe)
+        before = _text_index_files(table)
+        result = table.write_daft(daft.from_arrow(_rows_table(ROWS)))
+        assert _text_index_files(table) == before, (
+            "write_daft must commit data only; no text index shard may be published"
+        )
+
+        # Explicit distributed maintenance over the committed files (what the
+        # deferred worker or an operator runs) makes the index searchable.
+        build_index_daft(table, result)
+        assert _text_index_files(table) != before
+
         ids = set(
             text_search(table, "fox", top_k=10)
             .collect()
@@ -290,15 +323,21 @@ def test_text_index_auto_builds_on_daft_write() -> None:
 
 
 def test_build_text_index_explicit() -> None:
-    """The catalog build API creates/rebuilds the index without a write."""
+    """The catalog build API publishes the index for an already committed write."""
     from lakesoul.daft import text_search
 
     table, table_path = _create_table("text_build_explicit")
     try:
-        _write(table, ROWS)
+        before = _text_index_files(table)
+        table.write_arrow(_rows_table(ROWS))
+        assert _text_index_files(table) == before, (
+            "write_arrow must commit data only; no text index shard may be published"
+        )
+
         result = table.build_text_index(rebuild=True)
         assert result["status"] == "ok", result
         assert result["text_column"] == "body"
+        assert _text_index_files(table) != before
         ids = set(
             text_search(table, "fox", top_k=10)
             .collect()

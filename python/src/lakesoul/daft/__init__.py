@@ -62,23 +62,20 @@ def write_lakesoul(
 ) -> WriteResult:
     """Write a Daft DataFrame through Daft's distributed DataSink API.
 
-    After the write commits, configured **text** indexes are built/updated
-    incrementally using a distributed ``@daft.cls`` actor-pool UDF over the new
-    files.  Vector maintenance is deferred-only: the daft writer does not build
-    the vector index; the maintenance worker publishes it later.
+    This call commits data only: automatic text index maintenance is deferred
+    to the unified ``lakesoul index_maintenance`` worker (or an explicit build
+    API / the distributed ``build_index_daft`` maintenance helper).  Vector
+    maintenance is deferred-only: the daft writer does not build the vector
+    index; the maintenance worker publishes it later.  No index is built or
+    compacted inside the write.
+
+    ``results_buffer_size``, ``auto_build_vector_index`` and
+    ``vector_index_cpus`` are kept for source compatibility and are no-ops.
     """
     _require_daft()
-    del (
-        results_buffer_size
-    )  # Kept for source compatibility; native sinks do not collect.
-
-    from lakesoul.daft.index_build import _is_lakesoul_table
-
-    # Fail before writing/committing if text auto-maintenance cannot be
-    # satisfied. Vector maintenance is deferred and its explicit builders
-    # validate their own configuration.
-    if auto_build_vector_index and _is_lakesoul_table(table):
-        table._require_index_writable()
+    # Kept for source compatibility; native sinks do not collect and writes
+    # never trigger index maintenance.
+    del results_buffer_size, auto_build_vector_index, vector_index_cpus
 
     from lakesoul.daft.sink import LakeSoulDataSink
 
@@ -99,11 +96,6 @@ def write_lakesoul(
     result = sink.result
     if result is None:
         raise RuntimeError("Daft sink completed without a LakeSoul write result")
-
-    if auto_build_vector_index:
-        from lakesoul.daft.index_build import build_index_daft
-
-        build_index_daft(table, result, cpus=vector_index_cpus)
     return result
 
 

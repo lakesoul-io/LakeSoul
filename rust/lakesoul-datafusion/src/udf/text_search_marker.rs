@@ -8,9 +8,12 @@
 //!   with_positions)` using the table's `text_index_columns` config, so the
 //!   residual filter above the index scan uses the same analyzer as the
 //!   index.
-//! * `__lakesoul_text_search(column, query, top_k)` is an internal marker
-//!   appended to `TableScan.filters`; the table provider recognizes it and
-//!   switches the scan to the text-index candidate path.  It is never
+//! * `__lakesoul_text_search(column, query, top_k, order_by, force_exact)` is
+//!   an internal marker appended to `TableScan.filters`; the table provider
+//!   recognizes it and switches the scan to the text-index candidate path.
+//!   `force_exact` is set when the query carries residual predicates that the
+//!   candidate path cannot apply before top-k; the scan then reads exact
+//!   visible rows so the residual filter runs before LIMIT.  It is never
 //!   evaluated.
 //!
 //! Both `text_match` forms evaluate exactly per batch by building a tiny
@@ -47,7 +50,8 @@ pub struct TextSearchRequest {
     pub column: String,
     /// Raw query string, parsed by the text index.
     pub query: String,
-    /// Number of candidates requested (the SQL `LIMIT` value).
+    /// Number of candidates requested before the outer `Limit`, i.e. the
+    /// SQL `LIMIT` value plus `OFFSET` for ordered queries.
     pub top_k: usize,
     /// `ORDER BY text_score(column, query) DESC` was present: the scan must
     /// return the global top-`top_k` ordered by BM25 score.
@@ -55,10 +59,21 @@ pub struct TextSearchRequest {
     /// The caller needs the internal BM25 score column in the scan output
     /// (`SELECT text_score(...)`); set after parsing, never by the marker.
     pub expose_score: bool,
+    /// The query has residual predicates beyond the detected `text_match`
+    /// term.  The candidate path cannot prove top-k correctness without
+    /// applying them before truncation, so the scan reads exact visible rows
+    /// and leaves filtering to the plan above.  Set by the planner.
+    pub force_exact: bool,
 }
 
 /// Build the marker expression appended to a `TableScan.filters` list.
-pub fn marker_expr(column: &str, query: &str, top_k: usize, order_by: bool) -> Expr {
+pub fn marker_expr(
+    column: &str,
+    query: &str,
+    top_k: usize,
+    order_by: bool,
+    force_exact: bool,
+) -> Expr {
     Expr::ScalarFunction(ScalarFunction::new_udf(
         marker_udf(),
         vec![
@@ -68,6 +83,7 @@ pub fn marker_expr(column: &str, query: &str, top_k: usize, order_by: bool) -> E
             Expr::Literal(ScalarValue::Utf8(Some(query.to_string())), None),
             Expr::Literal(ScalarValue::Int64(Some(top_k as i64)), None),
             Expr::Literal(ScalarValue::Boolean(Some(order_by)), None),
+            Expr::Literal(ScalarValue::Boolean(Some(force_exact)), None),
         ],
     ))
 }
@@ -86,7 +102,7 @@ pub fn parse_text_search_request(filters: &[Expr]) -> Option<TextSearchRequest> 
             let Expr::ScalarFunction(call) = marker else {
                 return None;
             };
-            if call.args.len() != 4 {
+            if call.args.len() != 5 {
                 return None;
             }
             let column = match &call.args[0] {
@@ -105,12 +121,17 @@ pub fn parse_text_search_request(filters: &[Expr]) -> Option<TextSearchRequest> 
                 Expr::Literal(ScalarValue::Boolean(Some(order_by)), _) => *order_by,
                 _ => return None,
             };
+            let force_exact = match &call.args[4] {
+                Expr::Literal(ScalarValue::Boolean(Some(force_exact)), _) => *force_exact,
+                _ => return None,
+            };
             Some(TextSearchRequest {
                 column,
                 query,
                 top_k,
                 order_by,
                 expose_score: false,
+                force_exact,
             })
         })
 }
@@ -139,7 +160,7 @@ impl ScalarUDFImpl for TextSearchMarkerUDF {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> DFResult<Vec<DataType>> {
-        if arg_types.len() != 4
+        if arg_types.len() != 5
             || !matches!(
                 arg_types[0],
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -147,9 +168,11 @@ impl ScalarUDFImpl for TextSearchMarkerUDF {
             || arg_types[1] != DataType::Utf8
             || arg_types[2] != DataType::Int64
             || arg_types[3] != DataType::Boolean
+            || arg_types[4] != DataType::Boolean
         {
             return Err(DataFusionError::Execution(
-                "__lakesoul_text_search expects (text, Utf8, Int64, Boolean)".to_string(),
+                "__lakesoul_text_search expects (text, Utf8, Int64, Boolean, Boolean)"
+                    .to_string(),
             ));
         }
         Ok(arg_types.to_vec())
@@ -553,13 +576,19 @@ mod tests {
 
     #[test]
     fn marker_roundtrips_through_filters() {
-        let expr = marker_expr("body", "hello world", 7, true);
+        let expr = marker_expr("body", "hello world", 7, true, true);
         assert!(is_marker_expr(&expr));
         let request = parse_text_search_request(&[expr]).unwrap();
         assert_eq!(request.column, "body");
         assert_eq!(request.query, "hello world");
         assert_eq!(request.top_k, 7);
         assert!(request.order_by);
+        assert!(request.force_exact);
+
+        let plain = marker_expr("body", "apple", 3, false, false);
+        let request = parse_text_search_request(&[plain]).unwrap();
+        assert!(!request.order_by);
+        assert!(!request.force_exact);
     }
 
     #[test]

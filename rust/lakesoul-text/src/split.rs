@@ -98,6 +98,16 @@ pub struct TextSplitEntry {
     /// rebuild instead of reusing a stale CDC proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdc_change_column: Option<String>,
+    /// True when this split was produced while the commit's append-only proof
+    /// held: a full non-CDC rebuild read the current rows in strictly
+    /// increasing primary-key order, or a delta build proved that the previous
+    /// commit was clean and every new primary key was absent from the earlier
+    /// splits.  A commit is dead-document-free for the multi-split PK/score
+    /// index-only fast path only when *every* split carries this flag.  Legacy
+    /// splits, CDC splits and any commit containing an overlapping or
+    /// unordered delta leave it false; exact rescoring remains their fallback.
+    #[serde(default)]
+    pub clean_chain: bool,
 }
 
 impl TextSplitEntry {
@@ -157,6 +167,72 @@ impl TextSplitEntry {
         self.covers_exactly(active_files, cdc_column.is_some())
             && self.matches_cdc_column(cdc_column)
     }
+}
+
+/// Whether a shard's splits exactly partition `active_files`, with every
+/// split matching the expected CDC identity.
+///
+/// Unlike [`TextSplitEntry::covers_exactly_for`], which proves one split over
+/// the whole file set, this accepts a sequence of non-empty, disjoint splits
+/// whose union is exactly `active_files`.  Prefix+tail hybrid uses it to prove
+/// that multiple incremental prefix splits cover every covered prefix file;
+/// stale rows inside those prefix splits are handled by exact rescoring, while
+/// CDC tables still require the single CDC-visible split proof and must not
+/// pass a CDC column here.  Ordering is ignored; duplicate files, empty splits,
+/// partial coverage, and CDC identity mismatches are rejected.
+pub fn splits_cover_exactly_for(
+    splits: &[TextSplitEntry],
+    active_files: &[String],
+    cdc_column: Option<&str>,
+) -> bool {
+    if splits.is_empty() || active_files.is_empty() {
+        return false;
+    }
+    let mut active = std::collections::HashSet::with_capacity(active_files.len());
+    if !active_files.iter().all(|file| active.insert(file.as_str())) {
+        return false;
+    }
+    let mut covered = std::collections::HashSet::with_capacity(active_files.len());
+    for split in splits {
+        if split.data_files.is_empty() || !split.matches_cdc_column(cdc_column) {
+            return false;
+        }
+        for file in &split.data_files {
+            if !active.contains(file.as_str()) || !covered.insert(file.as_str()) {
+                return false;
+            }
+        }
+    }
+    covered == active
+}
+
+/// Whether every split in a commit carries the append-only clean-chain proof.
+///
+/// The flag is recorded per split in commit order (base first, deltas after).
+/// A legacy or overlapping commit has at least one split without the proof, so
+/// it must keep the full-row exact-rescoring path.
+pub fn splits_form_clean_chain(splits: &[TextSplitEntry]) -> bool {
+    !splits.is_empty() && splits.iter().all(|split| split.clean_chain)
+}
+
+/// Whether `splits` prove exact, dead-document-free coverage of
+/// `active_files` for the PK/score index-only fast path.
+///
+/// Single-split commits keep the existing exact-cover trust (including legacy
+/// splits without [`TextSplitEntry::clean_chain`]).  Multi-split commits need a
+/// complete non-CDC clean chain in addition to exact file coverage; CDC tables
+/// still require their single CDC-visible split proof.
+pub fn text_index_only_cover(
+    splits: &[TextSplitEntry],
+    active_files: &[String],
+    cdc_column: Option<&str>,
+) -> bool {
+    if splits.len() == 1 {
+        return splits[0].covers_exactly_for(active_files, cdc_column);
+    }
+    cdc_column.is_none()
+        && splits_form_clean_chain(splits)
+        && splits_cover_exactly_for(splits, active_files, None)
 }
 
 impl CatalogSegment for TextSplitEntry {
@@ -424,6 +500,7 @@ impl TextSplitWriter {
             data_files: Vec::new(),
             cdc_visibility_complete: false,
             cdc_change_column: None,
+            clean_chain: false,
         })
     }
 }
@@ -852,6 +929,7 @@ mod tests {
             data_files: vec!["a".to_string(), "b".to_string()],
             cdc_visibility_complete: false,
             cdc_change_column: None,
+            clean_chain: false,
         };
         let active = vec!["b".to_string(), "a".to_string()];
         assert!(entry.covers_exactly(&active, false));
@@ -878,6 +956,7 @@ mod tests {
             data_files: active.clone(),
             cdc_visibility_complete: true,
             cdc_change_column: Some("op".to_string()),
+            clean_chain: false,
         };
         assert!(cdc_entry.covers_exactly_for(&active, Some("op")));
         assert!(!cdc_entry.covers_exactly_for(&active, Some("rowKinds")));
@@ -899,6 +978,100 @@ mod tests {
         };
         assert!(non_cdc.covers_exactly_for(&active, None));
         assert!(!non_cdc.covers_exactly_for(&active, Some("op")));
+    }
+
+    #[test]
+    fn multi_split_exact_cover_requires_disjoint_full_coverage() {
+        let active = vec!["c".to_string(), "a".to_string(), "b".to_string()];
+        let entry = |files: &[&str]| TextSplitEntry {
+            split_id: "s".to_string(),
+            filename: "s.split".to_string(),
+            num_docs: 1,
+            file_size: 2,
+            format_version: SPLIT_FORMAT_VERSION,
+            data_files: files.iter().map(|file| file.to_string()).collect(),
+            cdc_visibility_complete: false,
+            cdc_change_column: None,
+            clean_chain: false,
+        };
+        let base = entry(&["a", "b"]);
+        let delta = entry(&["c"]);
+        assert!(splits_cover_exactly_for(
+            &[base.clone(), delta.clone()],
+            &active,
+            None
+        ));
+        // Ordering is ignored.
+        assert!(splits_cover_exactly_for(
+            &[delta.clone(), base.clone()],
+            &active,
+            None
+        ));
+        // A missing file, duplicate file, empty split, or partially covered
+        // union is not an exact prefix proof.
+        assert!(!splits_cover_exactly_for(&[base.clone()], &active, None));
+        let duplicate = entry(&["a", "c"]);
+        assert!(!splits_cover_exactly_for(
+            &[entry(&["a", "b"]), duplicate],
+            &active,
+            None
+        ));
+        assert!(!splits_cover_exactly_for(
+            &[base.clone(), entry(&[]), delta.clone()],
+            &active,
+            None
+        ));
+        assert!(!splits_cover_exactly_for(
+            &[base.clone(), entry(&["d"])],
+            &active,
+            None
+        ));
+        assert!(!splits_cover_exactly_for(&[], &active, None));
+        assert!(!splits_cover_exactly_for(
+            &[base.clone(), delta.clone()],
+            &[
+                "a".to_string(),
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string()
+            ],
+            None
+        ));
+        // Non-CDC splits cannot satisfy a CDC identity and legacy CDC splits
+        // cannot satisfy a non-CDC identity.
+        let cdc = TextSplitEntry {
+            cdc_visibility_complete: true,
+            cdc_change_column: Some("op".to_string()),
+            ..delta.clone()
+        };
+        assert!(!splits_cover_exactly_for(
+            &[base.clone(), cdc.clone()],
+            &active,
+            Some("op")
+        ));
+        assert!(!splits_cover_exactly_for(
+            &[base.clone(), cdc.clone()],
+            &active,
+            None
+        ));
+        // The helper itself can prove a matching CDC identity; CDC query
+        // paths still require a single full-cover split and never call it for
+        // multi-split CDC commits.
+        let cdc_base = TextSplitEntry {
+            cdc_visibility_complete: true,
+            cdc_change_column: Some("op".to_string()),
+            ..base
+        };
+        assert!(splits_cover_exactly_for(
+            &[cdc_base.clone(), cdc.clone()],
+            &active,
+            Some("op")
+        ));
+        assert!(!splits_cover_exactly_for(
+            &[cdc_base, cdc],
+            &active,
+            Some("rowKinds")
+        ));
     }
 
     #[test]
@@ -926,6 +1099,7 @@ mod tests {
             data_files: Vec::new(),
             cdc_visibility_complete: false,
             cdc_change_column: None,
+            clean_chain: false,
             split_id: "abc".to_string(),
             filename: "abc.split".to_string(),
             num_docs: 1,
@@ -934,5 +1108,80 @@ mod tests {
         };
         assert_eq!(entry.filename(), "abc.split");
         assert_eq!(entry.sort_key(), (0, 0));
+    }
+
+    #[test]
+    fn clean_multi_split_cover_requires_every_split_proven() {
+        let active = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let entry = |files: &[&str], clean: bool| TextSplitEntry {
+            split_id: "s".to_string(),
+            filename: "s.split".to_string(),
+            num_docs: 1,
+            file_size: 2,
+            format_version: SPLIT_FORMAT_VERSION,
+            data_files: files.iter().map(|file| file.to_string()).collect(),
+            cdc_visibility_complete: false,
+            cdc_change_column: None,
+            clean_chain: clean,
+        };
+        let legacy_single = entry(&["a", "b", "c"], false);
+        assert!(
+            text_index_only_cover(&[legacy_single], &active, None),
+            "single-split legacy commits keep the existing exact-cover trust"
+        );
+
+        let base = entry(&["a", "b"], true);
+        let delta = entry(&["c"], true);
+        assert!(splits_form_clean_chain(&[base.clone(), delta.clone()]));
+        assert!(text_index_only_cover(
+            &[base.clone(), delta.clone()],
+            &active,
+            None
+        ));
+
+        // Any unproven split (overlapping/legacy delta) disables the
+        // multi-split fast path even when file coverage is exact.
+        let mut dirty_delta = delta.clone();
+        dirty_delta.clean_chain = false;
+        assert!(!splits_form_clean_chain(&[
+            base.clone(),
+            dirty_delta.clone()
+        ]));
+        assert!(!text_index_only_cover(
+            &[base.clone(), dirty_delta],
+            &active,
+            None
+        ));
+
+        // CDC commits never use the multi-split clean-chain path.
+        let mut cdc_base = base.clone();
+        cdc_base.cdc_visibility_complete = true;
+        cdc_base.cdc_change_column = Some("op".to_string());
+        let mut cdc_delta = delta.clone();
+        cdc_delta.cdc_visibility_complete = true;
+        cdc_delta.cdc_change_column = Some("op".to_string());
+        assert!(!text_index_only_cover(
+            &[cdc_base, cdc_delta],
+            &active,
+            Some("op")
+        ));
+
+        // Exact file coverage is still required.
+        assert!(!text_index_only_cover(
+            &[base.clone(), entry(&["b"], true)],
+            &active,
+            None
+        ));
+        assert!(!splits_form_clean_chain(&[]));
+    }
+
+    #[test]
+    fn legacy_split_json_defaults_clean_chain_to_false() {
+        let legacy: TextSplitEntry = serde_json::from_str(
+            r#"{"split_id":"s","filename":"s.split","num_docs":1,"file_size":2,"format_version":1,"data_files":["a"],"cdc_visibility_complete":false}"#,
+        )
+        .unwrap();
+        assert!(!legacy.clean_chain);
+        assert!(!splits_form_clean_chain(std::slice::from_ref(&legacy)));
     }
 }

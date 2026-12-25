@@ -285,6 +285,55 @@ async fn scores_are_exposed_and_stale_candidates_dropped() {
     assert!(rows[0].1 > 0.0);
 }
 
+/// Identical documents in different splits must get the same BM25 score:
+/// all splits of one shard are scored against one statistics set, not
+/// against the local statistics of the split they happen to live in.
+#[tokio::test]
+async fn multi_split_scores_share_one_bm25_statistics_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().to_string_lossy().into_owned();
+
+    let first_files = write(
+        &prefix,
+        &batch(&[
+            (1, "apple banana"),
+            (2, "apple banana"),
+            (3, "apple banana"),
+        ]),
+    )
+    .await;
+    let second_files = write(&prefix, &batch(&[(4, "apple banana")])).await;
+    let index_prefix = format!("{prefix}/_text_index/body/-5/0");
+    let first = build_split(&index_prefix, first_files.clone()).await;
+    let second = build_split(&index_prefix, second_files.clone()).await;
+    let mut resolved = first.clone();
+    let mut segments = first.segments.as_array().cloned().unwrap_or_default();
+    segments.extend(second.segments.as_array().cloned().unwrap_or_default());
+    resolved.segments = serde_json::Value::Array(segments);
+
+    let all_files: Vec<String> = first_files.into_iter().chain(second_files).collect();
+    let target = Arc::new(Schema::new(vec![Field::new("id", DataType::UInt64, false)]));
+    let (_, rows) =
+        read_scored(&prefix, all_files, target, "apple", vec![resolved]).await;
+    assert_eq!(
+        rows.len(),
+        4,
+        "all matching rows must be returned: {rows:?}"
+    );
+    let min = rows
+        .iter()
+        .map(|(_, score)| *score)
+        .fold(f32::INFINITY, f32::min);
+    let max = rows
+        .iter()
+        .map(|(_, score)| *score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max - min < 1e-6,
+        "identical documents in different splits must share BM25 statistics: {rows:?}"
+    );
+}
+
 /// The split of the inserted data is stale for the updated row: the index
 /// candidate must be verified against the current text and dropped.
 #[tokio::test]
@@ -403,4 +452,117 @@ async fn projected_text_column_is_preserved() {
             .unwrap();
         assert_eq!(texts.value(0), "hello world");
     }
+}
+
+/// Read index-only `(id, score)` rows, optionally excluding tail-touched PKs.
+async fn read_index_only_scores(
+    prefix: &str,
+    files: Vec<String>,
+    target: SchemaRef,
+    top_k: usize,
+    excluded: Option<&str>,
+) -> Vec<(u64, f32)> {
+    let resolved =
+        build_split(&format!("{prefix}/_text_index/body/-5/0"), files.clone()).await;
+    let mut builder = LakeSoulIOConfig::builder()
+        .with_prefix(prefix.to_string())
+        .with_files(files)
+        .with_schema(target)
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_thread_num(1)
+        .with_batch_size(8)
+        .with_option("text_search_column", "body")
+        .with_option("text_search_query", "apple")
+        .with_option("text_search_top_k", top_k.to_string())
+        .with_option("text_search_scores", "true")
+        .with_option("text_search_index_only", "true")
+        .with_option("text_search_expected_tokenizer", "jieba")
+        .with_option("text_search_expected_positions", "true")
+        .with_option("text_search_expected_stored", "false")
+        .with_resolved_index_shards(vec![resolved]);
+    if let Some(excluded) = excluded {
+        builder = builder.with_option("text_search_excluded_pks", excluded);
+    }
+    let mut reader = LakeSoulReader::new(builder.build()).unwrap();
+    reader.start().await.unwrap();
+    let mut rows = Vec::new();
+    while let Some(record) = reader.next_rb().await {
+        let record = record.unwrap();
+        let ids = record
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let scores = record
+            .column_by_name(TEXT_SCORE_FIELD)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        for row in 0..record.num_rows() {
+            rows.push((ids.value(row), scores.value(row)));
+        }
+    }
+    rows.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    rows
+}
+
+/// The internal tail-touched exclusion option removes PKs inside the index
+/// collector before top-k truncation: excluding the best candidate must
+/// return the next-best document, not an empty result or a short top-k.
+#[tokio::test]
+async fn excluded_primary_keys_are_filtered_before_index_only_top_k() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path().to_string_lossy().into_owned();
+    let files = write(
+        &prefix,
+        &batch(&[
+            (1, "apple"),
+            (2, "apple apple"),
+            (3, "apple apple apple apple apple"),
+        ]),
+    )
+    .await;
+    let target = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new(TEXT_SCORE_FIELD, DataType::Float32, true),
+    ]));
+    let all =
+        read_index_only_scores(&prefix, files.clone(), target.clone(), 3, None).await;
+    assert_eq!(
+        all.len(),
+        3,
+        "all three documents must be candidates: {all:?}"
+    );
+    let top_id = all[0].0;
+    let second_id = all[1].0;
+    assert!(
+        all[0].1 > all[1].1,
+        "candidates need distinct scores: {all:?}"
+    );
+
+    let excluded = read_index_only_scores(
+        &prefix,
+        files.clone(),
+        target.clone(),
+        1,
+        Some(&top_id.to_string()),
+    )
+    .await;
+    assert_eq!(
+        excluded.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![second_id],
+        "the excluded top candidate must not consume the single top-k slot: {excluded:?}"
+    );
+
+    let all_excluded =
+        read_index_only_scores(&prefix, files, target, 1, Some("1,2,3")).await;
+    assert!(all_excluded.is_empty(), "all-excluded query must be empty");
 }

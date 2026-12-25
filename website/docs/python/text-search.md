@@ -4,17 +4,17 @@ sidebar_position: 8
 
 # Text Search
 
-LakeSoul provides full-text search built on a **Tantivy** index. The index is stored on the same object store as the table data, is built incrementally as data is written, and is queried through the scan API, through Daft, or through the DataFusion SQL engine.
+LakeSoul provides full-text search built on a **Tantivy** index. The index is stored on the same object store as the table data, is built and maintained asynchronously by the background maintenance worker, and is queried through the scan API, through Daft, or through the DataFusion SQL engine.
 
-Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score queries where one split covers every active file of the bucket and the analyzer configuration matches, the exact-cover fast path returns candidates and scores directly from the index. CDC tables qualify when the split was built from CDC-visible rows (delete tombstones filtered after merge-on-read); CDC writes rebuild the shard from the complete active snapshot into one such split. Legacy/delta/multi-split indexes, payload projections and extra filters still use verification.
+Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score queries where one split covers every active file of the bucket and the analyzer configuration matches, the exact-cover fast path returns candidates and scores directly from the index. CDC tables qualify when the split was built from CDC-visible rows (delete tombstones filtered after merge-on-read); CDC maintenance rebuilds the shard from the complete active snapshot into one such split. Legacy/delta/multi-split indexes, payload projections and extra filters still use verification.
 
 The Python SDK supports:
 
 - declaring text columns at table creation;
-- automatically building/updating the index — and compacting drifted shards — after `write_arrow` and `write_daft`;
+- committing data through `write_arrow`, `write_daft` and `write_ray`; writes never build or compact secondary indexes — the unified `lakesoul index_maintenance` worker updates the index and compacts drifted shards asynchronously;
 - exact full-text filtering through `table.scan()` with `reader_options`;
 - text search through `lakesoul.daft.text_search`;
-- manual (re)building with `build_text_index()`.
+- explicit (re)building with `build_text_index()`.
 
 ## Declare text columns at table creation
 
@@ -107,32 +107,26 @@ text_index=[
 
 Stale splits are harmless for correctness — the exact verification pass drops their rows — and the rebuild removes them for good: splits are written with Tantivy `delete_term`, so only the newest version of each primary key survives in the new split.
 
-## Automatic index build on write
+## Deferred index maintenance
 
-When a table has text index properties, `write_arrow` and `write_daft` build or update the index automatically after the files are committed, and compact the shards that drifted. Each write appends a **delta split** for the new files, so repeated writes are incremental.
+Every Python write path (`write_arrow`, `write_daft`, `write_ray`) commits data only; none of them builds or compacts text or vector index shards. Automatic maintenance is deferred to the unified background worker (`lakesoul index_maintenance`), which builds the index over the new files, compacts shards whose delta/base ratio exceeds `max_delta_ratio`, and rebuilds CDC-touched shards from their full active files. New files append a **delta split**, so repeated catch-ups are incremental. While a shard is pending, queries fall back to exact scan or the pending-tail hybrid, so data is searchable correctly before catch-up completes.
 
-Text-index maintenance runs in the caller's tenant session: the RBAC ledger policies keep text-kind `index_shard` / `index_commit` rows writable by the tenant that owns the table, while vector-index publication is service-owned. See [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
-
-```python
-table.write_arrow(batch1)  # first write: builds the base index
-table.write_arrow(batch2)  # second write: incremental delta split
-```
-
-Pass `auto_build_index=False` to skip the index work for a particular write:
+Automatic text and vector maintenance runs in the service-role worker: the RBAC ledger policies keep text-kind `index_shard` / `index_commit` rows writable by the tenant that owns the table, while vector-kind rows and the `text_maintenance_queue` are service-owned. Explicit `build_text_index()` runs in the caller's session; vector publication always requires the metadata owner or a `BYPASSRLS` role. See [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
 ```python
-table.write_arrow(batch, auto_build_index=False)
+table.write_arrow(batch1)  # commits data only
+table.write_arrow(batch2)  # commits data only
+# run the maintenance worker (or build_text_index()) to publish the index
 ```
 
-`write_daft` builds the index in a distributed manner: the new files are grouped by `(partition, hash bucket)` and each shard is built through a Daft `@daft.cls` actor-pool UDF. Compaction of drifted shards then runs in the driver process. The skip flag keeps its legacy name there:
+`auto_build_index` / `auto_build_vector_index` are kept for source compatibility and are no-ops:
 
 ```python
-table.write_daft(rows, auto_build_vector_index=False)
+table.write_arrow(batch, auto_build_index=False)   # accepted; writes are always deferred
+table.write_daft(rows, auto_build_vector_index=False)  # accepted; no-op
 ```
 
-`write_ray` does **not** build secondary indexes. Call `build_text_index()` explicitly after a Ray write, or write through `write_arrow`/`write_daft`.
-
-For tables created before this feature existed, or to build the index without writing, call `build_text_index()`. Parameters default to the table properties and can be overridden:
+For an explicit distributed catch-up, `lakesoul.daft.index_build.build_index_daft(table, result)` still runs the Daft actor-pool UDF over the new files and compacts drifted shards; normal writes never call it. To build or rebuild the index directly, call `build_text_index()`. Parameters default to the table properties and can be overridden:
 
 ```python
 table.build_text_index()                          # all configured columns, properties' params
@@ -287,7 +281,7 @@ Plain query text is analyzed into terms that are OR-combined (each term contribu
 - A split is one immutable Tantivy index bundled into a single object (`{split_id}.split`): the Tantivy files followed by a JSON footer with per-file offsets and CRCs. Readers materialize splits into a local cache and open them read-only.
 - A search collects the per-split BM25 top-k and merges them by primary key (keeping the best score); the reader injects the candidate ids as a `pk IN (...)` filter, and the verification pass re-checks each candidate's current text — after merge-on-read resolved row versions and dropped CDC delete tombstones — before the rows are returned.
 - The BM25 score of every candidate travels with it and is attached to the rows that pass verification, so `text_search_scores` and the Daft ranking compare the same scores that selected the candidates.
-- Index maintenance is best-effort after a committed write: it never blocks the data write, and a failed build or compaction leaves the previous index (and correctness) intact.
+- Index maintenance runs asynchronously after the data commit: it never blocks or fails the data write, and a failed worker build or compaction leaves the previous index (and correctness) intact while the worker retries with backoff.
 - The index directory follows the data lifecycle: automatic GC removes generations that have been superseded for longer than `gc_grace_seconds`, keeping `gc_keep_generations` generations.
 
 ## Limitations
@@ -296,8 +290,8 @@ Plain query text is analyzed into terms that are OR-combined (each term contribu
 - `text_score` in SQL requires a `text_match` filter and a finite `LIMIT`; outside that shape read scores through `text_search_scores` or Daft's `with_score=True`.
 - Multiple text columns require an explicit `text_search_column`/`column`.
 - Phrase queries require `with_positions=true` (the default); with positions disabled only term/boolean queries are available.
-- `write_ray` does not build or update secondary indexes; use `build_text_index()`.
-- CDC tables rebuild each touched shard from all active files on every write (Phase 1: full snapshot rebuild, no incremental delta/mutation chain). Legacy/delta/multi-split CDC indexes, time-travel snapshots whose active files differ from the current split coverage, and all-delete shards that produce no split fall back to verified row reads.
+- No write path builds or updates secondary indexes; use the maintenance worker or `build_text_index()`.
+- CDC tables rebuild each touched shard from all active files on every maintenance catch-up (Phase 1: full snapshot rebuild, no incremental delta/mutation chain). Legacy/delta/multi-split CDC indexes, time-travel snapshots whose active files differ from the current split coverage, and all-delete shards that produce no split fall back to verified row reads.
 - The index is currently reachable from the Python SDK/Daft and from the DataFusion SQL engine; Spark/Flink integration is not exposed yet.
 
 ## See also

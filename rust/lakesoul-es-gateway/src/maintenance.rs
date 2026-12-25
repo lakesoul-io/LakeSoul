@@ -4,10 +4,10 @@
 
 //! Deferred secondary-index maintenance.
 //!
-//! With `index_build = "deferred"` writes only commit data; this task builds
-//! the pending index shards on a fixed interval, so write latency no longer
-//! includes index construction.  Searches keep read-your-writes visibility by
-//! scanning the pending data files (see `search.rs`).
+//! Writes only commit data; this task builds the pending index shards on a
+//! fixed interval, so write latency does not include index construction.
+//! Searches keep read-your-writes visibility by scanning the pending data
+//! files (see `search.rs`).
 
 use std::sync::Arc;
 use std::time::Duration;

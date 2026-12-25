@@ -11,7 +11,9 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Float32Array, RecordBatch, StringArray, UInt64Array};
+use arrow::array::{
+    Array, Float32Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::context::SessionContext;
@@ -23,8 +25,9 @@ use lakesoul_metadata::MetaDataClient;
 use crate::cli::CoreArgs;
 use crate::lakesoul_table::LakeSoulTable;
 use crate::tests::{
-    create_cdc_table_with_text_index, create_cdc_table_with_text_index_mode,
-    create_table_with_text_index, create_table_with_text_index_mode,
+    catch_up_text_index, create_cdc_table_with_text_index,
+    create_cdc_table_with_text_index_mode, create_table_with_text_index,
+    create_table_with_text_index_mode,
 };
 
 fn text_schema() -> SchemaRef {
@@ -67,6 +70,49 @@ fn batch(rows: &[(u64, &str)]) -> RecordBatch {
     .unwrap()
 }
 
+fn int64_text_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+    ]))
+}
+
+fn int64_batch(rows: &[(i64, &str)]) -> RecordBatch {
+    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    let texts: Vec<&str> = rows.iter().map(|(_, text)| *text).collect();
+    RecordBatch::try_new(
+        int64_text_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(texts)),
+        ],
+    )
+    .unwrap()
+}
+
+fn tagged_text_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("tag", DataType::Utf8, true),
+    ]))
+}
+
+fn tagged_batch(rows: &[(u64, &str, &str)]) -> RecordBatch {
+    let ids: Vec<u64> = rows.iter().map(|(id, _, _)| *id).collect();
+    let bodies: Vec<&str> = rows.iter().map(|(_, body, _)| *body).collect();
+    let tags: Vec<&str> = rows.iter().map(|(_, _, tag)| *tag).collect();
+    RecordBatch::try_new(
+        tagged_text_schema(),
+        vec![
+            Arc::new(UInt64Array::from(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(tags)),
+        ],
+    )
+    .unwrap()
+}
+
 fn cdc_text_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::UInt64, false),
@@ -83,6 +129,29 @@ fn cdc_batch(rows: &[(u64, &str, &str)]) -> RecordBatch {
         cdc_text_schema(),
         vec![
             Arc::new(UInt64Array::from(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(ops)),
+        ],
+    )
+    .unwrap()
+}
+
+fn cdc_int64_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("op", DataType::Utf8, true),
+    ]))
+}
+
+fn cdc_int64_batch(rows: &[(i64, &str, &str)]) -> RecordBatch {
+    let ids: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+    let bodies: Vec<&str> = rows.iter().map(|(_, body, _)| *body).collect();
+    let ops: Vec<&str> = rows.iter().map(|(_, _, op)| *op).collect();
+    RecordBatch::try_new(
+        cdc_int64_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
             Arc::new(StringArray::from(bodies)),
             Arc::new(StringArray::from(ops)),
         ],
@@ -184,6 +253,27 @@ fn split_count(table_name: &str) -> usize {
     count
 }
 
+/// Latest committed text shard view for a single-bucket test table.
+async fn latest_text_commit(
+    client: &Arc<MetaDataClient>,
+    table_name: &str,
+) -> lakesoul_metadata::index_catalog::IndexCommitView<lakesoul_text::TextSplitEntry> {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("text index commit")
+}
+
 async fn explain_plan(ctx: &Arc<SessionContext>, sql: &str) -> String {
     let df = ctx.sql(sql).await.unwrap();
     let batches = df.collect().await.unwrap();
@@ -217,6 +307,29 @@ async fn query_ids(ctx: &Arc<SessionContext>, sql: &str) -> Vec<u64> {
     ids
 }
 
+/// Collect `(id, score)` pairs preserving the result order.
+async fn query_id_scores(ctx: &Arc<SessionContext>, sql: &str) -> Vec<(u64, f32)> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let scores = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((ids.value(row), scores.value(row)));
+        }
+    }
+    rows
+}
+
 /// Collect the first column preserving the result order.
 async fn query_ids_in_order(ctx: &Arc<SessionContext>, sql: &str) -> Vec<u64> {
     let df = ctx.sql(sql).await.unwrap();
@@ -227,6 +340,158 @@ async fn query_ids_in_order(ctx: &Arc<SessionContext>, sql: &str) -> Vec<u64> {
             .column(0)
             .as_any()
             .downcast_ref::<UInt64Array>()
+            .unwrap();
+        ids.extend(values.values().iter().copied());
+    }
+    ids
+}
+
+/// Collect `(id, body, score)` triples preserving the result order for
+/// wide-projection queries that also expose the text score.
+async fn query_id_body_scores(
+    ctx: &Arc<SessionContext>,
+    sql: &str,
+) -> Vec<(u64, String, f32)> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let bodies = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let scores = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let body = if bodies.is_null(row) {
+                String::new()
+            } else {
+                bodies.value(row).to_string()
+            };
+            rows.push((ids.value(row), body, scores.value(row)));
+        }
+    }
+    rows
+}
+
+/// Collect the first (body-only) column sorted, for projection comparisons.
+async fn query_bodies(ctx: &Arc<SessionContext>, sql: &str) -> Vec<String> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut bodies = Vec::new();
+    for batch in &batches {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            bodies.push(if values.is_null(row) {
+                String::new()
+            } else {
+                values.value(row).to_string()
+            });
+        }
+    }
+    bodies.sort();
+    bodies
+}
+
+/// Collect every projected cell as a string, preserving result order, so
+/// wide-projection tests can compare arbitrary column subsets.
+async fn query_rows_as_strings(ctx: &Arc<SessionContext>, sql: &str) -> Vec<Vec<String>> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let mut cells = Vec::with_capacity(batch.num_columns());
+            for col in batch.columns() {
+                cells.push(array_value_to_string(col.as_ref(), row).unwrap_or_default());
+            }
+            rows.push(cells);
+        }
+    }
+    rows
+}
+
+/// Collect `(id, body)` pairs sorted by id for wide-projection assertions.
+async fn query_id_bodies(ctx: &Arc<SessionContext>, sql: &str) -> Vec<(u64, String)> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let bodies = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let body = if bodies.is_null(row) {
+                String::new()
+            } else {
+                bodies.value(row).to_string()
+            };
+            rows.push((ids.value(row), body));
+        }
+    }
+    rows.sort_by_key(|(id, _)| *id);
+    rows
+}
+
+/// Collect `(id, body)` pairs for signed primary keys, sorted by id.
+async fn query_id_bodies_i64(ctx: &Arc<SessionContext>, sql: &str) -> Vec<(i64, String)> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let bodies = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let body = if bodies.is_null(row) {
+                String::new()
+            } else {
+                bodies.value(row).to_string()
+            };
+            rows.push((ids.value(row), body));
+        }
+    }
+    rows.sort_by_key(|(id, _)| *id);
+    rows
+}
+
+/// Collect the signed first column preserving the result order.
+async fn query_ids_i64_in_order(ctx: &Arc<SessionContext>, sql: &str) -> Vec<i64> {
+    let df = ctx.sql(sql).await.unwrap();
+    let batches = df.collect().await.unwrap();
+    let mut ids = Vec::new();
+    for batch in &batches {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
             .unwrap();
         ids.extend(values.values().iter().copied());
     }
@@ -253,7 +518,8 @@ async fn sql_text_search_is_exact_over_upserts() {
     .await
     .unwrap();
 
-    // The write path auto-builds the text index from the new files.
+    // Automatic maintenance is deferred-only: catch the shard up the way the
+    // maintenance worker does before querying the published index.
     LakeSoulTable::for_name(table_name)
         .await
         .unwrap()
@@ -264,6 +530,7 @@ async fn sql_text_search_is_exact_over_upserts() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
     assert!(split_count(table_name) > 0, "text index was not built");
 
     let ctx =
@@ -291,6 +558,7 @@ async fn sql_text_search_is_exact_over_upserts() {
         .execute_upsert(batch(&[(1, "cherry tart")]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
     let sql = format!("select id from {base} where text_match(body, 'apple') limit 10");
     assert!(
         query_ids(&ctx, &sql).await.is_empty(),
@@ -308,6 +576,131 @@ async fn sql_text_search_is_exact_over_upserts() {
         "no-LIMIT query must fall back:\n{explain}"
     );
     assert_eq!(query_ids(&ctx, &sql).await, vec![2]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn int64_negative_primary_key_wide_projection_matches_exact() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_i64_wide_hybrid";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(int64_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(int64_batch(&[
+            (-3, "apple"),
+            (-2, "apple"),
+            (-1, "apple"),
+            (0, "apple"),
+            (1, "banana"),
+            (2, "cherry"),
+            (3, "banana"),
+        ]))
+        .await
+        .unwrap();
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    // Tail updates include negative keys, an empty-text update and a new
+    // positive key.  The clean prefix stays indexed; the tail is exact.
+    table
+        .execute_upsert(int64_batch(&[
+            (-2, "cherry"),
+            (-1, ""),
+            (1, "cherry"),
+            (4, "apple"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let wide = |term: &str, residual: bool| {
+        let residual = if residual { " and id >= -100" } else { "" };
+        format!(
+            "select id, body from {base} where text_match(body, '{term}'){residual} \
+             order by text_score(body, '{term}') desc limit 20"
+        )
+    };
+    // The residual predicate forces the exact whole-query fallback over the
+    // same visible rows, providing the reference current bodies.
+    for term in ["apple", "cherry", "banana"] {
+        let hybrid = query_id_bodies_i64(&ctx, &wide(term, false)).await;
+        let exact = query_id_bodies_i64(&ctx, &wide(term, true)).await;
+        assert_eq!(
+            hybrid, exact,
+            "signed-PK wide projection must match exact current rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_id_bodies_i64(&ctx, &wide("apple", false)).await,
+        vec![
+            (-3, "apple".to_string()),
+            (0, "apple".to_string()),
+            (4, "apple".to_string()),
+        ],
+        "wide materialisation must hide stale negative keys and expose the new row"
+    );
+    assert_eq!(
+        query_id_bodies_i64(&ctx, &wide("cherry", false)).await,
+        vec![
+            (-2, "cherry".to_string()),
+            (1, "cherry".to_string()),
+            (2, "cherry".to_string()),
+        ],
+        "wide materialisation must expose updated negative and positive keys"
+    );
+    assert_eq!(
+        query_ids_i64_in_order(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'cherry') \
+                 order by text_score(body, 'cherry') desc limit 10"
+            )
+        )
+        .await,
+        vec![-2, 1, 2],
+        "signed tie ordering must keep negative keys before positive keys"
+    );
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
@@ -340,17 +733,20 @@ async fn text_index_compacts_drifted_shards() {
     let table = LakeSoulTable::for_name(table_name).await.unwrap();
     for text in ["apple pie", "cherry tart", "date cake"] {
         table.execute_upsert(batch(&[(1, text)])).await.unwrap();
+        assert!(catch_up_text_index(&client, table_name).await > 0);
     }
-    // Three deltas: the latest split is 1/3 of the shard's documents.
+    // Three worker catch-ups build three deltas: the latest split is 1/3 of
+    // the shard's documents.
     assert_eq!(split_count(table_name), 3, "expected three delta splits");
 
-    // The fourth write pushes stale/fresh over max_delta_ratio=1.0 and the
-    // shard is rebuilt from every active file; `delete_term` keeps only the
-    // newest version of the row.
+    // The fourth write plus maintenance pushes stale/fresh over
+    // max_delta_ratio=1.0 and the shard is rebuilt from every active file;
+    // `delete_term` keeps only the newest version of the row.
     table
         .execute_upsert(batch(&[(1, "elderberry pie")]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     let files = client
         .get_data_files_by_table_name(table_name, "default")
@@ -371,6 +767,10 @@ async fn text_index_compacts_drifted_shards() {
     assert_eq!(
         view.segments[0].num_docs, 1,
         "only the newest row version may survive the rebuild"
+    );
+    assert!(
+        view.segments[0].clean_chain,
+        "a full non-CDC rebuild with no overlapping rows must establish the clean-chain proof"
     );
     assert!(
         view.generation >= 2,
@@ -405,8 +805,8 @@ async fn sql_text_search_orders_by_bm25() {
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
 
-    // A single shard so all documents share one BM25 statistics set: ranking
-    // across shards is approximate by design (per-split statistics).
+    // A single shard so all documents share one BM25 statistics set even
+    // when maintenance leaves several splits in the shard.
     let builder = LakeSoulIOConfigBuilder::new()
         .with_schema(text_schema())
         .with_primary_keys(vec!["id".to_string()])
@@ -430,6 +830,7 @@ async fn sql_text_search_orders_by_bm25() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
@@ -506,8 +907,9 @@ async fn sql_text_search_orders_by_bm25() {
 
     // Equal BM25 scores are ordered by primary key ascending so the global
     // top-k is deterministic (and matches the Python ordered scan). Rows 5 and
-    // 6 land in a new delta split, so their score is compared with separate
-    // split statistics; the tie between them must still resolve as 5, 6.
+    // 6 land in a new delta split, but all splits of this shard are scored
+    // against the same global statistics: rows 2, 5, and 6 tie with term
+    // frequency 2, so the tie resolves as 2, 5, 6 before row 3.
     LakeSoulTable::for_name(table_name)
         .await
         .unwrap()
@@ -521,7 +923,7 @@ async fn sql_text_search_orders_by_bm25() {
         "select id from {base} where text_match(body, 'apple') \
          order by text_score(body, 'apple') desc limit 5"
     );
-    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![2, 3, 5, 6]);
+    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![2, 5, 6, 3]);
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
@@ -554,6 +956,7 @@ async fn sql_text_match_uses_table_tokenizer() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
@@ -719,7 +1122,7 @@ async fn deferred_table_builds_pending_shards_out_of_band() {
     assert_eq!(
         split_count(table_name),
         0,
-        "deferred write must not build the text index inline"
+        "deferred write must not build the text index before the worker runs"
     );
 
     // The out-of-band builder picks up exactly the pending files, once.
@@ -753,6 +1156,5224 @@ async fn deferred_table_builds_pending_shards_out_of_band() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_target_build_is_scoped_to_column_and_partition() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_deferred_target";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("2");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        0,
+        "deferred write must not build the text index before the worker runs"
+    );
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+
+    // Unknown columns and partitions are no-ops for this target.
+    for (column, partition) in [
+        ("title".to_string(), partition_desc.clone()),
+        ("body".to_string(), "missing-partition".to_string()),
+    ] {
+        let built =
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client.clone(),
+                table_info.clone(),
+                Default::default(),
+                column,
+                partition,
+            )
+            .await
+            .unwrap();
+        assert_eq!(built, 0);
+    }
+
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0, "targeted build must catch up the pending shard");
+    assert!(split_count(table_name) > 0, "text index split missing");
+
+    let again =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, 0, "a covered target must not be built again");
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let sql = format!(
+        "select id from \"lakesoul\".default.{table_name} \
+         where text_match(body, 'apple') limit 10"
+    );
+    assert_eq!(query_ids(&ctx, &sql).await, vec![1]);
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_target_health_tracks_coverage_and_analyzer_changes() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_target_health";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    // Before the first commit there is no partition and no active shard, so
+    // there is nothing a target could need to cover.
+    let empty = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        "",
+    )
+    .await
+    .unwrap();
+    assert!(
+        empty.is_caught_up(),
+        "empty target must be healthy: {empty:?}"
+    );
+    assert_eq!(empty.active_shards, 0);
+    assert!(!empty.partition_present);
+
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !health.is_caught_up() && health.active_shards == 1 && health.pending_shards == 1,
+        "an unbuilt shard must be reported pending: {health:?}"
+    );
+
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.is_caught_up() && health.pending_shards == 0,
+        "a completed build must satisfy the health gate: {health:?}"
+    );
+
+    // A new data version without a matching catch-up reopens the target.
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[(3, "apple tart")]))
+        .await
+        .unwrap();
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !health.is_caught_up() && health.pending_shards == 1,
+        "new active files must fail the health gate until caught up: {health:?}"
+    );
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.is_caught_up(),
+        "catch-up must close the health gap: {health:?}"
+    );
+
+    // An analyzer change needs a full rebuild even when the file set is
+    // unchanged; the health gate sees the header mismatch as pending work.
+    let mut new_configs = text_configs();
+    new_configs[0].params.tokenizer = "default".to_string();
+    let mut properties: serde_json::Value =
+        serde_json::from_str(&table_info.properties).unwrap();
+    properties["text_index_columns"] = serde_json::Value::String(
+        crate::text_index::text_index_columns_to_json(&new_configs),
+    );
+    client
+        .update_table_properties(&table_info.table_id, &properties.to_string())
+        .await
+        .unwrap();
+    let changed_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("changed table info");
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &changed_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !health.is_caught_up() && health.pending_shards == 1,
+        "an analyzer mismatch must be reported pending by the health gate: {health:?}"
+    );
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            changed_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(rebuilt > 0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &changed_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.is_caught_up(),
+        "the analyzer rebuild must satisfy the health gate: {health:?}"
+    );
+
+    let unknown_column = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &changed_info,
+        "missing",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !unknown_column.configured && !unknown_column.is_caught_up(),
+        "a removed target must not be reported caught up: {unknown_column:?}"
+    );
+    let unknown_partition = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &changed_info,
+        "body",
+        "no-such-partition",
+    )
+    .await
+    .unwrap();
+    assert!(
+        unknown_partition.configured && !unknown_partition.partition_present,
+        "a removed partition is reported as absent: {unknown_partition:?}"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_target_health_requires_cdc_exact_cover() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_target_health_cdc";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+        ]))
+        .await
+        .unwrap();
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !health.is_caught_up() && health.pending_shards == 1,
+        "CDC target needs a visible exact-cover split: {health:?}"
+    );
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.is_caught_up(),
+        "CDC build must prove the current active files: {health:?}"
+    );
+
+    // Additional CDC versions are not covered until rebuilt into one visible
+    // exact-cover split, and only then does the health gate pass.
+    table
+        .execute_upsert(cdc_batch(&[(1, "cherry tart", "update")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(2, "banana bread", "delete")]))
+        .await
+        .unwrap();
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !health.is_caught_up(),
+        "new CDC files must fail the health gate: {health:?}"
+    );
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(rebuilt > 0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.is_caught_up(),
+        "rebuilt CDC split must satisfy the health gate: {health:?}"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_unbuilt_target_filter_query_falls_back_to_exact_scan() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_unbuilt_fallback";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // Several hash buckets: every bucket has data files but no index commit.
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[
+            (1, "apple pie"),
+            (2, "apple tart"),
+            (3, "banana"),
+            (4, "apple"),
+            (5, "cherry apple"),
+            (6, "banana bread"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        0,
+        "deferred write must not build the text index"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+
+    // Before the first build there is no index to inject candidates from.
+    // An unordered filter query must scan the rows exactly instead of
+    // producing an empty result.
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 10"
+    );
+    assert_eq!(query_ids(&ctx, &sql).await, vec![1, 2, 4, 5]);
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') and id > 3 \
+         order by id limit 10"
+    );
+    assert_eq!(
+        query_ids(&ctx, &sql).await,
+        vec![4, 5],
+        "residual predicates must run before LIMIT on the fallback scan"
+    );
+
+    // A score-ordered query must still return the exact global ranking before
+    // the first build.  With no index it falls back to scoring all visible
+    // rows, and residual filters still run before LIMIT.
+    let ordered = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered).await,
+        vec![4, 1, 2, 5],
+        "unbuilt index score queries must fall back to exact global scoring"
+    );
+    let top_one = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 1"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &top_one).await,
+        vec![4],
+        "the exact fallback must still honour a LIMIT without residual filters"
+    );
+    let no_match = format!(
+        "select id from {base} where text_match(body, 'zzz') \
+         order by text_score(body, 'zzz') desc limit 10"
+    );
+    assert!(
+        query_ids_in_order(&ctx, &no_match).await.is_empty(),
+        "an exact score fallback with no matching rows must return an empty result"
+    );
+    let strict = format!(
+        "select id from {base} where text_match(body, 'apple') and id > 3 \
+         order by text_score(body, 'apple') desc limit 1"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &strict).await,
+        vec![4],
+        "residual predicates must run before LIMIT on the exact score fallback"
+    );
+    let scored = format!(
+        "select id, text_score(body, 'apple') as score from {base} \
+         where text_match(body, 'apple') order by score desc limit 2"
+    );
+    let rows = query_id_scores(&ctx, &scored).await;
+    assert_eq!(
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![4, 1],
+        "score projection must follow the exact fallback ranking"
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, score)| score.is_finite() && *score > 0.0),
+        "exact fallback must project real BM25 scores: {rows:?}"
+    );
+    let strict_scored = format!(
+        "select id, text_score(body, 'apple') as score from {base} \
+         where text_match(body, 'apple') and id > 3 \
+         order by score desc limit 1"
+    );
+    let rows = query_id_scores(&ctx, &strict_scored).await;
+    assert_eq!(
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![4],
+        "residual predicates must run before LIMIT with score projection too"
+    );
+    assert!(rows[0].1.is_finite() && rows[0].1 > 0.0);
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0, "deferred build must create the index");
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered).await,
+        vec![4, 1, 2, 5],
+        "after the build the ordered query must use the index and rank globally"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &strict).await,
+        vec![4],
+        "an indexed residual-filter query must apply LIMIT after filtering"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &top_one).await,
+        vec![4],
+        "an indexed ordered query must still honour LIMIT"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_index_residual_predicates_read_exact_rows_before_limit() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_residual_budget";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(tagged_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+
+    // Rows 1..=119 outrank row 120 (two "apple" tokens vs one), so the row
+    // matching the residual predicate sits beyond the index candidate budget
+    // (max(top_k * 10, 100) for LIMIT 1).
+    let rows: Vec<(u64, String, &str)> = (1..=120)
+        .map(|id| {
+            (
+                id,
+                if id == 120 {
+                    "apple".to_string()
+                } else {
+                    "apple apple".to_string()
+                },
+                if id == 120 { "target" } else { "other" },
+            )
+        })
+        .collect();
+    let batch_rows: Vec<(u64, &str, &str)> = rows
+        .iter()
+        .map(|(id, body, tag)| (*id, body.as_str(), *tag))
+        .collect();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(tagged_batch(&batch_rows))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert!(
+        split_count(table_name) > 0,
+        "maintenance did not build the text index"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+
+    // The residual predicate is not a primary-key predicate, so it stays in
+    // the plan's FilterExec.  The scan must not truncate to the index top-k
+    // before that filter runs.
+    let non_pk_ordered = format!(
+        "select id from {base} where text_match(body, 'apple') and tag = 'target' \
+         order by text_score(body, 'apple') desc limit 1"
+    );
+    eprintln!(
+        "EXPLAIN_RESIDUAL:\n{}",
+        explain_plan(&ctx, &format!("EXPLAIN VERBOSE {non_pk_ordered}")).await
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &non_pk_ordered).await,
+        vec![120],
+        "a non-PK residual filter must see matching rows beyond the candidate budget"
+    );
+    let non_pk_filter = format!(
+        "select id from {base} where text_match(body, 'apple') and tag = 'target' \
+         limit 1"
+    );
+    assert_eq!(
+        query_ids(&ctx, &non_pk_filter).await,
+        vec![120],
+        "a filter-only residual query must see rows beyond the candidate budget"
+    );
+    let non_pk_scored = format!(
+        "select id, text_score(body, 'apple') as score from {base} \
+         where text_match(body, 'apple') and tag = 'target' \
+         order by score desc limit 1"
+    );
+    let scored = query_id_scores(&ctx, &non_pk_scored).await;
+    assert_eq!(scored.len(), 1);
+    assert_eq!(scored[0].0, 120);
+    assert!(scored[0].1.is_finite() && scored[0].1 > 0.0);
+
+    // Primary-key residual predicates may reach TableScan.filters as pushed
+    // filters; they must trigger the same exact-row path.
+    let pk_ordered = format!(
+        "select id from {base} where text_match(body, 'apple') and id = 120 \
+         order by text_score(body, 'apple') desc limit 1"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &pk_ordered).await,
+        vec![120],
+        "a pushed primary-key residual filter must see rows beyond the candidate budget"
+    );
+
+    // Without residual predicates the query still returns the index top-k;
+    // ties break by primary key ascending.  Verify the setup really places row
+    // 120 strictly behind the other 119 rows so the candidate budget would
+    // have hidden it.
+    let plain = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 1"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &plain).await, vec![1]);
+    eprintln!(
+        "EXPLAIN_PLAIN:\n{}",
+        explain_plan(&ctx, &format!("EXPLAIN VERBOSE {plain}")).await
+    );
+    let plain_scored = format!(
+        "select id, text_score(body, 'apple') as score from {base} \
+         where text_match(body, 'apple') order by score desc limit 1"
+    );
+    let top = query_id_scores(&ctx, &plain_scored).await;
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].0, 1);
+    assert!(
+        top[0].1 > scored[0].1,
+        "row 120 ({}) must rank behind the high-scoring 119 rows ({})",
+        scored[0].1,
+        top[0].1
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_unbuilt_cdc_filter_query_falls_back_to_exact_scan() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_unbuilt_cdc";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        0,
+        "deferred CDC write builds no index"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    // A CDC table's first-build fallback must still go through the CDC-aware
+    // merge-on-read path: tombstones and old versions must not match.
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 10"
+    );
+    assert_eq!(query_ids(&ctx, &sql).await, vec![1]);
+    let ordered_apple = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_apple).await,
+        vec![1],
+        "unbuilt CDC index score queries must score exact visible rows"
+    );
+    table
+        .execute_upsert(cdc_batch(&[(1, "cherry tart", "update")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(2, "banana bread", "delete")]))
+        .await
+        .unwrap();
+    let apple = format!("select id from {base} where text_match(body, 'apple') limit 10");
+    assert!(
+        query_ids(&ctx, &apple).await.is_empty(),
+        "CDC fallback must hide the superseded old version"
+    );
+    let cherry =
+        format!("select id from {base} where text_match(body, 'cherry') limit 10");
+    assert_eq!(query_ids(&ctx, &cherry).await, vec![1]);
+    let banana =
+        format!("select id from {base} where text_match(body, 'banana') limit 10");
+    assert!(
+        query_ids(&ctx, &banana).await.is_empty(),
+        "CDC fallback must hide a deleted row"
+    );
+    let ordered_cherry = format!(
+        "select id from {base} where text_match(body, 'cherry') \
+         order by text_score(body, 'cherry') desc limit 10"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_cherry).await,
+        vec![1],
+        "CDC exact score fallback must include the visible updated row"
+    );
+    let ordered_banana = format!(
+        "select id from {base} where text_match(body, 'banana') \
+         order by text_score(body, 'banana') desc limit 10"
+    );
+    assert!(
+        query_ids_in_order(&ctx, &ordered_banana).await.is_empty(),
+        "CDC exact score fallback must not score the deleted row"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_unbuilt_partitioned_filter_query_materializes_partitions() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_unbuilt_partitioned";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_partitioned_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_range_partitions(vec!["dt".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(cdc_partitioned_batch(&[
+            (1, "apple pie", "insert", "2026-01-01"),
+            (2, "banana bread", "insert", "2026-01-01"),
+            (3, "apple tart", "insert", "2026-01-02"),
+            (4, "cherry cake", "insert", "2026-01-02"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 0, "deferred write builds no index");
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    // The fallback scan must still materialise partition columns so the exact
+    // predicate above the scan can evaluate `dt`.
+    let sql = format!(
+        "select id, dt from {base} where dt = '2026-01-02' and \
+         text_match(body, 'apple') order by id limit 10"
+    );
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &sql).await,
+        vec![(3, "2026-01-02".to_string())]
+    );
+    let sql = format!(
+        "select id, dt from {base} where text_match(body, 'apple') \
+         order by id limit 10"
+    );
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &sql).await,
+        vec![(1, "2026-01-01".to_string()), (3, "2026-01-02".to_string())]
+    );
+    // Score-ordered fallback on a partitioned table must keep the materialised
+    // partition column in its projected output and rank across partitions.
+    let ordered = format!(
+        "select id, dt from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(
+        query_ids_and_partitions(&ctx, &ordered).await,
+        vec![(1, "2026-01-01".to_string()), (3, "2026-01-02".to_string())]
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partially_built_buckets_score_query_falls_back_to_exact_scan() {
+    use std::collections::BTreeSet;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_partial_buckets";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table.execute_upsert(batch(&[(1, "apple")])).await.unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "only the initial bucket has an index commit"
+    );
+
+    // Deferred writes add rows in other buckets without building their
+    // indexes.  Stop as soon as the active files show a second bucket, so the
+    // test deterministically creates a mixed indexed/unindexed table.
+    let mut inserted = vec![1u64];
+    let mut next_id = 2u64;
+    loop {
+        table
+            .execute_upsert(batch(&[(next_id, "apple")]))
+            .await
+            .unwrap();
+        inserted.push(next_id);
+        let files = client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap();
+        let buckets: BTreeSet<u32> = files
+            .iter()
+            .filter_map(|path| lakesoul_io::helpers::extract_hash_bucket_id(path))
+            .collect();
+        if buckets.len() > 1 {
+            break;
+        }
+        next_id += 1;
+        assert!(next_id < 64, "expected rows to spread across hash buckets");
+    }
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "new buckets must remain unindexed in deferred mode"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 100"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered).await,
+        inserted,
+        "a score query with one usable and one missing bucket must score all rows exactly"
+    );
+
+    // Once every bucket is built, the indexed path must agree with the exact
+    // fallback ranking.
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(rebuilt > 0);
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered).await,
+        inserted,
+        "the fully indexed path must match the mixed-bucket exact fallback"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_behind_tail_query_falls_back_to_exact_visible_rows() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_readiness";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let filter_apple = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 10"
+    );
+    let ordered_apple = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(query_ids(&ctx, &filter_apple).await, vec![1]);
+    assert_eq!(query_ids_in_order(&ctx, &ordered_apple).await, vec![1]);
+
+    // Deferred append: the covered index cannot see row 3, so both paths must
+    // fall back to exact visible rows until maintenance catches up.
+    table
+        .execute_upsert(batch(&[(3, "apple tart")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "deferred append must not build a delta index"
+    );
+    assert_eq!(query_ids(&ctx, &filter_apple).await, vec![1, 3]);
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_apple).await,
+        vec![1, 3],
+        "a stale index must not hide a newly appended matching row"
+    );
+
+    // Deferred update: row 2 becomes a match only in the uncovered tail.  A
+    // stale index would miss it even after candidate verification.
+    table
+        .execute_upsert(batch(&[(2, "apple cake")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+    assert_eq!(query_ids(&ctx, &filter_apple).await, vec![1, 2, 3]);
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_apple).await,
+        vec![1, 2, 3],
+        "a stale index must not hide an updated row that started matching"
+    );
+
+    let strict = format!(
+        "select id from {base} where text_match(body, 'apple') and id > 1 \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &strict).await,
+        vec![2, 3],
+        "residual filters must run on the exact tail fallback"
+    );
+    let phrase = format!(
+        r#"select id from {base} where text_match(body, '"apple cake"')
+         order by text_score(body, '"apple cake"') desc limit 10"#
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &phrase).await,
+        vec![2],
+        "explicit syntax must use the exact tail fallback as well"
+    );
+    let phrase_filter = format!(
+        r#"select id from {base} where text_match(body, '"apple cake"') limit 10"#
+    );
+    assert_eq!(query_ids(&ctx, &phrase_filter).await, vec![2]);
+
+    // Once maintenance catches up, the indexed path must agree with the exact
+    // fallback results observed above.
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(rebuilt > 0);
+    assert_eq!(query_ids(&ctx, &filter_apple).await, vec![1, 2, 3]);
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_apple).await,
+        vec![1, 2, 3]
+    );
+    assert_eq!(query_ids_in_order(&ctx, &strict).await, vec![2, 3]);
+    assert_eq!(query_ids_in_order(&ctx, &phrase).await, vec![2]);
+    assert_eq!(query_ids(&ctx, &phrase_filter).await, vec![2]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_index_behind_tail_falls_back_to_exact_visible_rows() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_readiness_cdc";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let filter = |term: &'static str| {
+        format!("select id from {base} where text_match(body, '{term}') limit 10")
+    };
+    let ordered = |term: &'static str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let apple_filter = filter("apple");
+    let apple_ordered = ordered("apple");
+    assert_eq!(query_ids(&ctx, &apple_filter).await, vec![1]);
+    assert_eq!(query_ids_in_order(&ctx, &apple_ordered).await, vec![1]);
+
+    // CDC tail: update an old match into a different term, insert a new
+    // match, and delete a row.  None of these are covered by the base index.
+    table
+        .execute_upsert(cdc_batch(&[(1, "cherry tart", "update")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(3, "apple crisp", "insert")]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[(2, "banana bread", "delete")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "deferred CDC tail must not update the index"
+    );
+    assert_eq!(
+        query_ids(&ctx, &apple_filter).await,
+        vec![3],
+        "CDC tail fallback must hide the updated old match and include the new row"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &apple_ordered).await,
+        vec![3],
+        "CDC score fallback must expose only the visible new match"
+    );
+    let cherry_filter = filter("cherry");
+    let cherry_ordered = ordered("cherry");
+    assert_eq!(
+        query_ids(&ctx, &cherry_filter).await,
+        vec![1],
+        "CDC tail fallback must include a row updated to a new matching term"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &cherry_ordered).await, vec![1]);
+    let banana_filter = filter("banana");
+    let banana_ordered = ordered("banana");
+    assert!(query_ids(&ctx, &banana_filter).await.is_empty());
+    assert!(query_ids_in_order(&ctx, &banana_ordered).await.is_empty());
+
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(rebuilt > 0);
+    assert_eq!(query_ids(&ctx, &apple_filter).await, vec![3]);
+    assert_eq!(query_ids_in_order(&ctx, &apple_ordered).await, vec![3]);
+    assert_eq!(query_ids(&ctx, &cherry_filter).await, vec![1]);
+    assert_eq!(query_ids_in_order(&ctx, &cherry_ordered).await, vec![1]);
+    assert!(query_ids(&ctx, &banana_filter).await.is_empty());
+    assert!(query_ids_in_order(&ctx, &banana_ordered).await.is_empty());
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_tail_ordered_hybrid_hides_tombstones_and_empty_tail() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_tail_hybrid";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+            (3, "apple juice", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide_ordered = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_exact = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+
+    // CDC tail: update an indexed match to another term, insert a new match,
+    // delete an indexed row (tombstone only, absent from the visible scan), and
+    // empty the text of another indexed row.  The prefix index still contains
+    // all three original documents.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "cherry tart", "update"),
+            (4, "apple crumble", "insert"),
+            (2, "banana bread", "delete"),
+            (3, "", "update"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "deferred CDC tail must not add an index split"
+    );
+    for term in ["apple", "cherry", "banana", "bread", "tart", "crumble"] {
+        assert_eq!(
+            query_ids(&ctx, &ordered(term, 10)).await,
+            query_ids(&ctx, &exact_ordered(term, 10)).await,
+            "CDC tail ordered hybrid must match exact current rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &ordered("apple", 10)).await,
+        vec![4],
+        "update/delete/empty-text tombstones must hide every stale prefix match"
+    );
+    assert_eq!(
+        query_ids(&ctx, &ordered("cherry", 10)).await,
+        vec![1],
+        "the tail update's new body must be returned"
+    );
+    assert!(
+        query_ids(&ctx, &ordered("banana", 10)).await.is_empty(),
+        "the deleted prefix row must stay hidden"
+    );
+    for term in ["apple", "cherry"] {
+        assert_eq!(
+            query_id_bodies(&ctx, &wide_ordered(term)).await,
+            query_id_bodies(&ctx, &wide_exact(term)).await,
+            "CDC tail wide ordered hybrid must expose current bodies for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_ordered("apple")).await,
+        vec![(4, "apple crumble".to_string())],
+        "CDC tail wide hybrid must return the current body for key 4"
+    );
+
+    // Delete every remaining visible row.  The visible tail is now empty, but
+    // the raw delete tombstones must still exclude all prefix matches.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "cherry tart", "delete"),
+            (4, "apple crumble", "delete"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+    for term in ["apple", "cherry", "tart", "crumb"] {
+        assert!(
+            query_ids(&ctx, &ordered(term, 10)).await.is_empty(),
+            "all-delete CDC tail must hide prefix matches for '{term}'"
+        );
+        assert!(
+            query_ids(&ctx, &exact_ordered(term, 10)).await.is_empty(),
+            "exact current rows must be empty for '{term}'"
+        );
+    }
+    assert!(
+        query_id_bodies(&ctx, &wide_ordered("apple"))
+            .await
+            .is_empty(),
+        "all-delete CDC tail must hide stale wide rows"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_two_op_tail_hybrid_tracks_current_change_column() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_two_op_tail";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // The current change column is `op2`, not `op`: the CDC delete marker is
+    // only in `op2`, and the raw tail touched-set scan must clear the current
+    // change column so it still recovers the tombstone key 1.
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_two_ops_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op2")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_two_ops_batch(&[
+            (1, "apple pie", "insert", "insert"),
+            (2, "banana bread", "insert", "insert"),
+            (3, "apple juice", "insert", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 1);
+
+    // CDC tail under `op2`: delete key 1 (op2="delete", old body retained),
+    // update key 2 to cherry, insert key 4 with apple; key 3 stays untouched.
+    // Raw tail PKs are {1, 2, 4} while visible tail rows are only {2, 4}.
+    table
+        .execute_upsert(cdc_two_ops_batch(&[
+            (1, "apple pie", "insert", "delete"),
+            (2, "cherry tart", "insert", "update"),
+            (4, "apple crumble", "insert", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let exact_ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_ordered = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_exact = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let scored = |term: &str| {
+        format!(
+            "select id, text_score(body, '{term}') as score from {base} \
+             where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let scored_exact = |term: &str| {
+        format!(
+            "select id, text_score(body, '{term}') as score from {base} \
+             where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+
+    for term in ["apple", "cherry", "banana", "pie", "tart", "crumb"] {
+        assert_eq!(
+            query_ids(&ctx, &ordered(term)).await,
+            query_ids(&ctx, &exact_ordered(term)).await,
+            "two-op CDC tail ordered hybrid must match exact current rows for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide_ordered(term)).await,
+            query_id_bodies(&ctx, &wide_exact(term)).await,
+            "two-op CDC tail wide hybrid must match exact current bodies for '{term}'"
+        );
+        let hybrid_scores = query_id_scores(&ctx, &scored(term)).await;
+        let exact_scores = query_id_scores(&ctx, &scored_exact(term)).await;
+        assert_eq!(
+            hybrid_scores.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            exact_scores.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "two-op CDC tail exposed-score hybrid must match exact row order for '{term}'"
+        );
+        assert!(
+            hybrid_scores.iter().all(|(_, score)| score.is_finite()),
+            "two-op CDC tail score projection must be finite for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &ordered("apple")).await,
+        vec![3, 4],
+        "op2 delete of key 1 must hide its indexed prefix row; untouched key 3 and tail key 4 remain"
+    );
+    assert_eq!(
+        query_ids(&ctx, &ordered("cherry")).await,
+        vec![2],
+        "the op2 update's new cherry body must be returned"
+    );
+    assert!(
+        query_ids(&ctx, &ordered("banana")).await.is_empty(),
+        "the op2 update must hide the old banana prefix row"
+    );
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_ordered("cherry")).await,
+        vec![(2, "cherry tart".to_string())]
+    );
+
+    // A non-score ORDER BY query uses the exact scan (the candidate path is
+    // score-ordered); the result must agree with the ordered hybrid.
+    let filter = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 10"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &filter).await, vec![3, 4]);
+
+    // OFFSET on the CDC pending-tail hybrid must request OFFSET + LIMIT
+    // candidates and return the same window as the exact fallback.
+    let offset = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 1 offset 1"
+    );
+    let offset_exact = format!(
+        "select id from {base} where text_match(body, 'apple') and id >= 1 \
+         order by text_score(body, 'apple') desc limit 1 offset 1"
+    );
+    let offset_ids = query_ids_in_order(&ctx, &offset).await;
+    assert_eq!(
+        offset_ids,
+        query_ids_in_order(&ctx, &offset_exact).await,
+        "CDC pending-tail hybrid OFFSET must match the exact fallback window"
+    );
+    assert_eq!(offset_ids.len(), 1, "OFFSET window must contain one row");
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_stale_proof_with_pending_tail_falls_back_until_rebuild() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_stale_pending";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_two_ops_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_two_ops_batch(&[
+            (1, "apple pie", "insert", "insert"),
+            (2, "banana bread", "insert", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 1);
+
+    // Switch the CDC identity without rewriting data, then write a tail under
+    // op2.  The only indexed prefix was built with op, so its proof is stale;
+    // even though the tail is pending, the hybrid must not trust the prefix
+    // and must fall back to exact visible rows until maintenance rebuilds.
+    let mut properties: serde_json::Value =
+        serde_json::from_str(&table_info.properties).unwrap();
+    properties["lakesoul_cdc_change_column"] =
+        serde_json::Value::String("op2".to_string());
+    client
+        .update_table_properties(&table_info.table_id, &properties.to_string())
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_two_ops_batch(&[
+            (1, "apple pie", "insert", "delete"),
+            (3, "apple crumble", "insert", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let exact_ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_ordered = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    for term in ["apple", "banana", "pie", "crumb", "bread"] {
+        assert_eq!(
+            query_ids(&ctx, &ordered(term)).await,
+            query_ids(&ctx, &exact_ordered(term)).await,
+            "stale CDC proof + pending tail must match exact current rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &ordered("apple")).await,
+        vec![3],
+        "the op2 delete of key 1 must hide the stale op-indexed apple pie row"
+    );
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_ordered("apple")).await,
+        vec![(3, "apple crumble".to_string())]
+    );
+    assert!(query_ids(&ctx, &ordered("pie")).await.is_empty());
+
+    // Rebuilding under op2 makes the prefix cover the active files with the
+    // current identity; queries now serve the same current rows from the
+    // rebuilt proof.
+    let rebuilt = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(
+        rebuilt > 0,
+        "changing the CDC column plus pending tail must rebuild the stale proof"
+    );
+    // The rebuilt commit replaces the stale segment with one full split; old
+    // split artifacts may stay on disk until GC, so assert on the resolved
+    // commit view rather than the raw split-file count.
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("rebuilt CDC text commit");
+    assert_eq!(view.segments.len(), 1);
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op2"));
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op2")));
+
+    for term in ["apple", "banana", "pie", "crumb", "bread"] {
+        assert_eq!(
+            query_ids(&ctx, &ordered(term)).await,
+            query_ids(&ctx, &exact_ordered(term)).await,
+            "rebuilt CDC proof must match exact current rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &ordered("apple")).await,
+        vec![3],
+        "the rebuilt split must keep the op2 delete hidden and the tail insert visible"
+    );
+    assert!(query_ids(&ctx, &ordered("pie")).await.is_empty());
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_multi_round_tail_hybrid_tracks_tombstones_and_reinserts() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_multi_round_tail";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+            (3, "apple juice", "insert"),
+            (4, "cherry tart", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 1);
+
+    // Two tail rounds without an intervening build: round 1 deletes key 1,
+    // updates key 2 and inserts key 5; round 2 empties key 3, deletes key 2,
+    // updates key 5 again, re-inserts key 1 and inserts key 6.  The raw tail
+    // union {1,2,3,5,6} differs from the visible tail rows {1,3,5,6}; key 1
+    // is both a tombstone in round 1 and a re-insert in round 2.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "delete"),
+            (2, "cherry crumble", "update"),
+            (5, "apple scone", "insert"),
+        ]))
+        .await
+        .unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (3, "", "update"),
+            (2, "cherry crumble", "delete"),
+            (5, "banana muffin", "update"),
+            (1, "apple reinsert", "insert"),
+            (6, "date cake", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let exact_ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_ordered = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_exact = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    for term in [
+        "apple", "cherry", "banana", "date", "pie", "scone", "muffin", "cake", "juice",
+        "reinsert",
+    ] {
+        assert_eq!(
+            query_ids(&ctx, &ordered(term)).await,
+            query_ids(&ctx, &exact_ordered(term)).await,
+            "multi-round CDC tail ordered hybrid must match exact current rows for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide_ordered(term)).await,
+            query_id_bodies(&ctx, &wide_exact(term)).await,
+            "multi-round CDC tail wide hybrid must match exact current bodies for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &ordered("apple")).await,
+        vec![1],
+        "re-inserted key 1 is the only current apple row; old key 1/key 3 are hidden"
+    );
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_ordered("apple")).await,
+        vec![(1, "apple reinsert".to_string())],
+        "re-insert must expose its new body, never the old tombstoned prefix body"
+    );
+    assert_eq!(
+        query_ids(&ctx, &ordered("cherry")).await,
+        vec![4],
+        "key 2's cherry update was later deleted; only untouched key 4 remains"
+    );
+    assert_eq!(
+        query_ids(&ctx, &ordered("banana")).await,
+        vec![5],
+        "key 5's second update must hide its earlier apple scone text"
+    );
+    assert!(query_ids(&ctx, &ordered("scone")).await.is_empty());
+    assert_eq!(query_ids(&ctx, &ordered("date")).await, vec![6]);
+
+    let filter = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 10"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &filter).await, vec![1]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_int64_negative_primary_key_tail_hybrid_matches_exact() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_i64_negative_tail";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_int64_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_int64_batch(&[
+            (-3, "apple pie", "insert"),
+            (-2, "banana bread", "insert"),
+            (-1, "apple juice", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 1);
+
+    // The CDC tail deletes negative key -3, updates negative key -2, empties
+    // negative key -1, and inserts positive key 4.  The raw touched-set scan
+    // must handle Int64 PKs including negatives and tombstones.
+    table
+        .execute_upsert(cdc_int64_batch(&[
+            (-3, "apple pie", "delete"),
+            (-2, "cherry tart", "update"),
+            (-1, "", "update"),
+            (4, "apple crumble", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let exact_ordered = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= -100 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_ordered = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_exact = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= -100 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    for term in ["apple", "cherry", "banana", "pie", "tart", "crumb", "juice"] {
+        assert_eq!(
+            query_ids_i64_in_order(&ctx, &ordered(term)).await,
+            query_ids_i64_in_order(&ctx, &exact_ordered(term)).await,
+            "negative-PK CDC tail ordered hybrid must match exact current rows for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies_i64(&ctx, &wide_ordered(term)).await,
+            query_id_bodies_i64(&ctx, &wide_exact(term)).await,
+            "negative-PK CDC tail wide hybrid must match exact current bodies for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids_i64_in_order(&ctx, &ordered("apple")).await,
+        vec![4],
+        "deleted -3 and emptied -1 must hide their prefix apple rows"
+    );
+    assert_eq!(
+        query_id_bodies_i64(&ctx, &wide_ordered("cherry")).await,
+        vec![(-2, "cherry tart".to_string())]
+    );
+    assert!(
+        query_ids_i64_in_order(&ctx, &ordered("banana"))
+            .await
+            .is_empty()
+    );
+    assert!(
+        query_ids_i64_in_order(&ctx, &ordered("juice"))
+            .await
+            .is_empty()
+    );
+
+    let filter = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 10"
+    );
+    assert_eq!(query_ids_i64_in_order(&ctx, &filter).await, vec![4]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_cdc_wide_projection_matches_exact_current_rows() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_wide_healthy";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple pie", "insert"),
+            (2, "banana bread", "insert"),
+            (3, "apple juice", "insert"),
+            (4, "cherry tart", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let wide_ordered = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    let wide_exact = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    for term in ["apple", "banana", "cherry"] {
+        assert_eq!(
+            query_id_bodies(&ctx, &wide_ordered(term)).await,
+            query_id_bodies(&ctx, &wide_exact(term)).await,
+            "healthy CDC wide projection must match exact current rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_ordered("apple")).await,
+        vec![(1, "apple pie".to_string()), (3, "apple juice".to_string()),]
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_bucket_index_behind_tail_ranks_exact_visible_rows() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_readiness_multi";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[
+            (1, "apple"),
+            (2, "apple"),
+            (3, "apple"),
+            (4, "apple"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let filter_apple = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 10"
+    );
+    let ordered_apple = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(query_ids(&ctx, &filter_apple).await, vec![1, 2, 3, 4]);
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_apple).await,
+        vec![1, 2, 3, 4]
+    );
+
+    let before_tail = split_count(table_name);
+    table.execute_upsert(batch(&[(5, "apple")])).await.unwrap();
+    assert_eq!(
+        split_count(table_name),
+        before_tail,
+        "deferred tail append must not add an index split"
+    );
+    assert_eq!(
+        query_ids(&ctx, &filter_apple).await,
+        vec![1, 2, 3, 4, 5],
+        "multi-bucket filter fallback must scan the lagging bucket too"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_apple).await,
+        vec![1, 2, 3, 4, 5],
+        "multi-bucket score fallback must include tail rows in the exact global ranking"
+    );
+
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(rebuilt > 0);
+    assert_eq!(query_ids(&ctx, &filter_apple).await, vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_apple).await,
+        vec![1, 2, 3, 4, 5]
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_healthy_index_only_buckets_merge_with_pending_tail_exactly() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_hybrid_index_only";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, &str)> = (1u64..61)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => "apple banana apple",
+                1 => "banana bread",
+                _ => "apple apple",
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&base_rows)).await.unwrap();
+
+    let build_pending = |table_info: lakesoul_metadata_proto::entity::TableInfo,
+                         partition_desc: String| {
+        let client = Arc::clone(&client);
+        async move {
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client,
+                table_info,
+                Default::default(),
+                "body".to_string(),
+                partition_desc,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "base build covers all four buckets with one split each"
+    );
+
+    let active_buckets = |files: Vec<String>| {
+        let mut counts = std::collections::BTreeMap::new();
+        for file in files {
+            let bucket = lakesoul_io::helpers::extract_hash_bucket_id(&file)
+                .expect("hash bucket id");
+            *counts.entry(bucket).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    let base_files = active_buckets(
+        client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        base_files.values().copied().collect::<Vec<_>>(),
+        vec![1, 1, 1, 1],
+        "each bucket has one base data file"
+    );
+
+    // One bucket lags behind: its base is a single-split healthy index and a
+    // tail row lands in it.  The other three buckets are healthy single-split
+    // index-only participants.
+    table
+        .execute_upsert(batch(&[(500, "apple banana apple")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "deferred tail append must not build an index split"
+    );
+    let after_tail = active_buckets(
+        client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap(),
+    );
+    let mut per_bucket: Vec<usize> = after_tail.values().copied().collect();
+    per_bucket.sort_unstable();
+    assert_eq!(
+        per_bucket,
+        vec![1, 1, 1, 2],
+        "exactly one bucket has a pending tail; three stay healthy"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let hybrid_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let hybrid_scored = |term: &str, k: usize| {
+        format!(
+            "select id, text_score(body, '{term}') as score from {base} \
+             where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_scored = |term: &str, k: usize| {
+        format!(
+            "select id, text_score(body, '{term}') as score from {base} \
+             where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    for (term, k) in [("apple banana", 4), ("apple", 3), ("banana", 4)] {
+        let hybrid = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            hybrid, exact,
+            "index-only healthy participants must merge with pending rows in exact order for '{term}'"
+        );
+
+        let hybrid_scores = query_id_scores(&ctx, &hybrid_scored(term, k)).await;
+        let exact_scores = query_id_scores(&ctx, &exact_scored(term, k)).await;
+        assert_eq!(
+            hybrid_scores.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            exact_scores.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            "score projection must keep the exact ranking for '{term}'"
+        );
+        for ((hybrid_id, hybrid_score), (exact_id, exact_score)) in
+            hybrid_scores.iter().zip(&exact_scores)
+        {
+            assert_eq!(hybrid_id, exact_id);
+            let tolerance = 1e-4 * exact_score.abs().max(1.0);
+            assert!(
+                (hybrid_score - exact_score).abs() <= tolerance,
+                "hybrid score {hybrid_score} must match exact score {exact_score} for id {hybrid_id} and '{term}'"
+            );
+        }
+        assert!(
+            hybrid_scores.windows(2).all(|pair| pair[0].1 >= pair[1].1),
+            "exposed scores must be non-increasing for '{term}'"
+        );
+    }
+    assert!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'apple banana') order by id limit 200"
+            )
+        )
+        .await
+        .contains(&500),
+        "the pending tail row must be returned by the index-only hybrid"
+    );
+
+    // An update overlapping healthy-bucket rows must be detected against all
+    // prefix shards and fall back to exact visible rows.
+    table
+        .execute_upsert(batch(&[
+            (1, "cherry"),
+            (2, "cherry"),
+            (3, "cherry"),
+            (4, "cherry"),
+            (5, "cherry"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 4);
+    for (term, k) in [("apple banana", 4), ("apple", 3), ("banana", 4)] {
+        let hybrid = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            hybrid, exact,
+            "a tail update overlapping healthy-bucket rows must fall back to exact rows for '{term}'"
+        );
+    }
+    for term in ["apple", "banana"] {
+        let ids = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') order by id limit 200"
+            ),
+        )
+        .await;
+        assert!(
+            (1..=5).all(|id| !ids.contains(&id)),
+            "updated rows must be hidden under their new text"
+        );
+    }
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'cherry') order by id limit 10"
+            )
+        )
+        .await,
+        vec![1, 2, 3, 4, 5]
+    );
+
+    // Catching up restores full coverage; the indexed match set must equal
+    // the exact visible rows.
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc).await > 0);
+    assert!(
+        split_count(table_name) > 4,
+        "catch-up builds delta prefix splits for the buckets with new rows"
+    );
+    for (term, k) in [("apple banana", 4), ("apple", 3), ("banana", 4)] {
+        let indexed = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            indexed, exact,
+            "caught-up multi-split prefix must still match exact ranking for '{term}'"
+        );
+    }
+    assert!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'apple banana') order by id limit 200"
+            )
+        )
+        .await
+        .contains(&500),
+        "the caught-up tail row must remain visible"
+    );
+
+    // Append a new pending tail after the overlapping updates were caught up.
+    // At least one updated bucket is now a non-clean multi-split healthy
+    // bucket (its index still contains superseded rows), while the bucket
+    // receiving key 501 is pending.  Non-clean healthy buckets must not enter
+    // the r18/r19 index-only materialisation path; the mixed hybrid must still
+    // return exact current rows with their current bodies.
+    table
+        .execute_upsert(batch(&[(501, "apple banana apple")]))
+        .await
+        .unwrap();
+    assert!(
+        split_count(table_name) >= 6,
+        "overlapping update catch-up must leave multi-split healthy buckets plus a pending tail"
+    );
+    let wide_ordered = |term: &str, k: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide_exact = |term: &str, k: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    for (term, k) in [("apple", 10), ("banana", 8), ("cherry", 6)] {
+        let hybrid = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            hybrid, exact,
+            "mixed non-clean healthy + pending tail must rank exact current rows for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide_ordered(term, k)).await,
+            query_id_bodies(&ctx, &wide_exact(term, k)).await,
+            "mixed non-clean healthy + pending tail wide projection must materialize current bodies for '{term}'"
+        );
+    }
+    assert!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'apple banana') order by id limit 500"
+            )
+        )
+        .await
+        .contains(&501),
+        "the new pending tail row must be visible with non-clean healthy buckets"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_index_only_with_multi_split_pending_tail_matches_exact() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_hybrid_mixed_multisplit";
+    let probe_name = "text_search_tail_hybrid_mixed_multisplit_probe";
+    let _ = client.drop_table(table_name, "default").await;
+    let _ = client.drop_table(probe_name, "default").await;
+    clean_table_dir(table_name);
+    clean_table_dir(probe_name);
+
+    // Map a handful of new keys to hash buckets in a disposable table so the
+    // test can put a delta split and an unindexed tail in one bucket while
+    // leaving the other buckets healthy single-split shards.  Base rows use
+    // ids 1..=60, so the probed ids stay disjoint from the base coverage.
+    let probe_builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        probe_name,
+        probe_builder.build(),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let probe_table = LakeSoulTable::for_name(probe_name).await.unwrap();
+    let mut buckets: std::collections::HashMap<u32, Vec<u64>> =
+        std::collections::HashMap::new();
+    let mut seen_files: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut target: Option<Vec<u64>> = None;
+    for id in 1000u64..=1030 {
+        probe_table
+            .execute_upsert(batch(&[(id, "placeholder")]))
+            .await
+            .unwrap();
+        let files = client
+            .get_data_files_by_table_name(probe_name, "default")
+            .await
+            .unwrap();
+        let new_file = files
+            .iter()
+            .find(|path| !seen_files.contains(*path))
+            .expect("each single-row upsert writes a new data file")
+            .clone();
+        seen_files.extend(files.iter().cloned());
+        let bucket = lakesoul_io::helpers::extract_hash_bucket_id(&new_file)
+            .expect("bucket id in data file name");
+        let ids = buckets.entry(bucket).or_default();
+        ids.push(id);
+        if ids.len() >= 3 {
+            target = Some(ids.clone());
+            break;
+        }
+    }
+    let target = target.expect("probe must find three keys in one bucket");
+    let delta_ids = [target[0], target[1]];
+    let tail_id = target[2];
+    let _ = client.drop_table(probe_name, "default").await;
+    clean_table_dir(probe_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, &str)> = (1u64..=60)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => "apple banana apple",
+                1 => "banana bread",
+                _ => "apple apple",
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&base_rows)).await.unwrap();
+
+    let build_pending = |table_info: lakesoul_metadata_proto::entity::TableInfo,
+                         partition_desc: String| {
+        let client = Arc::clone(&client);
+        async move {
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client,
+                table_info,
+                Default::default(),
+                "body".to_string(),
+                partition_desc,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "base build covers all four buckets with one split each"
+    );
+
+    // One bucket catches up once: only that bucket receives a delta prefix
+    // split, so the other three remain single-split healthy index-only
+    // shards and the target bucket's pending prefix is a two-split shard.
+    table
+        .execute_upsert(batch(&[
+            (delta_ids[0], "banana apple apple"),
+            (delta_ids[1], "apple banana"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        5,
+        "only the target bucket gains a delta split"
+    );
+
+    // A third key in the same target bucket is the unindexed tail; no other
+    // bucket receives a tail row.
+    table
+        .execute_upsert(batch(&[(tail_id, "apple banana apple")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        5,
+        "deferred tail append must not build an index split"
+    );
+    let mut per_bucket: Vec<usize> = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .into_iter()
+        .fold(std::collections::BTreeMap::new(), |mut counts, file| {
+            let bucket = lakesoul_io::helpers::extract_hash_bucket_id(&file)
+                .expect("hash bucket id");
+            *counts.entry(bucket).or_insert(0usize) += 1;
+            counts
+        })
+        .values()
+        .copied()
+        .collect();
+    per_bucket.sort_unstable();
+    assert_eq!(
+        per_bucket,
+        vec![1, 1, 1, 3],
+        "three healthy single-split buckets and one two-split-prefix pending bucket"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let hybrid_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    // `id >= 1` is always true and acts as a residual predicate: it forces the
+    // exact whole-query BM25 fallback over the same visible rows, providing
+    // the reference ranking for the hybrid path.
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    for (term, k) in [("apple banana", 4), ("apple", 3), ("banana", 4)] {
+        let hybrid = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            hybrid, exact,
+            "healthy index-only buckets must merge with a multi-split pending prefix and tail in exact order for '{term}'"
+        );
+    }
+    let ids = query_ids(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'apple banana') order by id limit 200"
+        ),
+    )
+    .await;
+    assert!(
+        ids.contains(&tail_id) && delta_ids.iter().all(|id| ids.contains(id)),
+        "the multi-split pending prefix rows and tail row must all be returned"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn append_only_tail_hybrid_matches_exact_ranking_and_tail_updates_use_touched_set()
+{
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_hybrid";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[
+            (1, "apple banana apple"),
+            (2, "apple apple"),
+            (3, "banana banana banana"),
+            (4, "apple"),
+            (5, "banana"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    // Append-only tail: new keys only, so the covered index remains current
+    // for every prefix row.  The hybrid reads prefix candidates plus the exact
+    // tail and rescores both under inclusive global BM25 statistics.
+    table
+        .execute_upsert(batch(&[
+            (6, "apple banana"),
+            (7, "banana apple apple apple"),
+            (8, "apple apple apple apple"),
+            (9, "cherry"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "deferred append must not build a delta index"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let hybrid_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    // `id >= 1` is always true and acts as a residual predicate: it forces the
+    // exact whole-query BM25 fallback over the same visible rows, providing
+    // the reference ranking for the hybrid path.
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    // The single-split base prefix is exact-cover and mutation-free, so the
+    // ID-only ordered queries below keep that prefix on the PK/score
+    // index-only path and read only the unindexed tail as full rows; the
+    // score/body projections further down still use the full-row merge path.
+    for (term, k) in [
+        ("apple banana", 2),
+        ("apple banana", 3),
+        ("apple", 2),
+        ("banana", 2),
+        ("apple banana apple", 4),
+    ] {
+        let hybrid = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            hybrid, exact,
+            "append-only tail hybrid ranking must match exact visible-row ranking for '{term}' limit {k}"
+        );
+    }
+    let hybrid_scores = query_id_scores(
+        &ctx,
+        &format!(
+            "select id, text_score(body, 'apple banana') as score from {base} \
+             where text_match(body, 'apple banana') \
+             order by score desc limit 3"
+        ),
+    )
+    .await;
+    let exact_scores = query_id_scores(
+        &ctx,
+        &format!(
+            "select id, text_score(body, 'apple banana') as score from {base} \
+             where text_match(body, 'apple banana') and id >= 1 \
+             order by score desc limit 3"
+        ),
+    )
+    .await;
+    assert_eq!(
+        hybrid_scores.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        exact_scores.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "hybrid score projection must match exact ordering"
+    );
+    for ((_, hybrid_score), (_, exact_score)) in hybrid_scores.iter().zip(&exact_scores) {
+        assert!(
+            (*hybrid_score - *exact_score).abs() < 1e-6,
+            "hybrid BM25 score {hybrid_score} must match exact score {exact_score}"
+        );
+    }
+    let projected = ctx
+        .sql(&format!(
+            "select id, body from {base} where text_match(body, 'apple banana') \
+             order by text_score(body, 'apple banana') desc limit 2"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let projected_rows: usize = projected.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(projected_rows, 2, "non-PK projection must keep full rows");
+
+    // Tail touched-set: updating indexed keys in the tail no longer rejects
+    // the hybrid.  The prefix collector excludes every tail-touched PK before
+    // top-k truncation, the exact tail supplies the current versions, and both
+    // sides use inclusive global statistics.  The visible match *set* must
+    // equal the exact MOR scan; ordering may drift because the old prefix
+    // documents still count in inclusive statistics (design §5.3/§5.7.2).
+    table
+        .execute_upsert(batch(&[(1, "cherry"), (2, "apple banana apple apple")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+    let full_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') order by id limit 20"
+        )
+    };
+    let exact_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 20"
+        )
+    };
+    for (term, expected) in [
+        ("apple banana", vec![2, 3, 4, 5, 6, 7, 8]),
+        ("apple", vec![2, 4, 6, 7, 8]),
+        ("banana", vec![2, 3, 5, 6, 7]),
+        ("cherry", vec![1, 9]),
+    ] {
+        let hybrid = query_ids(&ctx, &full_set(term)).await;
+        let exact = query_ids(&ctx, &exact_set(term)).await;
+        assert_eq!(
+            hybrid, expected,
+            "touched-set hybrid must return the current visible match set for '{term}'"
+        );
+        assert_eq!(
+            hybrid, exact,
+            "touched-set hybrid match set must equal the exact visible rows for '{term}'"
+        );
+    }
+    // With inclusive statistics the old prefix documents still contribute to
+    // N/tokens/df, so the ranking of the two-term query differs from the live
+    // exact fallback: inclusive scores id6 (shorter document) first, while the
+    // live fallback keeps id2/id7 ahead of it.  Lock both sides of that
+    // documented boundary: the stale prefix version of id1/id2 must never
+    // appear, and the inclusive ranking is deterministic.
+    let hybrid_apple_banana =
+        query_ids_in_order(&ctx, &hybrid_ordered("apple banana", 3)).await;
+    let exact_apple_banana =
+        query_ids_in_order(&ctx, &exact_ordered("apple banana", 3)).await;
+    assert_eq!(
+        hybrid_apple_banana,
+        vec![6, 2, 7],
+        "inclusive prefix+tail statistics rank the short updated document first"
+    );
+    assert_eq!(
+        exact_apple_banana,
+        vec![2, 7, 6],
+        "live exact fallback ranks on the current visible rows only"
+    );
+    assert!(
+        !query_ids(&ctx, &full_set("apple")).await.contains(&1)
+            && !query_ids(&ctx, &full_set("banana")).await.contains(&1),
+        "the updated indexed row must be hidden under its new text"
+    );
+
+    // Full-row (wide) projections use the same collector-level touched-set
+    // exclusions: the clean prefix reader is narrowed to covered files, the
+    // stale tail-touched rows are excluded before candidates are read, and
+    // the exact tail supplies the current bodies.  Inclusive statistics may
+    // reorder scores, so compare the current row set/bodies with the exact
+    // fallback rather than locking an order.
+    let projected_rows = ctx
+        .sql(&format!(
+            "select id, body from {base} where text_match(body, 'apple') \
+             order by text_score(body, 'apple') desc limit 20"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut projected_bodies: Vec<(u64, String)> = Vec::new();
+    for batch in &projected_rows {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let bodies = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            projected_bodies.push((ids.value(row), bodies.value(row).to_string()));
+        }
+    }
+    assert!(
+        projected_bodies
+            .iter()
+            .any(|(id, body)| *id == 2 && body == "apple banana apple apple"),
+        "full-row fallback must expose the updated body: {projected_bodies:?}"
+    );
+    assert!(
+        !projected_bodies.iter().any(|(id, _)| *id == 1),
+        "wide touched-set hybrid must not expose the stale prefix body: {projected_bodies:?}"
+    );
+    let wide_sql = |term: &str, limit: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {limit}"
+        )
+    };
+    let wide_exact_sql = |term: &str, limit: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {limit}"
+        )
+    };
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_sql("apple", 20)).await,
+        query_id_bodies(&ctx, &wide_exact_sql("apple", 20)).await,
+        "wide touched-set hybrid must expose the current rows/bodies for apple"
+    );
+
+    // An update to empty text produces no matching tail document, but its raw
+    // PK is still tail-touched: the old prefix document must be excluded from
+    // apple/banana matches while the newly appended key remains searchable.
+    table
+        .execute_upsert(batch(&[(2, ""), (10, "apple banana")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+    for (term, expected) in [
+        ("apple banana", vec![3, 4, 5, 6, 7, 8, 10]),
+        ("apple", vec![4, 6, 7, 8, 10]),
+        ("banana", vec![3, 5, 6, 7, 10]),
+    ] {
+        let hybrid = query_ids(&ctx, &full_set(term)).await;
+        let exact = query_ids(&ctx, &exact_set(term)).await;
+        assert_eq!(
+            hybrid, expected,
+            "empty-text touched-set hybrid must return the current match set for '{term}'"
+        );
+        assert_eq!(
+            hybrid, exact,
+            "empty-text touched-set hybrid match set must equal exact rows for '{term}'"
+        );
+    }
+    assert!(
+        !query_ids(&ctx, &full_set("apple")).await.contains(&2)
+            && !query_ids(&ctx, &full_set("banana")).await.contains(&2),
+        "an update to empty text must hide the old prefix document"
+    );
+    let wide_rows = query_id_bodies(&ctx, &wide_sql("apple", 20)).await;
+    assert!(
+        wide_rows
+            .iter()
+            .any(|(id, body)| *id == 10 && body == "apple banana"),
+        "wide touched-set hybrid must expose the newly appended body: {wide_rows:?}"
+    );
+    assert!(
+        !wide_rows.iter().any(|(id, _)| *id == 2),
+        "an empty-text tail update must hide the old prefix body from wide queries: {wide_rows:?}"
+    );
+    assert_eq!(
+        wide_rows,
+        query_id_bodies(&ctx, &wide_exact_sql("apple", 20)).await,
+        "wide touched-set hybrid must match the exact current rows after an empty-text update"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &hybrid_ordered("cherry", 10)).await,
+        vec![1, 9],
+        "touched cherry rows keep their PK order under inclusive statistics"
+    );
+
+    // Wide projection with the score exposed still ranks through the narrow
+    // index-only candidate path and materialises only the kept rows; the
+    // score column and current bodies must both survive that projection.
+    let wide_scored = query_id_body_scores(
+        &ctx,
+        &format!(
+            "select id, body, text_score(body, 'cherry') as score from {base} \
+             where text_match(body, 'cherry') \
+             order by text_score(body, 'cherry') desc limit 10"
+        ),
+    )
+    .await;
+    assert_eq!(
+        wide_scored.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+        vec![1, 9],
+        "wide score projection must keep the ranked row order"
+    );
+    assert!(
+        wide_scored.iter().all(|(_, body, score)| body == "cherry"
+            && score.is_finite()
+            && *score > 0.0),
+        "wide score projection must expose current bodies and finite scores: {wide_scored:?}"
+    );
+
+    // A projection without the primary key at all cannot use the PK/score
+    // output directly, but the narrow ranking plus top-k materialisation must
+    // still produce the same current body set as the exact fallback.
+    let body_only_sql = |base: &str, residual: bool| {
+        let residual = if residual { " and id >= 1" } else { "" };
+        format!(
+            "select body from {base} where text_match(body, 'apple'){residual} \
+             order by text_score(body, 'apple') desc limit 20"
+        )
+    };
+    assert_eq!(
+        query_bodies(&ctx, &body_only_sql(&base, false)).await,
+        query_bodies(&ctx, &body_only_sql(&base, true)).await,
+        "body-only wide projection must materialise the current rows matching exact"
+    );
+
+    // Maintenance rebuilds the shard over all active files.  The physical
+    // index may still contain dead documents from the tail updates (inclusive
+    // statistics, §5.3), so scores may differ from the live exact reference;
+    // the returned visible row set must match and stale versions stay hidden.
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(rebuilt > 0);
+    for term in ["apple banana", "apple", "banana", "cherry"] {
+        let indexed = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') \
+                 order by id limit 20"
+            ),
+        )
+        .await;
+        let exact = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by id limit 20"
+            ),
+        )
+        .await;
+        assert_eq!(
+            indexed, exact,
+            "rebuilt index match set must equal exact visible rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!("select id from {base} where text_match(body, 'cherry') order by id limit 20")
+        )
+        .await,
+        vec![1, 9],
+        "updated and newly appended non-matching rows remain visible under their new text"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_multi_split_append_only_is_index_only_and_overlap_invalidates_chain() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_clean_multisplit_chain";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    // Deferred writes make each catch-up shape deterministic: a base rebuild,
+    // append-only deltas, an overlapping delta, an empty-text overlap and then
+    // an analyzer-change full rebuild.
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let body_for = |id: u64| match id % 3 {
+        0 => "apple banana apple",
+        1 => "banana bread",
+        _ => "apple apple",
+    };
+    let base_rows: Vec<(u64, &str)> = (1u64..=100).map(|id| (id, body_for(id))).collect();
+    table.execute_upsert(batch(&base_rows)).await.unwrap();
+
+    let build_pending = |table_info: lakesoul_metadata_proto::entity::TableInfo,
+                         partition_desc: String| {
+        let client = Arc::clone(&client);
+        async move {
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client,
+                table_info,
+                Default::default(),
+                "body".to_string(),
+                partition_desc,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(split_count(table_name), 1);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 1);
+    assert!(view.segments[0].clean_chain, "clean base build");
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    // A residual PK predicate forces the exact whole-query fallback over the
+    // same visible rows, giving the reference ranking for the fast path.
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+
+    // Two append-only rounds extend the clean chain to three splits.
+    for round in 0..2u64 {
+        let start = 200 + round * 100;
+        let rows: Vec<(u64, &str)> =
+            (start..start + 20).map(|id| (id, body_for(id))).collect();
+        table.execute_upsert(batch(&rows)).await.unwrap();
+        let table_info = client
+            .get_table_info_by_table_name(table_name, "default")
+            .await
+            .unwrap()
+            .expect("table info");
+        assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+        assert_eq!(split_count(table_name), 2 + round as usize);
+        let view = latest_text_commit(&client, table_name).await;
+        assert_eq!(view.segments.len(), 2 + round as usize);
+        assert!(
+            view.segments.iter().all(|segment| segment.clean_chain),
+            "append-only round {round} must extend the clean chain"
+        );
+        let active = client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap();
+        assert!(
+            lakesoul_text::text_index_only_cover(&view.segments, &active, None),
+            "clean append-only multi-split commit must qualify for index-only"
+        );
+        for (term, k) in [("apple banana", 5), ("banana", 6), ("apple", 6)] {
+            let fast = query_ids_in_order(&ctx, &ordered(term, k)).await;
+            let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+            assert_eq!(
+                fast, exact,
+                "clean multi-split index-only must match exact ranking for '{term}' at round {round}"
+            );
+        }
+    }
+
+    // Updating keys that live in the base and first delta invalidates the
+    // chain; the new key still appears, and stale versions must be hidden.
+    table
+        .execute_upsert(batch(&[
+            (1, "cherry"),
+            (202, "date"),
+            (500, "apple banana"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(split_count(table_name), 4);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 4);
+    assert!(
+        view.segments[..3].iter().all(|segment| segment.clean_chain),
+        "earlier append-only splits stay clean"
+    );
+    assert!(
+        !view.segments[3].clean_chain,
+        "a delta touching base/delta keys must invalidate the clean chain"
+    );
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(!lakesoul_text::text_index_only_cover(
+        &view.segments,
+        &active,
+        None
+    ));
+    for term in ["apple banana", "banana", "cherry", "date"] {
+        let fast = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') order by id limit 100"
+            ),
+        )
+        .await;
+        let exact = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by id limit 100"
+            ),
+        )
+        .await;
+        assert_eq!(
+            fast, exact,
+            "overlapping multi-split commit must keep exact visible rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'cherry') order by id limit 10"
+            ),
+        )
+        .await,
+        vec![1]
+    );
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'date') order by id limit 10"
+            ),
+        )
+        .await,
+        vec![202]
+    );
+
+    // An update to empty text produces no new document for that key, but it
+    // still makes the base split's document stale.  The raw-PK check must
+    // invalidate the clean chain even though only the new key is indexed.
+    table
+        .execute_upsert(batch(&[(2, ""), (501, "apple banana")]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(split_count(table_name), 5);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 5);
+    assert!(
+        !view.segments[4].clean_chain,
+        "an update to empty text must invalidate the clean chain via its raw PK"
+    );
+    let apple_ids = query_ids(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'apple') order by id limit 100"
+        ),
+    )
+    .await;
+    let exact_apple = query_ids(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'apple') and id >= 1 \
+             order by id limit 100"
+        ),
+    )
+    .await;
+    assert_eq!(
+        apple_ids, exact_apple,
+        "empty-text update must hide the old apple document"
+    );
+    assert!(
+        !apple_ids.contains(&2),
+        "the row whose text became empty must not match its old text"
+    );
+    assert!(
+        apple_ids.contains(&501),
+        "the new non-empty key in the same delta must remain searchable"
+    );
+
+    // An analyzer change forces a full rebuild from the current visible rows:
+    // old versions and empty-text rows are dropped, the chain becomes clean
+    // again and the index-only path must still match exact ranking.
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let mut new_configs = text_configs();
+    new_configs[0].params.tokenizer = "default".to_string();
+    let mut properties: serde_json::Value =
+        serde_json::from_str(&table_info.properties).unwrap();
+    properties["text_index_columns"] = serde_json::Value::String(
+        crate::text_index::text_index_columns_to_json(&new_configs),
+    );
+    client
+        .update_table_properties(&table_info.table_id, &properties.to_string())
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc).await > 0);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "analyzer mismatch must rebuild the whole shard into one split"
+    );
+    assert!(
+        view.segments[0].clean_chain,
+        "full rebuild from merged visible rows must be clean"
+    );
+    assert_eq!(
+        view.segments[0].num_docs, 141,
+        "142 unique keys minus the one empty-text row must survive the rebuild"
+    );
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(lakesoul_text::text_index_only_cover(
+        &view.segments,
+        &active,
+        None
+    ));
+    for (term, k) in [("apple banana", 5), ("banana", 6), ("apple", 6)] {
+        let fast = query_ids_in_order(&ctx, &ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            fast, exact,
+            "rebuilt clean split must match exact ranking for '{term}'"
+        );
+    }
+    let cherry_ids = query_ids(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'cherry') order by id limit 10"
+        ),
+    )
+    .await;
+    assert_eq!(cherry_ids, vec![1]);
+    let date_ids = query_ids(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'date') order by id limit 10"
+        ),
+    )
+    .await;
+    assert_eq!(date_ids, vec![202]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_split_prefix_append_only_tail_hybrid_matches_exact_ranking() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_hybrid_multisplit";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, &str)> = (1u64..41)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => "apple banana apple",
+                1 => "banana bread",
+                _ => "apple apple",
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&base_rows)).await.unwrap();
+
+    let build_pending = |table_info: lakesoul_metadata_proto::entity::TableInfo,
+                         partition_desc: String| {
+        let client = Arc::clone(&client);
+        async move {
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client,
+                table_info,
+                Default::default(),
+                "body".to_string(),
+                partition_desc,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(split_count(table_name), 1, "base build has one split");
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 1);
+    assert!(view.segments[0].clean_chain, "clean base build");
+
+    // First deferred round is caught up as a delta split: the prefix now
+    // consists of two splits that together cover only the base + round-one
+    // files, which is the normal incremental-catch-up shape.
+    let round_one: Vec<(u64, &str)> = (100u64..120)
+        .map(|id| {
+            let body = if id % 2 == 0 {
+                "banana apple apple"
+            } else {
+                "apple banana"
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&round_one)).await.unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        2,
+        "catching up the first round must append one delta split"
+    );
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 2);
+    assert!(
+        view.segments.iter().all(|segment| segment.clean_chain),
+        "append-only delta must extend the clean chain"
+    );
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(
+        lakesoul_text::text_index_only_cover(&view.segments, &files, None),
+        "two clean append-only splits must qualify for the multi-split index-only path"
+    );
+
+    // Second round stays deferred: it is the unindexed tail after the two-split
+    // prefix, so the hybrid must read candidates from both prefix splits and
+    // scan only the tail exactly.
+    let tail_rows: Vec<(u64, &str)> = (200u64..220)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => "apple banana",
+                1 => "banana banana",
+                _ => "apple apple apple",
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&tail_rows)).await.unwrap();
+    assert_eq!(
+        split_count(table_name),
+        2,
+        "deferred tail append must not add a split"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let hybrid_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    for (term, k) in [("apple banana", 3), ("apple", 2), ("banana", 4)] {
+        let hybrid = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            hybrid, exact,
+            "multi-split prefix hybrid must match exact global ranking for '{term}' limit {k}"
+        );
+    }
+
+    // Update one key indexed in each prefix split.  Both prefix splits must be
+    // filtered in the collector: the touched-set exclusion is applied per
+    // split before each split truncates its top-k, so neither the base nor the
+    // delta stale version can occupy a slot or outrank the tail version.
+    table
+        .execute_upsert(batch(&[(1, "cherry"), (101, "cherry")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 2);
+    let full_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') order by id limit 30"
+        )
+    };
+    let exact_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 30"
+        )
+    };
+    // The visible match sets cover every matching row, so they are independent
+    // of the inclusive-statistics ranking drift and must equal the exact scan.
+    for term in ["apple banana", "apple", "banana", "cherry"] {
+        let hybrid = query_ids(&ctx, &full_set(term)).await;
+        let exact = query_ids(&ctx, &exact_set(term)).await;
+        assert_eq!(
+            hybrid, exact,
+            "touched-set hybrid match set must equal exact visible rows for '{term}'"
+        );
+    }
+    for term in ["apple", "banana"] {
+        let ids = query_ids(&ctx, &full_set(term)).await;
+        assert!(
+            !ids.contains(&1) && !ids.contains(&101),
+            "updated rows from both prefix splits must be hidden under their new text"
+        );
+    }
+    assert_eq!(
+        query_ids_in_order(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'cherry') \
+                 order by text_score(body, 'cherry') desc limit 10"
+            )
+        )
+        .await,
+        vec![1, 101],
+        "both tail-updated rows must be returned once, ordered by PK on a tie"
+    );
+
+    // Wide projection over the clean two-split prefix uses the full-row
+    // touched-set path: both prefix splits are narrowed to the covered files
+    // and exclusions hide the updated base/delta rows before candidates are
+    // read, while the exact tail supplies the current bodies.
+    let wide_sql = |term: &str, limit: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {limit}"
+        )
+    };
+    let wide_exact_sql = |term: &str, limit: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {limit}"
+        )
+    };
+    for term in ["apple", "banana", "cherry"] {
+        let wide = query_id_bodies(&ctx, &wide_sql(term, 200)).await;
+        let exact = query_id_bodies(&ctx, &wide_exact_sql(term, 200)).await;
+        assert_eq!(
+            wide, exact,
+            "wide multi-split touched-set hybrid must match current rows/bodies for '{term}'"
+        );
+    }
+    let wide_cherry = query_id_bodies(&ctx, &wide_sql("cherry", 10)).await;
+    assert_eq!(
+        wide_cherry,
+        vec![(1, "cherry".to_string()), (101, "cherry".to_string())],
+        "wide query must expose both current bodies and hide the stale base/delta versions"
+    );
+
+    // Catching up the tail appends a third split; the indexed match set must
+    // equal the exact visible rows.  The new rows update keys already present
+    // in both earlier splits, so the proof must reject this chain.
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc).await > 0);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 3);
+    assert!(
+        view.segments[..2].iter().all(|segment| segment.clean_chain),
+        "earlier append-only splits stay clean"
+    );
+    assert!(
+        !view.segments[2].clean_chain,
+        "an overlapping delta must invalidate the clean chain"
+    );
+    let active_files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(
+        !lakesoul_text::text_index_only_cover(&view.segments, &active_files, None),
+        "an overlapping multi-split commit must keep the full-row path"
+    );
+    for term in ["apple banana", "apple", "banana"] {
+        let indexed = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') order by id limit 30"
+            ),
+        )
+        .await;
+        let exact = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by id limit 30"
+            ),
+        )
+        .await;
+        assert_eq!(
+            indexed, exact,
+            "caught-up multi-split index match set must equal exact rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'cherry') order by id limit 30"
+            )
+        )
+        .await,
+        vec![1, 101],
+        "updated prefix rows remain visible under their new text"
+    );
+
+    // The third delta overlaps both earlier splits, so the prefix no longer
+    // has the clean proof.  Wide projection must keep the previous fallback
+    // (no clean-prefix narrowing and no touched-set shortcut) and still expose
+    // the same current rows/bodies as the exact scan.
+    for term in ["apple", "banana", "cherry"] {
+        let wide = query_id_bodies(&ctx, &wide_sql(term, 30)).await;
+        let exact = query_id_bodies(&ctx, &wide_exact_sql(term, 30)).await;
+        assert_eq!(
+            wide, exact,
+            "non-clean multi-split wide query must fall back to exact current rows for '{term}'"
+        );
+    }
+
+    // A further deferred update leaves the non-clean three-split prefix with a
+    // pending overlapping tail.  r22 extends the touched-set exclusions to
+    // non-clean full-row prefixes as well: the prefix reader reads the active
+    // files with the tail-touched PK excluded, and the exact tail scan supplies
+    // the current version.  Match sets (all matches, order by id) and current
+    // bodies must still equal the exact visible rows; inclusive statistics may
+    // only affect ordering as before.
+    table.execute_upsert(batch(&[(1, "date")])).await.unwrap();
+    assert_eq!(split_count(table_name), 3);
+    let mut wide_apple = query_id_bodies(&ctx, &wide_sql("apple", 200)).await;
+    let mut exact_apple = query_id_bodies(&ctx, &wide_exact_sql("apple", 200)).await;
+    assert!(
+        wide_apple.iter().all(|(id, _)| *id != 1),
+        "non-clean prefix touched-set must hide the old apple body: {wide_apple:?}"
+    );
+    wide_apple.sort_by_key(|(id, _)| *id);
+    exact_apple.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        wide_apple, exact_apple,
+        "non-clean prefix touched-set wide apples must equal exact current rows"
+    );
+    let apple_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') order by id limit 300"
+        )
+    };
+    let exact_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 300"
+        )
+    };
+    for term in ["apple", "banana"] {
+        assert_eq!(
+            query_ids(&ctx, &apple_set(term)).await,
+            query_ids(&ctx, &exact_set(term)).await,
+            "non-clean prefix touched-set match set must equal exact rows for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_sql("date", 10)).await,
+        vec![(1, "date".to_string())],
+        "non-clean prefix touched-set must expose the updated tail body"
+    );
+    for term in ["date", "cherry"] {
+        let ordered = format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        );
+        let exact_ordered = format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 10"
+        );
+        assert_eq!(
+            query_ids_in_order(&ctx, &ordered).await,
+            query_ids_in_order(&ctx, &exact_ordered).await,
+            "non-clean prefix touched-set ordering must match exact for '{term}'"
+        );
+    }
+
+    // An empty-text update on the same non-clean prefix must still hide the
+    // superseded prefix rows from both wide and narrow results.
+    table.execute_upsert(batch(&[(2, "")])).await.unwrap();
+    assert_eq!(split_count(table_name), 3);
+    let wide_apple = query_id_bodies(&ctx, &wide_sql("apple", 200)).await;
+    assert!(
+        wide_apple.iter().all(|(id, _)| *id != 1 && *id != 2),
+        "empty-text update must hide stale non-clean prefix bodies: {wide_apple:?}"
+    );
+    let mut wide_banana = query_id_bodies(&ctx, &wide_sql("banana", 200)).await;
+    let mut exact_banana = query_id_bodies(&ctx, &wide_exact_sql("banana", 200)).await;
+    assert!(
+        wide_banana.iter().all(|(id, _)| *id != 1 && *id != 2),
+        "empty-text update must hide stale banana bodies: {wide_banana:?}"
+    );
+    wide_banana.sort_by_key(|(id, _)| *id);
+    exact_banana.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        wide_banana, exact_banana,
+        "empty-text touched-set wide rows must equal exact current rows"
+    );
+    for term in ["apple", "banana"] {
+        assert_eq!(
+            query_ids(&ctx, &apple_set(term)).await,
+            query_ids(&ctx, &exact_set(term)).await,
+            "empty-text touched-set match set must equal exact rows for '{term}'"
+        );
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tail_touched_set_budget_allows_10000_keys_and_falls_back_above() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_touched_budget";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    // 10,001 base rows.  A single tail round updating exactly 10,000 keys is
+    // the internal touched-set budget; updating the last key crosses it and
+    // must fall back to exact visible rows.
+    let base_rows: Vec<(u64, &str)> = (1u64..=10001).map(|id| (id, "apple")).collect();
+    table.execute_upsert(batch(&base_rows)).await.unwrap();
+
+    let build_pending = |table_info: lakesoul_metadata_proto::entity::TableInfo,
+                         partition_desc: String| {
+        let client = Arc::clone(&client);
+        async move {
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client,
+                table_info,
+                Default::default(),
+                "body".to_string(),
+                partition_desc,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(build_pending(table_info, partition_desc).await > 0);
+    assert_eq!(split_count(table_name), 1, "base build has one split");
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+
+    // Exactly 10,000 touched keys: the touched-set hybrid is still allowed.
+    let tail_rows: Vec<(u64, &str)> = (1u64..=10000).map(|id| (id, "banana")).collect();
+    table.execute_upsert(batch(&tail_rows)).await.unwrap();
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "pending tail updates must not build a split"
+    );
+    let all_updated: Vec<u64> = (1u64..=10000).collect();
+    assert_eq!(
+        query_ids(&ctx, &ordered("banana", 10000)).await,
+        all_updated,
+        "10,000 touched keys must return every current banana row"
+    );
+    assert_eq!(
+        query_ids(&ctx, &exact_ordered("banana", 10000)).await,
+        all_updated,
+        "exact visible banana rows must match the touched-set result at the budget boundary"
+    );
+    assert_eq!(
+        query_ids(&ctx, &ordered("apple", 10)).await,
+        vec![10001],
+        "the untouched prefix row must remain visible at the touched-set budget"
+    );
+
+    // One more touched key exceeds MAX_TOUCHED_KEYS: exact fallback must hide
+    // every superseded prefix row and return all 10,001 current rows.
+    table
+        .execute_upsert(batch(&[(10001, "banana")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+    let all_current: Vec<u64> = (1u64..=10001).collect();
+    assert_eq!(
+        query_ids(&ctx, &ordered("banana", 10001)).await,
+        all_current,
+        "10,001 touched keys must fall back to every current banana row"
+    );
+    assert_eq!(
+        query_ids(&ctx, &exact_ordered("banana", 10001)).await,
+        all_current,
+        "exact visible banana rows must match the over-budget fallback"
+    );
+    assert!(
+        query_ids(&ctx, &ordered("apple", 10)).await.is_empty(),
+        "over-budget fallback must hide the superseded apple prefix rows"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_tail_raw_touched_budget_counts_tombstones() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_tail_budget";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, &str, &str)> =
+        (1u64..=10001).map(|id| (id, "apple", "insert")).collect();
+    table.execute_upsert(cdc_batch(&base_rows)).await.unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 1);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+
+    // 9,000 updates + 1,000 delete tombstones: raw touched keys are exactly
+    // 10,000 (the internal budget), even though only 9,000 tail rows are
+    // visible.  Tombstones must count toward the touched-set budget.
+    let mut tail_rows: Vec<(u64, &str, &str)> = Vec::with_capacity(10_000);
+    tail_rows.extend((1u64..=9000).map(|id| (id, "banana", "insert")));
+    tail_rows.extend((9001u64..=10000).map(|id| (id, "apple", "delete")));
+    table.execute_upsert(cdc_batch(&tail_rows)).await.unwrap();
+    assert_eq!(split_count(table_name), 1);
+    let bananas: Vec<u64> = (1u64..=9000).collect();
+    assert_eq!(
+        query_ids(&ctx, &ordered("banana", 10_000)).await,
+        bananas,
+        "10,000 raw touched keys (9,000 updates + 1,000 tombstones) must stay on the hybrid path"
+    );
+    assert_eq!(
+        query_ids(&ctx, &exact_ordered("banana", 10_000)).await,
+        bananas
+    );
+    assert_eq!(
+        query_ids(&ctx, &ordered("apple", 10)).await,
+        vec![10001],
+        "deleted keys 9001..10000 must hide their prefix apple rows at the budget"
+    );
+    assert_eq!(
+        query_ids(&ctx, &exact_ordered("apple", 10)).await,
+        vec![10001]
+    );
+
+    // One more raw tombstone pushes the raw touched union to 10,001, which
+    // exceeds MAX_TOUCHED_KEYS even though the visible tail is only ~9,000
+    // rows; the query must fall back to exact visible rows.
+    table
+        .execute_upsert(cdc_batch(&[(10001, "apple", "delete")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 1);
+    assert_eq!(
+        query_ids(&ctx, &ordered("banana", 10_000)).await,
+        bananas,
+        "over-budget fallback must still return every current banana row"
+    );
+    assert_eq!(
+        query_ids(&ctx, &exact_ordered("banana", 10_000)).await,
+        bananas
+    );
+    assert!(
+        query_ids(&ctx, &ordered("apple", 10)).await.is_empty(),
+        "10,001 raw touched keys including tombstones must fall back and hide all apple rows"
+    );
+    assert!(
+        query_ids(&ctx, &exact_ordered("apple", 10))
+            .await
+            .is_empty()
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_healthy_and_pending_cdc_buckets_ordered_hybrid_matches_exact() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_tail_hybrid_mixed";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, &str, &str)> = (1u64..61)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => "apple banana apple",
+                1 => "banana bread",
+                _ => "apple apple",
+            };
+            (id, body, "insert")
+        })
+        .collect();
+    table.execute_upsert(cdc_batch(&base_rows)).await.unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap()
+            > 0
+    );
+    assert_eq!(split_count(table_name), 4);
+
+    // One CDC tail batch touches at most three of the four buckets: key 1 is
+    // updated to a new term, key 2 is deleted (tombstone only), and key 500 is
+    // inserted.  At least one bucket stays a healthy CDC exact-cover split.
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "cherry tart", "update"),
+            (2, "banana bread", "delete"),
+            (500, "apple banana apple", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let active_buckets = |files: Vec<String>| {
+        let mut counts = std::collections::BTreeMap::new();
+        for file in files {
+            let bucket = lakesoul_io::helpers::extract_hash_bucket_id(&file)
+                .expect("hash bucket id");
+            *counts.entry(bucket).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    let after_tail = active_buckets(
+        client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap(),
+    );
+    assert!(
+        after_tail.values().any(|count| *count == 1),
+        "at least one CDC bucket must stay healthy: {after_tail:?}"
+    );
+    assert!(
+        after_tail.values().any(|count| *count > 1),
+        "the CDC tail must leave at least one bucket pending: {after_tail:?}"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide_ordered = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 200"
+        )
+    };
+    let wide_exact = |term: &str| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit 200"
+        )
+    };
+
+    for term in ["apple banana", "apple", "banana", "cherry"] {
+        assert_eq!(
+            query_ids(&ctx, &ordered(term, 200)).await,
+            query_ids(&ctx, &exact_ordered(term, 200)).await,
+            "mixed healthy+pending CDC ordered hybrid must match exact rows for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide_ordered(term)).await,
+            query_id_bodies(&ctx, &wide_exact(term)).await,
+            "mixed healthy+pending CDC wide hybrid must match exact current bodies for '{term}'"
+        );
+    }
+    assert_eq!(
+        query_ids(&ctx, &ordered("cherry", 20)).await,
+        vec![1],
+        "the CDC tail update must expose the new cherry term exactly once"
+    );
+    assert!(
+        query_ids(&ctx, &ordered("banana", 200))
+            .await
+            .contains(&500),
+        "the CDC tail insert must be visible in the mixed hybrid"
+    );
+    assert!(
+        !query_id_bodies(&ctx, &wide_ordered("cherry"))
+            .await
+            .iter()
+            .any(|(id, _)| *id == 2),
+        "the deleted CDC key must not appear through the prefix or tail"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_healthy_and_pending_buckets_tail_hybrid_matches_exact_ranking() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_hybrid_mixed";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, &str)> = (1u64..61)
+        .map(|id| {
+            let body = match id % 3 {
+                0 => "apple banana apple",
+                1 => "banana bread",
+                _ => "apple apple",
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&base_rows)).await.unwrap();
+
+    let build_pending = |table_info: lakesoul_metadata_proto::entity::TableInfo,
+                         partition_desc: String| {
+        let client = Arc::clone(&client);
+        async move {
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client,
+                table_info,
+                Default::default(),
+                "body".to_string(),
+                partition_desc,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "base build covers all four buckets"
+    );
+
+    // Catch up one round as a delta split: every bucket now has a two-split
+    // prefix (base + round one) and is healthy.
+    let round_one: Vec<(u64, &str)> = (100u64..140)
+        .map(|id| {
+            let body = if id % 2 == 0 {
+                "banana apple apple"
+            } else {
+                "apple banana"
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&round_one)).await.unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        8,
+        "each bucket has a base and a delta prefix split"
+    );
+    let active_buckets = |files: Vec<String>| {
+        let mut counts = std::collections::BTreeMap::new();
+        for file in files {
+            let bucket = lakesoul_io::helpers::extract_hash_bucket_id(&file)
+                .expect("hash bucket id");
+            *counts.entry(bucket).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    let before_tail = active_buckets(
+        client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        before_tail.values().copied().collect::<Vec<_>>(),
+        vec![2, 2, 2, 2],
+        "each bucket has one base and one round-one data file"
+    );
+
+    // Only one bucket lags: append a single new key, so one bucket gets an
+    // unindexed tail while the other three remain fully covered and healthy.
+    table
+        .execute_upsert(batch(&[(500, "apple banana apple")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        8,
+        "deferred tail append must not build an index split"
+    );
+    let after_tail = active_buckets(
+        client
+            .get_data_files_by_table_name(table_name, "default")
+            .await
+            .unwrap(),
+    );
+    let mut per_bucket: Vec<usize> = after_tail.values().copied().collect();
+    per_bucket.sort_unstable();
+    assert_eq!(
+        per_bucket,
+        vec![2, 2, 2, 3],
+        "exactly one bucket has a pending tail; the other three stay healthy"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let hybrid_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let exact_ordered = |term: &str, k: usize| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    for (term, k) in [("apple banana", 4), ("apple", 3), ("banana", 4)] {
+        let hybrid = query_ids_in_order(&ctx, &hybrid_ordered(term, k)).await;
+        let exact = query_ids_in_order(&ctx, &exact_ordered(term, k)).await;
+        assert_eq!(
+            hybrid, exact,
+            "mixed healthy+pending hybrid must match exact global ranking for '{term}' limit {k}"
+        );
+    }
+    assert!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'apple banana') order by id limit 200"
+            )
+        )
+        .await
+        .contains(&500),
+        "the only row of the pending tail must be returned by the hybrid"
+    );
+    let wide_sql = |term: &str, limit: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit {limit}"
+        )
+    };
+    let wide_exact_sql = |term: &str, limit: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+             order by text_score(body, '{term}') desc limit {limit}"
+        )
+    };
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_sql("apple banana", 200)).await,
+        query_id_bodies(&ctx, &wide_exact_sql("apple banana", 200)).await,
+        "wide mixed healthy+pending hybrid must match exact current rows/bodies"
+    );
+
+    // An update touching indexed rows from healthy buckets turns their new
+    // data files into tails as well.  Every participant stays index-only, so
+    // the touched-set path must exclude those PKs inside each bucket's prefix
+    // collector (including the already-pending bucket), hide every old
+    // version, and return the current visible match set.
+    table
+        .execute_upsert(batch(&[
+            (1, "cherry"),
+            (2, "cherry"),
+            (3, "cherry"),
+            (4, "cherry"),
+            (5, "cherry"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 8);
+    let full_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') order by id limit 200"
+        )
+    };
+    let exact_set = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') and id >= 1 \
+             order by id limit 200"
+        )
+    };
+    for term in ["apple banana", "apple", "banana", "cherry"] {
+        let hybrid = query_ids(&ctx, &full_set(term)).await;
+        let exact = query_ids(&ctx, &exact_set(term)).await;
+        assert_eq!(
+            hybrid, exact,
+            "touched-set mixed-bucket hybrid match set must equal exact visible rows for '{term}'"
+        );
+    }
+    for term in ["apple", "banana"] {
+        let ids = query_ids(&ctx, &full_set(term)).await;
+        assert!(
+            (1..=5).all(|id| !ids.contains(&id)),
+            "updated rows must be hidden under their new text"
+        );
+    }
+    assert_eq!(
+        query_ids_in_order(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'cherry') \
+                 order by text_score(body, 'cherry') desc limit 10"
+            ),
+        )
+        .await,
+        vec![1, 2, 3, 4, 5],
+        "updated rows across healthy and pending buckets must be returned once in PK order on a tie"
+    );
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_sql("cherry", 10)).await,
+        vec![
+            (1, "cherry".to_string()),
+            (2, "cherry".to_string()),
+            (3, "cherry".to_string()),
+            (4, "cherry".to_string()),
+            (5, "cherry".to_string()),
+        ],
+        "wide mixed touched-set hybrid must expose every updated body once"
+    );
+    assert_eq!(
+        query_id_bodies(&ctx, &wide_sql("apple banana", 200)).await,
+        query_id_bodies(&ctx, &wide_exact_sql("apple banana", 200)).await,
+        "wide mixed touched-set hybrid must match exact current rows/bodies"
+    );
+
+    // Catching up the tail restores full coverage; the indexed match set must
+    // equal the exact visible rows.
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc).await > 0);
+    for term in ["apple banana", "apple", "banana"] {
+        let indexed = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') order by id limit 40"
+            ),
+        )
+        .await;
+        let exact = query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by id limit 40"
+            ),
+        )
+        .await;
+        assert_eq!(
+            indexed, exact,
+            "caught-up mixed-bucket index match set must equal exact rows for '{term}'"
+        );
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_bucket_append_only_tail_hybrid_matches_exact_ranking() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_tail_hybrid_multi";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let base_rows: Vec<(u64, &str)> = (1u64..41)
+        .map(|id| {
+            let body = match id % 4 {
+                0 => "apple banana apple",
+                1 => "banana bread",
+                2 => "apple apple",
+                _ => "banana banana cherry",
+            };
+            (id, body)
+        })
+        .collect();
+    table.execute_upsert(batch(&base_rows)).await.unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "each of the four hash buckets must have a base index split"
+    );
+
+    // Enough new keys across every hash bucket that each bucket's append-only
+    // tail is non-empty, so all buckets take the prefix+tail hybrid.
+    let mut tail_rows = Vec::new();
+    for id in 100u64..180 {
+        let body = match id % 4 {
+            0 => "apple apple apple",
+            1 => "banana apple",
+            2 => "apple",
+            _ => "banana banana banana",
+        };
+        tail_rows.push((id, body));
+    }
+    table.execute_upsert(batch(&tail_rows)).await.unwrap();
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "deferred tail append must not add index splits"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    // Every bucket has a single exact-cover base split, so all four pending
+    // prefixes join the pre-scored index-only path; only the tail rows are
+    // read as full rows and rescored against the shared statistics.
+    for (term, k) in [("apple banana", 3), ("apple", 2), ("banana", 4)] {
+        let hybrid = query_ids_in_order(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') \
+                 order by text_score(body, '{term}') desc limit {k}"
+            ),
+        )
+        .await;
+        let exact = query_ids_in_order(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by text_score(body, '{term}') desc limit {k}"
+            ),
+        )
+        .await;
+        assert_eq!(
+            hybrid, exact,
+            "multi-bucket append-only hybrid must match exact global ranking for '{term}' limit {k}"
+        );
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_unbuilt_explicit_query_uses_exact_fallback() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_unbuilt_explicit";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[
+            (1, "apple pie"),
+            (2, "apple tart"),
+            (3, "banana bread"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 0, "deferred write builds no index");
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    // Phrase and boolean syntax are not plain ORs: the exact fallback must use
+    // the same query semantics, not just token matching.
+    let phrase = format!(
+        r#"select id from {base} where text_match(body, '"apple pie"')
+         order by text_score(body, '"apple pie"') desc limit 10"#
+    );
+    assert_eq!(query_ids_in_order(&ctx, &phrase).await, vec![1]);
+    let phrase_tart = format!(
+        r#"select id from {base} where text_match(body, '"apple tart"')
+         order by text_score(body, '"apple tart"') desc limit 10"#
+    );
+    assert_eq!(query_ids_in_order(&ctx, &phrase_tart).await, vec![2]);
+    let boolean = format!(
+        "select id from {base} where text_match(body, 'apple OR banana') \
+         order by id limit 10"
+    );
+    assert_eq!(query_ids(&ctx, &boolean).await, vec![1, 2, 3]);
+    let scored = format!(
+        r#"select id, text_score(body, '"apple pie"') as score from {base}
+         where text_match(body, '"apple pie"') order by score desc limit 10"#
+    );
+    let rows = query_id_scores(&ctx, &scored).await;
+    assert_eq!(
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1],
+        "explicit-syntax fallback must project scores in ranking order"
+    );
+    assert!(rows[0].1.is_finite() && rows[0].1 > 0.0);
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partitions[0].partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(
+        query_ids_in_order(&ctx, &phrase).await,
+        vec![1],
+        "indexed phrase query must agree with the exact fallback"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &phrase_tart).await,
+        vec![2],
+        "indexed phrase query must agree with the exact fallback"
+    );
+    assert_eq!(query_ids(&ctx, &boolean).await, vec![1, 2, 3]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn analyzer_config_change_rebuilds_and_falls_back_until_rebuilt() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_analyzer_change";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(built > 0, "initial analyzer config must build the shard");
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    let ctx_before =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(query_ids(&ctx_before, &sql).await, vec![1]);
+
+    // Change only the analyzer; data files and partition version stay the same.
+    let mut new_configs = text_configs();
+    new_configs[0].params.tokenizer = "default".to_string();
+    let mut properties: serde_json::Value =
+        serde_json::from_str(&table_info.properties).unwrap();
+    properties["text_index_columns"] = serde_json::Value::String(
+        crate::text_index::text_index_columns_to_json(&new_configs),
+    );
+    client
+        .update_table_properties(&table_info.table_id, &properties.to_string())
+        .await
+        .unwrap();
+
+    // Until maintenance rebuilds, the header no longer matches the table
+    // configuration.  Neither path may use the stale tokenizer: a score
+    // query falls back to exact scoring of visible rows under the current
+    // analyzer, and a filter-only query falls back to an exact scan.
+    let ctx_changed =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(
+        query_ids_in_order(&ctx_changed, &sql).await,
+        vec![1],
+        "score query must fall back to the current analyzer while the index is stale"
+    );
+    let unordered =
+        format!("select id from {base} where text_match(body, 'apple') limit 10");
+    assert_eq!(
+        query_ids(&ctx_changed, &unordered).await,
+        vec![1],
+        "filter-only query must still work while the stale analyzer is rebuilt"
+    );
+
+    // Every active file is already covered and the version did not change,
+    // yet the fresh table view must rebuild the shard with the new analyzer.
+    let changed_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("changed table info");
+    let rebuilt =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            changed_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        rebuilt > 0,
+        "an analyzer change must rebuild an already covered shard"
+    );
+    let files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("rebuilt commit");
+    let header: lakesoul_text::TextIndexConfig =
+        serde_json::from_slice(&view.header).unwrap();
+    assert_eq!(header.tokenizer, "default");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "full rebuild must publish one split"
+    );
+
+    let again =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            changed_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, 0, "a rebuilt shard must be covered again");
+
+    let ctx_after =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(query_ids(&ctx_after, &sql).await, vec![1]);
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_bucket_scores_share_global_bm25_statistics() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let probe_name = "text_search_global_probe";
+    let table_name = "text_search_global_stats";
+    let _ = client.drop_table(probe_name, "default").await;
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(probe_name);
+    clean_table_dir(table_name);
+
+    // Discover the persisted bucket of a few primary keys with a probe table.
+    // The row contents are only needed once the bucket assignment is known, so
+    // that the corpus has exactly two docs in one bucket and five in the other.
+    let probe_builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("2");
+    create_table_with_text_index_mode(
+        client.clone(),
+        probe_name,
+        probe_builder.build(),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let mut buckets: std::collections::HashMap<u32, Vec<u64>> =
+        std::collections::HashMap::new();
+    let mut seen_files: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for id in 1..=16u64 {
+        LakeSoulTable::for_name(probe_name)
+            .await
+            .unwrap()
+            .execute_upsert(batch(&[(id, "placeholder")]))
+            .await
+            .unwrap();
+        let files = client
+            .get_data_files_by_table_name(probe_name, "default")
+            .await
+            .unwrap();
+        let new_file = files
+            .iter()
+            .find(|path| !seen_files.contains(*path))
+            .expect("each single-row upsert writes a new data file")
+            .clone();
+        seen_files.extend(files.iter().cloned());
+        let bucket = lakesoul_io::helpers::extract_hash_bucket_id(&new_file)
+            .expect("bucket id in data file name");
+        buckets.entry(bucket).or_default().push(id);
+        if buckets.values().any(|ids| ids.len() >= 5)
+            && buckets.values().any(|ids| ids.len() >= 2)
+        {
+            break;
+        }
+    }
+    let _ = client.drop_table(probe_name, "default").await;
+    clean_table_dir(probe_name);
+
+    let mut ordered: Vec<(u32, Vec<u64>)> = buckets
+        .into_iter()
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect();
+    ordered.sort_by_key(|(bucket, _)| *bucket);
+    assert_eq!(
+        ordered.len(),
+        2,
+        "two buckets must be populated: {ordered:?}"
+    );
+    let (small_bucket, large_bucket) = if ordered[0].1.len() < ordered[1].1.len() {
+        (&ordered[0].1, &ordered[1].1)
+    } else {
+        (&ordered[1].1, &ordered[0].1)
+    };
+    assert!(
+        small_bucket.len() >= 2 && large_bucket.len() >= 5,
+        "probe did not populate both buckets: {ordered:?}"
+    );
+    let a_ids = &small_bucket[..2];
+    let b_ids = &large_bucket[..5];
+
+    // Bucket A: one matching short doc and one unrelated doc.  Locally the
+    // `apple` IDF is high (`df/N = 1/2`), so the A doc wins the merged order.
+    // Bucket B: five docs matching both query terms; their local `df/N = 1`
+    // makes each term nearly worthless locally.
+    let mut rows: Vec<(u64, &str)> = vec![(a_ids[0], "apple"), (a_ids[1], "cherry")];
+    rows.extend(b_ids.iter().map(|id| (*id, "banana apple")));
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("2");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&rows))
+        .await
+        .unwrap();
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partitions[0].partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        built >= 2,
+        "both buckets must have text shards, built {built}"
+    );
+    // Global statistics: N=7, df(apple)=6, df(banana)=5.  The short A doc
+    // scores about 0.250 while each B doc scores about 0.545, so the global
+    // top-1 comes from bucket B.  With local statistics the A doc scores 0.693
+    // and each B doc 0.174, so the old path would return the A doc.
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let top = query_ids_in_order(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'apple banana') \
+             order by text_score(body, 'apple banana') desc limit 1"
+        ),
+    )
+    .await;
+    assert_eq!(top.len(), 1, "expected one top row");
+    assert!(
+        b_ids.contains(&top[0]),
+        "global BM25 statistics must rank a bucket-B doc first, got {top:?} (B={b_ids:?}, A={a_ids:?})"
+    );
+    // The two top rows must both come from bucket B: a local-scored merge
+    // would put the bucket-A doc in the top two.
+    let top_two = query_ids_in_order(
+        &ctx,
+        &format!(
+            "select id from {base} where text_match(body, 'apple banana') \
+             order by text_score(body, 'apple banana') desc limit 2"
+        ),
+    )
+    .await;
+    assert!(
+        top_two.len() == 2 && top_two.iter().all(|id| b_ids.contains(id)),
+        "global top-2 must come from bucket B, got {top_two:?} (B={b_ids:?}, A={a_ids:?})"
+    );
+    // A plain filter without score ordering/projection does not need global
+    // statistics and must still return every matching row across both buckets.
+    let filter_only = query_ids(
+        &ctx,
+        &format!("select id from {base} where text_match(body, 'apple')"),
+    )
+    .await;
+    assert_eq!(
+        filter_only.len(),
+        6,
+        "multi-bucket filter-only query must return all six matching rows: {filter_only:?}"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_text_score_is_projectable_with_text_match() {
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
     let table_name = "text_search_score_projection";
@@ -781,6 +6402,7 @@ async fn sql_text_score_is_projectable_with_text_match() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
@@ -905,6 +6527,7 @@ async fn sql_text_search_cdc_builds_visible_proof_across_multiple_files() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
     assert!(split_count(table_name) > 0, "text index was not built");
 
     let ctx =
@@ -956,6 +6579,7 @@ async fn sql_text_search_cdc_builds_visible_proof_across_multiple_files() {
         .execute_upsert(cdc_batch(&[(3, "apple banana bread", "insert")]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     let files = client
         .get_data_files_by_table_name(table_name, "default")
@@ -1071,6 +6695,7 @@ async fn sql_text_search_cdc_partitioned_table_materializes_and_filters() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
@@ -1089,9 +6714,16 @@ async fn sql_text_search_cdc_partitioned_table_materializes_and_filters() {
         vec![(1, "2026-01-01".to_string()), (3, "2026-01-02".to_string())]
     );
     // A partition predicate prunes to one partition and still returns `dt`.
+    // It was pushed into the scan, so it keeps the index candidate path: all
+    // rows of the surviving files already satisfy the partition predicate.
+    let partition_query = search_sql("apple", "dt = '2026-01-02' and ");
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {partition_query}")).await;
+    assert!(
+        explain.contains("Int64(10), Boolean(true), Boolean(false))"),
+        "a pushed partition filter must not force an exact scan:\n{explain}"
+    );
     assert_eq!(
-        query_ids_and_partitions(&ctx, &search_sql("apple", "dt = '2026-01-02' and "),)
-            .await,
+        query_ids_and_partitions(&ctx, &partition_query).await,
         vec![(3, "2026-01-02".to_string())]
     );
     // Projecting only `id` must not require `dt` in the output, even though
@@ -1147,6 +6779,7 @@ async fn sql_text_search_cdc_partitioned_table_materializes_and_filters() {
         )]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     assert_eq!(
         query_ids_and_partitions(&ctx, &search_sql("apple", "")).await,
@@ -1176,6 +6809,7 @@ async fn sql_text_search_cdc_partitioned_table_materializes_and_filters() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
     assert!(
         query_ids_and_partitions(&ctx, &search_sql("apple", ""))
             .await
@@ -1195,6 +6829,7 @@ async fn sql_text_search_cdc_partitioned_table_materializes_and_filters() {
         )]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
     assert_eq!(
         query_ids_and_partitions(&ctx, &search_sql("apple", "")).await,
         vec![(5, "2026-01-02".to_string())]
@@ -1202,6 +6837,241 @@ async fn sql_text_search_cdc_partitioned_table_materializes_and_filters() {
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_text_index_is_deferred_only_and_worker_catches_up() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_default_deferred";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    // No `index_maintenance` option: the default is automatic deferred
+    // maintenance, never a write-path build.
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        0,
+        "a default table must not build its text index on the write path"
+    );
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let sql = |term: &str| {
+        format!(
+            "select id from {base} where text_match(body, '{term}') \
+             order by text_score(body, '{term}') desc limit 10"
+        )
+    };
+    // Before the worker catches up, queries fall back to the exact scan.
+    assert_eq!(query_ids_in_order(&ctx, &sql("apple")).await, vec![1]);
+
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(built > 0, "the worker must build the pending default shard");
+    assert_eq!(split_count(table_name), 1);
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {}", sql("apple"))).await;
+    assert!(
+        explain.contains("LakeSoulTextSearchExec"),
+        "the caught-up default table must use the text index:\n{explain}"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &sql("apple")).await, vec![1]);
+
+    // An upsert update is also deferred: the old split stays until the worker
+    // catches up, and queries use the exact fallback meanwhile.
+    table
+        .execute_upsert(batch(&[(1, "cherry pie")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "an update must not rebuild the text index on the write path"
+    );
+    assert!(query_ids_in_order(&ctx, &sql("apple")).await.is_empty());
+    assert_eq!(query_ids_in_order(&ctx, &sql("cherry")).await, vec![1]);
+
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(built > 0, "the worker must catch up the deferred update");
+    assert!(split_count(table_name) >= 2);
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {}", sql("cherry"))).await;
+    assert!(
+        explain.contains("LakeSoulTextSearchExec"),
+        "the caught-up update must use the text index:\n{explain}"
+    );
+    assert!(query_ids_in_order(&ctx, &sql("apple")).await.is_empty());
+    assert_eq!(query_ids_in_order(&ctx, &sql("cherry")).await, vec![1]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_maintenance_off_opts_out_of_worker_catch_up() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_maintenance_off";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("off"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    assert_eq!(split_count(table_name), 0);
+
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        built, 0,
+        "`off` must exclude the table from worker catch-up"
+    );
+    assert_eq!(split_count(table_name), 0);
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![1]);
+    assert_eq!(split_count(table_name), 0);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_create_table_accepts_deferred_off_and_rejects_other_maintenance() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let text_option =
+        serde_json::json!([{"column": "body", "tokenizer": "jieba"}]).to_string();
+    let create = |table_name: &str, maintenance: &str| {
+        let location = std::env::current_dir()
+            .unwrap()
+            .join("default")
+            .join(table_name)
+            .display()
+            .to_string();
+        format!(
+            "CREATE EXTERNAL TABLE \"lakesoul\".default.{table_name} (
+                id BIGINT NOT NULL PRIMARY KEY,
+                body STRING
+             ) STORED AS LAKESOUL \
+             LOCATION '{location}' \
+             OPTIONS ('text_index_columns' '{text_option}', \
+                      'hashBucketNum' '1', \
+                      'index_maintenance' '{maintenance}')"
+        )
+    };
+
+    let table_name = "text_search_sql_deferred_maintenance";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+    ctx.sql(&create(table_name, "deferred"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("deferred table must exist");
+    let properties: serde_json::Value = serde_json::from_str(&info.properties).unwrap();
+    assert_eq!(properties["index_maintenance"], "deferred");
+
+    let bad_name = "text_search_sql_bad_maintenance";
+    let _ = client.drop_table(bad_name, "default").await;
+    clean_table_dir(bad_name);
+    let err = ctx
+        .sql(&create(bad_name, "bogus"))
+        .await
+        .expect_err("invalid index_maintenance must be rejected");
+    assert!(
+        err.to_string().contains("expects deferred or off"),
+        "unexpected validation error: {err}"
+    );
+    assert!(
+        client
+            .get_table_info_by_table_name(bad_name, "default")
+            .await
+            .unwrap()
+            .is_none(),
+        "invalid option must not create metadata"
+    );
+
+    let off_name = "text_search_sql_off_maintenance";
+    let _ = client.drop_table(off_name, "default").await;
+    clean_table_dir(off_name);
+    ctx.sql(&create(off_name, "off"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let info = client
+        .get_table_info_by_table_name(off_name, "default")
+        .await
+        .unwrap()
+        .expect("off table must exist");
+    let properties: serde_json::Value = serde_json::from_str(&info.properties).unwrap();
+    assert_eq!(properties["index_maintenance"], "off");
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+    let _ = client.drop_table(off_name, "default").await;
+    clean_table_dir(off_name);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1241,7 +7111,7 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
     assert_eq!(
         split_count(table_name),
         0,
-        "deferred write must not build the CDC text index inline"
+        "deferred write must not build the CDC text index before the worker runs"
     );
 
     let built = crate::index_maintenance::build_pending_indices(
@@ -1280,7 +7150,7 @@ async fn deferred_cdc_text_index_rebuilds_pending_shards_once() {
     .unwrap();
     assert_eq!(again, 0, "a CDC-covered shard must not be rebuilt again");
 
-    // Update/delete/insert while deferred: no inline index change.
+    // Update/delete/insert while deferred: no write-path index change.
     table
         .execute_upsert(cdc_batch(&[(1, "cherry tart", "update")]))
         .await
@@ -1525,6 +7395,7 @@ async fn cdc_proof_identity_invalidates_after_change_column_update() {
         ]))
         .await
         .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
 
     let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
     let mut files = client
@@ -1620,6 +7491,998 @@ async fn cdc_proof_identity_invalidates_after_change_column_update() {
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
     assert_eq!(query_ids_in_order(&ctx, &sql).await, vec![1]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// A CDC change-column update changes which rows are visible, but the old
+/// text split was built under the old change column. Candidate verification
+/// can drop stale rows; it cannot recover a row the old build filtered out.
+/// Queries must therefore stop trusting the stale CDC proof and read exact
+/// visible rows until maintenance rebuilds the shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_cdc_proof_query_falls_back_to_exact_visible_rows() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_stale_cdc_proof";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_two_ops_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_two_ops_batch(&[(
+            1,
+            "banana bread",
+            "insert",
+            "insert",
+        )]))
+        .await
+        .unwrap();
+    // Under the current change column (`op`) this delete hides row 1, so the
+    // text index built from visible rows never indexes it.  The row's `op2`
+    // value is still `insert`: switching the table to `op2` makes it visible
+    // again with the new text.
+    table
+        .execute_upsert(cdc_two_ops_batch(&[(
+            1,
+            "apple strudel",
+            "delete",
+            "insert",
+        )]))
+        .await
+        .unwrap();
+    // Publish a split under `op`; it indexes only visible rows (zero here) and
+    // records `op` as its CDC identity.
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let sql = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10"
+    );
+    let ctx_initial =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert!(
+        query_ids_in_order(&ctx_initial, &sql).await.is_empty(),
+        "under `op` the deleted row must stay hidden"
+    );
+
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let mut files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&files, IndexKind::Text, "body");
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("worker CDC text commit under `op`");
+    assert_eq!(
+        view.segments[0].cdc_change_column.as_deref(),
+        Some("op"),
+        "the worker-built split records the `op` visibility identity"
+    );
+    assert_eq!(
+        view.segments[0].num_docs, 0,
+        "under `op` the deleted row is invisible, so the old split cannot contain it"
+    );
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op")));
+    assert!(
+        !view.segments[0].covers_exactly_for(&files, Some("op2")),
+        "the old CDC proof does not satisfy the new change column"
+    );
+
+    // Switch the change column to `op2`.  No data file changes, but row 1 is
+    // now visible again; the old split does not contain it.
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let mut properties: serde_json::Value =
+        serde_json::from_str(&table_info.properties).unwrap();
+    properties["lakesoul_cdc_change_column"] =
+        serde_json::Value::String("op2".to_string());
+    client
+        .update_table_properties(&table_info.table_id, &properties.to_string())
+        .await
+        .unwrap();
+
+    let ctx_before =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(
+        query_ids_in_order(&ctx_before, &sql).await,
+        vec![1],
+        "ordered query must fall back to exact visible rows under the new CDC identity"
+    );
+    let filter_sql =
+        format!("select id from {base} where text_match(body, 'apple') limit 10");
+    assert_eq!(
+        query_ids_in_order(&ctx_before, &filter_sql).await,
+        vec![1],
+        "filter-only query must fall back to the exact visible rows as well"
+    );
+
+    // Maintenance rebuilds the shard under `op2`; the rebuilt split indexes
+    // the newly visible row and the pooled query path can use it again.
+    let built = crate::index_maintenance::build_pending_indices(
+        client.clone(),
+        table_name,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(
+        built > 0,
+        "the stale CDC proof must make the shard pending for maintenance"
+    );
+    files = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("rebuilt CDC text commit under `op2`");
+    assert_eq!(view.segments[0].cdc_change_column.as_deref(), Some("op2"));
+    assert!(view.segments[0].covers_exactly_for(&files, Some("op2")));
+
+    let ctx_after =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    assert_eq!(query_ids_in_order(&ctx_after, &sql).await, vec![1]);
+    assert_eq!(query_ids_in_order(&ctx_after, &filter_sql).await, vec![1]);
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_wide_projection_matches_exact_single_split() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_healthy_wide_single";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[
+            (1, "apple apple apple"),
+            (2, "banana"),
+            (3, "apple apple"),
+            (4, "cherry apple"),
+            (5, "banana apple"),
+            (6, "date"),
+            (7, "cherry"),
+            (8, "apple banana banana"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(
+        split_count(table_name),
+        1,
+        "maintenance build must index the base"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let wide = |term: &str, k: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') \
+         order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    // `id >= 1` is a residual predicate: it forces the exact whole-query
+    // fallback over the same visible rows as the reference.
+    let exact = |term: &str, k: usize| {
+        format!(
+            "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+         order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    let wide_scores = |term: &str, k: usize| {
+        format!(
+            "select id, body, text_score(body, '{term}') as score from {base} \
+         where text_match(body, '{term}') \
+         order by score desc limit {k}"
+        )
+    };
+    let exact_scores = |term: &str, k: usize| {
+        format!(
+            "select id, body, text_score(body, '{term}') as score from {base} \
+         where text_match(body, '{term}') and id >= 1 \
+         order by score desc limit {k}"
+        )
+    };
+    let body_only = |term: &str, k: usize, residual: bool| {
+        let residual = if residual { " and id >= 1" } else { "" };
+        format!(
+            "select body from {base} where text_match(body, '{term}'){residual} \
+         order by text_score(body, '{term}') desc limit {k}"
+        )
+    };
+    for (term, k) in [("apple", 5), ("banana", 4), ("cherry", 2)] {
+        assert_eq!(
+            query_ids_in_order(&ctx, &wide(term, k)).await,
+            query_ids_in_order(&ctx, &exact(term, k)).await,
+            "healthy single-split wide ranking must match exact for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term, k)).await,
+            query_id_bodies(&ctx, &exact(term, k)).await,
+            "healthy single-split wide bodies must match exact for '{term}'"
+        );
+        assert_eq!(
+            query_bodies(&ctx, &body_only(term, k, false)).await,
+            query_bodies(&ctx, &body_only(term, k, true)).await,
+            "healthy single-split body-only projection must match exact for '{term}'"
+        );
+        let projected = query_id_body_scores(&ctx, &wide_scores(term, k)).await;
+        let reference = query_id_body_scores(&ctx, &exact_scores(term, k)).await;
+        assert_eq!(
+            projected.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            reference.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            "healthy single-split wide score ranking must match exact for '{term}'"
+        );
+        for ((_, body, score), (_, exact_body, exact_score)) in
+            projected.iter().zip(&reference)
+        {
+            assert_eq!(body, exact_body, "current body for '{term}'");
+            assert!(
+                (*score - *exact_score).abs() < 1e-6,
+                "healthy single-split wide score {score} must match exact {exact_score} for '{term}'"
+            );
+        }
+    }
+
+    // The worker rebuilds the single split: the updated row's new
+    // body and the empty-text row must be visible only through current rows.
+    table
+        .execute_upsert(batch(&[(1, "cherry"), (2, "")]))
+        .await
+        .unwrap();
+    for (term, expected_ids) in [
+        ("apple", vec![3, 4, 5, 8]),
+        ("banana", vec![5, 8]),
+        ("cherry", vec![1, 4, 7]),
+        ("date", vec![6]),
+    ] {
+        assert_eq!(
+            query_ids(&ctx, &wide(term, 10)).await,
+            expected_ids,
+            "current match set after update for '{term}'"
+        );
+        assert_eq!(
+            query_id_bodies(&ctx, &wide(term, 10)).await,
+            query_id_bodies(&ctx, &exact(term, 10)).await,
+            "healthy wide bodies after update for '{term}'"
+        );
+        assert_eq!(
+            query_bodies(&ctx, &body_only(term, 10, false)).await,
+            query_bodies(&ctx, &body_only(term, 10, true)).await,
+            "healthy body-only projection after update for '{term}'"
+        );
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn healthy_clean_multi_split_wide_projection_matches_exact_and_overlap_falls_back()
+{
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_healthy_wide_multisplit";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[
+            (1, "apple banana apple"),
+            (2, "apple apple"),
+            (3, "banana"),
+            (4, "cherry apple"),
+            (5, "date banana"),
+            (6, "apple"),
+            (7, "banana bread"),
+            (8, "cherry"),
+        ]))
+        .await
+        .unwrap();
+    let build_pending = |table_info: lakesoul_metadata_proto::entity::TableInfo,
+                         partition_desc: String| {
+        let client = Arc::clone(&client);
+        async move {
+            crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client,
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap()
+        }
+    };
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    // Clean append-only delta: both splits keep the clean-chain proof, so a
+    // wide projection can rank index-only and materialise only the top-k.
+    table
+        .execute_upsert(batch(&[
+            (11, "apple banana"),
+            (12, "cherry"),
+            (13, "banana apple"),
+            (14, "apple apple apple"),
+        ]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc.clone()).await > 0);
+    assert_eq!(split_count(table_name), 2);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 2);
+    assert!(
+        view.segments.iter().all(|segment| segment.clean_chain),
+        "append-only multi-split base must keep the clean chain"
+    );
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(lakesoul_text::text_index_only_cover(
+        &view.segments,
+        &active,
+        None
+    ));
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let assert_wide_matches_exact = |term: &str, k: usize, check_scores: bool| {
+        let ctx = Arc::clone(&ctx);
+        let base = base.clone();
+        let term = term.to_string();
+        async move {
+            let wide_sql = format!(
+                "select id, body from {base} where text_match(body, '{term}') \
+                 order by text_score(body, '{term}') desc limit {k}"
+            );
+            let exact_sql = format!(
+                "select id, body from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by text_score(body, '{term}') desc limit {k}"
+            );
+            assert_eq!(
+                query_ids_in_order(&ctx, &wide_sql).await,
+                query_ids_in_order(&ctx, &exact_sql).await,
+                "healthy multi-split wide ranking must match exact for '{term}'"
+            );
+            assert_eq!(
+                query_id_bodies(&ctx, &wide_sql).await,
+                query_id_bodies(&ctx, &exact_sql).await,
+                "healthy multi-split wide bodies must match exact for '{term}'"
+            );
+            let body_wide = format!(
+                "select body from {base} where text_match(body, '{term}') \
+                 order by text_score(body, '{term}') desc limit {k}"
+            );
+            let body_exact = format!(
+                "select body from {base} where text_match(body, '{term}') and id >= 1 \
+                 order by text_score(body, '{term}') desc limit {k}"
+            );
+            assert_eq!(
+                query_bodies(&ctx, &body_wide).await,
+                query_bodies(&ctx, &body_exact).await,
+                "healthy multi-split body-only projection must match exact for '{term}'"
+            );
+            let wide_scores = format!(
+                "select id, body, text_score(body, '{term}') as score from {base} \
+                 where text_match(body, '{term}') \
+                 order by score desc limit {k}"
+            );
+            let exact_scores = format!(
+                "select id, body, text_score(body, '{term}') as score from {base} \
+                 where text_match(body, '{term}') and id >= 1 \
+                 order by score desc limit {k}"
+            );
+            let projected = query_id_body_scores(&ctx, &wide_scores).await;
+            let reference = query_id_body_scores(&ctx, &exact_scores).await;
+            assert_eq!(
+                projected.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+                reference.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+                "healthy multi-split wide score ranking must match exact for '{term}'"
+            );
+            for ((_, body, score), (_, exact_body, exact_score)) in
+                projected.iter().zip(&reference)
+            {
+                assert_eq!(body, exact_body, "current body for '{term}'");
+                if check_scores {
+                    assert!(
+                        (*score - *exact_score).abs() < 1e-6,
+                        "healthy multi-split wide score {score} must match exact {exact_score} for '{term}'"
+                    );
+                }
+            }
+        }
+    };
+    for (term, k) in [("apple", 8), ("banana", 6), ("cherry", 3)] {
+        assert_wide_matches_exact(term, k, true).await;
+    }
+
+    // An overlapping delta touches base keys: the disjoint multi-split chain
+    // still covers every active file, but it is no longer clean.  The wide
+    // projection must fall back to full-row verification so stale base rows
+    // (for example key 1's old "apple banana apple") never leak.
+    table
+        .execute_upsert(batch(&[(1, "date"), (2, ""), (15, "apple")]))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    assert!(build_pending(table_info, partition_desc).await > 0);
+    assert_eq!(split_count(table_name), 3);
+    let view = latest_text_commit(&client, table_name).await;
+    assert_eq!(view.segments.len(), 3);
+    assert!(
+        !view.segments[2].clean_chain,
+        "overlapping delta must invalidate the clean chain"
+    );
+    let active = client
+        .get_data_files_by_table_name(table_name, "default")
+        .await
+        .unwrap();
+    assert!(!lakesoul_text::text_index_only_cover(
+        &view.segments,
+        &active,
+        None
+    ));
+    for (term, k) in [("apple", 8), ("banana", 6), ("cherry", 3), ("date", 3)] {
+        assert_wide_matches_exact(term, k, false).await;
+    }
+    assert_eq!(
+        query_ids(
+            &ctx,
+            &format!(
+                "select id from {base} where text_match(body, 'apple') order by id limit 20"
+            ),
+        )
+        .await,
+        vec![4, 6, 11, 13, 14, 15],
+        "stale key 1/2 and old-version rows must be hidden from the wide fallback"
+    );
+    assert_eq!(
+        query_id_bodies(
+            &ctx,
+            &format!(
+                "select id, body from {base} where text_match(body, 'date') \
+             order by id limit 10"
+            ),
+        )
+        .await,
+        vec![(1, "date".to_string()), (5, "date banana".to_string())]
+    );
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_wide_projection_materializes_only_requested_extra_columns() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_wide_extra_columns";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(tagged_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    let rows: Vec<(u64, String, String)> = (1u64..=60)
+        .map(|id| {
+            let body = if id % 5 == 0 {
+                "apple apple cherry".to_string()
+            } else if id % 2 == 0 {
+                "apple banana".to_string()
+            } else {
+                "banana apple".to_string()
+            };
+            (id, body, format!("tag-{id}"))
+        })
+        .collect();
+    let batch_rows: Vec<(u64, &str, &str)> = rows
+        .iter()
+        .map(|(id, body, tag)| (*id, body.as_str(), tag.as_str()))
+        .collect();
+    table
+        .execute_upsert(tagged_batch(&batch_rows))
+        .await
+        .unwrap();
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let partition_desc = partitions[0].partition_desc.clone();
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info,
+            Default::default(),
+            "body".to_string(),
+            partition_desc,
+        )
+        .await
+        .unwrap();
+    assert!(built > 0);
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "base build covers all four buckets with one clean split each"
+    );
+
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    // The table has an extra `tag` payload column.  Only the requested columns
+    // may be read during top-k current-row materialisation; every projection
+    // must match the exact fallback's ordering and current values.
+    for projection in ["id, tag", "body, tag", "id, body, tag", "*"] {
+        let hybrid = format!(
+            "select {projection} from {base} where text_match(body, 'apple') \
+             order by text_score(body, 'apple') desc limit 10"
+        );
+        let exact = format!(
+            "select {projection} from {base} where text_match(body, 'apple') and id >= 1 \
+             order by text_score(body, 'apple') desc limit 10"
+        );
+        let hybrid_rows = query_rows_as_strings(&ctx, &hybrid).await;
+        let exact_rows = query_rows_as_strings(&ctx, &exact).await;
+        assert_eq!(hybrid_rows.len(), 10, "projection '{projection}' row count");
+        assert_eq!(
+            hybrid_rows, exact_rows,
+            "projection '{projection}' must materialise the current rows and columns exactly"
+        );
+    }
+
+    // A deferred update leaves the base shard clean and creates a pending
+    // tail.  Materialisation must fetch the updated body and extra tag for the
+    // touched key rather than the superseded prefix version.
+    table
+        .execute_upsert(tagged_batch(&[(
+            7,
+            "apple apple apple apple",
+            "tag-updated-7",
+        )]))
+        .await
+        .unwrap();
+    assert_eq!(
+        split_count(table_name),
+        4,
+        "deferred update must keep the base shards and leave a pending tail"
+    );
+    let hybrid = format!(
+        "select id, body, tag from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 5"
+    );
+    let exact = format!(
+        "select id, body, tag from {base} where text_match(body, 'apple') and id >= 1 \
+         order by text_score(body, 'apple') desc limit 5"
+    );
+    let hybrid_rows = query_rows_as_strings(&ctx, &hybrid).await;
+    let exact_rows = query_rows_as_strings(&ctx, &exact).await;
+    assert_eq!(
+        hybrid_rows, exact_rows,
+        "pending-tail materialisation must fetch the updated body and extra column"
+    );
+    assert_eq!(
+        hybrid_rows.first().map(Vec::as_slice),
+        Some(
+            [
+                "7".to_string(),
+                "apple apple apple apple".to_string(),
+                "tag-updated-7".to_string(),
+            ]
+            .as_slice()
+        ),
+        "the updated tail row must rank first with its current extra column"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_score_order_filter_query_returns_earliest_ids_not_candidate_top_k() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_filter_order_id";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+
+    // More matching rows than the candidate budget (LIMIT 100 -> 1000
+    // candidates).  Rows 1..=100 have the lowest BM25 scores, while rows
+    // 101..=1100 are short and highly relevant.  `ORDER BY id` must still
+    // return ids 1..=100; a score-ordered candidate top-k would drop them.
+    let long_filler = "filler ".repeat(50);
+    let mut rows: Vec<(u64, String)> = Vec::with_capacity(1100);
+    for id in 1..=100u64 {
+        rows.push((id, format!("apple {long_filler}")));
+    }
+    for id in 101..=1100u64 {
+        rows.push((id, "apple apple apple".to_string()));
+    }
+    let owned: Vec<(u64, &str)> =
+        rows.iter().map(|(id, body)| (*id, body.as_str())).collect();
+    table.execute_upsert(batch(&owned)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let ordered = format!(
+        "select id from {base} where text_match(body, 'apple') order by id limit 100"
+    );
+    let exact = format!(
+        "select id from {base} where text_match(body, 'apple') and id >= 1 \
+         order by id limit 100"
+    );
+    let ordered_ids = query_ids_in_order(&ctx, &ordered).await;
+    assert_eq!(
+        ordered_ids,
+        (1..=100u64).collect::<Vec<_>>(),
+        "ORDER BY id must return the earliest matching ids even when they have low BM25 scores"
+    );
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {ordered}")).await;
+    assert!(
+        !explain.contains("LakeSoulTextSearchExec"),
+        "ORDER BY a non-score column must not use the score-ordered candidate top-k:\n{explain}"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &exact).await,
+        (1..=100u64).collect::<Vec<_>>(),
+        "exact fallback must return the earliest matching ids"
+    );
+
+    // OFFSET on a non-score order must also see every match before skipping.
+    let ordered_offset = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by id limit 10 offset 5"
+    );
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {ordered_offset}")).await;
+    assert!(
+        !explain.contains("LakeSoulTextSearchExec"),
+        "ORDER BY id with OFFSET must use the exact path:\n{explain}"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &ordered_offset).await,
+        (6..=15u64).collect::<Vec<_>>(),
+        "ORDER BY id with OFFSET must skip over the earliest matches, not the top scores"
+    );
+
+    // An unordered LIMIT/OFFSET query may still use the candidate path: any
+    // `OFFSET + LIMIT` matching rows satisfy the SQL contract.
+    let unordered_offset = format!(
+        "select id from {base} where text_match(body, 'apple') limit 10 offset 5"
+    );
+    let explain =
+        explain_plan(&ctx, &format!("EXPLAIN VERBOSE {unordered_offset}")).await;
+    assert!(
+        explain.contains("LakeSoulTextSearchExec"),
+        "unordered LIMIT/OFFSET may use the index candidate path:\n{explain}"
+    );
+    let unordered = query_ids_in_order(&ctx, &unordered_offset).await;
+    assert_eq!(unordered.len(), 10, "unordered OFFSET must return ten rows");
+    assert!(
+        unordered.iter().all(|id| (1..=1100).contains(id)),
+        "unordered OFFSET returned out-of-range ids: {unordered:?}"
+    );
+
+    // An ascending sort over a projected alias and a descending sort must
+    // take the same exact path; neither may be truncated by the score-ordered
+    // candidate budget.
+    for (sql, expected, label) in [
+        (
+            format!(
+                "select id as key from {base} where text_match(body, 'apple') \
+                 order by key limit 100"
+            ),
+            (1..=100u64).collect::<Vec<_>>(),
+            "ascending alias order",
+        ),
+        (
+            format!(
+                "select id from {base} where text_match(body, 'apple') \
+                 order by id desc limit 100"
+            ),
+            (1001..=1100u64).rev().collect::<Vec<_>>(),
+            "descending primary key order",
+        ),
+    ] {
+        let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {sql}")).await;
+        assert!(
+            !explain.contains("LakeSoulTextSearchExec"),
+            "{label} must not use the candidate top-k:\n{explain}"
+        );
+        assert_eq!(
+            query_ids_in_order(&ctx, &sql).await,
+            expected,
+            "{label} must respect the requested order over every match"
+        );
+    }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn score_order_with_offset_returns_the_requested_window() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_score_offset";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+
+    // Distinct term frequencies: id=1 is the most relevant, id=20 the least.
+    let bodies: Vec<String> = (1..=20u64)
+        .map(|id| {
+            (1..=(21 - id))
+                .map(|_| "apple")
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let rows: Vec<(u64, &str)> =
+        (1..=20u64).zip(bodies.iter().map(String::as_str)).collect();
+    table.execute_upsert(batch(&rows)).await.unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 1);
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let window = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10 offset 5"
+    );
+    let exact = format!(
+        "select id from {base} where text_match(body, 'apple') and id >= 1 \
+         order by text_score(body, 'apple') desc limit 10 offset 5"
+    );
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {window}")).await;
+    assert!(
+        explain.contains("LakeSoulTextSearchExec(column=body, query=\"apple\", top_k=15, order_by=true, force_exact=false)"),
+        "the ordered scan must request OFFSET + LIMIT candidates:\n{explain}"
+    );
+    let got = query_ids_in_order(&ctx, &window).await;
+    let expected = query_ids_in_order(&ctx, &exact).await;
+    assert_eq!(
+        expected,
+        (6..=15u64).collect::<Vec<_>>(),
+        "exact reference window"
+    );
+    assert_eq!(
+        got, expected,
+        "score-ordered OFFSET must return the full requested window"
+    );
+
+    // Wide projection, projected score/alias, and residual predicates must
+    // all return the same OFFSET window.
+    let wide = format!(
+        "select id, body from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10 offset 5"
+    );
+    let wide_exact = format!(
+        "select id, body from {base} where text_match(body, 'apple') and id >= 1 \
+         order by text_score(body, 'apple') desc limit 10 offset 5"
+    );
+    assert_eq!(
+        query_rows_as_strings(&ctx, &wide).await,
+        query_rows_as_strings(&ctx, &wide_exact).await,
+        "wide projection must return the full OFFSET window"
+    );
+
+    let scored = format!(
+        "select id, text_score(body, 'apple') as score from {base} \
+         where text_match(body, 'apple') \
+         order by score desc limit 10 offset 5"
+    );
+    let scored_exact = format!(
+        "select id, text_score(body, 'apple') as score from {base} \
+         where text_match(body, 'apple') and id >= 1 \
+         order by score desc limit 10 offset 5"
+    );
+    let scored_rows = query_id_scores(&ctx, &scored).await;
+    let scored_expected = query_id_scores(&ctx, &scored_exact).await;
+    assert_eq!(
+        scored_rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        (6..=15u64).collect::<Vec<_>>(),
+        "projected score with OFFSET must return the full window in order"
+    );
+    assert_eq!(
+        scored_rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        scored_expected
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>(),
+        "projected score rows with OFFSET must match the exact order"
+    );
+    for ((_, indexed_score), (_, exact_score)) in scored_rows.iter().zip(&scored_expected)
+    {
+        assert!(
+            (indexed_score - exact_score).abs() < 1e-4,
+            "projected score {indexed_score} must be within tolerance of exact {exact_score}"
+        );
+    }
+
+    // Residual predicate: only ids 1..=12 match, so the window is 6..=12.
+    let residual = format!(
+        "select id from {base} where text_match(body, 'apple') and id <= 12 \
+         order by text_score(body, 'apple') desc limit 10 offset 5"
+    );
+    let residual_exact = format!(
+        "select id from {base} where text_match(body, 'apple') and id <= 12 and id >= 1 \
+         order by text_score(body, 'apple') desc limit 10 offset 5"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &residual).await,
+        (6..=12u64).collect::<Vec<_>>(),
+        "residual predicate + OFFSET must not be truncated before the filter"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &residual).await,
+        query_ids_in_order(&ctx, &residual_exact).await,
+    );
+
+    // An offset inside the match set returns the remaining rows; an offset
+    // past the match set returns an empty result instead of failing.
+    let tail_window = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10 offset 15"
+    );
+    assert_eq!(
+        query_ids_in_order(&ctx, &tail_window).await,
+        (16..=20u64).collect::<Vec<_>>(),
+        "offset inside the match set must return the remaining rows"
+    );
+    let past_end = format!(
+        "select id from {base} where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 10 offset 25"
+    );
+    assert!(
+        query_ids_in_order(&ctx, &past_end).await.is_empty(),
+        "offset past the match set must return no rows"
+    );
+
+    // Deep pagination above the internal candidate budget must keep the
+    // marker (so score projections remain evaluable) but force the exact
+    // scan; it must not request an unbounded score top-k heap.
+    let deep = format!(
+        "select id, text_score(body, 'apple') as score from {base} \
+         where text_match(body, 'apple') \
+         order by text_score(body, 'apple') desc limit 1 offset 10000"
+    );
+    let explain = explain_plan(&ctx, &format!("EXPLAIN VERBOSE {deep}")).await;
+    assert!(
+        explain.contains("LakeSoulTextSearchExec(column=body, query=\"apple\", top_k=10000, order_by=true, force_exact=true)"),
+        "deep pagination must clamp the marker top_k and force exact scoring:\n{explain}"
+    );
+    assert!(
+        query_id_scores(&ctx, &deep).await.is_empty(),
+        "deep OFFSET with a projected score must return an empty result, not an error"
+    );
+    let deep_filter = format!(
+        "select id from {base} where text_match(body, 'apple') limit 10 offset 10000"
+    );
+    assert!(
+        query_ids_in_order(&ctx, &deep_filter).await.is_empty(),
+        "deep unordered OFFSET must return an empty result"
+    );
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);

@@ -23,7 +23,8 @@ pub mod tokenizer;
 pub mod verify;
 
 pub use bm25::{
-    CorpusStats, TokenSpan, bm25_scores, bm25_scores_with_terms, collect_index_stats,
+    CorpusStats, TokenSpan, bm25_scores, bm25_scores_like_tantivy,
+    bm25_scores_with_terms, bm25_scores_with_terms_like_tantivy, collect_index_stats,
     is_plain_query, query_terms, stats_for_rows, token_spans, tokenize,
 };
 pub use config::TextIndexConfig;
@@ -35,7 +36,9 @@ pub use search::{
 };
 pub use split::{
     DEFAULT_WRITER_MEMORY_BUDGET, ENV_SPLIT_CACHE_DIR, SPLIT_FORMAT_VERSION, SplitCache,
-    TextSplitEntry, TextSplitMode, TextSplitWriter, drift_exceeds_threshold, write_split,
+    TextSplitEntry, TextSplitMode, TextSplitWriter, drift_exceeds_threshold,
+    splits_cover_exactly_for, splits_form_clean_chain, text_index_only_cover,
+    write_split,
 };
 pub use tokenizer::{SUPPORTED_TOKENIZERS, is_supported, register_tokenizers};
 pub use verify::{

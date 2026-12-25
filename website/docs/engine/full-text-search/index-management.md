@@ -11,7 +11,8 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 Text indexes are declared and built through the Python SDK. The index lives under
-the table path and is maintained on write.
+the table path; writes commit data only and the unified maintenance worker (or
+an explicit build) maintains the index asynchronously.
 
 ## Declare an index
 
@@ -39,7 +40,8 @@ catalog.create_table(
 | `max_delta_ratio` | `1.0` | Delta-to-base ratio that triggers compaction |
 
 The table needs an `Int64` or `UInt64` primary key. The configuration is stored on
-the table, and `write_arrow` updates the index after the data commit.
+the table; writes commit data only and the unified `lakesoul index_maintenance`
+worker (or an explicit build) updates the index afterwards.
 
 ## Build or rebuild
 
@@ -83,13 +85,13 @@ use `table.build_text_index()`, which reads the table's object-store config.
   materializes splits into local cache; the in-process cache reuses prepared
   reader snapshots and primary-key fast-field columns rather than reopening the
   column per hit.
-- CDC tables are rebuilt from all active files on every write: the builder
-  filters delete tombstones after merge-on-read and writes one split covering
-  the complete active snapshot (`cdc_visibility_complete = true` and the
-  recorded `cdc_change_column`), which is the exact-cover proof for the
+- CDC tables are rebuilt from all active files on every maintenance catch-up:
+  the builder filters delete tombstones after merge-on-read and writes one split
+  covering the complete active snapshot (`cdc_visibility_complete = true` and
+  the recorded `cdc_change_column`), which is the exact-cover proof for the
   index-only fast path. Automatic maintenance rebuilds only the touched
-  `(partition, bucket)` shards of the write, while each selected shard still
-  reads all of its active files; explicit rebuilds cover every shard. An
+  `(partition, bucket)` shards, while each selected shard still reads all of its
+  active files; explicit rebuilds cover every shard. An
   all-delete/zero-document CDC rebuild publishes a covered empty split so
   deferred maintenance stops rebuilding it and the fast path can return an
   empty result. Incremental delta splits are not used for CDC tables; legacy

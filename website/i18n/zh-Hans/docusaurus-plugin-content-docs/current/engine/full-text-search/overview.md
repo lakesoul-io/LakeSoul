@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索引随写入维护，top-k 查询由索引回答，而不是全表扫描。
+LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索引由后台 worker 异步维护，top-k 查询由索引回答，而不是全表扫描。
 
 ## 能获得什么
 

@@ -13,6 +13,7 @@ use lakesoul_common::misc::SecretMap;
 use lakesoul_metadata::index_catalog::{CommitMode, IndexCatalog, IndexCommitView};
 use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_text::TextSplitEntry;
+use rootcause::compat::boxed_error::IntoBoxedError;
 use rootcause::{bail, report};
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -299,6 +300,18 @@ pub fn validate_text_index_configs(
     Ok(())
 }
 
+/// Whether an existing text commit's header was built with the exact
+/// analyzer configuration we are about to write.  An unreadable legacy
+/// header is treated as a mismatch so maintenance rebuilds it instead of
+/// appending a delta with a possibly different analyzer.
+pub(crate) fn text_header_matches(
+    view: &IndexCommitView<TextSplitEntry>,
+    expected: &lakesoul_text::TextIndexConfig,
+) -> bool {
+    serde_json::from_slice::<lakesoul_text::TextIndexConfig>(&view.header)
+        .is_ok_and(|header| header == *expected)
+}
+
 /// One text index split artifact, converted for the catalog's opaque
 /// transport type.
 fn to_resolved_shard(
@@ -384,19 +397,19 @@ async fn auto_build_text_index_impl(
     for config in configs {
         let management = &config.management;
         let auto_rebuild = management.rebuild_mode.eq_ignore_ascii_case("auto");
+        let config_for_build = config.to_text_index_config();
         // CDC tables always rebuild the touched shards from every active file
         // through the CDC-aware reader: incremental delta splits cannot remove
         // old versions or delete tombstones from earlier splits, so a single
         // CDC-visible split covering the whole shard is the exact-cover proof.
         // Files of each shard, for a full rebuild once its drift fires.
-        let shard_all_files: HashMap<String, Vec<String>> = if auto_rebuild || cdc_mode {
-            match all_active_files {
-                Some(all) => group_files_by_shard(all, IndexKind::Text, &config.column),
-                None => HashMap::new(),
-            }
-        } else {
-            HashMap::new()
-        };
+        let mut shard_all_files: Option<HashMap<String, Vec<String>>> =
+            if auto_rebuild || cdc_mode {
+                all_active_files
+                    .map(|all| group_files_by_shard(all, IndexKind::Text, &config.column))
+            } else {
+                None
+            };
         let mut failures: Vec<String> = Vec::new();
         for shard in group_shard_files(partition_files) {
             let (partition_desc, bucket, bucket_files) =
@@ -417,7 +430,27 @@ async fn auto_build_text_index_impl(
                 }
             };
             let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
-            let full_shard_files = shard_all_files.get(&prefix).cloned();
+            // A commit built with a different analyzer must never receive a
+            // delta: that would mix tokenizers/positions/stored columns inside
+            // one shard.  Rebuild it from every active file instead, even when
+            // `rebuild_mode` is `none` and the source version did not change.
+            let config_mismatch = resolved
+                .as_ref()
+                .is_some_and(|view| !text_header_matches(view, &config_for_build));
+            if config_mismatch && shard_all_files.is_none() {
+                shard_all_files = all_active_files.map(|all| {
+                    group_files_by_shard(all, IndexKind::Text, &config.column)
+                });
+            }
+            let full_shard_files = shard_all_files
+                .as_ref()
+                .and_then(|files| files.get(&prefix).cloned());
+            if config_mismatch && full_shard_files.is_none() {
+                failures.push(format!(
+                    "partition {partition_desc:?} bucket {bucket}: text analyzer configuration changed, but active shard files are unavailable for a full rebuild"
+                ));
+                continue;
+            }
             if cdc_mode && full_shard_files.is_none() {
                 warn!(
                     index = %prefix,
@@ -428,10 +461,13 @@ async fn auto_build_text_index_impl(
             // Compaction: once the accumulated delta history of a shard
             // outweighs its compacted base, rebuild it from all active files
             // into a single fresh split. CDC tables always rebuild from the
-            // active snapshot instead of appending a delta.
+            // active snapshot instead of appending a delta; analyzer changes
+            // force the same full rebuild.
             // The drift ratio comes from the commit already resolved above,
             // so the rebuild decision costs no extra catalog round trip.
-            let should_rebuild = if cdc_mode {
+            let should_rebuild = if config_mismatch {
+                true
+            } else if cdc_mode {
                 full_shard_files
                     .as_ref()
                     .is_some_and(|files| !files.is_empty())
@@ -458,7 +494,6 @@ async fn auto_build_text_index_impl(
                 full_shard_files,
                 bucket_files,
             );
-            let config_for_build = config.to_text_index_config();
             let mut builder = lakesoul_io::text::builder::TextShardIndexBuilder::new(
                 store.clone(),
                 config_for_build.clone(),
@@ -489,7 +524,7 @@ async fn auto_build_text_index_impl(
                     let mut fallback_builder =
                         lakesoul_io::text::builder::TextShardIndexBuilder::new(
                             store.clone(),
-                            config_for_build,
+                            config_for_build.clone(),
                             rebuild_files,
                             pk_column.clone(),
                             object_store_options.clone().into(),
@@ -640,8 +675,47 @@ pub fn rebuild_text_index_columns_for_table<'a>(
             table_info.table_id.clone(),
             primary_keys,
             columns.map(|columns| columns.into_iter().collect()),
+            None,
             object_store_options,
         ));
+    future
+}
+
+/// Rebuild one text target (`column` in `partition_desc`) from that
+/// partition's current active files.  The async maintenance worker uses this
+/// when the target's analyzer/schema identity changes and a delta catch-up
+/// would mix configurations inside one shard.
+pub fn rebuild_text_index_target_for_table<'a>(
+    client: &'a lakesoul_metadata::MetaDataClient,
+    table_info: &'a TableInfo,
+    column: &'a str,
+    partition_desc: &'a str,
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'a, Result<usize>> {
+    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(async move {
+        let builder =
+            crate::lakesoul_table::helpers::create_io_config_builder_from_table_info(
+                std::sync::Arc::new(table_info.clone()),
+                Default::default(),
+                object_store_options,
+            )
+            .map_err(|report| {
+                datafusion::error::DataFusionError::External(report.into_boxed_error())
+            })?;
+        let io_config = builder.build();
+        let Some(pk_column) = io_config.primary_keys_slice().first().cloned() else {
+            bail!("a text index requires a table with a primary key");
+        };
+        rebuild_text_index_for_table_impl(
+            client,
+            table_info.table_id.clone(),
+            std::slice::from_ref(&pk_column),
+            Some([column.to_string()].into_iter().collect()),
+            Some(partition_desc.to_string()),
+            io_config.object_store_options().clone(),
+        )
+        .await
+    });
     future
 }
 
@@ -650,6 +724,7 @@ async fn rebuild_text_index_for_table_impl(
     table_id: String,
     primary_keys: &[String],
     columns: Option<BTreeSet<String>>,
+    partition_desc: Option<String>,
     object_store_options: SecretMap,
 ) -> Result<usize> {
     let Some(table_info) = client.get_table_info_by_table_id(&table_id).await? else {
@@ -669,9 +744,19 @@ async fn rebuild_text_index_for_table_impl(
     let Some(pk_column) = primary_keys.first() else {
         bail!("a text index requires a table with a primary key");
     };
-    let all_active_files = client
-        .get_data_files_by_table_id(&table_info.table_id)
-        .await?;
+    let all_active_files = match partition_desc.as_deref() {
+        Some(partition_desc) => {
+            let partitions = client.get_all_partition_info(&table_id).await?;
+            let Some(partition) = partitions
+                .iter()
+                .find(|partition| partition.partition_desc == partition_desc)
+            else {
+                return Ok(0);
+            };
+            client.get_data_files_of_single_partition(partition).await?
+        }
+        None => client.get_data_files_by_table_id(&table_id).await?,
+    };
     let Some(first_file) = all_active_files.first() else {
         return Ok(0);
     };

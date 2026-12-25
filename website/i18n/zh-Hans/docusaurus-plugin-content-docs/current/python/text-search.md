@@ -4,17 +4,17 @@ sidebar_position: 8
 
 # 全文检索
 
-LakeSoul 提供基于 **Tantivy** 的全文检索能力。索引与表数据存放在同一对象存储上，随数据写入增量构建，可通过 scan API、Daft 或 DataFusion SQL 引擎进行检索。
+LakeSoul 提供基于 **Tantivy** 的全文检索能力。索引与表数据存放在同一对象存储上，由后台维护 worker 异步构建与维护，可通过 scan API、Daft 或 DataFusion SQL 引擎进行检索。
 
-由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于单个 split 覆盖 bucket 全部活动文件、analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数。CDC 表在 split 由 CDC 可见行构建（merge-on-read 后过滤 delete 墓碑）时同样满足条件；CDC 写会从完整活动快照重建为单个这样的 split。旧格式/增量多 split 索引、payload 投影与额外过滤仍走精确校验。
+由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于单个 split 覆盖 bucket 全部活动文件、analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数。CDC 表在 split 由 CDC 可见行构建（merge-on-read 后过滤 delete 墓碑）时同样满足条件；CDC 维护会从完整活动快照重建为单个这样的 split。旧格式/增量多 split 索引、payload 投影与额外过滤仍走精确校验。
 
 Python SDK 支持：
 
 - 建表时声明文本列；
-- `write_arrow` 与 `write_daft` 写入后自动构建/更新索引，并压缩发生漂移的 shard；
+- 通过 `write_arrow`、`write_daft`、`write_ray` 提交数据；写入不构建也不压缩任何二级索引，由统一的 `lakesoul index_maintenance` worker 异步更新索引并压缩漂移 shard；
 - 通过 `table.scan()` 配合 `reader_options` 做精确全文过滤；
 - 通过 `lakesoul.daft.text_search` 进行文本检索；
-- 使用 `build_text_index()` 手动构建/重建索引。
+- 使用 `build_text_index()` 显式构建/重建索引。
 
 ## 建表时声明文本列
 
@@ -107,32 +107,26 @@ text_index=[
 
 旧 split 不影响正确性——精确校验会丢弃其中的行——重建则会把它们彻底移除：split 使用 Tantivy 的 `delete_term` 写入，因此新 split 中每个主键只保留最新版本。
 
-## 写入后自动构建索引
+## 延迟索引维护
 
-当表带有文本索引属性时，`write_arrow` 与 `write_daft` 会在文件提交后自动构建或更新索引，并压缩发生漂移的 shard。每次写入只为新文件追加一个 **delta split**，因此重复写入是增量的。
+Python 的所有写路径（`write_arrow`、`write_daft`、`write_ray`）都只提交数据，不构建也不压缩文本或向量索引 shard。自动维护由统一的 `lakesoul index_maintenance` 后台 worker 完成：它为新增文件构建索引、在 delta/base 超过 `max_delta_ratio` 时压缩 shard，并从全部活动文件重建 CDC 触达的 shard。新文件追加 **delta split**，因此重复追平是增量的。shard 尚未追平时，查询回退到精确扫描或 pending-tail 混合路径，追平前数据仍可被正确检索。
 
-文本索引维护在调用者的租户 session 中完成：RBAC 账本策略允许租户写自己表的 text 类 `index_shard` / `index_commit` 行，而向量索引发布属于服务端。见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
-
-```python
-table.write_arrow(batch1)  # 首次写入：构建基础索引
-table.write_arrow(batch2)  # 第二次写入：追加增量 split
-```
-
-可以用 `auto_build_index=False` 跳过某次写入的索引维护：
+自动文本与向量维护在服务角色 worker 中运行：RBAC 账本策略允许租户写自己表的 text 类 `index_shard` / `index_commit` 行，而向量类行与 `text_maintenance_queue` 属于服务端。显式 `build_text_index()` 在调用者 session 中执行；向量发布始终要求元数据表 owner 或 `BYPASSRLS` 服务角色。见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 ```python
-table.write_arrow(batch, auto_build_index=False)
+table.write_arrow(batch1)  # 只提交数据
+table.write_arrow(batch2)  # 只提交数据
+# 启动维护 worker（或调用 build_text_index()）发布索引
 ```
 
-`write_daft` 以分布式方式构建索引：新文件按 `(partition, hash bucket)` 分组，每个 shard 通过 Daft `@daft.cls` actor-pool UDF 构建，漂移 shard 的压缩随后在 driver 进程执行。跳过参数保留其历史命名：
+`auto_build_index` / `auto_build_vector_index` 仅为源码兼容保留，已无效果：
 
 ```python
-table.write_daft(rows, auto_build_vector_index=False)
+table.write_arrow(batch, auto_build_index=False)   # 可传入；写入始终 deferred
+table.write_daft(rows, auto_build_vector_index=False)  # 可传入；无效果
 ```
 
-`write_ray` **不会**构建二级索引。请在 Ray 写入后显式调用 `build_text_index()`，或改用 `write_arrow`/`write_daft` 写入。
-
-对于在本功能之前创建的表，或希望不写入数据直接构建索引时，调用 `build_text_index()`。参数默认取自表属性，也可以显式覆盖：
+需要显式分布式追平时，`lakesoul.daft.index_build.build_index_daft(table, result)` 仍会对新文件运行 Daft actor-pool UDF 并压缩漂移 shard；正常写入不会调用它。也可以直接调用 `build_text_index()` 构建或重建索引，参数默认取自表属性，也可以显式覆盖：
 
 ```python
 table.build_text_index()                          # 所有已配置列，参数取自表属性
@@ -281,7 +275,7 @@ LIMIT 10;
 - 一个 split 就是一份不可变的 Tantivy 索引，打包为单个对象（`{split_id}.split`）：Tantivy 文件之后紧跟 JSON footer，记录每个文件的偏移与 CRC。Reader 会把 split 物化到本地缓存后以只读方式打开。
 - 检索先收集各 split 的 BM25 top-k 并按主键合并（保留最高分）；reader 将候选主键注入为 `pk IN (...)` 过滤条件；随后校验阶段会在 merge-on-read 解析行版本、丢弃 CDC 删除墓碑之后，对每个候选的当前文本重新校验，最后返回结果。
 - 每个候选的 BM25 分数会随候选一起传递，并附加到通过校验的行上，因此 `text_search_scores` 与 Daft 排序使用的正是筛选候选时的同一份分数。
-- 索引维护是提交后的尽力而为步骤：它不会阻塞数据写入，构建或压缩失败时旧索引仍然可用，正确性不受影响。
+- 索引维护在数据提交后异步执行：不阻塞、也不会导致数据写入失败；worker 构建或压缩失败时旧索引仍然可用，正确性不受影响，worker 会按退避重试。
 - 索引目录随数据生命周期：自动 GC 会删除被取代超过 `gc_grace_seconds` 的 generation，并保留 `gc_keep_generations` 个 generation。
 
 ## 限制
@@ -290,8 +284,8 @@ LIMIT 10;
 - SQL 中的 `text_score` 需要与 `text_match` 过滤条件和有限的 `LIMIT` 搭配；其他情形请通过 `text_search_scores` 或 Daft 的 `with_score=True` 读取分数。
 - 存在多个文本列时必须显式指定 `text_search_column`/`column`。
 - 短语查询需要 `with_positions=true`（默认）；关闭位置后仅支持词项/布尔查询。
-- `write_ray` 不会构建或更新二级索引；请使用 `build_text_index()`。
-- CDC 表每次写入都会从全部活动文件重建受影响 shard（Phase 1 为全量快照重建，未使用增量 delta/mutation 链）。旧格式/增量多 split CDC 索引、活动文件集合与当前 split 覆盖不一致的时间旅行快照、以及全删除后无 split 的 shard 会回退到精确校验。
+- 所有写路径都不会构建或更新二级索引；请使用维护 worker 或 `build_text_index()`。
+- CDC 表每次维护追平都会从全部活动文件重建受影响 shard（Phase 1 为全量快照重建，未使用增量 delta/mutation 链）。旧格式/增量多 split CDC 索引、活动文件集合与当前 split 覆盖不一致的时间旅行快照、以及全删除后无 split 的 shard 会回退到精确校验。
 - 目前索引可从 Python SDK/Daft 与 DataFusion SQL 引擎访问；Spark/Flink 集成尚未暴露。
 
 ## 参见

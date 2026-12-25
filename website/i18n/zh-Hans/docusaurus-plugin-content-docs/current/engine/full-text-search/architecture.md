@@ -85,21 +85,21 @@ Split 内固定 schema：
 ```text
 数据提交（write_arrow / write_daft / SQL INSERT / CDC）
   │
-  ├─ 表声明了 text_index_columns 且 index_maintenance=inline（默认）
-  │    └─ auto_build_text_index（lakesoul-datafusion）
-  │         ├─ 按 (partition, bucket) 分组新文件
-  │         ├─ 判断 delta/base 是否超过 max_delta_ratio
-  │         ├─ TextShardIndexBuilder（lakesoul-io）
-  │         │    ├─ merge-on-read 行流（当前行版本，CDC 删除按配置过滤）
-  │         │    ├─ 严格递增唯一主键？ → TextSplitWriter::StrictlyIncreasing
-  │         │    │    否则回退 TextSplitMode::Upsert（delete-before-add）
-  │         │    ├─ 本地 Tantivy 构建 → 强制单 segment（默认）
-  │         │    └─ 流式 LSTX bundle → 通用 object_store multipart 上传
-  │         ├─ IndexCatalog commit（Delta 或 Rebuild）
-  │         └─ 成功提交后按配置触发尽力而为的 GC
-  │
-  └─ index_maintenance=deferred
-       └─ 写入只提交数据；后台维护进程补齐 pending text shard
+  └─ 写路径只提交数据文件（不构建、不压实索引）
+       │
+       └─ 统一维护 worker（lakesoul index_maintenance）或显式构建
+            ├─ 按 (partition, bucket, column) 分组 pending/active 文件
+            ├─ 决定 delta 构建或全量重建：
+            │    ├─ CDC 表 → 从全部 active 文件重建受影响的 shard
+            │    └─ delta/base 漂移超过 max_delta_ratio → 从全部 active 文件重建
+            ├─ TextShardIndexBuilder（lakesoul-io）
+            │    ├─ merge-on-read 行流（当前行版本，CDC 删除按配置过滤）
+            │    ├─ 严格递增唯一主键？ → TextSplitWriter::StrictlyIncreasing
+            │    │    否则回退 TextSplitMode::Upsert（delete-before-add）
+            │    ├─ 本地 Tantivy 构建 → 强制单 segment（默认）
+            │    └─ 流式 LSTX bundle → 通用 object_store multipart 上传
+            ├─ IndexCatalog commit（Delta 或 Rebuild）
+            └─ 成功提交后按配置触发尽力而为的 GC
 ```
 
 关键点：
@@ -108,8 +108,8 @@ Split 内固定 schema：
 - **严格递增快路径**：输入主键严格递增且唯一时，新 split 不可能被同一输入内的旧版本覆盖，因此跳过每篇文档的 `delete_term`。顺序不满足或出现重复主键时，builder 立即丢弃临时索引并回退通用 upsert 路径；后者保留“同一输入中最后一条胜出”的语义。
 - **流式处理**：builder 从 `stream_shard_batches` 逐批读取 Arrow batch，按批提取 `(pk, text)` 并写入 Tantivy，不再一次加载整个 shard 的 RecordBatch 和字符串。
 - **流式打包**：LSTX 文件按文件顺序读取并在读取时计算 CRC，通过 `object_store` multipart 以固定大小分块上传；内存中不会保留两份完整索引。
-- **Rebuild 覆盖范围**：`auto` 模式按漂移阈值从 shard 的全部活跃数据文件重建；非 CDC 表的 `none` 模式只追加 delta；手动 `build_text_index(rebuild=True)` 走同一重建路径。CDC 表每次写入都从完整活动文件重建受影响的 `(partition, bucket)` shard（自动维护只重建写到的 shard，每个被选 shard 仍读取其全部活动文件；显式 `build_text_index` 重建全部 shard，delta split 无法撤回旧版本/删除墓碑）；旧格式、增量 CDC 索引或 `cdc_change_column` 与当前表属性不一致的 CDC split 在重建前不会进入快路径。
-- **失败处理**：增量构建失败时，写路径可能从 shard 的活跃文件重建；索引提交失败或构建失败不会删除已提交的湖仓数据文件，旧索引仍可供读取。自动 CDC 维护会尝试其余所有受影响的 partition 与已配置文本列，最后一次性汇总全部失败；失败 shard 保留旧 split 并在重建成功前回退精确校验。
+- **Rebuild 覆盖范围**：`auto` 模式按漂移阈值从 shard 的全部活跃数据文件重建；非 CDC 表的 `none` 模式只追加 delta；手动 `build_text_index(rebuild=True)` 走同一重建路径。CDC 表每次维护追平都从完整活动文件重建受影响的 `(partition, bucket)` shard（自动维护只重建写到的 shard，每个被选 shard 仍读取其全部活动文件；显式 `build_text_index` 重建全部 shard，delta split 无法撤回旧版本/删除墓碑）；旧格式、增量 CDC 索引或 `cdc_change_column` 与当前表属性不一致的 CDC split 在重建前不会进入快路径。
+- **失败处理**：索引构建由后台 worker（或显式构建）执行，数据写入不等待、也不因索引失败而回滚。构建或索引提交失败不会删除已提交的湖仓数据文件，旧索引仍可供读取；worker 按退避重试并尝试其余受影响的 partition 与已配置文本列，最后汇总全部失败；失败 shard 保留旧 split 并在重建成功前回退精确校验。
 
 ## 4. 查询数据流
 

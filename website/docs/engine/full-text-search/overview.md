@@ -12,8 +12,8 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 LakeSoul keeps a Tantivy full-text index next to the table data and ranks results
-with BM25. The index is maintained on write, and a top-k query is answered from
-the index instead of a full scan.
+with BM25. The index is maintained asynchronously by the background worker, and
+a top-k query is answered from the index instead of a full scan.
 
 ## What you get
 

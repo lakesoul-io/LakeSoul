@@ -58,6 +58,9 @@ mod index_source;
 #[path = "metadata_contracts/maintenance_queue.rs"]
 mod maintenance_queue;
 
+#[path = "metadata_contracts/text_maintenance_queue.rs"]
+mod text_maintenance_queue;
+
 #[path = "metadata_contracts/vector_action_completion.rs"]
 mod vector_action_completion;
 

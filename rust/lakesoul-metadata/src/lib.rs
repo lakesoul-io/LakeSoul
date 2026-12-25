@@ -54,6 +54,7 @@ pub mod maintenance;
 mod metadata_client;
 mod metrics;
 mod pooled_client;
+pub mod text_maintenance;
 mod transaction;
 pub use transaction::MetadataTransaction;
 pub mod rbac;

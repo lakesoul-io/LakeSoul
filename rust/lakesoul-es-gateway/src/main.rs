@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use lakesoul_es_gateway::config::IndexBuildMode;
 use lakesoul_es_gateway::{GatewayConfig, build_router, build_state};
 
 #[derive(Debug, Parser)]
@@ -35,18 +34,16 @@ async fn main() -> anyhow::Result<()> {
     let config = GatewayConfig::load(&args.config)?;
     let listen = config.server.listen.clone();
     let state = build_state(config).await?;
-    if state.config.defaults.index_build == IndexBuildMode::Deferred {
-        tracing::info!("deferred secondary-index maintenance enabled");
-        let namespace = state.config.lakesoul.namespace.clone();
-        let interval = std::time::Duration::from_secs(
-            state.config.defaults.index_build_interval_secs.max(1),
-        );
-        lakesoul_es_gateway::maintenance::spawn(
-            namespace,
-            std::sync::Arc::clone(&state.index_tables),
-            interval,
-        );
-    }
+    tracing::info!("deferred secondary-index maintenance enabled");
+    let namespace = state.config.lakesoul.namespace.clone();
+    let interval = std::time::Duration::from_secs(
+        state.config.defaults.index_build_interval_secs.max(1),
+    );
+    lakesoul_es_gateway::maintenance::spawn(
+        namespace,
+        std::sync::Arc::clone(&state.index_tables),
+        interval,
+    );
     let router = build_router(state);
 
     let address: SocketAddr = listen.parse()?;

@@ -57,6 +57,12 @@ use serde_json::{Value, json};
 
 const PK_COLUMN: &str = "id";
 const DOC_COLUMN: &str = "content";
+/// Synthetic extra payload column used only by the bench-only
+/// `--sql-payload` SQL scenario to exercise top-k materialisation projection
+/// pruning.  Deterministic pseudo-random lower-case text keeps the column
+/// poorly compressible, so reading it is real work rather than a no-op.
+const PAYLOAD_COLUMN: &str = "payload";
+const PAYLOAD_BYTES: usize = 512;
 const WRITE_BATCH_SIZE: usize = 8192;
 /// A ratio small enough that any non-empty delta triggers a rebuild.
 const FORCE_REBUILD_RATIO: f32 = 1e-9;
@@ -125,6 +131,18 @@ struct Args {
     table: String,
     sql_hash_buckets: usize,
     sql_format: String,
+    sql_deferred: bool,
+    sql_defer_tail: bool,
+    sql_defer_tail_multisplit: bool,
+    sql_defer_tail_overlap: bool,
+    sql_defer_tail_updates: bool,
+    sql_cdc_tail: bool,
+    sql_cdc_auto: bool,
+    sql_residual: bool,
+    sql_filter_only: bool,
+    sql_select_body: bool,
+    sql_payload: bool,
+    sql_select_payload: bool,
 }
 
 impl Default for Args {
@@ -158,6 +176,18 @@ impl Default for Args {
             table: "text_bench_sql".to_string(),
             sql_hash_buckets: 1,
             sql_format: "parquet".to_string(),
+            sql_deferred: false,
+            sql_defer_tail: false,
+            sql_defer_tail_multisplit: false,
+            sql_defer_tail_overlap: false,
+            sql_defer_tail_updates: false,
+            sql_cdc_tail: false,
+            sql_cdc_auto: false,
+            sql_residual: false,
+            sql_filter_only: false,
+            sql_select_body: false,
+            sql_payload: false,
+            sql_select_payload: false,
         }
     }
 }
@@ -193,6 +223,18 @@ fn usage() -> String {
   --table <name>                            SQL scenario table name
   --sql-hash-buckets <n>                    SQL scenario hash buckets
   --sql-format <parquet|vortex>             SQL scenario file format
+  --sql-deferred                            SQL scenario writes with automatic maintenance disabled for the run (all queries exact fallback; no worker catch-up)
+  --sql-defer-tail                          SQL scenario builds the base index explicitly, then leaves later rounds deferred (pending-tail fallback path)
+  --sql-defer-tail-multisplit               Like --sql-defer-tail, but catches up the first round into a delta prefix split before leaving later rounds deferred (multi-split prefix+tail hybrid)
+  --sql-defer-tail-overlap                  With --sql-defer-tail-multisplit --sql-defer-tail-updates, catches up round 1's overlapping updates as a non-clean delta before leaving later update rounds deferred (non-clean multi-split prefix + touched tail)
+  --sql-defer-tail-updates                  With --sql-defer-tail[-multisplit], later rounds update existing prefix keys instead of appending new keys (tail touched-set hybrid); --sql-defer-tail-multisplit round 0 still appends to build a clean delta prefix
+  --sql-cdc-tail                            SQL scenario creates a CDC table, builds the base index, then leaves rounds with CDC update/delete/insert operations deferred (CDC prefix + raw-touched tail hybrid; compare with --sql-residual for the exact fallback)
+  --sql-cdc-auto                            SQL scenario creates a CDC table with automatic deferred maintenance: each round writes data, then a worker catch-up rebuilds the text shard; write and maintenance latency are reported separately (baseline for --sql-cdc-tail)
+  --sql-residual                            SQL scenario adds a residual predicate (exact-row fallback path)
+  --sql-filter-only                         SQL scenario uses a filter-only query (no relevance ordering; exact-id order LIMIT) instead of ORDER BY text_score
+  --sql-select-body                         SQL scenario projects id and body (wide projection) instead of id only
+  --sql-payload                             SQL scenario adds a deterministic 512-byte payload string column (bench-only; exercises top-k materialisation projection pruning)
+  --sql-select-payload                      SQL scenario projects id and payload instead of id only (implies --sql-payload)
 "#
     .to_string()
 }
@@ -268,6 +310,21 @@ fn parse_args() -> Result<Args, String> {
             "--table" => args.table = value()?,
             "--sql-hash-buckets" => args.sql_hash_buckets = parse_num(&value()?)?,
             "--sql-format" => args.sql_format = value()?,
+            "--sql-deferred" => args.sql_deferred = true,
+            "--sql-defer-tail" => args.sql_defer_tail = true,
+            "--sql-defer-tail-multisplit" => args.sql_defer_tail_multisplit = true,
+            "--sql-defer-tail-overlap" => args.sql_defer_tail_overlap = true,
+            "--sql-defer-tail-updates" => args.sql_defer_tail_updates = true,
+            "--sql-cdc-tail" => args.sql_cdc_tail = true,
+            "--sql-cdc-auto" => args.sql_cdc_auto = true,
+            "--sql-residual" => args.sql_residual = true,
+            "--sql-filter-only" => args.sql_filter_only = true,
+            "--sql-select-body" => args.sql_select_body = true,
+            "--sql-payload" => args.sql_payload = true,
+            "--sql-select-payload" => {
+                args.sql_payload = true;
+                args.sql_select_payload = true;
+            }
             "-h" | "--help" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -277,8 +334,68 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
     }
+    if args.sql_select_payload && args.sql_select_body {
+        return Err(
+            "--sql-select-payload and --sql-select-body are mutually exclusive"
+                .to_string(),
+        );
+    }
     if args.corpus.as_os_str().is_empty() {
         return Err("--corpus is required".to_string());
+    }
+    if args.sql_defer_tail_multisplit && args.rounds < 2 {
+        return Err(
+            "--sql-defer-tail-multisplit requires --rounds >= 2: the first round is caught up into the prefix and the remaining rounds form the tail"
+                .to_string(),
+        );
+    }
+    if args.sql_defer_tail_overlap
+        && !(args.sql_defer_tail_multisplit && args.sql_defer_tail_updates)
+    {
+        return Err(
+            "--sql-defer-tail-overlap requires --sql-defer-tail-multisplit and --sql-defer-tail-updates"
+                .to_string(),
+        );
+    }
+    if args.sql_defer_tail_overlap && args.rounds < 3 {
+        return Err(
+            "--sql-defer-tail-overlap requires --rounds >= 3: round 0 builds a clean delta prefix, round 1 catches up overlapping updates into a non-clean prefix, later rounds form the tail"
+                .to_string(),
+        );
+    }
+    if args.sql_defer_tail_updates
+        && !(args.sql_defer_tail || args.sql_defer_tail_multisplit)
+    {
+        return Err(
+            "--sql-defer-tail-updates requires --sql-defer-tail or --sql-defer-tail-multisplit"
+                .to_string(),
+        );
+    }
+    if args.sql_cdc_tail && args.sql_cdc_auto {
+        return Err(
+            "--sql-cdc-tail and --sql-cdc-auto are mutually exclusive: one leaves CDC maintenance pending, the other catches it up after every round"
+                .to_string(),
+        );
+    }
+    if (args.sql_cdc_tail || args.sql_cdc_auto)
+        && (args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_defer_tail_updates
+            || args.sql_deferred
+            || args.sql_filter_only
+            || args.sql_payload
+            || args.sql_select_payload)
+    {
+        return Err(
+            "--sql-cdc-tail/--sql-cdc-auto are self-contained CDC scenarios: do not combine them with --sql-defer-*/--sql-deferred/--sql-filter-only/--sql-payload".to_string(),
+        );
+    }
+    if (args.sql_cdc_tail || args.sql_cdc_auto) && args.rounds == 0 {
+        return Err(
+            "--sql-cdc-tail/--sql-cdc-auto require --rounds >= 1: rounds apply CDC update/delete/insert operations"
+                .to_string(),
+        );
     }
     if args.queries.as_os_str().is_empty() {
         return Err("--queries is required".to_string());
@@ -548,6 +665,26 @@ fn index_size_bytes(root: &Path) -> u64 {
     total
 }
 
+/// Uploaded text index splits under the benchmark table directory.
+fn index_split_count(root: &Path) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "split") {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
 fn rss_mb() -> f64 {
     status_kb("VmRSS").unwrap_or(0) as f64 / 1024.0
 }
@@ -589,22 +726,57 @@ fn schema() -> SchemaRef {
     ]))
 }
 
-fn doc_batch_sql(docs: &[(u64, String)]) -> Result<RecordBatch, String> {
+fn sql_payload(key: u64) -> String {
+    let mut state = key
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut payload = String::with_capacity(PAYLOAD_BYTES);
+    for _ in 0..PAYLOAD_BYTES {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        payload.push((b'a' + ((state >> 33) % 26) as u8) as char);
+    }
+    payload
+}
+
+fn doc_batch_sql(
+    docs: &[(u64, String)],
+    payload: bool,
+    cdc_ops: Option<&[&str]>,
+) -> Result<RecordBatch, String> {
     // The SQL table declares `id BIGINT`, so the batch uses Int64 ids.
-    let schema = Arc::new(Schema::new(vec![
+    let mut fields = vec![
         Field::new(PK_COLUMN, DataType::Int64, false),
         Field::new(DOC_COLUMN, DataType::Utf8, true),
-    ]));
-    let ids: Vec<i64> = docs.iter().map(|(key, _)| *key as i64).collect();
-    let texts: Vec<String> = docs.iter().map(|(_, text)| text.clone()).collect();
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(arrow::array::Int64Array::from(ids)) as ArrayRef,
-            Arc::new(StringArray::from(texts)) as ArrayRef,
-        ],
-    )
-    .map_err(|e| format!("document batch: {e}"))
+    ];
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(arrow::array::Int64Array::from(
+            docs.iter().map(|(key, _)| *key as i64).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            docs.iter()
+                .map(|(_, text)| text.clone())
+                .collect::<Vec<_>>(),
+        )),
+    ];
+    if payload {
+        fields.push(Field::new(PAYLOAD_COLUMN, DataType::Utf8, true));
+        columns.push(Arc::new(StringArray::from(
+            docs.iter()
+                .map(|(key, _)| sql_payload(*key))
+                .collect::<Vec<_>>(),
+        )));
+    }
+    if let Some(ops) = cdc_ops {
+        if ops.len() != docs.len() {
+            return Err("CDC op count does not match document count".to_string());
+        }
+        fields.push(Field::new("op", DataType::Utf8, true));
+        columns.push(Arc::new(StringArray::from(ops.to_vec())));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    RecordBatch::try_new(schema, columns).map_err(|e| format!("document batch: {e}"))
 }
 
 fn doc_batch(docs: &[(u64, String)]) -> Result<RecordBatch, String> {
@@ -1735,6 +1907,29 @@ async fn run_stream_inner(
 // SQL scenario
 // ---------------------------------------------------------------------------
 
+/// Build pending text shards for one partition, the way the asynchronous
+/// maintenance worker does after a write commits.
+async fn catch_up_text_partition(
+    client: &lakesoul_datafusion::MetaDataClientRef,
+    table: &str,
+    partition_desc: &str,
+) -> Result<usize, String> {
+    let table_info = client
+        .get_table_info_by_table_name(table, "default")
+        .await
+        .map_err(|e| format!("table info: {e}"))?
+        .ok_or_else(|| "table info missing for text index catch-up".to_string())?;
+    lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+        client.clone(),
+        table_info,
+        Default::default(),
+        DOC_COLUMN.to_string(),
+        partition_desc.to_string(),
+    )
+    .await
+    .map_err(|e| format!("text index catch-up: {e}"))
+}
+
 async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     use datafusion::prelude::SessionContext;
     use lakesoul_datafusion::cli::CoreArgs;
@@ -1759,6 +1954,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     .map_err(|e| format!("session: {e}"))?;
 
     let table = args.table.clone();
+    let cdc_scenario = args.sql_cdc_tail || args.sql_cdc_auto;
     let _ = client.drop_table(&table, "default").await;
     let work_dir = prepare_work_dir(&args.work_dir)?;
     clean_work_dir(&work_dir)?;
@@ -1772,13 +1968,36 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     .to_string()
     .replace('\'', "''");
     let location = work_dir.display().to_string();
+    // Automatic maintenance is deferred-only: every scenario stores the
+    // explicit deferred property so a mixed-version worker (old binary) can
+    // also pick the table up; the write path never builds or compacts shards.
+    let deferred_option = ", 'index_maintenance' 'deferred'";
+    let payload_column = if args.sql_payload {
+        format!(",\n            {PAYLOAD_COLUMN} STRING")
+    } else {
+        String::new()
+    };
+    let cdc_column = if cdc_scenario {
+        ",\n            op STRING".to_string()
+    } else {
+        String::new()
+    };
+    let cdc_options = if cdc_scenario {
+        // DataFusion's CREATE EXTERNAL TABLE option keys are `format.`-prefixed
+        // (the same form the text index option arrives in); the SQL CDC path
+        // resolves the change column from `format.cdc_column` and adds it to
+        // the logical schema automatically.
+        ", 'format.use_cdc' 'true', 'format.cdc_column' 'op'"
+    } else {
+        ""
+    };
     let create_sql = format!(
         "CREATE EXTERNAL TABLE \"lakesoul\".default.{table} (
             id BIGINT NOT NULL PRIMARY KEY,
-            {DOC_COLUMN} STRING
+            {DOC_COLUMN} STRING{payload_column}{cdc_column}
          ) STORED AS LAKESOUL \
          LOCATION '{location}' \
-         OPTIONS ('text_index_columns' '{text_option}', 'hashBucketNum' '{}', 'file_format' '{}')",
+         OPTIONS ('text_index_columns' '{text_option}', 'hashBucketNum' '{}', 'file_format' '{}'{cdc_options}{deferred_option})",
         args.sql_hash_buckets, args.sql_format
     );
     ctx.sql(&create_sql)
@@ -1800,49 +2019,253 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         .map(|doc| (doc.key, doc.text.clone()))
         .collect();
     let mut live: HashMap<u64, String> = rows.iter().cloned().collect();
+    let base_ops: Vec<&str> = if cdc_scenario {
+        vec!["insert"; rows.len()]
+    } else {
+        Vec::new()
+    };
     let t = Instant::now();
     table_handle
-        .execute_upsert(doc_batch_sql(&rows)?)
+        .execute_upsert(doc_batch_sql(
+            &rows,
+            args.sql_payload,
+            (!base_ops.is_empty()).then_some(base_ops.as_slice()),
+        )?)
         .await
         .map_err(|e| format!("base insert: {e}"))?;
     let base_insert_ms = t.elapsed().as_secs_f64() * 1000.0;
 
+    // Worker catch-up for the base write.  Tail scenarios build only the base
+    // and leave later rounds pending; healthy/auto scenarios catch up after
+    // every round.  `--sql-deferred` and `--sql-filter-only` skip maintenance
+    // entirely because their queries are exact scans.
+    let auto_maintenance = !args.sql_deferred
+        && !args.sql_filter_only
+        && !(args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_cdc_tail);
+    let mut base_index_ms = 0.0;
+    let mut prefix_partition_desc: Option<String> = None;
+    if auto_maintenance
+        || args.sql_defer_tail
+        || args.sql_defer_tail_multisplit
+        || args.sql_defer_tail_overlap
+        || args.sql_cdc_tail
+    {
+        let t = Instant::now();
+        let table_info = client
+            .get_table_info_by_table_name(&table, "default")
+            .await
+            .map_err(|e| format!("table info: {e}"))?
+            .ok_or_else(|| "table info missing after create".to_string())?;
+        let partitions = client
+            .get_all_partition_info(&table_info.table_id)
+            .await
+            .map_err(|e| format!("partitions: {e}"))?;
+        let partition_desc = partitions
+            .first()
+            .map(|partition| partition.partition_desc.clone())
+            .ok_or_else(|| "base build found no partition".to_string())?;
+        prefix_partition_desc = Some(partition_desc.clone());
+        let built =
+            lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client.clone(),
+                table_info,
+                Default::default(),
+                DOC_COLUMN.to_string(),
+                partition_desc,
+            )
+            .await
+            .map_err(|e| format!("base text index build: {e}"))?;
+        if built == 0 {
+            return Err("base text index build produced no split".to_string());
+        }
+        base_index_ms = t.elapsed().as_secs_f64() * 1000.0;
+    }
+
     let mut pool = Dataset::load_pool(args)?;
     let mut round_ms = Vec::new();
+    let mut round_maintenance_ms = Vec::new();
     let mut next_key = args.limit as u64;
-    for _ in 0..args.rounds {
+    let mut delta_keys: Vec<u64> = Vec::new();
+    let mut cdc_updated = 0usize;
+    let mut cdc_deleted = 0usize;
+    for round in 0..args.rounds {
         let mut updates: Vec<(u64, String)> = Vec::new();
-        for _ in 0..args.per_round {
-            let text = pool
-                .pop()
-                .map(|doc| doc.text)
-                .unwrap_or_else(|| "lakesoul benchmark generated document".to_string());
-            let key = next_key;
-            next_key += 1;
-            live.insert(key, text.clone());
-            updates.push((key, text));
+        let mut cdc_ops: Vec<&str> = Vec::new();
+        if cdc_scenario {
+            // CDC tail: each round updates half of the live keys, deletes a
+            // tenth, and inserts the rest as new keys.  Tombstones keep the
+            // old body (as CDC delete rows usually do) so only the raw PK
+            // identifies the overwritten prefix row.  The live map mirrors
+            // the CDC-visible current rows for the exact-BM25 baseline.
+            let mut live_keys: Vec<u64> = live.keys().copied().collect();
+            live_keys.sort_unstable();
+            let update_count = (args.per_round / 2).min(live_keys.len());
+            let delete_count = (args.per_round / 10)
+                .max(1)
+                .min(live_keys.len().saturating_sub(update_count));
+            for key in live_keys.iter().copied().take(update_count) {
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                live.insert(key, text.clone());
+                updates.push((key, text));
+                cdc_ops.push("update");
+                cdc_updated += 1;
+            }
+            for key in live_keys
+                .iter()
+                .copied()
+                .skip(update_count)
+                .take(delete_count)
+            {
+                let text = live.remove(&key).unwrap_or_default();
+                updates.push((key, text));
+                cdc_ops.push("delete");
+                cdc_deleted += 1;
+            }
+            let insert_count = args.per_round.saturating_sub(updates.len());
+            for _ in 0..insert_count {
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                let key = next_key;
+                next_key += 1;
+                live.insert(key, text.clone());
+                updates.push((key, text));
+                cdc_ops.push("insert");
+            }
+        } else {
+            // `--sql-defer-tail-updates` turns later rounds into updates of
+            // already-indexed keys (the tail touched-set case).  A multi-split
+            // prefix still needs its first round to append new keys so the
+            // delta split has a clean append-only proof; later rounds update
+            // half of those delta keys and half base keys.  A single-split
+            // base prefix updates base keys directly.
+            let update_round = args.sql_defer_tail_updates
+                && !(args.sql_defer_tail_multisplit && round == 0);
+            for slot in 0..args.per_round {
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                let key = if update_round {
+                    if args.sql_defer_tail_multisplit {
+                        if slot % 2 == 0 {
+                            delta_keys[slot / 2]
+                        } else {
+                            ((slot / 2) % args.limit) as u64
+                        }
+                    } else {
+                        ((round * args.per_round + slot) % args.limit) as u64
+                    }
+                } else {
+                    let key = next_key;
+                    next_key += 1;
+                    if round == 0 && args.sql_defer_tail_multisplit {
+                        delta_keys.push(key);
+                    }
+                    key
+                };
+                live.insert(key, text.clone());
+                updates.push((key, text));
+            }
         }
         let t = Instant::now();
         table_handle
-            .execute_upsert(doc_batch_sql(&updates)?)
+            .execute_upsert(doc_batch_sql(
+                &updates,
+                args.sql_payload,
+                cdc_scenario.then_some(cdc_ops.as_slice()),
+            )?)
             .await
             .map_err(|e| format!("round insert: {e}"))?;
         round_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        let tail_catch_up_round = args.sql_defer_tail_multisplit
+            && (round == 0 || (args.sql_defer_tail_overlap && round == 1));
+        let catch_up_round = auto_maintenance || tail_catch_up_round;
+        if catch_up_round {
+            // Healthy/auto scenarios model the asynchronous worker catching up
+            // one shard after each committed round; (multi-split) tail
+            // scenarios catch up only the rounds needed to form their prefix.
+            let t = Instant::now();
+            let partition_desc = prefix_partition_desc
+                .clone()
+                .ok_or_else(|| "round text index build found no partition".to_string())?;
+            let built = catch_up_text_partition(&client, &table, &partition_desc)
+                .await
+                .map_err(|e| format!("round text index build: {e}"))?;
+            if built == 0 {
+                return Err("round text index build produced no split".to_string());
+            }
+            round_maintenance_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            round_maintenance_ms.push(0.0);
+        }
     }
 
     // Search through SQL: candidate scan + residual exact predicate.
+    let filter_only = args.sql_filter_only;
+    // Filter-only (`WHERE text_match(...) ORDER BY id LIMIT 100`) is the
+    // second user query shape: no relevance ordering or score projection.
+    // Its reference is every matching live row ordered by id, not a BM25
+    // ranking, so the filter exact-match metric below compares id sets.
+    let filter_gt_ids: Option<Vec<Vec<u64>>> = if filter_only {
+        let live_rows: Vec<(u64, Option<String>)> = live
+            .iter()
+            .map(|(id, text)| (*id, Some(text.clone())))
+            .collect();
+        let config = text_config(args);
+        Some(
+            dataset
+                .queries
+                .iter()
+                .map(|query| {
+                    let mut ids = matching_ids(&config, &live_rows, &query.text)
+                        .map_err(|e| format!("filter reference: {e}"))?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    ids.sort_unstable();
+                    ids.truncate(QUALITY_K);
+                    Ok(ids)
+                })
+                .collect::<Result<_, String>>()?,
+        )
+    } else {
+        None
+    };
     let gt = GtIndex::build(&work_dir, &text_config(args), &live)?;
-    let gt_ids: Vec<Vec<u64>> = dataset
-        .queries
-        .iter()
-        .map(|query| gt.top_k(&query.text, QUALITY_K))
-        .collect::<Result<_, _>>()?;
+    let gt_ids: Vec<Vec<u64>> = match &filter_gt_ids {
+        Some(ids) => ids.clone(),
+        None => dataset
+            .queries
+            .iter()
+            .map(|query| gt.top_k(&query.text, QUALITY_K))
+            .collect::<Result<_, _>>()?,
+    };
 
-    let explain_sql = format!(
-        "EXPLAIN VERBOSE SELECT id FROM \"lakesoul\".default.{table} \
-         WHERE text_match({DOC_COLUMN}, 'benchmark') \
-         ORDER BY text_score({DOC_COLUMN}, 'benchmark') DESC LIMIT 10"
-    );
+    let residual = if args.sql_residual { " AND id > 0" } else { "" };
+    let projection = if args.sql_select_payload {
+        format!("id, {PAYLOAD_COLUMN}")
+    } else if args.sql_select_body {
+        format!("id, {DOC_COLUMN}")
+    } else {
+        "id".to_string()
+    };
+    let explain_sql = if filter_only {
+        format!(
+            "EXPLAIN VERBOSE SELECT {projection} FROM \"lakesoul\".default.{table} \
+             WHERE text_match({DOC_COLUMN}, 'benchmark'){residual} \
+             ORDER BY id LIMIT 10"
+        )
+    } else {
+        format!(
+            "EXPLAIN VERBOSE SELECT {projection} FROM \"lakesoul\".default.{table} \
+             WHERE text_match({DOC_COLUMN}, 'benchmark'){residual} \
+             ORDER BY text_score({DOC_COLUMN}, 'benchmark') DESC LIMIT 10"
+        )
+    };
     let explain = ctx
         .sql(&explain_sql)
         .await
@@ -1851,17 +2274,33 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         .await
         .map_err(|e| format!("explain: {e}"))?;
     let explain_text = format!("{explain:?}");
-    let uses_index = explain_text.contains("LakeSoulTextSearchExec");
+    let pushdown = explain_text.contains("LakeSoulTextSearchExec");
+    // `--sql-defer-tail` builds a base index over the base files and then
+    // appends only new keys, so ordered queries use the prefix+tail hybrid
+    // (covered prefix index + exact tail + inclusive global statistics); it
+    // is still an indexed path, unlike the fully deferred/fallback scenarios.
+    // `--sql-defer-tail-multisplit` additionally catches up the first round as
+    // a delta split, so the prefix consists of two splits before the tail.
+    let prefix_tail_hybrid =
+        (args.sql_defer_tail || args.sql_defer_tail_multisplit || args.sql_cdc_tail)
+            && args.rounds > 0;
+    let uses_index = pushdown && !(args.sql_deferred || args.sql_residual);
 
     let (outcomes, timing) = measure(&dataset.queries, |query| {
-        let sql = format!(
-            "SELECT id FROM \"lakesoul\".default.{table} \
-             WHERE text_match({DOC_COLUMN}, '{}') \
-             ORDER BY text_score({DOC_COLUMN}, '{}') DESC LIMIT {}",
-            query.replace('\'', "''"),
-            query.replace('\'', "''"),
-            QUALITY_K
-        );
+        let escaped = query.replace('\'', "''");
+        let sql = if filter_only {
+            format!(
+                "SELECT {projection} FROM \"lakesoul\".default.{table} \
+                 WHERE text_match({DOC_COLUMN}, '{escaped}'){residual} \
+                 ORDER BY id LIMIT {QUALITY_K}"
+            )
+        } else {
+            format!(
+                "SELECT {projection} FROM \"lakesoul\".default.{table} \
+                 WHERE text_match({DOC_COLUMN}, '{escaped}'){residual} \
+                 ORDER BY text_score({DOC_COLUMN}, '{escaped}') DESC LIMIT {QUALITY_K}"
+            )
+        };
         let ctx = Arc::clone(&ctx);
         async move {
             let batches = ctx
@@ -1898,6 +2337,14 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         &dataset.qrels,
         args.top_k,
     );
+    let filter_exact_match = filter_only.then(|| {
+        outcomes
+            .iter()
+            .zip(&gt_ids)
+            .filter(|(outcome, expected)| outcome.ids == **expected)
+            .count() as f64
+            / outcomes.len().max(1) as f64
+    });
 
     let summary = json!({
         "scenario": "sql",
@@ -1906,20 +2353,44 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "with_positions": args.with_positions,
         "shards": args.sql_hash_buckets,
         "format": args.sql_format,
+        "deferred": args.sql_deferred,
+        "deferred_tail": args.sql_defer_tail,
+        "deferred_tail_multisplit": args.sql_defer_tail_multisplit,
+        "deferred_tail_overlap": args.sql_defer_tail_overlap,
+        "deferred_tail_updates": args.sql_defer_tail_updates,
+        "cdc_tail": args.sql_cdc_tail,
+        "cdc_auto": args.sql_cdc_auto,
+        "maintenance_mode": "deferred",
+        "n_cdc_updated": cdc_updated,
+        "n_cdc_deleted": cdc_deleted,
+        "prefix_tail_hybrid": prefix_tail_hybrid,
+        "filter_only": args.sql_filter_only,
+        "filter_hybrid": prefix_tail_hybrid && args.sql_filter_only,
+        "select_body": args.sql_select_body,
+        "payload_column": args.sql_payload,
+        "select_payload": args.sql_select_payload,
+        "residual_filter": args.sql_residual,
         "n_base": rows.len(),
         "n_rounds": args.rounds,
         "n_written": rows.len() + args.rounds * args.per_round,
         "base_insert_ms": base_insert_ms,
+        "base_index_ms": base_index_ms,
         "round_insert_ms": round_ms,
+        "round_maintenance_ms": round_maintenance_ms,
+        "total_write_ms": base_insert_ms + round_ms.iter().sum::<f64>(),
+        "total_maintenance_ms": base_index_ms
+            + round_maintenance_ms.iter().sum::<f64>(),
         "uses_index": uses_index,
         "quality": {
             "recall_at_k_vs_exact_bm25": quality.recall_at_k,
             "ndcg_at_10": quality.ndcg_at_10,
             "recall_at_100": quality.recall_at_100,
             "mrr_at_10": quality.mrr_at_10,
+            "filter_exact_match": filter_exact_match,
         },
         "search": quality_json(&quality, &timing, &outcomes),
         "index_size_bytes": index_size_bytes(&work_dir),
+        "index_splits": index_split_count(&work_dir),
     });
 
     let _ = client.drop_table(&table, "default").await;

@@ -1071,7 +1071,34 @@ async fn assert_native_auxiliary_rows(ctx: &SessionContext, name: &str) -> Resul
     Ok(())
 }
 
-async fn assert_inline_text(
+async fn catch_up_text(client: &Arc<MetaDataClient>, name: &str) -> Result<()> {
+    let built = lakesoul_datafusion::index_maintenance::build_pending_indices(
+        client.clone(),
+        name,
+        "default",
+    )
+    .await?;
+    assert!(
+        built > 0,
+        "the text maintenance worker must build the deferred shard"
+    );
+    Ok(())
+}
+
+async fn assert_no_text_shards(
+    client: &Arc<MetaDataClient>,
+    info: &lakesoul_metadata_proto::entity::TableInfo,
+) -> Result<()> {
+    let text = client
+        .index_catalog::<lakesoul_text::TextSplitEntry>(lakesoul_common::IndexKind::Text);
+    assert!(
+        text.list_shards_under(&info.table_path).await?.is_empty(),
+        "a deferred write must not build the text index before the worker runs"
+    );
+    Ok(())
+}
+
+async fn assert_text_index(
     ctx: &SessionContext,
     client: &Arc<MetaDataClient>,
     info: &lakesoul_metadata_proto::entity::TableInfo,
@@ -1081,7 +1108,7 @@ async fn assert_inline_text(
     let prefixes = text.list_shards_under(&info.table_path).await?;
     assert!(
         !prefixes.is_empty(),
-        "Text index must be built before write returns"
+        "Text index must be built by the maintenance worker"
     );
     for prefix in prefixes {
         assert!(
@@ -1160,7 +1187,7 @@ fn vector_owned_property_defaults_match_native() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vector_owned_defer_keeps_mixed_text_inline_until_worker() -> Result<()> {
+async fn vector_owned_defer_keeps_mixed_text_deferred_until_worker() -> Result<()> {
     let root = tempfile::tempdir()?;
     let client = Arc::new(MetaDataClient::from_env().await?);
     let ctx = create_lakesoul_session_ctx_with_config(
@@ -1169,8 +1196,8 @@ async fn vector_owned_defer_keeps_mixed_text_inline_until_worker() -> Result<()>
         create_lakesoul_session_config()?,
     )?;
     let name = format!("mixed_vector_default_{}", uuid::Uuid::new_v4().simple());
-    // A vector declaration owns vector maintenance by default; text stays
-    // inline unless the shared `index_maintenance` deferred mode is requested.
+    // Both declarations are automatic deferred maintenance: the default write
+    // commits data only, and each worker catches up its own index kind.
     let info =
         create_auxiliary_table(&ctx, &client, root.path(), &name, true, "").await?;
     let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
@@ -1182,13 +1209,23 @@ async fn vector_owned_defer_keeps_mixed_text_inline_until_worker() -> Result<()>
             .await?;
     table.execute_upsert(auxiliary_batch(true)).await?;
     assert_native_auxiliary_rows(&ctx, &name).await?;
-    assert_inline_text(&ctx, &client, &info).await?;
+    assert_no_text_shards(&client, &info).await?;
     assert!(
         client
             .vector_index_catalog()
             .list_shards_under(&info.table_path)
             .await?
             .is_empty()
+    );
+    catch_up_text(&client, &name).await?;
+    assert_text_index(&ctx, &client, &info).await?;
+    assert!(
+        client
+            .vector_index_catalog()
+            .list_shards_under(&info.table_path)
+            .await?
+            .is_empty(),
+        "the text worker must not build vector shards"
     );
     let before = native_auxiliary_stamp(&client, &info).await?;
     let worker = lakesoul_datafusion::vector_worker::VectorWorkerConfig {
@@ -1214,7 +1251,7 @@ async fn vector_owned_defer_keeps_mixed_text_inline_until_worker() -> Result<()>
             .is_empty()
     );
     assert_eq!(before, native_auxiliary_stamp(&client, &info).await?);
-    assert_inline_text(&ctx, &client, &info).await?;
+    assert_text_index(&ctx, &client, &info).await?;
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await?;
@@ -1250,7 +1287,9 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
             .await?;
     table.execute_upsert(auxiliary_batch(false)).await?;
     assert_native_auxiliary_rows(&ctx, &name).await?;
-    assert_inline_text(&ctx, &client, &info).await?;
+    assert_no_text_shards(&client, &info).await?;
+    catch_up_text(&client, &name).await?;
+    assert_text_index(&ctx, &client, &info).await?;
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await?;
@@ -1307,6 +1346,17 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
         text.list_shards_under(&info.table_path).await?.is_empty(),
         "existing shared deferred property still defers BOTH indexes"
     );
+    // Each worker publishes only its own index kind.
+    catch_up_text(&client, &name).await?;
+    assert_text_index(&ctx, &client, &info).await?;
+    assert!(
+        client
+            .vector_index_catalog()
+            .list_shards_under(&info.table_path)
+            .await?
+            .is_empty(),
+        "the text worker must leave vector shards for the vector worker"
+    );
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await?;
@@ -1314,8 +1364,8 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vector_owned_deferred_failure_keeps_text_inline_and_manual_errors() -> Result<()>
-{
+async fn vector_owned_deferred_failure_keeps_text_deferred_and_manual_errors()
+-> Result<()> {
     let root = tempfile::tempdir()?;
     let client = Arc::new(MetaDataClient::from_env().await?);
     let ctx = create_lakesoul_session_ctx_with_config(
@@ -1346,7 +1396,9 @@ async fn vector_owned_deferred_failure_keeps_text_inline_and_manual_errors() -> 
         .await
         .expect("optional vector failure cannot overturn Native DATA success");
     assert_native_auxiliary_rows(&ctx, &name).await?;
-    assert_inline_text(&ctx, &client, &info).await?;
+    assert_no_text_shards(&client, &info).await?;
+    catch_up_text(&client, &name).await?;
+    assert_text_index(&ctx, &client, &info).await?;
     assert!(
         client
             .vector_index_catalog()
@@ -1375,7 +1427,7 @@ async fn vector_owned_deferred_failure_keeps_text_inline_and_manual_errors() -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vector_owned_defer_preserves_text_parse_errors() -> Result<()> {
+async fn deferred_text_parse_errors_are_reported_by_worker() -> Result<()> {
     let root = tempfile::tempdir()?;
     let client = Arc::new(MetaDataClient::from_env().await?);
     let ctx = create_lakesoul_session_ctx_with_config(
@@ -1389,30 +1441,30 @@ async fn vector_owned_defer_preserves_text_parse_errors() -> Result<()> {
     let table =
         LakeSoulTable::try_new_with_client_and_table_info(client.clone(), info.clone())
             .await?;
-    table.execute_upsert(auxiliary_batch(true)).await?;
+    table
+        .execute_upsert(auxiliary_batch(true))
+        .await
+        .expect("a deferred write commits data without parsing derived index configs");
+    assert_native_auxiliary_rows(&ctx, &name).await?;
+    assert_no_text_shards(&client, &info).await?;
     let before = native_auxiliary_stamp(&client, &info).await?;
     let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
     properties["text_index_columns"] = serde_json::json!("not valid text-index JSON");
     client
         .update_table_properties(&info.table_id, &properties.to_string())
         .await?;
-    let files = client
-        .get_data_files_by_table_name(&name, "default")
-        .await?;
-    let index_files = HashMap::from([("-5".to_owned(), (files, 64u64))]);
     assert!(
-        lakesoul_datafusion::datasource::file_format::maintain_indexes(
-            &client,
-            &info,
-            &["id".to_owned()],
-            &Default::default(),
-            &index_files,
+        lakesoul_datafusion::index_maintenance::build_pending_indices(
+            client.clone(),
+            &name,
+            "default",
         )
         .await
         .is_err(),
-        "vector-only deferral must not bypass or suppress pre-existing Text parse errors"
+        "the text maintenance worker must report a malformed text_index_columns property"
     );
     assert_native_auxiliary_rows(&ctx, &name).await?;
+    assert_no_text_shards(&client, &info).await?;
     assert_eq!(before, native_auxiliary_stamp(&client, &info).await?);
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
@@ -1451,7 +1503,21 @@ async fn index_maintenance_off_skips_all_automatic_index_work() -> Result<()> {
         .index_catalog::<lakesoul_text::TextSplitEntry>(lakesoul_common::IndexKind::Text);
     assert!(
         text.list_shards_under(&info.table_path).await?.is_empty(),
-        "index_maintenance=off must skip inline text builds"
+        "index_maintenance=off must skip automatic text builds"
+    );
+    assert_eq!(
+        lakesoul_datafusion::index_maintenance::build_pending_indices(
+            client.clone(),
+            &name,
+            "default",
+        )
+        .await?,
+        0,
+        "automatic text catch-up must skip an off table"
+    );
+    assert!(
+        text.list_shards_under(&info.table_path).await?.is_empty(),
+        "off must keep text shards empty after a worker pass"
     );
     assert!(
         client

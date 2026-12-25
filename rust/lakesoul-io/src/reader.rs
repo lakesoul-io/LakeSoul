@@ -1311,14 +1311,14 @@ fn text_index_only_stream(
     let Ok(splits) = shards[0].segments_as::<lakesoul_text::TextSplitEntry>() else {
         return Ok(None);
     };
-    // Exact cover: the single split must have been built from every active
-    // file of this bucket, and its CDC visibility identity must match the
-    // reader's CDC mode/change column. Only then does the index row set equal
-    // the reader's visible snapshot.
+    // Exact cover: a single split must have been built from every active file
+    // of this bucket with the reader's CDC visibility identity; a multi-split
+    // commit is trusted only when every split carries the non-CDC append-only
+    // clean-chain proof and the splits exactly cover the active files. Only
+    // then does the index row set equal the reader's visible snapshot.
     let cdc_column = io_config.cdc_column();
     let cdc_column = (!cdc_column.is_empty()).then_some(cdc_column.as_str());
-    if splits.len() != 1
-        || !splits[0].covers_exactly_for(io_config.files_slice(), cdc_column)
+    if !lakesoul_text::text_index_only_cover(&splits, io_config.files_slice(), cdc_column)
     {
         return Ok(None);
     }

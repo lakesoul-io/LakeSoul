@@ -18,17 +18,19 @@ use std::sync::Arc;
 use lakesoul_common::IndexKind;
 use lakesoul_text::{
     DEFAULT_WRITER_MEMORY_BUDGET, TextError, TextIndexConfig, TextSplitEntry,
-    TextSplitMode, TextSplitWriter, write_split,
+    TextSplitMode, TextSplitWriter, splits_form_clean_chain, write_split,
 };
 use object_store::ObjectStore;
 use rootcause::report;
 use tracing::{info, warn};
 
 use crate::Result;
+use crate::index::cache::store_identity;
 use crate::index::commit::ResolvedIndex;
 use crate::index::prefix::shard_index_prefix;
 use crate::index::reader::{read_shard_batches_with_cdc, stream_shard_batches_with_cdc};
-use crate::text::reader::collect_text_documents;
+use crate::text::reader::{collect_pk_ids, collect_text_documents};
+use crate::text::search::{CachedTextShard, open_cached_shard};
 
 /// Splits produced by a build, for the caller to commit.
 #[derive(Debug, Clone)]
@@ -160,7 +162,44 @@ impl TextShardIndexBuilder {
             files = self.file_paths.len(),
             "building text index split"
         );
-        let mut split = match self.build_sorted_streaming(&index_prefix).await? {
+        // The index-only fast path trusts a multi-split commit only when every
+        // split carries the append-only proof.  A rebuild can establish it by
+        // itself (strictly increasing, unique current rows from merge-on-read).
+        // A delta can only extend it when the previous chain is clean and the
+        // new files do not touch any key already in the earlier splits.  CDC
+        // builds never qualify: deletes and old versions are not retractable by
+        // appending a split.
+        let cdc_mode = self.cdc_column.is_some();
+        let mut clean_chain = !cdc_mode
+            && match &self.base {
+                None => true,
+                Some(base) => base
+                    .segments_as::<TextSplitEntry>()
+                    .is_ok_and(|splits| splits_form_clean_chain(&splits)),
+            };
+        let mut base_membership: Option<Arc<CachedTextShard>> = None;
+        if clean_chain && let Some(base) = &self.base {
+            let identity = store_identity(&self.store, Some(&self.object_store_options));
+            match open_cached_shard(&identity, &self.store, base).await {
+                Ok(shard) => base_membership = Some(shard),
+                Err(error) => {
+                    warn!(
+                        index_prefix = %base.index_prefix,
+                        "cannot open base text shard to verify an append-only delta; \
+                         keeping the clean-chain proof off: {error}"
+                    );
+                    clean_chain = false;
+                }
+            }
+        }
+        let mut split = match self
+            .build_sorted_streaming(
+                &index_prefix,
+                base_membership.as_deref(),
+                &mut clean_chain,
+            )
+            .await?
+        {
             StreamingAttempt::Built(split) => split,
             StreamingAttempt::Empty => {
                 match self.build_empty_split(&index_prefix).await? {
@@ -175,6 +214,9 @@ impl TextShardIndexBuilder {
                 }
             }
             StreamingAttempt::NotSorted => {
+                // The general upsert build does not prove that earlier splits
+                // hold no overlapping keys.
+                clean_chain = false;
                 warn!(
                     index_prefix,
                     "text index input is not strictly ordered by primary key; \
@@ -213,6 +255,7 @@ impl TextShardIndexBuilder {
         split.data_files = self.file_paths.clone();
         split.cdc_visibility_complete = self.cdc_column.is_some();
         split.cdc_change_column = self.cdc_column.clone();
+        split.clean_chain = clean_chain;
         info!(
             index_prefix,
             docs = split.num_docs,
@@ -272,6 +315,8 @@ impl TextShardIndexBuilder {
     async fn build_sorted_streaming(
         &self,
         index_prefix: &str,
+        base_membership: Option<&CachedTextShard>,
+        clean_chain: &mut bool,
     ) -> Result<StreamingAttempt> {
         let mut writer = TextSplitWriter::new(
             &self.config,
@@ -290,8 +335,46 @@ impl TextShardIndexBuilder {
             cdc_column,
             filter_deletes,
         ));
+        let mut last_clean_id: Option<u64> = None;
         while let Some(batch) = stream.next().await {
             let batch = batch?;
+            if *clean_chain {
+                // Check every PK, including rows whose text is empty/skipped:
+                // such a row can still make an older split's document stale.
+                let row_ids =
+                    collect_pk_ids(&batch, &self.pk_column).map_err(|error| {
+                        report!("failed to extract text primary keys: {error}")
+                    })?;
+                for id in &row_ids {
+                    if let Some(previous) = last_clean_id
+                        && *id <= previous
+                    {
+                        *clean_chain = false;
+                        break;
+                    }
+                    last_clean_id = Some(*id);
+                }
+                if *clean_chain && let Some(base) = base_membership {
+                    for prepared in &base.prepared {
+                        match prepared.contains_any_ids(&row_ids) {
+                            Ok(true) => {
+                                *clean_chain = false;
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                warn!(
+                                    index_prefix,
+                                    "cannot verify append-only delta membership; \
+                                     keeping the clean-chain proof off: {error}"
+                                );
+                                *clean_chain = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let documents =
                 collect_text_documents(&batch, &self.pk_column, &self.config.column_name)
                     .map_err(|error| {

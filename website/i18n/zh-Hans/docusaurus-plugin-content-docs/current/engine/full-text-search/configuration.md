@@ -78,7 +78,7 @@ ALTER TABLE documents SET (
 | `primary_keys` | 必填（有文本索引时） | 必须是单个 `Int64` 或 `UInt64` 列；索引返回该主键并用于回表/精确校验 |
 | `hash_bucket_num` | SDK 有主键时默认 `4`；底层缺省 `1` | 表级 hash bucket 数，决定索引 shard 数和查询 fan-out |
 | `text_index_columns` | 空 | 文本索引声明 JSON；`text_index=` 是 Python SDK 的简写 |
-| `index_maintenance` | `inline`（文本） | `inline`：写提交后维护；`deferred`：交给统一后台维护进程；`off`：关闭自动维护 |
+| `index_maintenance` | `deferred` | `deferred`：交给统一后台维护进程（默认）；`off`：关闭自动维护 |
 
 关于 `hash_bucket_num`：
 
@@ -88,10 +88,9 @@ ALTER TABLE documents SET (
 
 `index_maintenance` 的模式：
 
-- **`inline`（默认）**：在数据提交后由调用者/写路径直接构建和提交索引。Python `write_arrow`/`write_daft` 默认走这条路径；失败可能返回错误，但数据提交已完成。
-- **`deferred`**：在 DataFusion/SQL 写路径中，数据写入只提交数据文件，索引由后台维护进程补齐；适合希望把索引构建移出写路径的部署。需要部署统一的 `lakesoul index_maintenance` 进程（或触发相应维护入口），否则索引不会自动追上。Python `write_arrow`/`write_daft` 默认仍会在写后维护文本索引，可用 `auto_build_index=False`（`write_daft` 为 `auto_build_vector_index=False`）跳过，交由后台补齐。
+- **`deferred`（默认）**：写入只提交数据文件，文本和向量索引由统一的 `lakesoul index_maintenance` 后台进程（或 ES 网关自带的后台 runner）补齐。所有写入路径均为 deferred：DataFusion/PG SQL、Python `write_arrow`/`write_daft`/`write_ray`、Daft 以及 ES 网关。自动追平依赖运行的维护进程；shard 尚未追平时，查询回退到精确扫描或 pending-tail 混合路径。
 - **`off`**：不自动维护索引；使用 `build_text_index()`/显式构建 API 手动维护。
-- Python `write_arrow` 可以用 `auto_build_index=False` 跳过单次写入的自动维护；`write_ray` 不会自动构建索引。
+- 显式构建（`build_text_index()`、`REBUILD TABLE`、`lakesoul_rebuild_index`）是同步的运维入口，不属于 upsert/compaction 写路径。
 
 ## 3. 构建 API 参数
 
@@ -193,7 +192,7 @@ rows = (
 | 控制查询 fan-out | 减少 `hash_bucket_num`；一个 bucket 时全局合并最便宜 |
 | 控制旧版本积累 | `rebuild_mode=auto`、`max_delta_ratio` 按更新比例调整；大量更新后执行 `build_text_index(rebuild=True)` |
 | 避免候选预算被陈旧项占用 | 更新/删除比例高时缩短 `max_delta_ratio`（更频繁 compaction）或在维护窗口重建 |
-| 写入延迟敏感 | 评估 `index_maintenance=deferred` 并使用统一维护进程；或写入后手动 `build_text_index()` |
+| 写入延迟敏感 | 保持统一维护进程（`lakesoul index_maintenance`）或 ES 网关 runner 常驻；写入已是 deferred-only，按追平 SLO 配置 worker 能力 |
 | 构建内存 | 避免依赖完整索引内存打包；批量写入时控制单次写入规模，观察 `LAKESOUL_TEXT_PROFILE` 的 merge/upload 阶段 |
 
 ## 7. 常见问题
@@ -209,7 +208,7 @@ rows = (
 | 首次查询慢 | split 尚未物化或 reader 未准备 | 预热查询；确认 `LAKESOUL_TEXT_SPLIT_CACHE_DIR` 可写且位于合适的磁盘 |
 | 每次查询都慢 | 进程内 cache 被关闭或每次 commit 改变 | 检查是否设置 `LAKESOUL_CACHE=0`、是否频繁写入导致新 commit/重新加载 |
 | 磁盘占用高 | 本地 SplitCache 累积或旧 generation 未到 GC 宽限期 | 检查 `LAKESOUL_TEXT_SPLIT_CACHE_DIR` 和 GC 配置；按维护流程清理 |
-| 写入返回索引错误但数据已提交 | 索引维护发生在数据提交之后；CDC 维护会在尝试其余 partition/配置后聚合报错 | 重试 `build_text_index()`/`rebuild=True`，或切换到 `deferred` 后台维护 |
+| 写入后索引维护失败 | 延迟 worker 追平失败或索引配置非法；数据提交已经成功 | 查看维护 worker 日志/退避状态，修复配置后重试 `build_text_index()`/`rebuild=True`；期间查询回退精确扫描，结果仍正确 |
 | CDC 删除后仍能命中旧结果，或快路径未生效 | 表使用旧 `cdc_change_column`，或索引由其他 CDC change column 构建 | 使用 `lakesoul_cdc_change_column`；修改后执行 `build_text_index(rebuild=True)` |
 
 ## 下一步

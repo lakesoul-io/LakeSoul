@@ -96,7 +96,7 @@ Multiple indexed columns maintain independent split sets; specify the target wit
 | `primary_keys` | required for a text index | Must be a single `Int64` or `UInt64` column; returned as the hit key and used for row lookup/verification |
 | `hash_bucket_num` | Python SDK: `4` when a primary key exists; lower layer: `1` | Number of hash buckets; controls shard count and query fan-out |
 | `text_index_columns` | empty | JSON declaration of text indexes; `text_index=` is the Python SDK shorthand |
-| `index_maintenance` | `inline` (text) | `inline`: maintain after write commit; `deferred`: background maintenance; `off`: no automatic maintenance |
+| `index_maintenance` | `deferred` | `deferred`: background maintenance (default); `off`: no automatic maintenance |
 
 About `hash_bucket_num`:
 
@@ -110,19 +110,18 @@ About `hash_bucket_num`:
 
 `index_maintenance` modes:
 
-- **`inline` (default)**: after data commit, the write path builds and commits the
-  index directly. Python `write_arrow`/`write_daft` default to this path; an index
-  failure can return an error while the data commit has already succeeded.
-- **`deferred`**: on DataFusion/SQL write paths, writes commit data only and the
-  background maintenance process catches up. Requires a running
-  `lakesoul index_maintenance` process (or equivalent maintenance entry point),
-  otherwise the index does not catch up automatically. Python
-  `write_arrow`/`write_daft` still maintain text indexes by default; pass
-  `auto_build_index=False` (`auto_build_vector_index=False` for `write_daft`) to
-  skip that and let the background process catch up.
+- **`deferred` (default)**: writes commit data only; the unified background
+  maintenance process (`lakesoul index_maintenance`), or the ES gateway's
+  built-in background runner, catches up pending text and vector shards. Every
+  write path is deferred — DataFusion/PG SQL, Python
+  `write_arrow`/`write_daft`/`write_ray`, Daft, and the ES gateway. A running
+  maintenance process is required for automatic catch-up; while a shard is
+  pending, queries fall back to exact scan or the pending-tail hybrid path.
 - **`off`**: no automatic maintenance; use `build_text_index()` / explicit build
   APIs.
-- `write_ray` does not build secondary indexes.
+- Explicit build operations (`build_text_index()`, `REBUILD TABLE`,
+  `lakesoul_rebuild_index`) are synchronous maintenance entry points; they are
+  not part of the upsert/compaction write path.
 
 ## 3. Build API parameters
 
@@ -255,7 +254,7 @@ Notes:
 | Control query fan-out | Reduce `hash_bucket_num`; one bucket has the cheapest global merge |
 | Control stale versions | Use `rebuild_mode=auto` and tune `max_delta_ratio`; run `build_text_index(rebuild=True)` after heavy updates |
 | Avoid candidate budget starvation | Use a smaller `max_delta_ratio` (more frequent compaction) or rebuild during a maintenance window |
-| Write-latency sensitive | Evaluate `index_maintenance=deferred` with the unified maintenance process, or build manually after writes |
+| Write-latency sensitive | Keep the unified maintenance process (`lakesoul index_maintenance`) or ES gateway runner running; writes are deferred-only, so size worker capacity to keep catch-up latency within your SLO |
 | Build memory | Avoid full-index in-memory buffering; control per-write volume and inspect merge/upload stages with `LAKESOUL_TEXT_PROFILE` |
 
 ## 7. Troubleshooting
@@ -271,7 +270,7 @@ Notes:
 | First query is slow | Split not materialized or reader not prepared | Warm up queries; ensure `LAKESOUL_TEXT_SPLIT_CACHE_DIR` is writable and on suitable disk |
 | Every query is slow | In-process cache disabled or commit changes every query | Check `LAKESOUL_CACHE=0` and write frequency causing reloads |
 | High disk usage | Accumulated local `SplitCache` or old generations inside GC grace | Inspect `LAKESOUL_TEXT_SPLIT_CACHE_DIR` and GC settings; follow maintenance procedures |
-| Write returns an index error but data is committed | Index maintenance runs after the data commit; CDC maintenance reports all failed partitions/configs together after attempting the rest | Retry `build_text_index()`/`rebuild=True`, or switch to `deferred` background maintenance |
+| Index maintenance fails after a write | Deferred worker catch-up fails or the index configuration is invalid; the data commit already succeeded | Inspect the maintenance worker logs/backoff, fix the configuration, then retry `build_text_index()`/`rebuild=True`; queries keep falling back to exact scan meanwhile |
 | CDC deletes still match or the fast path is not used | Table uses legacy `cdc_change_column`, or the index was built with another CDC change column | Use `lakesoul_cdc_change_column`; run `build_text_index(rebuild=True)` after changing it |
 
 ## Next
