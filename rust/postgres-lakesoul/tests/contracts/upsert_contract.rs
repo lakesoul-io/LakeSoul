@@ -105,6 +105,18 @@ async fn indexed_upsert_contract() -> Result<()> {
     .await
 }
 
+/// Five rounds of continuous upsert/insert/delete: every write commits data
+/// only (index artifacts must not change inside the statements), pending-tail
+/// queries stay exact while the index lags, and each worker catch-up advances
+/// the artifacts so the relevance route continues to match the current rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuous_text_upsert_stays_deferred_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move { continuous_text_upsert_stays_deferred(h).await })
+    })
+    .await
+}
+
 /// The behavior matrix shared by the coordinator-only and distributed runs.
 async fn upsert_scenarios(h: &Harness) -> Result<()> {
     mixed_keys_partial_columns_and_expressions(h).await?;
@@ -3192,6 +3204,177 @@ async fn index_maintenance_failure_keeps_committed_upsert(h: &Harness) -> Result
         "PASS case=upsert-index-maintenance-failure upsert=committed \
          maintenance=failed data-commits=+1 new-vector=visible \
          committed-files=retained text-backoff=recorded text-recovered=true"
+    );
+    Ok(())
+}
+
+async fn continuous_text_upsert_stays_deferred(h: &Harness) -> Result<()> {
+    let table = "text_continuous_upsert";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+             WITH (text_index_columns = '[{{\"column\":\"body\"}}]', \
+                   index_maintenance = 'deferred')"
+        ))
+        .await
+        .context("CREATE TABLE continuous upsert text fixture")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 'seed apple'), (2, 'seed banana'), (3, 'seed cherry')"
+        ))
+        .await
+        .context("INSERT continuous upsert text fixture")?;
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must build the initial continuous text index"
+    );
+    let mut index_before = h
+        .table_file_bytes(table)
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.contains("_text_index"))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        !index_before.is_empty(),
+        "initial catch-up must commit text index artifacts"
+    );
+    let score_query = |term: &str| {
+        format!(
+            "SELECT id FROM {table} WHERE text_match(body, '{term}') \
+             ORDER BY text_score(body, '{term}') DESC LIMIT 10"
+        )
+    };
+    ensure!(lake_ids(h, &score_query("seed")).await? == vec![1, 2, 3]);
+
+    for round in 0..5u64 {
+        let previous = round.saturating_sub(1);
+        let new_id = 10 + round as i64;
+        let previous_id = 10 + previous as i64;
+        let alpha = format!("alpha{round}");
+        let beta = format!("beta{round}");
+        let previous_alpha = format!("alpha{previous}");
+        let previous_beta = format!("beta{previous}");
+
+        // Upsert an existing key, append a new key, and (from round 1 on)
+        // delete the row appended in the previous round.
+        let upsert = h
+            .lake
+            .execute(
+                &format!(
+                    "INSERT INTO {table} (id, body) VALUES (1, '{alpha} apple') \
+                     ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body"
+                ),
+                &[],
+            )
+            .await
+            .with_context(|| format!("round {round}: continuous text upsert"))?;
+        ensure!(
+            upsert == 1,
+            "round {round}: expected upsert 1, actual {upsert}"
+        );
+        h.lake
+            .batch_execute(&format!(
+                "INSERT INTO {table} VALUES ({new_id}, '{beta} banana')"
+            ))
+            .await
+            .with_context(|| format!("round {round}: continuous text insert"))?;
+        if round >= 1 {
+            let deleted = h
+                .lake
+                .execute(
+                    &format!("DELETE FROM {table} WHERE id = {previous_id}"),
+                    &[],
+                )
+                .await
+                .with_context(|| format!("round {round}: continuous text delete"))?;
+            ensure!(
+                deleted == 1,
+                "round {round}: expected delete 1, actual {deleted}"
+            );
+        }
+
+        // No statement may rebuild the text index on the write path.
+        ensure!(
+            h.table_file_bytes(table)
+                .await?
+                .into_iter()
+                .filter(|(path, _)| path.contains("_text_index"))
+                .collect::<BTreeMap<_, _>>()
+                == index_before,
+            "round {round}: continuous writes must not publish text index artifacts"
+        );
+
+        // With the worker lagging, the stale commit plus pending tail must
+        // already answer the current relation exactly.
+        ensure!(
+            lake_ids(h, &score_query(&alpha)).await? == vec![1],
+            "round {round}: upserted row must expose its new term while pending"
+        );
+        ensure!(
+            lake_ids(h, &score_query(&beta)).await? == vec![new_id],
+            "round {round}: appended row must be visible while pending"
+        );
+        ensure!(
+            lake_ids(h, &score_query("seed")).await? == vec![2, 3],
+            "round {round}: untouched seed rows must stay visible"
+        );
+        if round >= 1 {
+            ensure!(
+                lake_ids(h, &score_query(&previous_alpha)).await? == Vec::<i64>::new(),
+                "round {round}: superseded term must be hidden while pending"
+            );
+            ensure!(
+                lake_ids(h, &score_query(&previous_beta)).await? == Vec::<i64>::new(),
+                "round {round}: deleted row's term must be hidden while pending"
+            );
+        }
+
+        let built = h.catch_up_text_index(table).await?;
+        ensure!(
+            built > 0,
+            "round {round}: worker catch-up must build changed shards, built {built}"
+        );
+        let index_after = h
+            .table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(
+            index_after != index_before,
+            "round {round}: worker catch-up must advance text index artifacts"
+        );
+        index_before = index_after;
+
+        ensure_text_index_route(
+            h,
+            &score_query(&alpha),
+            &format!("round {round}: caught-up alpha route"),
+        )
+        .await?;
+        ensure!(
+            lake_ids(h, &score_query(&alpha)).await? == vec![1],
+            "round {round}: caught-up index must return the updated row"
+        );
+        ensure!(
+            lake_ids(h, &score_query(&beta)).await? == vec![new_id],
+            "round {round}: caught-up index must return the appended row"
+        );
+        if round >= 1 {
+            ensure!(
+                lake_ids(h, &score_query(&previous_alpha)).await? == Vec::<i64>::new(),
+                "round {round}: caught-up index must drop the superseded term"
+            );
+            ensure!(
+                lake_ids(h, &score_query(&previous_beta)).await? == Vec::<i64>::new(),
+                "round {round}: caught-up index must drop the deleted row"
+            );
+        }
+    }
+    eprintln!(
+        "PASS case=continuous-text-upsert rounds=5 write-path-artifacts=unchanged \
+         pending-tail=exact worker-catchup=advanced"
     );
     Ok(())
 }
