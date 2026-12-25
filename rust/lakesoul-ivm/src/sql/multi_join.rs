@@ -552,16 +552,24 @@ pub(super) fn analyze_multi_join(
             // The optimizer drops the projection when the pruned join output
             // is exactly the select list.
             for (qualifier, field) in join.schema.iter() {
-                let column = datafusion::common::Column::new(
-                    qualifier.map(|qualifier| qualifier.table().to_string()),
-                    field.name(),
-                );
-                let source = source_of_multi(&flat.inputs, &column, flat.inputs.len())?;
+                let qualified = qualifier.map(|qualifier| qualifier.table().to_string());
+                let column =
+                    datafusion::common::Column::new(qualified.clone(), field.name());
+                let source =
+                    match source_of_multi(&flat.inputs, &column, flat.inputs.len()) {
+                        Ok(source) => source,
+                        Err(error) => source_of_multi(
+                            &flat.inputs,
+                            &datafusion::common::Column::from_name(field.name()),
+                            flat.inputs.len(),
+                        )
+                        .map_err(|_| error)?,
+                    };
                 push_column(
                     source,
                     field.name().clone(),
                     field.name().clone(),
-                    qualifier.map(|qualifier| qualifier.table().to_string()),
+                    qualified,
                 )?;
             }
         }
@@ -785,7 +793,13 @@ pub(super) fn analyze_lookup_chain(
         if join.filter.is_some() {
             return Err(unsupported("a lookup chain step with a residual condition"));
         }
-        if matches!(peel_chain_node(&join.right), LogicalPlan::Join(_)) {
+        if let LogicalPlan::Join(right_join) = peel_chain_node(&join.right) {
+            if matches!(
+                right_join.join_type,
+                JoinType::LeftSemi | JoinType::LeftAnti
+            ) {
+                return Err(derived_source_error("a lookup chain step", &join.right));
+            }
             return Err(unsupported("a lookup chain must be left-deep"));
         }
         let step_input = join_input(&join.right, tables)?;

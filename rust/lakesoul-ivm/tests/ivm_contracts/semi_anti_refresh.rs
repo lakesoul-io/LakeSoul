@@ -932,3 +932,179 @@ async fn plain_semi_views_share_the_right_key_set() {
     }
     drop(dir);
 }
+
+/// A PK prefix join key `(g, k)` joined on `g`: a right-only update must
+/// preserve every matching left identity, even across hash buckets.
+#[test_log::test(tokio::test)]
+async fn pk_prefix_probe_keeps_all_left_identities_on_right_update() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let left = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_prefix_left_{suffix}"),
+                table_path(&dir, "left"),
+                left_schema(),
+            )
+            .with_primary_keys(vec!["g".to_string(), "k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let right = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_prefix_right_{suffix}"),
+                table_path(&dir, "right"),
+                right_schema(),
+            )
+            .with_primary_keys(vec!["rk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_prefix_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                semi_anti_mv_schema(&left.schema),
+            )
+            .with_primary_keys(vec!["g".to_string(), "k".to_string()]),
+        )
+        .await
+        .unwrap();
+    let view = SemiAntiView::new(
+        format!("semi_prefix_{suffix}"),
+        left.clone(),
+        right.clone(),
+        mv.clone(),
+        vec!["g".to_string()],
+        false,
+    );
+    runtime.register_semi_anti_view(&view).await.unwrap();
+    left.append_batch(
+        runtime.client(),
+        left_batch(&[(1, 7, 10, "insert"), (2, 7, 20, "insert")]),
+    )
+    .await
+    .unwrap();
+    right
+        .append_batch(runtime.client(), right_batch(&[(1, 7, "insert")]))
+        .await
+        .unwrap();
+    runtime.refresh_semi_anti(&view).await.unwrap().unwrap();
+    assert_eq!(view_state(&runtime, &mv).await.len(), 2);
+
+    // Right-only update (same join key) must leave both left identities.
+    right
+        .append_batch(runtime.client(), right_batch(&[(1, 7, "insert")]))
+        .await
+        .unwrap();
+    runtime.refresh_semi_anti(&view).await.unwrap().unwrap();
+    let state = view_state(&runtime, &mv).await;
+    assert_eq!(
+        state.len(),
+        2,
+        "both left identities must survive: {state:?}"
+    );
+
+    // Moving the right join key away retracts both rows, and restoring it
+    // brings both identities back.
+    right
+        .append_batch(runtime.client(), right_batch(&[(1, 8, "insert")]))
+        .await
+        .unwrap();
+    runtime.refresh_semi_anti(&view).await.unwrap().unwrap();
+    assert!(view_state(&runtime, &mv).await.is_empty());
+    right
+        .append_batch(runtime.client(), right_batch(&[(1, 7, "insert")]))
+        .await
+        .unwrap();
+    runtime.refresh_semi_anti(&view).await.unwrap().unwrap();
+    assert_eq!(view_state(&runtime, &mv).await.len(), 2);
+}
+
+/// Both sides keyed by `(g, id)` with a join on `g`: a right-only delete that
+/// still leaves one matching right row must keep both left identities.
+#[test_log::test(tokio::test)]
+async fn pk_prefix_probe_both_sides_right_delete_keeps_left_identities() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let left = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_prefix2_left_{suffix}"),
+                table_path(&dir, "left"),
+                left_schema(),
+            )
+            .with_primary_keys(vec!["g".to_string(), "k".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let right = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_prefix2_right_{suffix}"),
+                table_path(&dir, "right"),
+                right_schema(),
+            )
+            .with_primary_keys(vec!["g".to_string(), "rk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_prefix2_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                semi_anti_mv_schema(&left.schema),
+            )
+            .with_primary_keys(vec!["g".to_string(), "k".to_string()]),
+        )
+        .await
+        .unwrap();
+    let view = SemiAntiView::new(
+        format!("semi_prefix2_{suffix}"),
+        left.clone(),
+        right.clone(),
+        mv.clone(),
+        vec!["g".to_string()],
+        false,
+    );
+    runtime.register_semi_anti_view(&view).await.unwrap();
+    left.append_batch(
+        runtime.client(),
+        left_batch(&[(1, 7, 10, "insert"), (2, 7, 20, "insert")]),
+    )
+    .await
+    .unwrap();
+    right
+        .append_batch(
+            runtime.client(),
+            right_batch(&[(1, 7, "insert"), (2, 7, "insert")]),
+        )
+        .await
+        .unwrap();
+    runtime.refresh_semi_anti(&view).await.unwrap().unwrap();
+    assert_eq!(view_state(&runtime, &mv).await.len(), 2);
+
+    // Delete one of the two right matches: both left rows still match.
+    right
+        .append_batch(runtime.client(), right_batch(&[(1, 7, "delete")]))
+        .await
+        .unwrap();
+    runtime.refresh_semi_anti(&view).await.unwrap().unwrap();
+    let state = view_state(&runtime, &mv).await;
+    assert_eq!(
+        state.len(),
+        2,
+        "both left identities must survive: {state:?}"
+    );
+}

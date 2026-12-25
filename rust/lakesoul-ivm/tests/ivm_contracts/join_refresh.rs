@@ -589,3 +589,78 @@ async fn a_missing_output_state_mirror_is_repaired_from_the_mv() {
         .await
         .unwrap();
 }
+
+/// An empty join frame must keep its declared schema, and a single key that
+/// fans out to many pairs must materialize the full result.
+#[test_log::test(tokio::test)]
+async fn join_materialization_handles_empty_and_high_fanout_frames() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let left = runtime
+        .create_table(IvmTableOptions::new(
+            format!("ivm_fan_left_{suffix}"),
+            table_path(&dir, "left"),
+            source_schema(),
+        ))
+        .await
+        .unwrap();
+    let right = runtime
+        .create_table(IvmTableOptions::new(
+            format!("ivm_fan_right_{suffix}"),
+            table_path(&dir, "right"),
+            source_schema(),
+        ))
+        .await
+        .unwrap();
+    let output = runtime
+        .create_table(IvmTableOptions::new(
+            format!("ivm_fan_out_{suffix}"),
+            table_path(&dir, "out"),
+            join_view_schema_for(
+                &left.schema,
+                &right.schema,
+                &["k".to_string()],
+                "v",
+                "v",
+            )
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let view = JoinView::new(
+        format!("join_fan_{suffix}"),
+        left.clone(),
+        right.clone(),
+        output.clone(),
+        "k",
+        "v",
+        "v",
+    );
+
+    // A non-matching window produces an empty frame with the output schema.
+    left.append_batch(runtime.client(), source_batch(&[(1, 10)]))
+        .await
+        .unwrap();
+    right
+        .append_batch(runtime.client(), source_batch(&[(2, 200)]))
+        .await
+        .unwrap();
+    runtime.refresh_join(&view).await.unwrap();
+    assert!(join_rows(&runtime, &output).await.is_empty());
+
+    // One left row matches 200 right rows; the materialized frame must keep
+    // all of them (a small source delta does not bound the pair count).
+    let fanout: Vec<(i64, i64)> = (0..200).map(|v| (1, v)).collect();
+    right
+        .append_batch(runtime.client(), source_batch(&fanout))
+        .await
+        .unwrap();
+    runtime.refresh_join(&view).await.unwrap();
+    assert_eq!(join_rows(&runtime, &output).await.len(), 200);
+    assert_eq!(
+        join_rows(&runtime, &output).await,
+        full_join(&runtime, &left, &right).await
+    );
+}

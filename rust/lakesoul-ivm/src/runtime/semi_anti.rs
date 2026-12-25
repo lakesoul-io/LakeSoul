@@ -1027,7 +1027,13 @@ impl IvmRuntime {
             right_join_keys(view),
             &[],
         );
-        let left_state = if side_keyed {
+        let left_access = super::join_state::join_side_access(
+            &left_state_source,
+            &view.join_keys,
+            true,
+            view.null_safe,
+        );
+        let left_state = if side_keyed && left_access.needs_state() {
             self.ensure_join_side_state_for_view(
                 &view.view_id,
                 &left_state_source,
@@ -1040,7 +1046,13 @@ impl IvmRuntime {
         } else {
             None
         };
-        let right_state = if side_keyed {
+        let right_access = super::join_state::join_side_access(
+            &right_state_source,
+            right_join_keys(view),
+            true,
+            view.null_safe,
+        );
+        let right_state = if side_keyed && right_access.needs_state() {
             self.ensure_join_side_state_for_view(
                 &view.view_id,
                 &right_state_source,
@@ -1795,8 +1807,14 @@ impl IvmRuntime {
                 &view.join_keys,
                 &[],
             );
-            let left_state = self
-                .ensure_join_side_state_for_view(
+            let left_access = super::join_state::join_side_access(
+                &left_state_source,
+                &view.join_keys,
+                true,
+                view.null_safe,
+            );
+            let left_state = if left_access.needs_state() {
+                self.ensure_join_side_state_for_view(
                     &view.view_id,
                     &left_state_source,
                     &view.join_keys,
@@ -1804,7 +1822,10 @@ impl IvmRuntime {
                     view.null_safe,
                     left_natural,
                 )
-                .await?;
+                .await?
+            } else {
+                None
+            };
             if let Some(state) = left_state {
                 commit_ids.extend(
                     self.sync_join_side_state(
@@ -1821,8 +1842,14 @@ impl IvmRuntime {
                 right_join_keys(view),
                 &[],
             );
-            let right_state = self
-                .ensure_join_side_state_for_view(
+            let right_access = super::join_state::join_side_access(
+                &right_state_source,
+                right_join_keys(view),
+                true,
+                view.null_safe,
+            );
+            let right_state = if right_access.needs_state() {
+                self.ensure_join_side_state_for_view(
                     &view.view_id,
                     &right_state_source,
                     right_join_keys(view),
@@ -1830,7 +1857,10 @@ impl IvmRuntime {
                     view.null_safe,
                     right_natural,
                 )
-                .await?;
+                .await?
+            } else {
+                None
+            };
             if let Some(state) = right_state {
                 commit_ids.extend(
                     self.sync_join_side_state(

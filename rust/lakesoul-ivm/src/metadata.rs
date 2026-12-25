@@ -120,6 +120,11 @@ pub enum StateRole {
     /// The accumulator state of a recomputed view's global `HAVING` lookup
     /// aggregate: one row holding the typed running aggregate values.
     LookupAggregateState,
+    /// The all-groups accumulator state of a `SUM`/`COUNT` view with a
+    /// `HAVING` predicate.  The MV only keeps groups passing `HAVING`, so the
+    /// state keeps every group's accumulator to update affected groups without
+    /// rescanning the source.
+    SumCountState,
     /// The row-level source state of a multi-aggregate view.  It stores every
     /// current source row keyed by the group keys plus the source primary key,
     /// so an affected group can be recomputed without scanning the source.
@@ -163,6 +168,7 @@ impl StateRole {
         match self {
             StateRole::Mv => "mv",
             StateRole::State => "state",
+            StateRole::SumCountState => "sum_count_state",
             StateRole::RowScalarValues => "row_scalar_values",
             StateRole::RowScalarAccumulator => "row_scalar_accumulator",
             StateRole::LookupAggregateState => "lookup_aggregate_state",
@@ -201,6 +207,7 @@ impl StateRole {
         match value {
             "mv" => Ok(StateRole::Mv),
             "state" => Ok(StateRole::State),
+            "sum_count_state" => Ok(StateRole::SumCountState),
             "row_scalar_values" => Ok(StateRole::RowScalarValues),
             "row_scalar_accumulator" => Ok(StateRole::RowScalarAccumulator),
             "lookup_aggregate_state" => Ok(StateRole::LookupAggregateState),

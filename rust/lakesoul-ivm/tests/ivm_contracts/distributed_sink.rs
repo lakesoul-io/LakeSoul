@@ -2865,3 +2865,170 @@ async fn having_lookup_pending_replay_readmits_after_threshold_drop() {
     let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
     assert_eq!(rows, 1, "group 15 must be readmitted under threshold 10");
 }
+
+/// Crash after the join mirror write but before the output write, for a
+/// delete-only window and a cold mirror cache: recovery must resync the
+/// mirror and output to the same state.
+#[test_log::test(tokio::test)]
+async fn join_mirror_ahead_after_delete_only_crash_recovers() {
+    use lakesoul_ivm::{
+        JoinView, StateRole, keyed_join_output_primary_keys, keyed_join_view_schema_for,
+    };
+
+    let _guard = test_lock().lock().await;
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new("op", DataType::Utf8, false),
+    ]));
+    let batch = |rows: &[(i64, i64, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap()
+    };
+    let left = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_mirror_left_{suffix}"),
+                format!("file://{}", dir.path().join("left").display()),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column("op"),
+        )
+        .await
+        .unwrap();
+    let right = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_mirror_right_{suffix}"),
+                format!("file://{}", dir.path().join("right").display()),
+                schema.clone(),
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_cdc_column("op"),
+        )
+        .await
+        .unwrap();
+    let output_pks =
+        keyed_join_output_primary_keys(&["k".to_string()], &["k".to_string()]);
+    let output = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_mirror_out_{suffix}"),
+                format!("file://{}", dir.path().join("out").display()),
+                keyed_join_view_schema_for(
+                    &left.schema,
+                    &right.schema,
+                    &["k".to_string()],
+                    &["k".to_string()],
+                    &["k".to_string()],
+                    "v",
+                    "v",
+                )
+                .unwrap(),
+            )
+            .with_primary_keys(output_pks.clone()),
+        )
+        .await
+        .unwrap();
+    let state = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_mirror_state_{suffix}"),
+                format!("file://{}", dir.path().join("state").display()),
+                output.schema.clone(),
+            )
+            .with_primary_keys(output_pks),
+        )
+        .await
+        .unwrap();
+    let view = JoinView::new(
+        format!("join_mirror_{suffix}"),
+        left.clone(),
+        right.clone(),
+        output.clone(),
+        "k",
+        "v",
+        "v",
+    )
+    .with_state(state.clone());
+    runtime.register_join_view(&view).await.unwrap();
+    let spec: lakesoul_ivm::ViewSpec = serde_json::from_value(
+        runtime
+            .metadata()
+            .get_view_spec(&view.view_id)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    left.append_batch(runtime.client(), batch(&[(1, 10, "insert")]))
+        .await
+        .unwrap();
+    right
+        .append_batch(runtime.client(), batch(&[(1, 100, "insert")]))
+        .await
+        .unwrap();
+    runtime.refresh_spec(&spec).await.unwrap().unwrap();
+
+    // Delete-only window: the right row is retracted.  Abort after the pair
+    // index mirror commits but before the state/output commits.
+    right
+        .append_batch(runtime.client(), batch(&[(1, 100, "delete")]))
+        .await
+        .unwrap();
+    // SAFETY: the test lock serializes the process-wide switch.
+    unsafe { std::env::set_var("LAKESOUL_IVM_TEST_ABORT_AFTER_STATE_COMMIT", "1") };
+    let error = runtime.refresh_spec(&spec).await.unwrap_err();
+    // SAFETY: no other refresh runs while the lock is held.
+    unsafe { std::env::remove_var("LAKESOUL_IVM_TEST_ABORT_AFTER_STATE_COMMIT") };
+    assert!(
+        error.to_string().contains("after state commit"),
+        "unexpected error: {error}"
+    );
+
+    // A fresh runtime has a cold mirror-sync cache.
+    let retry = IvmRuntime::from_env().await.unwrap();
+    retry.init_schema().await.unwrap();
+    retry.refresh_spec(&spec).await.unwrap().unwrap();
+
+    let pair_index = retry
+        .metadata()
+        .get_state(&view.view_id, StateRole::JoinPairIndex)
+        .await
+        .unwrap()
+        .expect("the keyed join must have a pair index");
+    let pair_index = retry.open_table_by_id(&pair_index.table_id).await.unwrap();
+    for table in [&output, &state, &pair_index] {
+        let context = SessionContext::new();
+        context
+            .register_table("t", Arc::new(retry.table_provider(table)))
+            .unwrap();
+        let rows: usize = context
+            .sql("select * from t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap()
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum();
+        assert_eq!(
+            rows, 0,
+            "table {} must be empty after delete-only recovery",
+            table.table_name
+        );
+    }
+}

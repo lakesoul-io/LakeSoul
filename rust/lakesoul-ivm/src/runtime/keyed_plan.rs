@@ -716,7 +716,16 @@ async fn lookup_streaming_bulk(
     gate: Arc<Semaphore>,
 ) -> DataFusionResult<(RecordBatch, usize)> {
     let contribution_keys = key_rows(contribution, key, state_schema)?;
-    let explicit_pk = explicit_pk_for_keys(key, &contribution_keys)?;
+    // A partial primary-key prefix is a multi-match reader probe; the PK
+    // index only serves a full primary-key locator.
+    let explicit_pk = match key {
+        PkLookupKey::Columns { table_columns, .. }
+            if table_columns != &table.primary_keys =>
+        {
+            None
+        }
+        _ => explicit_pk_for_keys(key, &contribution_keys)?,
+    };
     let mut state_batches = table
         .stream_partition_files_filtered(groups.to_vec(), Vec::new(), explicit_pk, gate)
         .await

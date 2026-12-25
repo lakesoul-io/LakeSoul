@@ -2916,21 +2916,6 @@ fn validate_multi_agg_view(view: &MultiAggView) -> Result<()> {
 /// non-NULL tuples of a deduplicated subquery instead.
 /// Project the lookup delta onto the joined group key names, so it can take
 /// part in the affected-group union.
-/// Materialize `batches` while preserving `schema` when the result has no
-/// rows.  DataFusion's `read_batches` derives the schema from the first batch
-/// and otherwise produces a zero-field frame.
-fn materialize_batches(
-    context: &SessionContext,
-    batches: Vec<RecordBatch>,
-    schema: &SchemaRef,
-) -> Result<DataFrame> {
-    if batches.is_empty() {
-        dataframe(context, Vec::new(), schema)
-    } else {
-        Ok(context.read_batches(batches)?)
-    }
-}
-
 fn project_lookup_keys(
     frame: DataFrame,
     lookup: &RecomputeLookup<'_>,
@@ -4634,7 +4619,7 @@ impl IvmRuntime {
         } else {
             None
         };
-        let old_frame = match &old_raw {
+        let mut old_frame = match &old_raw {
             Some(old) => project_group_keys_frame(
                 &context,
                 old.clone(),
@@ -4644,6 +4629,20 @@ impl IvmRuntime {
             )?,
             None => dataframe(&context, Vec::new(), &parts.source.schema)?,
         };
+        // A global lookup re-evaluates all groups and reuses the old affected
+        // groups in several frames (index update, HAVING probe, source read).
+        // Materialize the window-sized before image once instead of running
+        // its keyed source lookup per reference.
+        if keyed
+            && parts
+                .lookup
+                .as_ref()
+                .is_some_and(|lookup| lookup.join_keys.is_empty())
+        {
+            let schema = Arc::new(old_frame.schema().as_arrow().clone());
+            let batches = old_frame.collect().await?;
+            old_frame = materialize_batches(&context, batches, &schema)?;
+        }
         if let Some(index) = &index {
             commit_ids.extend(
                 self.update_recomputed_index(
@@ -4881,6 +4880,19 @@ impl IvmRuntime {
                 Some(frame) => frame,
                 None => self.current_table_frame(&context, parts.source)?,
             }
+        };
+        // A narrowed global-lookup refresh runs a small affected-key source
+        // read.  The refresh SQL references `src` from several CTEs (affected
+        // keys, group aggregate, retained/insert comparisons), so a lazy
+        // keyed lookup there is executed once per reference and per batch.
+        // Materialize the bounded affected source rows once; the SQL then
+        // reuses the in-memory batches.
+        let src = if restricted_source {
+            let schema = Arc::new(src.schema().as_arrow().clone());
+            let batches = src.collect().await?;
+            materialize_batches(&context, batches, &schema)?
+        } else {
+            src
         };
         let src = project_group_keys_frame(
             &context,

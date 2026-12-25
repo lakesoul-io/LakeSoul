@@ -993,6 +993,10 @@ impl IvmRuntime {
                     let mv = context.sql(&sql).await.map_err(|error| {
                         report!("row scalar restricted MV scan failed: {error}")
                     })?;
+                    // The candidate rows feed several joins (already/inserts/
+                    // deletes); materialize the single MV scan so it is not
+                    // re-executed once per reference.
+                    let mv = materialize_frame(&context, mv).await?;
                     let affected = delta_keys
                         .union(mv.clone().select(key_exprs.clone())?.distinct()?)?
                         .distinct()?;
@@ -1026,15 +1030,20 @@ impl IvmRuntime {
                 let affected = delta.clone().select(key_exprs.clone())?.distinct()?;
                 let source_now = filter_deletes(delta, change_column(&view.source))?;
                 let mv = if view.mv.primary_keys == view.source.primary_keys {
-                    self.lookup_source_by_join_keys_null_safe(
-                        &context,
-                        &view.mv,
-                        affected.clone(),
-                        &view.source.primary_keys,
-                        &view.mv.primary_keys,
-                        true,
-                    )
-                    .await?
+                    let mv = self
+                        .lookup_source_by_join_keys_null_safe(
+                            &context,
+                            &view.mv,
+                            affected.clone(),
+                            &view.source.primary_keys,
+                            &view.mv.primary_keys,
+                            true,
+                        )
+                        .await?;
+                    // The delta-key MV rows are reused by the already,
+                    // insert and delete joins; materialize the bounded lookup
+                    // once instead of repeating it per reference.
+                    materialize_frame(&context, mv).await?
                 } else {
                     match &partitions {
                         Some(restriction) => {

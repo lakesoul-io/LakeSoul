@@ -508,14 +508,12 @@ pub(super) fn analyze_join(
                                 left,
                                 right,
                             )?;
-                            if request.derived {
-                                // As in the plain semi/anti path: the step
-                                // MV is keyed by the left primary key, which
-                                // a membership projection may not carry.
-                                for key in &left.primary_keys {
-                                    if !output_columns.contains(key) {
-                                        output_columns.push(key.clone());
-                                    }
+                            // As in the plain semi/anti path: the MV is keyed
+                            // by the left primary key, which a membership
+                            // projection may not carry.
+                            for key in &left.primary_keys {
+                                if !output_columns.contains(key) {
+                                    output_columns.push(key.clone());
                                 }
                             }
                             return Ok(ViewSpec::SemiAnti {
@@ -2811,6 +2809,18 @@ fn side_of(
     match (on_left, on_right) {
         (true, false) => Some(Side::Left),
         (false, true) => Some(Side::Right),
+        (true, true) if column.relation.is_some() => {
+            // Both sides carry the name (two scans of one table, as in
+            // Q21's self-anti-join).  A qualified column whose relation
+            // matches neither alias belongs to the side that lost its
+            // alias when it was materialized as a derived step: its scan
+            // carries no alias, while the other side kept its own.
+            match (left_alias, right_alias) {
+                (None, Some(_)) => Some(Side::Left),
+                (Some(_), None) => Some(Side::Right),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -5122,6 +5132,20 @@ mod tests {
             analyzed.spec,
             ViewSpec::SemiAnti { anti: false, .. }
         ));
+
+        // A membership projection that selects no left primary key still
+        // materializes that key: the semi/anti MV is keyed by it.
+        let analyzed = analyze_multi(
+            "select a.v from src a join src b on a.k = b.k",
+            vec![source_table("src"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::SemiAnti { output_columns, .. } = analyzed.spec else {
+            panic!("expected a membership semi spec");
+        };
+        assert!(output_columns.contains(&"k".to_string()));
+        assert!(output_columns.contains(&"v".to_string()));
     }
 
     #[tokio::test]

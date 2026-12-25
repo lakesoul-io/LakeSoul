@@ -314,6 +314,20 @@ async fn multi_join_incremental_refresh_has_no_full_scan() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "incremental");
 
+    // The first incremental walk lazily seeds the narrow join-key indexes
+    // from the current source snapshot.  Every later incremental window must
+    // use the maintained indexes without scanning a source in full.
+    buffer.lock().expect("trace buffer").clear();
+    sources[1]
+        .append_batch(
+            executor.runtime().client(),
+            left_batch(&[(2, 12, 3, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+
     let trace = last_refresh_trace(&buffer, "multi_join");
     assert!(
         trace.contains("full_scan=false"),

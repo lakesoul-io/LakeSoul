@@ -2848,6 +2848,18 @@ pub struct IvmRuntime {
     /// It is deliberately scoped to one source window: a right change starts
     /// a new window and invalidates every previous answer.
     semi_anti_right_keys: Mutex<SemiAntiRightKeyCache>,
+    /// Partition-version snapshots of mirror pairs (join pair index / output
+    /// state vs. their output MV) that were already verified in sync.  A
+    /// steady-state refresh usually appends the same epoch to both tables, so
+    /// checking the cheap metadata versions avoids a full scan of both tables
+    /// just to compare their maximum epoch.
+    mirror_sync: Mutex<HashMap<(String, String), MirrorSyncEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MirrorSyncEntry {
+    output_versions: Vec<PartitionVersion>,
+    mirror_versions: Vec<PartitionVersion>,
 }
 
 /// The shared right-key answers of one source window.
@@ -3058,6 +3070,35 @@ pub(crate) fn decode_scalar_state_value(
     ScalarValue::try_from_string(text.to_string(), data_type)
         .ok()
         .filter(|value| !value.is_null())
+}
+
+/// Materialize `batches` while preserving `schema` when the result has no
+/// rows.  DataFusion's `read_batches` derives the schema from the first batch
+/// and otherwise produces a zero-field frame.
+pub(crate) fn materialize_batches(
+    context: &SessionContext,
+    batches: Vec<RecordBatch>,
+    schema: &SchemaRef,
+) -> Result<DataFrame> {
+    if batches.is_empty() {
+        dataframe(context, Vec::new(), schema)
+    } else {
+        Ok(context.read_batches(batches)?)
+    }
+}
+
+/// Collect a refresh frame once into a memory table, preserving its schema
+/// even when the frame produces no rows.
+///
+/// The caller must not assume the collected result is bounded by the size of
+/// the source delta: a single changed key can fan out to many matching pairs.
+pub(crate) async fn materialize_frame(
+    context: &SessionContext,
+    frame: DataFrame,
+) -> Result<DataFrame> {
+    let schema = Arc::new(frame.schema().as_arrow().clone());
+    let batches = frame.collect().await?;
+    materialize_batches(context, batches, &schema)
 }
 
 /// The canonical identity of a refresh window.
@@ -3505,7 +3546,15 @@ fn with_join_build_side_rule(context: SessionContext) -> SessionContext {
 
 /// A refresh session built from `config`'s template, for when no factory is
 /// installed or the factory fails.
-fn template_session(config: crate::config::IvmRuntimeConfig) -> SessionContext {
+fn template_session(mut config: crate::config::IvmRuntimeConfig) -> SessionContext {
+    // Refresh plans join wide state rows (for example the eight source row
+    // identities) on internal streams.  The host session disables hash joins
+    // for its range-scan writer, but refresh inputs are streaming providers:
+    // SortMergeJoin would force a multi-column sort on every branch and make
+    // physical optimization and execution scale with the key width.  The
+    // distributed refresh factory already forces hash joins for the same
+    // reason.
+    config.session.options_mut().optimizer.prefer_hash_join = true;
     let context = SessionContext::new_with_config_rt(config.session, config.runtime);
     // Stored expressions were planned in the embedder's session and may call
     // its functions.
@@ -4080,6 +4129,58 @@ impl IvmRuntime {
             repaired_tables.push(state.table_id);
         }
         Ok((commit_ids, repaired_tables))
+    }
+
+    /// Whether a mirror/output pair is still at the partition versions the
+    /// runtime last verified as in sync.  Metadata versions are cheap to
+    /// refresh and change on every append, so a crash or an external writer
+    /// invalidates the cached verification.
+    pub(crate) async fn mirror_is_synced(
+        &self,
+        mirror: &IvmTable,
+        output: &IvmTable,
+    ) -> Result<bool> {
+        let mirror_versions = output_partition_versions(&self.client, mirror).await?;
+        let output_versions = output_partition_versions(&self.client, output).await?;
+        let key = (mirror.table_id.clone(), output.table_id.clone());
+        let cached = self
+            .mirror_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned();
+        Ok(cached.is_some_and(|entry| {
+            entry.output_versions == output_versions
+                && entry.mirror_versions == mirror_versions
+        }))
+    }
+
+    /// Remember that a mirror/output pair just received the same write and is
+    /// known to be in sync.  Best effort: a metadata failure only means the
+    /// next refresh falls back to the epoch scan.
+    pub(crate) async fn remember_mirror_synced(
+        &self,
+        mirror: &IvmTable,
+        output: &IvmTable,
+    ) {
+        let Ok(mirror_versions) = output_partition_versions(&self.client, mirror).await
+        else {
+            return;
+        };
+        let Ok(output_versions) = output_partition_versions(&self.client, output).await
+        else {
+            return;
+        };
+        self.mirror_sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                (mirror.table_id.clone(), output.table_id.clone()),
+                MirrorSyncEntry {
+                    output_versions,
+                    mirror_versions,
+                },
+            );
     }
 
     /// Record the current auxiliary state versions on a pending epoch.
@@ -5302,6 +5403,7 @@ impl IvmRuntime {
             metadata,
             view_rows: Mutex::new(HashMap::new()),
             semi_anti_right_keys: Mutex::new(SemiAntiRightKeyCache::default()),
+            mirror_sync: Mutex::new(HashMap::new()),
         }
     }
 
