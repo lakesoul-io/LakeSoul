@@ -193,8 +193,10 @@ one query cannot leak into the next and derived state does not accumulate
 across queries.  Disposable runs keep the same base snapshot in memory and
 reset between queries too, so query order does not change the inputs.  Cleanup
 uses the IVM-aware drop path before generic table cleanup (also after a
-failure), and a final drop reclaims the namespace metadata before removing
-the fixture directory.  The temporary cache and
+failure), clears `ivm.view_commits` and `ivm.view_partitions` ownership rows
+for permanently removed targets and derived views, and checks those rows in
+the cleanup residue report.  A final drop reclaims the namespace metadata
+before removing the fixture directory.  The temporary cache and
 server log still live in a per-run temp directory.  Set
 `LAKESOUL_TPCH_FIXTURE_DROP=1` on the final run (or remove the fixture
 directory and its metadata namespace) to reclaim the persistent fixture.  Even
@@ -351,9 +353,11 @@ All 22 queries were measured with the persistent SF100 fixture, requested
 reported per round), two incremental refreshes and one full recompute per
 query, with per-query cleanup.  They were run in bounded
 `LAKESOUL_TPCH_IVM_QUERIES` groups (a single all-22 process would retain every
-query's derived state and take much longer).  Every query passed `EXCEPT ALL`,
-the no-Tier-2-fallback check and the `hashBucketNum = 8` check for every
-target/derived/state table.
+query's derived state and take much longer).  Every query passed the
+correctness check used in those runs at bootstrap and final recomputation
+(bidirectional `EXCEPT ALL` for the 19 exact queries and displayed-value
+numeric tolerance for `q08`/`q14`/`q17`), the no-Tier-2-fallback check and the
+`hashBucketNum = 8` check for every target/derived/state table.
 
 The `Warm` and `Full` columns use each query's best observed valid
 measurement on the final source state.  Warm values come from the incremental
@@ -556,7 +560,9 @@ correctness replay was added; those runs verified bootstrap and final
 recomputation (bidirectional `EXCEPT ALL` for exact queries and
 displayed-value tolerance for `q08`/`q14`/`q17`), with no Tier-2 fallback and
 bucket checks.  The harness now also verifies every incremental round in the
-untimed replay; the focused SF0.1 Q16/Q17/Q22 regressions pass that replay.
+untimed replay; the full 22-query set passed an SF0.1 correctness run
+(`--profile test-fast`, so not used for timings) under the current protocol,
+including every replay refresh, along with the focused SF0.1 regressions.
 The SF100 table above was produced with the same checked-in query SQL and
 persistent-fixture protocol, using the best observed final-source measurements
 across the bounded SF100 runs and isolated `q09`/`q20` reruns.
@@ -583,8 +589,9 @@ The matrix has four columns:
   maintainable.
 
 Current result: all 22 `ivm-definition` rows are `incremental` or `derived`,
-and all 22 are verified end to end by the release benchmark harness
-(bidirectional `EXCEPT ALL` for 19 queries and displayed-value tolerance for
-`q08`/`q14`/`q17`, after bootstrap, final recompute and every round of the
-untimed replay), with no Tier-2 fallback views.  The benchmark tables above cover SF1, SF10 and SF100; the same 22
-queries also pass the correctness check at SF0.1.
+and all 22 passed an end-to-end SF0.1 correctness run of the checked-in
+harness under the current protocol (bidirectional `EXCEPT ALL` for 19 queries
+and displayed-value tolerance for `q08`/`q14`/`q17`, after bootstrap, final
+recompute and every round of the untimed replay), with no Tier-2 fallback
+views.  The release benchmark tables above cover SF1, SF10 and SF100 at the
+earlier bootstrap/final-recompute verification checkpoints.

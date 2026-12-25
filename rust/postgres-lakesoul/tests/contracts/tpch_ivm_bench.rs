@@ -661,15 +661,13 @@ async fn replay_query(
     Ok(())
 }
 
-async fn apply_delta(
+fn delta_statements(
     query: &BenchQuery,
-    management: &SessionContext,
-    namespace: &str,
+    lake: &str,
     rows: usize,
     round: usize,
     round_index: usize,
-) -> Result<BTreeMap<String, u64>> {
-    let lake = format!("lakesoul.{namespace}");
+) -> Vec<String> {
     // Every delta row carries a fresh key (round-based line numbers and
     // partkeys), so INSERT OR REPLACE is exact here — and it matters: a
     // plain INSERT into a keyed table pays an `InsertOnly` uniqueness
@@ -700,13 +698,14 @@ async fn apply_delta(
     let lineitem = |from: &str, orderkey: &str, suppkey: &str, ship: &str| {
         dated(from, "1", orderkey, suppkey, ship, ship, ship)
     };
-    let statements: Vec<String> = match query.delta {
+    match query.delta {
         Delta::LineitemAfterMarch1995 => vec![lineitem(
             &format!(
                 "SELECT o.o_orderkey FROM {lake}.orders o \
                  JOIN {lake}.customer c ON c.c_custkey = o.o_custkey \
                  WHERE c.c_mktsegment = 'BUILDING' \
-                   AND o.o_orderdate < DATE '1995-03-15' LIMIT {rows}"
+                   AND o.o_orderdate < DATE '1995-03-15' \
+                 ORDER BY o.o_orderkey LIMIT {rows}"
             ),
             "o.o_orderkey",
             "1",
@@ -715,7 +714,8 @@ async fn apply_delta(
         Delta::Lineitem1994 => vec![lineitem(
             &format!(
                 "SELECT o.o_orderkey FROM {lake}.orders o \
-                 WHERE o.o_orderdate < DATE '1995-03-15' LIMIT {rows}"
+                 WHERE o.o_orderdate < DATE '1995-03-15' \
+                 ORDER BY o.o_orderkey LIMIT {rows}"
             ),
             "o.o_orderkey",
             "1",
@@ -730,7 +730,8 @@ async fn apply_delta(
                    JOIN {lake}.region r ON r.r_regionkey = n.n_regionkey \
                    WHERE r.r_name = 'ASIA' \
                      AND o.o_orderdate >= DATE '1994-01-01' \
-                     AND o.o_orderdate < DATE '1995-01-01' LIMIT {rows}\
+                     AND o.o_orderdate < DATE '1995-01-01' \
+                   ORDER BY o.o_orderkey LIMIT {rows}\
                  ) o \
                  JOIN (\
                    SELECT s_nationkey, min(s_suppkey) AS s_suppkey \
@@ -745,7 +746,8 @@ async fn apply_delta(
             &format!(
                 "SELECT o.o_orderkey FROM {lake}.orders o \
                  WHERE o.o_orderdate >= DATE '1993-10-01' \
-                   AND o.o_orderdate < DATE '1994-01-01' LIMIT {rows}"
+                   AND o.o_orderdate < DATE '1994-01-01' \
+                 ORDER BY o.o_orderkey LIMIT {rows}"
             ),
             "o.o_orderkey",
             "1",
@@ -785,10 +787,12 @@ async fn apply_delta(
                    SELECT p_partkey FROM {lake}.part \
                    WHERE p_brand = 'Brand#12' \
                      AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG') \
-                     AND p_size BETWEEN 1 AND 5 LIMIT 1\
+                     AND p_size BETWEEN 1 AND 5 \
+                   ORDER BY p_partkey LIMIT 1\
                  ) p \
                  CROSS JOIN (\
-                   SELECT o_orderkey FROM {lake}.orders LIMIT {rows}\
+                   SELECT o_orderkey FROM {lake}.orders \
+                   ORDER BY o_orderkey LIMIT {rows}\
                  ) o"
             ),
             "o.p_partkey",
@@ -800,7 +804,7 @@ async fn apply_delta(
         )],
         Delta::LineitemFranceGermany => vec![lineitem(
             &format!(
-                "SELECT o.o_orderkey, CASE WHEN cn.n_name = 'FRANCE' THEN g.s_suppkey ELSE f.s_suppkey END AS s_suppkey FROM (SELECT o_orderkey, o_custkey FROM {lake}.orders LIMIT 200000) o JOIN {lake}.customer c ON c.c_custkey = o.o_custkey JOIN {lake}.nation cn ON cn.n_nationkey = c.c_nationkey CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s JOIN {lake}.nation sn ON sn.n_nationkey = s.s_nationkey WHERE sn.n_name = 'GERMANY') g CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s JOIN {lake}.nation sn ON sn.n_nationkey = s.s_nationkey WHERE sn.n_name = 'FRANCE') f WHERE cn.n_name IN ('FRANCE', 'GERMANY') LIMIT {rows}"
+                "SELECT o.o_orderkey, CASE WHEN cn.n_name = 'FRANCE' THEN g.s_suppkey ELSE f.s_suppkey END AS s_suppkey FROM (SELECT o_orderkey, o_custkey FROM {lake}.orders ORDER BY o_orderkey LIMIT 200000) o JOIN {lake}.customer c ON c.c_custkey = o.o_custkey JOIN {lake}.nation cn ON cn.n_nationkey = c.c_nationkey CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s JOIN {lake}.nation sn ON sn.n_nationkey = s.s_nationkey WHERE sn.n_name = 'GERMANY') g CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s JOIN {lake}.nation sn ON sn.n_nationkey = s.s_nationkey WHERE sn.n_name = 'FRANCE') f WHERE cn.n_name IN ('FRANCE', 'GERMANY') ORDER BY o.o_orderkey LIMIT {rows}"
             ),
             "o.o_orderkey",
             "o.s_suppkey",
@@ -808,7 +812,7 @@ async fn apply_delta(
         )],
         Delta::LineitemGreenPart => vec![dated(
             &format!(
-                "SELECT p.p_partkey, ps.ps_suppkey, o.o_orderkey FROM (SELECT p_partkey FROM {lake}.part WHERE p_name LIKE '%green%' LIMIT 1) p JOIN (SELECT ps_partkey, min(ps_suppkey) AS ps_suppkey FROM {lake}.partsupp GROUP BY ps_partkey) ps ON ps.ps_partkey = p.p_partkey CROSS JOIN (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
+                "SELECT p.p_partkey, ps.ps_suppkey, o.o_orderkey FROM (SELECT p_partkey FROM {lake}.part WHERE p_name LIKE '%green%' ORDER BY p_partkey LIMIT 1) p JOIN (SELECT ps_partkey, min(ps_suppkey) AS ps_suppkey FROM {lake}.partsupp GROUP BY ps_partkey) ps ON ps.ps_partkey = p.p_partkey CROSS JOIN (SELECT o_orderkey FROM {lake}.orders ORDER BY o_orderkey LIMIT {rows}) o"
             ),
             "o.p_partkey",
             "o.o_orderkey",
@@ -818,11 +822,11 @@ async fn apply_delta(
             "1995-06-01",
         )],
         Delta::LineitemMail1994 => vec![format!(
-            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey,                     {round} AS l_linenumber, 10.00 AS l_quantity,                     1000.00 AS l_extendedprice, 0.06 AS l_discount,                     0.02 AS l_tax, 'R' AS l_returnflag, 'F' AS l_linestatus,                     DATE '1994-02-01' AS l_shipdate,                     DATE '1994-02-02' AS l_commitdate,                     DATE '1994-02-03' AS l_receiptdate,                     'DELIVER IN PERSON' AS l_shipinstruct,                     'MAIL' AS l_shipmode, 'bench' AS l_comment              FROM (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey,                     {round} AS l_linenumber, 10.00 AS l_quantity,                     1000.00 AS l_extendedprice, 0.06 AS l_discount,                     0.02 AS l_tax, 'R' AS l_returnflag, 'F' AS l_linestatus,                     DATE '1994-02-01' AS l_shipdate,                     DATE '1994-02-02' AS l_commitdate,                     DATE '1994-02-03' AS l_receiptdate,                     'DELIVER IN PERSON' AS l_shipinstruct,                     'MAIL' AS l_shipmode, 'bench' AS l_comment              FROM (SELECT o_orderkey FROM {lake}.orders ORDER BY o_orderkey LIMIT {rows}) o"
         )],
         Delta::LineitemPromoSept1995 => vec![dated(
             &format!(
-                "SELECT p.p_partkey, o.o_orderkey                  FROM (SELECT p_partkey FROM {lake}.part                        WHERE p_type LIKE 'PROMO%' LIMIT 1) p                  CROSS JOIN (SELECT o_orderkey FROM {lake}.orders                              LIMIT {rows}) o"
+                "SELECT p.p_partkey, o.o_orderkey                  FROM (SELECT p_partkey FROM {lake}.part                        WHERE p_type LIKE 'PROMO%' ORDER BY p_partkey LIMIT 1) p                  CROSS JOIN (SELECT o_orderkey FROM {lake}.orders ORDER BY o_orderkey                             LIMIT {rows}) o"
             ),
             "o.p_partkey",
             "o.o_orderkey",
@@ -858,16 +862,16 @@ async fn apply_delta(
             "INSERT OR REPLACE INTO {lake}.partsupp              SELECT p.p_partkey, s.s_suppkey, 1000, 0.01, 'bench'              FROM (SELECT p_partkey FROM {lake}.part                    WHERE p_size = 15 AND p_type LIKE '%BRASS' ORDER BY p_partkey LIMIT 1 OFFSET {round_index}) p              CROSS JOIN (               SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s                JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey                JOIN {lake}.region r ON r.r_regionkey = n.n_regionkey                WHERE r.r_name = 'EUROPE') s"
         )],
         Delta::LineitemBrazil1995 => vec![format!(
-            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, p.p_partkey, s.s_suppkey, {round},                     10.00, 1000.00, 0.06, 0.02, 'R', 'F',                     DATE '1995-06-01' AS l_shipdate, DATE '1995-06-01' AS l_commitdate, DATE '1995-06-01' AS l_receiptdate,                     'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT o.o_orderkey FROM {lake}.orders o                    JOIN {lake}.customer c ON c.c_custkey = o.o_custkey                    JOIN {lake}.nation n ON n.n_nationkey = c.c_nationkey                    WHERE n.n_name = 'BRAZIL'                      AND o.o_orderdate >= DATE '1995-01-01'                      AND o.o_orderdate < DATE '1997-01-01' LIMIT {rows}) o              CROSS JOIN (SELECT p_partkey FROM {lake}.part                          WHERE p_type = 'ECONOMY ANODIZED STEEL' LIMIT 1) p              CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s                          JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey                          WHERE n.n_name = 'BRAZIL') s"
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, p.p_partkey, s.s_suppkey, {round},                     10.00, 1000.00, 0.06, 0.02, 'R', 'F',                     DATE '1995-06-01' AS l_shipdate, DATE '1995-06-01' AS l_commitdate, DATE '1995-06-01' AS l_receiptdate,                     'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT o.o_orderkey FROM {lake}.orders o                    JOIN {lake}.customer c ON c.c_custkey = o.o_custkey                    JOIN {lake}.nation n ON n.n_nationkey = c.c_nationkey                    WHERE n.n_name = 'BRAZIL'                      AND o.o_orderdate >= DATE '1995-01-01'                      AND o.o_orderdate < DATE '1997-01-01' ORDER BY o.o_orderkey LIMIT {rows}) o              CROSS JOIN (SELECT p_partkey FROM {lake}.part                          WHERE p_type = 'ECONOMY ANODIZED STEEL' ORDER BY p_partkey LIMIT 1) p              CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s                          JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey                          WHERE n.n_name = 'BRAZIL') s"
         )],
         Delta::PartsuppEuropeBoost => vec![format!(
             "INSERT OR REPLACE INTO {lake}.partsupp              SELECT ps.ps_partkey, ps.ps_suppkey, 100000, ps.ps_supplycost, 'bench'              FROM {lake}.partsupp ps              JOIN {lake}.supplier s ON s.s_suppkey = ps.ps_suppkey              JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey              WHERE n.n_name = 'GERMANY' AND ps.ps_partkey % 997 = {round_index} % 997"
         )],
         Delta::OrdersForFirstCustomer => vec![format!(
-            "INSERT OR REPLACE INTO {lake}.orders              SELECT 900000000 + {round} * 100000 + row_number() OVER (ORDER BY o.o_orderkey),                     c.c_custkey, 'O', 1000.00, DATE '1993-08-01', '1-URGENT',                     'Clerk#000000001', 0, 'bench'              FROM (SELECT c_custkey FROM {lake}.customer ORDER BY c_custkey LIMIT 1) c              CROSS JOIN (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
+            "INSERT OR REPLACE INTO {lake}.orders              SELECT 900000000 + {round} * 100000 + row_number() OVER (ORDER BY o.o_orderkey),                     c.c_custkey, 'O', 1000.00, DATE '1993-08-01', '1-URGENT',                     'Clerk#000000001', 0, 'bench'              FROM (SELECT c_custkey FROM {lake}.customer ORDER BY c_custkey LIMIT 1) c              CROSS JOIN (SELECT o_orderkey FROM {lake}.orders ORDER BY o_orderkey LIMIT {rows}) o"
         )],
         Delta::Lineitem1996Supplier => vec![format!(
-            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1, s.s_suppkey, {round}, 10.00, 100000.00,                     0.06, 0.02, 'R', 'F', DATE '1996-02-01' AS l_shipdate, DATE '1996-02-01' AS l_commitdate,                     DATE '1996-02-01' AS l_receiptdate, 'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o              CROSS JOIN (SELECT min(s_suppkey) AS s_suppkey FROM {lake}.supplier) s"
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1, s.s_suppkey, {round}, 10.00, 100000.00,                     0.06, 0.02, 'R', 'F', DATE '1996-02-01' AS l_shipdate, DATE '1996-02-01' AS l_commitdate,                     DATE '1996-02-01' AS l_receiptdate, 'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT o_orderkey FROM {lake}.orders ORDER BY o_orderkey LIMIT {rows}) o              CROSS JOIN (SELECT min(s_suppkey) AS s_suppkey FROM {lake}.supplier) s"
         )],
         Delta::LineitemCheapForestPart => vec![format!(
             "INSERT OR REPLACE INTO {lake}.lineitem \
@@ -876,17 +880,17 @@ async fn apply_delta(
                     DATE '1995-06-01' AS l_commitdate, \
                     DATE '1995-06-01' AS l_receiptdate, \
                     'DELIVER IN PERSON', 'AIR', 'bench' \
-             FROM (SELECT o_orderkey FROM {lake}.orders LIMIT 50) o \
+             FROM (SELECT o_orderkey FROM {lake}.orders ORDER BY o_orderkey LIMIT 50) o \
              CROSS JOIN (SELECT ps.ps_partkey AS ps_partkey, \
                                 ps.ps_suppkey AS ps_suppkey \
                          FROM {lake}.partsupp ps \
                          JOIN {lake}.part p ON p.p_partkey = ps.ps_partkey \
                          WHERE p.p_brand = 'Brand#23' \
                            AND p.p_container = 'MED BOX' \
-                         LIMIT 1) x"
+                         ORDER BY ps.ps_partkey, ps.ps_suppkey LIMIT 1) x"
         )],
         Delta::LineitemThresholdOrder => vec![format!(
-            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey, 900 + row_number() OVER (ORDER BY d.o_orderkey),                     10.00, 1000.00, 0.06, 0.02, 'R', 'F',                     DATE '1994-03-01' AS l_shipdate, DATE '1994-03-01' AS l_commitdate, DATE '1994-03-01' AS l_receiptdate,                     'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT l_orderkey AS o_orderkey FROM {lake}.lineitem                    GROUP BY l_orderkey HAVING sum(l_quantity) < 100                    ORDER BY l_orderkey LIMIT 1) o              CROSS JOIN (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) d"
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey, 900 + row_number() OVER (ORDER BY d.o_orderkey),                     10.00, 1000.00, 0.06, 0.02, 'R', 'F',                     DATE '1994-03-01' AS l_shipdate, DATE '1994-03-01' AS l_commitdate, DATE '1994-03-01' AS l_receiptdate,                     'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT l_orderkey AS o_orderkey FROM {lake}.lineitem                    GROUP BY l_orderkey HAVING sum(l_quantity) < 100                    ORDER BY l_orderkey LIMIT 1) o              CROSS JOIN (SELECT o_orderkey FROM {lake}.orders ORDER BY o_orderkey LIMIT {rows}) d"
         )],
         Delta::PartsuppForestCanada => vec![
             // Add a fresh Canada supplier rather than relying on the
@@ -945,7 +949,19 @@ async fn apply_delta(
         Delta::CustomerHighBalance => vec![format!(
             "INSERT OR REPLACE INTO {lake}.customer              SELECT 900000000 + {round} * 100000, 'bench' AS c_name, 'bench address',                     (SELECT min(n_nationkey) FROM {lake}.nation), '13-9',                     100000.00, 'BUILDING', 'bench' AS c_comment"
         )],
-    };
+    }
+}
+
+async fn apply_delta(
+    query: &BenchQuery,
+    management: &SessionContext,
+    namespace: &str,
+    rows: usize,
+    round: usize,
+    round_index: usize,
+) -> Result<BTreeMap<String, u64>> {
+    let lake = format!("lakesoul.{namespace}");
+    let statements = delta_statements(query, &lake, rows, round, round_index);
     let mut observed = BTreeMap::new();
     for statement in statements {
         let table = written_table(&statement, &lake)?;
@@ -1252,7 +1268,7 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-type MetadataCounts = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
+type MetadataCounts = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
 
 fn ensure_eq<T, U>(label: impl std::fmt::Display, actual: T, expected: U) -> Result<()>
 where
@@ -1290,7 +1306,9 @@ async fn metadata_counts_for(
                (select count(*) from ivm.views where view_id = any($2::text[])),
                (select count(*) from ivm.cursors where view_id = any($2::text[])),
                (select count(*) from ivm.epochs where view_id = any($2::text[])),
-               (select count(*) from ivm.states where view_id = any($2::text[]))",
+               (select count(*) from ivm.states where view_id = any($2::text[])),
+               (select count(*) from ivm.view_commits where view_id = any($2::text[])),
+               (select count(*) from ivm.view_partitions where view_id = any($2::text[]))",
             lakesoul_metadata::QueryType::RO,
             &[&namespace, &table_ids.to_vec()],
         )
@@ -1310,6 +1328,8 @@ async fn metadata_counts_for(
         row.try_get(7)?,
         row.try_get(8)?,
         row.try_get(9)?,
+        row.try_get(10)?,
+        row.try_get(11)?,
     ))
 }
 
@@ -1462,9 +1482,9 @@ async fn tpch_ivm_create_reuse_drop_fixture_reclaims_everything() -> Result<()> 
     );
     let after = metadata_counts_for(&namespace, &source_ids).await?;
     ensure_eq(
-        "reused fixture drop must clear namespace, table, partition, commit and IVM rows",
+        "reused fixture drop must clear namespace, table, partition, commit, IVM and ownership rows",
         after,
-        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     )?;
     Ok(())
 }
@@ -1472,21 +1492,29 @@ async fn tpch_ivm_create_reuse_drop_fixture_reclaims_everything() -> Result<()> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
 async fn tpch_ivm_join_finish_and_retry_cleans_ivm_metadata() -> Result<()> {
+    let final_capture: Arc<std::sync::Mutex<Option<(String, Vec<String>)>>> =
+        Arc::new(std::sync::Mutex::new(None));
     support::run_tpch_suite(sf01_config(None, false), |h| {
+        let final_capture = Arc::clone(&final_capture);
         Box::pin(async move {
             for attempt in 0..2 {
                 let (inc, view_ids) = bootstrap_q03_views(h).await?;
                 let before = h.ivm_bookkeeping_counts(&view_ids).await?;
                 ensure!(
-                    before.0 > 0 && before.1 > 0 && before.2 > 0 && before.3 > 0,
-                    "attempt {attempt}: join bootstrap must register views, cursors, epochs and states; got {before:?}"
+                    before.0 > 0
+                        && before.1 > 0
+                        && before.2 > 0
+                        && before.3 > 0
+                        && before.5 > 0
+                        && before.6 > 0,
+                    "attempt {attempt}: join bootstrap must register views, cursors, epochs, states, commit ownership and partition ownership; got {before:?}"
                 );
                 h.finish_tpch_query("q03").await?;
                 let after = h.ivm_bookkeeping_counts(&view_ids).await?;
                 ensure_eq(
                     format!("attempt {attempt} join finish cleanup"),
                     after,
-                    (0, 0, 0, 0, 0),
+                    (0, 0, 0, 0, 0, 0, 0),
                 )?;
                 ensure!(
                     h.meta()
@@ -1496,10 +1524,32 @@ async fn tpch_ivm_join_finish_and_retry_cleans_ivm_metadata() -> Result<()> {
                     "attempt {attempt}: target table metadata must be gone after finish"
                 );
             }
+            // Leave a written join target for suite teardown to remove, so
+            // final teardown is checked for ownership records too.
+            let (_inc, view_ids) = bootstrap_q03_views(h).await?;
+            let before = h.ivm_bookkeeping_counts(&view_ids).await?;
+            ensure!(
+                before.0 > 0 && before.5 > 0 && before.6 > 0,
+                "teardown target must have view, commit and partition ownership: {before:?}"
+            );
+            *final_capture.lock().unwrap() =
+                Some((h.lake_namespace.clone(), view_ids));
             Ok(())
         })
     })
-    .await
+    .await?;
+    let (namespace, view_ids) = final_capture
+        .lock()
+        .unwrap()
+        .clone()
+        .context("captured final teardown view ids")?;
+    let after = metadata_counts_for(&namespace, &view_ids).await?;
+    ensure_eq(
+        "final teardown must clear namespace, table, partition, commit, IVM bookkeeping and ownership rows",
+        after,
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+    )?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1512,6 +1562,11 @@ async fn tpch_ivm_failure_teardown_cleans_ivm_metadata() -> Result<()> {
         let captured = Arc::clone(&captured);
         Box::pin(async move {
             let (_inc, view_ids) = bootstrap_q03_views(h).await?;
+            let before = h.ivm_bookkeeping_counts(&view_ids).await?;
+            ensure!(
+                before.0 > 0 && before.5 > 0 && before.6 > 0,
+                "failure target must have view, commit and partition ownership: {before:?}"
+            );
             *captured.lock().unwrap() =
                 Some((h.lake_namespace.clone(), view_ids, h.warehouse_dir.clone()));
             anyhow::bail!("injected failure after registering IVM views")
@@ -1526,9 +1581,9 @@ async fn tpch_ivm_failure_teardown_cleans_ivm_metadata() -> Result<()> {
         .context("captured IVM view ids")?;
     let after = metadata_counts_for(&namespace, &view_ids).await?;
     ensure_eq(
-        "failure teardown must clear namespace, table, partition, commit and IVM rows",
+        "failure teardown must clear namespace, table, partition, commit, IVM and ownership rows",
         after,
-        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     )?;
     ensure!(
         !warehouse.exists(),
@@ -1602,6 +1657,9 @@ async fn tpch_ivm_disposable_and_persistent_reset_prevents_q01_leak_into_q06()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "manual TPC-H IVM regression; materializes the TPC-H fixture"]
 async fn tpch_ivm_fixture_lock_rejects_concurrent_opener() -> Result<()> {
+    use tokio::sync::oneshot;
+
+    const PEER_TIMEOUT: Duration = Duration::from_secs(120);
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("fixture");
     support::run_tpch_suite(sf01_config(Some(root.clone()), false), |_h| {
@@ -1611,56 +1669,145 @@ async fn tpch_ivm_fixture_lock_rejects_concurrent_opener() -> Result<()> {
     let (namespace, source_ids) = manifest_namespace_and_source_ids(&root)?;
     let base_counts = metadata_counts_for(&namespace, &source_ids).await?;
 
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    // Main scenario: pause a run after its source delta, then a second opener
+    // must fail before it can reset the paused run's sources or targets.
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
     let first_root = root.clone();
-    let first_started = Arc::clone(&started);
-    let first_release = Arc::clone(&release);
-    let second_started = Arc::clone(&started);
-    let second_release = Arc::clone(&release);
-    let second_root = root.clone();
     let first = support::run_tpch_suite(sf01_config(Some(first_root), false), move |h| {
         Box::pin(async move {
             apply_delta(&Q22, h.management(), &h.lake_namespace, 1_000, 2_200, 0).await?;
-            first_started.notify_one();
-            first_release.notified().await;
+            started_tx.send(()).map_err(|_| {
+                anyhow!("lock-test peer disappeared before start notification")
+            })?;
+            tokio::time::timeout(PEER_TIMEOUT, release_rx)
+                .await
+                .context("timed out waiting for lock-test peer to release suite")?
+                .map_err(|_| anyhow!("lock-test peer ended without releasing suite"))?;
             h.finish_tpch_query("lock").await?;
             Ok(())
         })
     });
+    let second_root = root.clone();
     let second = async move {
-        second_started.notified().await;
-        let during = metadata_counts_for(&namespace, &source_ids).await?;
-        ensure!(
-            during.5 > base_counts.5,
-            "paused run's source delta should be visible: base={base_counts:?} during={during:?}"
-        );
-        let second_result =
-            support::run_tpch_suite(sf01_config(Some(second_root), false), |_h| {
-                Box::pin(async move { Ok(()) })
-            })
-            .await;
-        ensure!(
-            second_result.is_err(),
-            "second opener must fail while the fixture lock is held"
-        );
-        let error = format!("{:#}", second_result.unwrap_err());
-        ensure!(
-            error.contains("already in use"),
-            "unexpected second-opener error: {error}"
-        );
-        let after_second = metadata_counts_for(&namespace, &source_ids).await?;
-        ensure_eq(
-            "second opener must not reset the paused run's sources",
-            after_second,
-            during,
-        )?;
-        second_release.notify_one();
-        Ok::<_, anyhow::Error>((namespace, source_ids))
+        let outcome: Result<(String, Vec<String>)> = async {
+            tokio::time::timeout(PEER_TIMEOUT, started_rx)
+                .await
+                .context("timed out waiting for first suite to pause after delta")?
+                .map_err(|_| anyhow!("first suite ended before pausing after delta"))?;
+            let during = metadata_counts_for(&namespace, &source_ids).await?;
+            ensure!(
+                during.5 > base_counts.5,
+                "paused run's source delta should be visible: base={base_counts:?} during={during:?}"
+            );
+            let second_result =
+                support::run_tpch_suite(sf01_config(Some(second_root), false), |_h| {
+                    Box::pin(async move { Ok(()) })
+                })
+                .await;
+            ensure!(
+                second_result.is_err(),
+                "second opener must fail while the fixture lock is held"
+            );
+            let error = format!("{:#}", second_result.unwrap_err());
+            ensure!(
+                error.contains("already in use"),
+                "unexpected second-opener error: {error}"
+            );
+            let after_second = metadata_counts_for(&namespace, &source_ids).await?;
+            ensure_eq(
+                "second opener must not reset the paused run's sources",
+                after_second,
+                during,
+            )?;
+            Ok::<_, anyhow::Error>((namespace, source_ids))
+        }
+        .await;
+        // Always release the peer, including on an early second-side error.
+        let _ = release_tx.send(());
+        outcome
     };
     let (first_result, second_result) = tokio::join!(first, second);
     first_result?;
     let (namespace, source_ids) = second_result?;
+
+    // First-side error before the start notification: the dropped sender must
+    // wake the peer promptly and both suites must still clean up.
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let first_root = root.clone();
+    let first =
+        support::run_tpch_suite(sf01_config(Some(first_root), false), move |_h| {
+            Box::pin(async move {
+                // Move the sender into this suite so it drops (waking the
+                // peer) when the injected failure returns before notification.
+                let _started_tx = started_tx;
+                anyhow::bail!("injected first-side failure before start notification")
+            })
+        });
+    let second = async move {
+        let started = tokio::time::timeout(PEER_TIMEOUT, started_rx)
+            .await
+            .context("waiting for failed first suite hung")?;
+        ensure!(
+            started.is_err(),
+            "first sender should drop when the suite fails before notification"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let (first_result, second_result) = tokio::join!(first, second);
+    let first_error = format!("{:#}", first_result.expect_err("injected first failure"));
+    ensure!(
+        first_error.contains("injected first-side failure before start notification"),
+        "unexpected first-side error: {first_error}"
+    );
+    second_result?;
+    ensure!(
+        root.exists(),
+        "regular fixture failure must retain fixture files"
+    );
+
+    // Second-side error before release: first must still be released and clean
+    // up promptly instead of lingering until its suite timeout.
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let first_root = root.clone();
+    let first = support::run_tpch_suite(sf01_config(Some(first_root), false), move |h| {
+        Box::pin(async move {
+            started_tx.send(()).map_err(|_| {
+                anyhow!("release-test peer disappeared before notification")
+            })?;
+            tokio::time::timeout(PEER_TIMEOUT, release_rx)
+                .await
+                .context("timed out waiting for release after second-side failure")?
+                .map_err(|_| {
+                    anyhow!("second-side failure did not release first suite")
+                })?;
+            h.finish_tpch_query("lock-release").await?;
+            Ok(())
+        })
+    });
+    let second = async move {
+        let outcome: Result<()> = async {
+            tokio::time::timeout(PEER_TIMEOUT, started_rx)
+                .await
+                .context(
+                    "timed out waiting for first suite before injected second failure",
+                )?
+                .map_err(|_| anyhow!("first suite ended before notification"))?;
+            anyhow::bail!("injected second-side failure before release")
+        }
+        .await;
+        let _ = release_tx.send(());
+        outcome
+    };
+    let (first_result, second_result) = tokio::join!(first, second);
+    let second_error =
+        format!("{:#}", second_result.expect_err("injected second failure"));
+    ensure!(
+        second_error.contains("injected second-side failure before release"),
+        "unexpected second-side error: {second_error}"
+    );
+    first_result?;
 
     support::run_tpch_suite(sf01_config(Some(root.clone()), true), |_h| {
         Box::pin(async move { Ok(()) })
@@ -1671,7 +1818,102 @@ async fn tpch_ivm_fixture_lock_rejects_concurrent_opener() -> Result<()> {
     ensure_eq(
         "lock test final drop cleanup",
         after_drop,
-        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     )?;
     Ok(())
+}
+
+#[test]
+fn every_limited_delta_selector_has_total_order() {
+    for (index, query) in QUERIES.iter().enumerate() {
+        for round in 0..2 {
+            let statements =
+                delta_statements(query, "lake", 1_000, 100 * (index + 1) + round, round);
+            for statement in statements {
+                let limits = statement.matches(" LIMIT ").count();
+                if limits == 0 {
+                    continue;
+                }
+                let order_bys = statement.matches("ORDER BY").count();
+                assert!(
+                    order_bys >= limits,
+                    "{} round {round}: every LIMIT selector must have a deterministic ORDER BY; got {order_bys} ORDER BY for {limits} LIMIT in {statement}",
+                    query.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn q10_limited_delta_selection_is_independent_of_partition_order() {
+    use chrono::NaiveDate;
+    use datafusion::arrow::array::{Date32Array, Int64Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::memory::MemTable;
+
+    let statements = delta_statements(&Q10, "lake", 1, 200, 0);
+    let statement = statements.first().expect("q10 delta statement");
+    let inner_start = statement.find("FROM (").expect("nested delta selector") + 6;
+    let inner_end = statement.rfind(") o").expect("selector alias");
+    let selector = statement[inner_start..inner_end]
+        .trim()
+        .replace("lake.orders", "orders");
+
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    let day = NaiveDate::from_ymd_opt(1993, 11, 1)
+        .unwrap()
+        .signed_duration_since(epoch)
+        .num_days() as i32;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("o_orderkey", DataType::Int64, false),
+        Field::new("o_orderdate", DataType::Date32, false),
+    ]));
+    let batch = |keys: &[i64]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(keys.iter().copied())),
+                Arc::new(Date32Array::from_iter_values(std::iter::repeat_n(
+                    day,
+                    keys.len(),
+                ))),
+            ],
+        )
+        .unwrap()
+    };
+    let select_key = |partitions: Vec<Vec<RecordBatch>>| {
+        let table = Arc::new(MemTable::try_new(schema.clone(), partitions).unwrap());
+        let context = SessionContext::new();
+        context.register_table("orders", table).unwrap();
+        let selector = selector.clone();
+        async move {
+            let batches = context.sql(&selector).await?.collect().await?;
+            let mut keys = Vec::new();
+            for batch in &batches {
+                let values = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .context("q10 key column")?;
+                keys.extend(values.values().iter().copied());
+            }
+            Ok::<_, anyhow::Error>(keys)
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let order_a = runtime
+        .block_on(select_key(vec![vec![batch(&[1])], vec![batch(&[2])]]))
+        .unwrap();
+    let order_b = runtime
+        .block_on(select_key(vec![vec![batch(&[2])], vec![batch(&[1])]]))
+        .unwrap();
+    assert_eq!(order_a, vec![1], "q10 must select the lowest order key");
+    assert_eq!(
+        order_b, order_a,
+        "partition order must not change the selected row"
+    );
 }

@@ -209,12 +209,13 @@ impl Harness {
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
-    /// `(views, cursors, epochs, states, consumers)` rows still keyed by
-    /// `view_ids` in the IVM metadata schema.
+    /// `(views, cursors, epochs, states, consumers, view_commits,
+    /// view_partitions)` rows still keyed by `view_ids` in the IVM metadata
+    /// schema.
     pub async fn ivm_bookkeeping_counts(
         &self,
         view_ids: &[String],
-    ) -> Result<(i64, i64, i64, i64, i64)> {
+    ) -> Result<(i64, i64, i64, i64, i64, i64, i64)> {
         let pool = self.state.meta.pooled_client();
         let client = {
             let guard = pool.lock().await;
@@ -227,7 +228,9 @@ impl Harness {
                    (select count(*) from ivm.cursors where view_id = any($1::text[])),
                    (select count(*) from ivm.epochs where view_id = any($1::text[])),
                    (select count(*) from ivm.states where view_id = any($1::text[])),
-                   (select count(*) from ivm.consumers where view_id = any($1::text[]))",
+                   (select count(*) from ivm.consumers where view_id = any($1::text[])),
+                   (select count(*) from ivm.view_commits where view_id = any($1::text[])),
+                   (select count(*) from ivm.view_partitions where view_id = any($1::text[]))",
                 QueryType::RO,
                 &[&view_ids],
             )
@@ -242,6 +245,8 @@ impl Harness {
             row.try_get(2)?,
             row.try_get(3)?,
             row.try_get(4)?,
+            row.try_get(5)?,
+            row.try_get(6)?,
         ))
     }
 
@@ -567,6 +572,7 @@ pub(super) async fn drop_ivm_views_for_target(
                 anyhow!("clear stale IVM refresh locks for {namespace}: {error}")
             })?;
     }
+    let ownership_ids = ivm_ownership_view_ids(meta, namespace, table_name).await?;
     let options = DropViewOptions {
         drop_derived: true,
         cascade: true,
@@ -578,7 +584,76 @@ pub(super) async fn drop_ivm_views_for_target(
         .map_err(|error| {
             anyhow!("drop IVM metadata for {namespace}.{table_name}: {error:?}")
         })?;
+    if !ownership_ids.is_empty() {
+        let client = {
+            let pool = meta.pooled_client();
+            let guard = pool.lock().await;
+            guard.clone()
+        };
+        client
+            .execute(
+                "delete from ivm.view_commits where view_id = any($1::text[])",
+                QueryType::RW,
+                &[&ownership_ids],
+            )
+            .await
+            .map_err(|error| {
+                anyhow!(
+                    "clear IVM commit ownership for {namespace}.{table_name}: {error}"
+                )
+            })?;
+        client
+            .execute(
+                "delete from ivm.view_partitions where view_id = any($1::text[])",
+                QueryType::RW,
+                &[&ownership_ids],
+            )
+            .await
+            .map_err(|error| {
+                anyhow!(
+                    "clear IVM partition ownership for {namespace}.{table_name}: {error}"
+                )
+            })?;
+    }
     Ok(reports.iter().filter(|report| report.dropped).count())
+}
+
+/// View/table ids whose commit and partition ownership records belong to a
+/// target that is about to be permanently removed: the target itself plus its
+/// internal derived/state tables.
+async fn ivm_ownership_view_ids(
+    meta: &Arc<MetaDataClient>,
+    namespace: &str,
+    table_name: &str,
+) -> Result<Vec<String>> {
+    let client = {
+        let pool = meta.pooled_client();
+        let guard = pool.lock().await;
+        guard.clone()
+    };
+    let prefix = format!("{table_name}__ivm_");
+    let rows = client
+        .query(
+            "select distinct view_id from (
+               select table_id as view_id from public.table_info
+                where table_namespace = $1
+                  and (table_name = $2
+                       or left(table_name, length($3)) = $3)
+               union
+               select v.view_id from ivm.views v
+                 left join public.table_info t on t.table_id = v.view_id
+                where t.table_namespace = $1
+                  and (t.table_name = $2
+                       or left(t.table_name, length($3)) = $3)
+             ) ids order by view_id",
+            QueryType::RO,
+            &[&namespace, &table_name, &prefix],
+        )
+        .await
+        .map_err(|error| {
+            anyhow!("list IVM ownership ids for {namespace}.{table_name}: {error}")
+        })?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
 /// Table names the metadata database still lists for `namespace`.
@@ -658,6 +733,10 @@ pub(super) async fn non_fixture_namespace_residue(
                  (SELECT count(*) FROM ivm.epochs
                   WHERE view_id = ANY($3::text[])),
                  (SELECT count(*) FROM ivm.states
+                  WHERE view_id = ANY($3::text[])),
+                 (SELECT count(*) FROM ivm.view_commits
+                  WHERE view_id = ANY($3::text[])),
+                 (SELECT count(*) FROM ivm.view_partitions
                   WHERE view_id = ANY($3::text[]))",
             &[&namespace, &protected_ids, &non_fixture_ids],
         ),
@@ -673,6 +752,8 @@ pub(super) async fn non_fixture_namespace_residue(
         ivm_cursors: row.try_get(6)?,
         ivm_epochs: row.try_get(7)?,
         ivm_states: row.try_get(8)?,
+        ivm_view_commits: row.try_get(9)?,
+        ivm_view_partitions: row.try_get(10)?,
     })
 }
 
@@ -735,6 +816,8 @@ pub(super) struct NamespaceResidue {
     ivm_cursors: i64,
     ivm_epochs: i64,
     ivm_states: i64,
+    ivm_view_commits: i64,
+    ivm_view_partitions: i64,
 }
 
 impl NamespaceResidue {
@@ -748,7 +831,8 @@ impl std::fmt::Display for NamespaceResidue {
         write!(
             f,
             "table_info={} table_name_id={} table_path_id={} partition_info={} data_commit_info={} \
-             ivm_views={} ivm_cursors={} ivm_epochs={} ivm_states={}",
+             ivm_views={} ivm_cursors={} ivm_epochs={} ivm_states={} \
+             ivm_view_commits={} ivm_view_partitions={}",
             self.table_info,
             self.table_name_id,
             self.table_path_id,
@@ -757,7 +841,9 @@ impl std::fmt::Display for NamespaceResidue {
             self.ivm_views,
             self.ivm_cursors,
             self.ivm_epochs,
-            self.ivm_states
+            self.ivm_states,
+            self.ivm_view_commits,
+            self.ivm_view_partitions
         )
     }
 }
@@ -783,7 +869,9 @@ pub(super) async fn namespace_residue(
                  (SELECT count(*) FROM ivm.views WHERE view_id = ANY($2)),
                  (SELECT count(*) FROM ivm.cursors WHERE view_id = ANY($2)),
                  (SELECT count(*) FROM ivm.epochs WHERE view_id = ANY($2)),
-                 (SELECT count(*) FROM ivm.states WHERE view_id = ANY($2))",
+                 (SELECT count(*) FROM ivm.states WHERE view_id = ANY($2)),
+                 (SELECT count(*) FROM ivm.view_commits WHERE view_id = ANY($2)),
+                 (SELECT count(*) FROM ivm.view_partitions WHERE view_id = ANY($2))",
             &[&namespace, &table_ids],
         ),
     )
@@ -798,6 +886,8 @@ pub(super) async fn namespace_residue(
         ivm_cursors: row.try_get(6)?,
         ivm_epochs: row.try_get(7)?,
         ivm_states: row.try_get(8)?,
+        ivm_view_commits: row.try_get(9)?,
+        ivm_view_partitions: row.try_get(10)?,
     })
 }
 
