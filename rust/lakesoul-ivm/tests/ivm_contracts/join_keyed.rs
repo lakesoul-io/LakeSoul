@@ -1333,3 +1333,159 @@ async fn join_side_state_keeps_only_referenced_columns() {
         )]
     );
 }
+
+async fn exercise_full_key_join_left_only_update(
+    join_keys: &[&str],
+    null_safe: bool,
+) -> Vec<(i64, i64)> {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let batch = |rows: &[(i64, i64, i64, &str)]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+            ],
+        )
+        .unwrap()
+    };
+    let primary_keys = vec!["a".to_string(), "b".to_string()];
+    let left = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_full_key_l_{suffix}"),
+                table_path(&dir, "left"),
+                schema.clone(),
+            )
+            .with_primary_keys(primary_keys.clone())
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let right = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_full_key_r_{suffix}"),
+                table_path(&dir, "right"),
+                schema.clone(),
+            )
+            .with_primary_keys(primary_keys.clone())
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let join_keys: Vec<String> = join_keys.iter().map(|key| key.to_string()).collect();
+    let output = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_full_key_out_{suffix}"),
+                table_path(&dir, "out"),
+                keyed_join_view_schema_for(
+                    &left.schema,
+                    &right.schema,
+                    &primary_keys,
+                    &primary_keys,
+                    &join_keys,
+                    "v",
+                    "v",
+                )
+                .unwrap(),
+            )
+            .with_primary_keys(keyed_join_output_primary_keys(
+                &primary_keys,
+                &primary_keys,
+            )),
+        )
+        .await
+        .unwrap();
+    let mut view = JoinView::new_with_join_keys(
+        format!("ivm_full_key_view_{suffix}"),
+        left.clone(),
+        right.clone(),
+        output.clone(),
+        join_keys,
+        "v",
+        "v",
+    );
+    view.null_safe = null_safe;
+    left.append_batch(runtime.client(), batch(&[(2, 5, 10, "insert")]))
+        .await
+        .unwrap();
+    right
+        .append_batch(runtime.client(), batch(&[(2, 5, 100, "insert")]))
+        .await
+        .unwrap();
+    runtime.rebuild_join(&view).await.unwrap();
+    let payload = |batches: Vec<RecordBatch>| {
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let schema = batch.schema();
+            let left_values = batch
+                .column(schema.index_of("left_value").unwrap())
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let right_values = batch
+                .column(schema.index_of("right_value").unwrap())
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let kinds = batch
+                .column(schema.index_of(IVM_ROW_KINDS_COLUMN).unwrap())
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                if kinds.value(row) == "insert" {
+                    rows.push((left_values.value(row), right_values.value(row)));
+                }
+            }
+        }
+        rows
+    };
+    assert_eq!(
+        payload(output.read_current(runtime.client()).await.unwrap()),
+        vec![(10, 100)]
+    );
+
+    left.append_batch(runtime.client(), batch(&[(2, 5, 11, "insert")]))
+        .await
+        .unwrap();
+    assert!(runtime.refresh_join(&view).await.unwrap().is_some());
+    payload(output.read_current(runtime.client()).await.unwrap())
+}
+
+#[test_log::test(tokio::test)]
+async fn full_key_join_left_only_update_uses_pk_order() {
+    assert_eq!(
+        exercise_full_key_join_left_only_update(&["a", "b"], false).await,
+        vec![(11, 100)]
+    );
+}
+
+#[test_log::test(tokio::test)]
+async fn full_key_join_left_only_update_uses_permuted_key_order() {
+    assert_eq!(
+        exercise_full_key_join_left_only_update(&["b", "a"], false).await,
+        vec![(11, 100)]
+    );
+}
+
+#[test_log::test(tokio::test)]
+async fn full_key_join_left_only_update_is_null_safe() {
+    assert_eq!(
+        exercise_full_key_join_left_only_update(&["a", "b"], true).await,
+        vec![(11, 100)]
+    );
+}

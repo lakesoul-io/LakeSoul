@@ -678,78 +678,125 @@ async fn having_sum_uint64_update_succeeds() {
     );
 }
 
-/// A group key named like an accumulator CTE alias must use affected-group
-/// recomputation rather than ambiguous generated SQL.
+/// Group keys matching any generated SUM/COUNT aggregate alias must use
+/// affected-group recomputation instead of ambiguous generated SQL.  Check
+/// both the delta (`d*`) and old-image (`o*`) alias sets against a fresh query.
 #[test_log::test(tokio::test)]
-async fn having_sum_group_key_named_dsum_succeeds() {
+async fn having_sum_group_key_matching_generated_aliases_matches_fresh_query() {
     use lakesoul_ivm::sum_count_mv_schema_for;
 
     let runtime = IvmRuntime::from_env().await.unwrap();
     runtime.init_schema().await.unwrap();
-    let dir = tempdir().unwrap();
-    let suffix = uuid::Uuid::new_v4().simple();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("dsum", DataType::Int64, false),
-        Field::new("v", DataType::Int64, false),
-        Field::new("op", DataType::Utf8, false),
-    ]));
-    let batch = |rows: &[(i64, i64, i64, &str)]| {
-        RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
-                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
-                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
-                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
-            ],
-        )
-        .unwrap()
-    };
-    let source = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_alias_src_{suffix}"),
-                table_path(&dir, "src"),
+    for (index, alias) in ["dsum", "dcount", "dnonnull", "osum", "ocount", "ononnull"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = tempdir().unwrap();
+        let suffix = format!("{}_{}", uuid::Uuid::new_v4().simple(), index);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(alias, DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("op", DataType::Utf8, false),
+        ]));
+        let batch = |rows: &[(i64, i64, i64, &str)]| {
+            RecordBatch::try_new(
                 schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+                ],
             )
-            .with_primary_keys(vec!["id".to_string()])
-            .with_cdc_column("op"),
-        )
-        .await
-        .unwrap();
-    let mv = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_alias_mv_{suffix}"),
-                table_path(&dir, "mv"),
-                sum_count_mv_schema_for(&source.schema, &["dsum".to_string()], Some("v"))
+            .unwrap()
+        };
+        let source = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_alias_src_{suffix}"),
+                    table_path(&dir, "src"),
+                    schema.clone(),
+                )
+                .with_primary_keys(vec!["id".to_string()])
+                .with_cdc_column("op"),
+            )
+            .await
+            .unwrap();
+        let mv = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_alias_mv_{suffix}"),
+                    table_path(&dir, "mv"),
+                    sum_count_mv_schema_for(
+                        &source.schema,
+                        &[alias.to_string()],
+                        Some("v"),
+                    )
                     .unwrap(),
+                )
+                .with_primary_keys(vec![alias.to_string()]),
             )
-            .with_primary_keys(vec!["dsum".to_string()]),
+            .await
+            .unwrap();
+        let view = SumCountView::new(
+            format!("sum_count_alias_{suffix}"),
+            source.clone(),
+            mv.clone(),
+            alias,
+            Some("v".to_string()),
         )
-        .await
-        .unwrap();
-    let view = SumCountView::new(
-        format!("sum_count_alias_{suffix}"),
-        source.clone(),
-        mv.clone(),
-        "dsum",
-        Some("v".to_string()),
-    )
-    .with_having("sum_v > 0");
-    source
-        .append_batch(runtime.client(), batch(&[(1, 5, 10, "insert")]))
-        .await
-        .unwrap();
-    runtime.refresh_sum_count(&view).await.unwrap().unwrap();
-    source
-        .append_batch(runtime.client(), batch(&[(1, 5, 1, "insert")]))
-        .await
-        .unwrap();
-    runtime.refresh_sum_count(&view).await.unwrap().unwrap();
-    assert_eq!(
-        read_having_rows(&runtime, &mv, "dsum").await,
-        vec![("5".to_string(), 1.0)]
-    );
+        .with_having("sum_v > 0");
+        source
+            .append_batch(runtime.client(), batch(&[(1, 7, 10, "insert")]))
+            .await
+            .unwrap();
+        runtime.refresh_sum_count(&view).await.unwrap().unwrap();
+        assert!(
+            !runtime
+                .metadata()
+                .list_states(&view.view_id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|state| state.role == lakesoul_ivm::StateRole::SumCountState),
+            "alias {alias} must fall back to affected-group recomputation"
+        );
+        source
+            .append_batch(runtime.client(), batch(&[(1, 7, 1, "insert")]))
+            .await
+            .unwrap();
+        runtime.refresh_sum_count(&view).await.unwrap().unwrap();
+        let mv_rows = read_having_rows(&runtime, &mv, alias).await;
+
+        let context = SessionContext::new();
+        context
+            .register_table("src", Arc::new(runtime.table_provider(&source)))
+            .unwrap();
+        let batches = context
+            .sql(&format!(
+                "select cast(\"{alias}\" as varchar), cast(sum(v) as double) from src \
+                 where \"op\" <> 'delete' group by \"{alias}\" having sum(v) > 0"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut fresh_rows = Vec::new();
+        for batch in &batches {
+            let keys = arrow::compute::cast(batch.column(0), &DataType::Utf8).unwrap();
+            let sums = arrow::compute::cast(batch.column(1), &DataType::Float64).unwrap();
+            let keys = keys.as_any().downcast_ref::<StringArray>().unwrap();
+            let sums = sums
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                fresh_rows.push((keys.value(row).to_string(), sums.value(row)));
+            }
+        }
+        assert_eq!(mv_rows, vec![("7".to_string(), 1.0)], "alias {alias}");
+        assert_eq!(mv_rows, fresh_rows, "alias {alias}");
+    }
 }

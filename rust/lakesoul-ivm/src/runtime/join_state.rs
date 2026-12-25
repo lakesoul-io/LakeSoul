@@ -182,15 +182,36 @@ pub(crate) fn join_keys_form_pk_prefix(source: &IvmTable, join_keys: &[String]) 
             .all(|key| !source.range_partition_columns.contains(key))
 }
 
+/// Whether the join keys cover every source primary-key column, regardless of
+/// declaration order.  A full key set identifies at most one source row, so
+/// the source itself can answer the lookup even when the join reorders its
+/// columns.
+pub(crate) fn join_keys_cover_primary_key(
+    source: &IvmTable,
+    join_keys: &[String],
+) -> bool {
+    !join_keys.is_empty()
+        && join_keys.len() == source.primary_keys.len()
+        && join_keys
+            .iter()
+            .all(|key| source.primary_keys.contains(key))
+}
+
 /// How a join side can be probed by its join keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JoinSideAccess {
-    /// Join keys are the full source primary key: the source's own PK locator
-    /// can serve the lookup.
+    /// Join keys are the full source primary key in primary-key order: the
+    /// source's own ordered PK locator can serve the lookup.
     FullPkLocator,
+    /// Join keys cover the full primary key in another order: the source is
+    /// still the keyed table, but the ordered PK locator falls back to the
+    /// reader path.
+    FullKeyCoverage,
     /// Join keys are a strict prefix of the primary key: the source reader
     /// answers a multi-match prefix probe; no side-state copy is needed.
     PrefixProbe,
+    /// The source has no primary key; the reader scans it directly.
+    SourceScan,
     /// The side needs a materialized side-state table (arbitrary/computed
     /// keys or null-safe matching).
     SideState,
@@ -211,14 +232,23 @@ pub(crate) fn join_side_access(
     key_exprs_empty: bool,
     null_safe: bool,
 ) -> JoinSideAccess {
-    if source.primary_keys.is_empty() || join_keys.is_empty() {
+    if join_keys.is_empty() {
         return JoinSideAccess::SideState;
     }
-    if !null_safe && key_exprs_empty && join_keys_form_pk_prefix(source, join_keys) {
-        if join_keys.len() == source.primary_keys.len() {
-            JoinSideAccess::FullPkLocator
+    if source.primary_keys.is_empty() {
+        return JoinSideAccess::SourceScan;
+    }
+    if !null_safe && key_exprs_empty {
+        if join_keys_form_pk_prefix(source, join_keys) {
+            if join_keys.len() == source.primary_keys.len() {
+                JoinSideAccess::FullPkLocator
+            } else {
+                JoinSideAccess::PrefixProbe
+            }
+        } else if join_keys_cover_primary_key(source, join_keys) {
+            JoinSideAccess::FullKeyCoverage
         } else {
-            JoinSideAccess::PrefixProbe
+            JoinSideAccess::SideState
         }
     } else {
         JoinSideAccess::SideState
@@ -504,6 +534,28 @@ impl super::IvmRuntime {
             self.ensure_join_side_state(view_id, source, join_keys, role)
                 .await
         }
+    }
+
+    /// Ensure the representation selected by `access` exists: direct source
+    /// locators need no state, while `SideState` always gets a materialized
+    /// side table even when the source primary key happens to match the join
+    /// key set (for example a NULL-safe or computed-key join).
+    pub(crate) async fn ensure_join_side_state_for_access(
+        &self,
+        view_id: &str,
+        source: &IvmTable,
+        join_keys: &[String],
+        role: crate::metadata::StateRole,
+        access: JoinSideAccess,
+        natural: bool,
+    ) -> crate::error::Result<Option<IvmTable>> {
+        if !access.needs_state() {
+            return Ok(None);
+        }
+        self.ensure_join_side_state_with_force(
+            view_id, source, join_keys, role, true, natural,
+        )
+        .await
     }
 
     async fn ensure_join_side_state_with_force(
@@ -912,6 +964,49 @@ mod tests {
                 JoinSideStateLayout::Binary
             ),
             vec![IVM_JOIN_KEY_COLUMN.to_string(), "id".to_string()]
+        );
+    }
+
+    #[test]
+    fn classifies_join_side_access_by_key_coverage_and_order() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("order_key", DataType::Int64, false),
+            Field::new("line_no", DataType::Int32, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        let mut table = source(schema);
+        table.primary_keys = vec!["order_key".to_string(), "line_no".to_string()];
+        let ordered = vec!["order_key".to_string(), "line_no".to_string()];
+        let permuted = vec!["line_no".to_string(), "order_key".to_string()];
+        let prefix = vec!["order_key".to_string()];
+        assert_eq!(
+            join_side_access(&table, &ordered, true, false),
+            JoinSideAccess::FullPkLocator
+        );
+        assert_eq!(
+            join_side_access(&table, &permuted, true, false),
+            JoinSideAccess::FullKeyCoverage
+        );
+        assert_eq!(
+            join_side_access(&table, &prefix, true, false),
+            JoinSideAccess::PrefixProbe
+        );
+        assert_eq!(
+            join_side_access(&table, &ordered, true, true),
+            JoinSideAccess::SideState
+        );
+        assert_eq!(
+            join_side_access(&table, &ordered, false, false),
+            JoinSideAccess::SideState
+        );
+        assert_eq!(
+            join_side_access(&table, &["payload".to_string()], true, false),
+            JoinSideAccess::SideState
+        );
+        table.primary_keys.clear();
+        assert_eq!(
+            join_side_access(&table, &prefix, true, false),
+            JoinSideAccess::SourceScan
         );
     }
 

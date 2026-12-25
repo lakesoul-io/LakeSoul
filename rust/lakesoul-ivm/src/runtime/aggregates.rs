@@ -1908,10 +1908,17 @@ fn sum_count_having_state_eligible(view: &SumCountView) -> bool {
     if !exact_type {
         return false;
     }
+    // Keep this in sync with the aliases emitted by `sum_count_refresh_sql`
+    // for both the new-delta and old-image aggregates (`d*` and `o*`).
     const RESERVED_ALIASES: &[&str] = &[
         "dsum",
         "dcount",
         "dnonnull",
+        "osum",
+        "ocount",
+        "ononnull",
+        "delta_ins",
+        "delta_del",
         "sum_v",
         "count_v",
         "n_nonnull",

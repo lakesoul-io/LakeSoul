@@ -3855,20 +3855,34 @@ impl IvmRuntime {
             let frame = frame.select(projections)?;
             return Ok(Some(filter_deletes(frame, change_column(&view.left))?));
         }
-        if !view.left.primary_keys.is_empty() {
-            return self
-                .lookup_source_by_join_keys(
-                    context,
-                    &view.left,
-                    contribution,
-                    &view.join_keys,
-                    &view.left.primary_keys,
-                    true,
-                )
-                .await
-                .map(Some);
+        if view.left.primary_keys.is_empty() {
+            return Ok(None);
         }
-        Ok(None)
+        let key_exprs_empty = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty());
+        let access = super::join_state::join_side_access(
+            &view.left,
+            &view.join_keys,
+            key_exprs_empty,
+            view.null_safe,
+        );
+        if access.needs_state() {
+            return Ok(None);
+        }
+        self.lookup_source_by_join_keys(
+            context,
+            &view.left,
+            contribution,
+            &view.join_keys,
+            &view.join_keys,
+            true,
+        )
+        .await
+        .map(Some)
     }
 }
 
@@ -4099,11 +4113,10 @@ impl IvmRuntime {
             key_exprs_empty,
             view.null_safe,
         );
-        let table_columns = if access.needs_state() {
-            view.left.primary_keys.clone()
-        } else {
-            view.join_keys.clone()
-        };
+        if access.needs_state() {
+            return Err(report!("left join state lookup is unavailable"));
+        }
+        let table_columns = view.join_keys.clone();
         if view.null_safe {
             self.lookup_source_by_join_keys_null_safe(
                 context,
@@ -4158,15 +4171,42 @@ impl IvmRuntime {
             .map(|(index, key)| col(right_keys[index].as_str()).alias(key.as_str()))
             .collect::<Vec<_>>();
         let contribution = delta_right.clone().select(exprs)?.distinct()?;
-        self.lookup_source_by_join_keys(
-            context,
+        let key_exprs_empty = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty());
+        let access = super::join_state::join_side_access(
             &view.left,
-            contribution,
             &view.join_keys,
-            &view.left.primary_keys,
-            true,
-        )
-        .await
+            key_exprs_empty,
+            view.null_safe,
+        );
+        if access.needs_state() {
+            return Err(report!("left join state lookup is unavailable"));
+        }
+        if view.null_safe {
+            self.lookup_source_by_join_keys_null_safe(
+                context,
+                &view.left,
+                contribution,
+                &view.join_keys,
+                &view.join_keys,
+                true,
+            )
+            .await
+        } else {
+            self.lookup_source_by_join_keys(
+                context,
+                &view.left,
+                contribution,
+                &view.join_keys,
+                &view.join_keys,
+                true,
+            )
+            .await
+        }
     }
 
     /// Read the current rows of both sides for a one-sided join window.
@@ -4515,41 +4555,53 @@ impl IvmRuntime {
         right_exprs: &[String],
         left_columns: &[String],
         right_columns: &[String],
-        force: bool,
+        null_safe: bool,
     ) -> Result<Vec<String>> {
         let left = left.projected_state_source(left_columns)?;
         let right = right.projected_state_source(right_columns)?;
+        let key_exprs_empty = left_exprs
+            .iter()
+            .chain(right_exprs)
+            .all(|expr| expr.is_empty());
+        let left_access = super::join_state::join_side_access(
+            &left,
+            join_keys,
+            key_exprs_empty,
+            null_safe,
+        );
+        let right_access = super::join_state::join_side_access(
+            &right,
+            right_keys,
+            key_exprs_empty,
+            null_safe,
+        );
         let mut commit_ids = Vec::new();
-        let left_state = if force {
-            self.ensure_join_side_state_forced(
+        let left_state = self
+            .ensure_join_side_state_for_access(
                 view_id,
                 &left,
                 join_keys,
                 StateRole::JoinLeft,
+                left_access,
+                false,
             )
-            .await?
-        } else {
-            self.ensure_join_side_state(view_id, &left, join_keys, StateRole::JoinLeft)
-                .await?
-        };
+            .await?;
         if let Some(state) = left_state {
             commit_ids.extend(
                 self.sync_join_side_state(&left, &state, join_keys, left_exprs)
                     .await?,
             );
         }
-        let right_state = if force {
-            self.ensure_join_side_state_forced(
+        let right_state = self
+            .ensure_join_side_state_for_access(
                 view_id,
                 &right,
                 right_keys,
                 StateRole::JoinRight,
+                right_access,
+                false,
             )
-            .await?
-        } else {
-            self.ensure_join_side_state(view_id, &right, right_keys, StateRole::JoinRight)
-                .await?
-        };
+            .await?;
         if let Some(state) = right_state {
             commit_ids.extend(
                 self.sync_join_side_state(&right, &state, right_keys, right_exprs)
@@ -5780,23 +5832,45 @@ impl IvmRuntime {
             )?)?;
         let left_changed = !left_window.added_files.is_empty();
         let right_changed = !right_window.added_files.is_empty();
+        let key_exprs_empty = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty());
+        let left_access = super::join_state::join_side_access(
+            &view.left,
+            &view.join_keys,
+            key_exprs_empty,
+            view.null_safe,
+        );
+        let right_access = super::join_state::join_side_access(
+            &view.right,
+            right_join_keys,
+            key_exprs_empty,
+            view.null_safe,
+        );
         let mut left_side_state = if keyed {
-            self.ensure_join_side_state(
+            self.ensure_join_side_state_for_access(
                 &view.view_id,
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                left_access,
+                false,
             )
             .await?
         } else {
             None
         };
         let mut right_side_state = if keyed {
-            self.ensure_join_side_state(
+            self.ensure_join_side_state_for_access(
                 &view.view_id,
                 &right_state_source,
                 right_join_keys,
                 StateRole::JoinRight,
+                right_access,
+                false,
             )
             .await?
         } else {
@@ -6084,12 +6158,7 @@ impl IvmRuntime {
                             )
                             .await?;
                     } else if !view.right.primary_keys.is_empty()
-                        && !super::join_state::join_side_needs_state(
-                            &view.right,
-                            right_join_keys,
-                        )
-                        && view.key_exprs.left.iter().all(|expr| expr.is_empty())
-                        && view.key_exprs.right.iter().all(|expr| expr.is_empty())
+                        && !right_access.needs_state()
                     {
                         let keys = view
                             .join_keys
@@ -7679,13 +7748,31 @@ impl IvmRuntime {
                 JoinSide::Right,
                 view.right_filter.as_deref(),
             )?)?;
+        let key_exprs_empty = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty());
+        let left_access = super::join_state::join_side_access(
+            &left_state_source,
+            &view.join_keys,
+            key_exprs_empty,
+            view.null_safe,
+        );
+        let right_access = super::join_state::join_side_access(
+            &right_state_source,
+            right_keys,
+            key_exprs_empty,
+            view.null_safe,
+        );
         let left_state = if keyed {
-            self.ensure_join_side_state_for_view(
+            self.ensure_join_side_state_for_access(
                 &view.view_id,
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
-                view.null_safe,
+                left_access,
                 false,
             )
             .await?
@@ -7693,12 +7780,12 @@ impl IvmRuntime {
             None
         };
         let right_state = if keyed {
-            self.ensure_join_side_state_for_view(
+            self.ensure_join_side_state_for_access(
                 &view.view_id,
                 &right_state_source,
                 right_keys,
                 StateRole::JoinRight,
-                view.null_safe,
+                right_access,
                 false,
             )
             .await?
@@ -8267,24 +8354,44 @@ impl IvmRuntime {
                 JoinSide::Right,
                 view.right_filter.as_deref(),
             )?)?;
+        let key_exprs_empty = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty());
+        let left_access = super::join_state::join_side_access(
+            &left_state_source,
+            &view.join_keys,
+            key_exprs_empty,
+            view.null_safe,
+        );
+        let right_access = super::join_state::join_side_access(
+            &right_state_source,
+            right_keys,
+            key_exprs_empty,
+            view.null_safe,
+        );
         let left_state = if keyed {
-            self.ensure_join_side_state(
+            self.ensure_join_side_state_for_access(
                 &view.view_id,
                 &left_state_source,
                 &view.join_keys,
                 StateRole::JoinLeft,
+                left_access,
+                false,
             )
             .await?
         } else {
             None
         };
         let right_state = if keyed {
-            self.ensure_join_side_state_for_view(
+            self.ensure_join_side_state_for_access(
                 &view.view_id,
                 &right_state_source,
                 right_keys,
                 StateRole::JoinRight,
-                view.null_safe,
+                right_access,
                 false,
             )
             .await?
@@ -9632,13 +9739,36 @@ impl IvmRuntime {
         // source baseline as well; otherwise rows that disappeared before the
         // rebuild would remain visible to later keyed lookups.
         if keyed {
+            let right_keys = if view.right_keys.is_empty() {
+                &view.join_keys
+            } else {
+                &view.right_keys
+            };
+            let key_exprs_empty = view
+                .key_exprs
+                .left
+                .iter()
+                .chain(&view.key_exprs.right)
+                .all(|expr| expr.is_empty());
+            let left_access = super::join_state::join_side_access(
+                &view.left,
+                &view.join_keys,
+                key_exprs_empty,
+                view.null_safe,
+            );
+            let right_access = super::join_state::join_side_access(
+                &view.right,
+                right_keys,
+                key_exprs_empty,
+                view.null_safe,
+            );
             let left_state = self
-                .ensure_join_side_state_for_view(
+                .ensure_join_side_state_for_access(
                     &view.view_id,
                     &view.left,
                     &view.join_keys,
                     StateRole::JoinLeft,
-                    view.null_safe,
+                    left_access,
                     false,
                 )
                 .await?;
@@ -9653,18 +9783,13 @@ impl IvmRuntime {
                     .await?,
                 );
             }
-            let right_keys = if view.right_keys.is_empty() {
-                &view.join_keys
-            } else {
-                &view.right_keys
-            };
             let right_state = self
-                .ensure_join_side_state_for_view(
+                .ensure_join_side_state_for_access(
                     &view.view_id,
                     &view.right,
                     right_keys,
                     StateRole::JoinRight,
-                    view.null_safe,
+                    right_access,
                     false,
                 )
                 .await?;
