@@ -686,11 +686,11 @@ mod tests {
         let now = 86_400_003;
         assert_eq!(
             scan_candidates(&db, now, 100, false, false).await?,
-            [history.clone()]
+            std::slice::from_ref(&history)
         );
         assert_eq!(
             scan_candidates(&db, now - 1, 100, true, false).await?,
-            [history.clone()]
+            std::slice::from_ref(&history)
         );
         assert_eq!(
             scan_candidates(&db, now, 100, true, false).await?,

@@ -190,8 +190,9 @@ pub(crate) async fn apply_table_definition(
                         &[table_id],
                     )
                     .await?;
-            } else if !was_public && now_public {
-                if let Err(error) = transaction
+            } else if !was_public
+                && now_public
+                && let Err(error) = transaction
                     .execute(
                         "insert into table_name_id \
                            (table_id, table_name, table_namespace, domain) \
@@ -204,15 +205,14 @@ pub(crate) async fn apply_table_definition(
                         ],
                     )
                     .await
-                {
-                    if error.code().is_some_and(|code| code.code() == "23505") {
-                        return Err(LakeSoulMetaDataError::AlreadyExists(format!(
-                            "relation \"{new_schema}.{}\" already exists",
-                            expected.table_name
-                        )));
-                    }
-                    return Err(error.into());
+            {
+                if error.code().is_some_and(|code| code.code() == "23505") {
+                    return Err(LakeSoulMetaDataError::AlreadyExists(format!(
+                        "relation \"{new_schema}.{}\" already exists",
+                        expected.table_name
+                    )));
                 }
+                return Err(error.into());
             }
         }
     }

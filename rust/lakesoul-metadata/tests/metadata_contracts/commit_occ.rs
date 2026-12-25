@@ -335,7 +335,7 @@ async fn merge_conflicts_with_concurrent_update_or_delete() -> Result<()> {
         let result = client
             .commit_merge_with_retry(
                 &table_info,
-                &[read.clone()],
+                std::slice::from_ref(&read),
                 vec![file("p1", "upsert")],
             )
             .await;

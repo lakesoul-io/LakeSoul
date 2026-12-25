@@ -279,7 +279,7 @@ async fn heartbeat_extends_lease_and_reclaim_fences_old_owner() -> Result<()> {
         .await?;
 
     let stale = claim_one(&client, "worker-a", &info, Duration::from_secs(5)).await?;
-    let previous_lease_until = stale.lease_until.clone();
+    let previous_lease_until = stale.lease_until;
     assert!(
         client
             .heartbeat_maintenance(&stale, Duration::from_secs(30))
