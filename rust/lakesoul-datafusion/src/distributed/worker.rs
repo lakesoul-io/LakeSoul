@@ -30,7 +30,8 @@ use datafusion::execution::FunctionRegistry;
 use datafusion::execution::SessionState;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion_distributed::{
-    DistributedExt, MemoryStatusMonitor, Worker, WorkerQueryContext, WorkerSessionBuilder,
+    DistributedExt, MemoryStatusMonitor, Worker, WorkerAdmissionConfig,
+    WorkerAdmissionController, WorkerQueryContext, WorkerSessionBuilder,
 };
 
 use crate::cli::CoreArgs;
@@ -128,6 +129,9 @@ pub struct LakeSoulWorkerOptions {
     /// Worker memory status monitor, created by the standalone worker startup.
     /// When set, it is attached to the worker for `WatchWorkerStatus`.
     pub memory_monitor: Option<Arc<MemoryStatusMonitor>>,
+    /// Task limits. Applied to all requests on workers with a memory monitor,
+    /// and to embedded workers when either task limit is configured.
+    pub admission: WorkerAdmissionConfig,
     /// Heartbeat interval for `WatchWorkerStatus`.
     pub status_heartbeat_interval: Duration,
 }
@@ -155,6 +159,15 @@ pub fn lakesoul_worker(options: &LakeSoulWorkerOptions) -> crate::Result<Worker>
         .with_status_heartbeat_interval(options.status_heartbeat_interval);
     if let Some(monitor) = &options.memory_monitor {
         worker = worker.with_memory_monitor(Arc::clone(monitor));
+    }
+    if options.memory_monitor.is_some()
+        || options.admission.soft_max_active_tasks > 0
+        || options.admission.hard_max_active_tasks > 0
+    {
+        worker = worker.with_admission_controller(WorkerAdmissionController::try_new(
+            options.memory_monitor.clone(),
+            options.admission.clone(),
+        )?);
     }
     Ok(worker)
 }

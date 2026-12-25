@@ -51,6 +51,8 @@ mod integration_tests;
 mod benchmarks;
 
 #[cfg(test)]
+mod admission_tests;
+#[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
 pub(crate) mod distributed_tests;
