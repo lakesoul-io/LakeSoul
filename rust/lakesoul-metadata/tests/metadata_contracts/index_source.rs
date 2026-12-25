@@ -233,7 +233,7 @@ async fn source_and_index_publish_atomically_and_stale_data_rolls_back()
         .commit_with_source(
             &prefix,
             b"header",
-            &[segment.clone()],
+            std::slice::from_ref(&segment),
             IndexSourcePublication {
                 mode: CommitMode::Rebuild,
                 expected: (0, 0),
@@ -269,7 +269,10 @@ async fn source_and_index_publish_atomically_and_stale_data_rolls_back()
     assert!(token.visibility_complete);
     assert!(token.table_guard_current);
     assert_eq!(
-        store.head_tokens(&[prefix.clone()]).await?.get(&prefix),
+        store
+            .head_tokens(std::slice::from_ref(&prefix))
+            .await?
+            .get(&prefix),
         Some(&token)
     );
 
@@ -311,7 +314,7 @@ async fn source_and_index_publish_atomically_and_stale_data_rolls_back()
         .commit_with_source(
             &prefix,
             b"stale-header",
-            &[segment.clone()],
+            std::slice::from_ref(&segment),
             IndexSourcePublication {
                 mode: CommitMode::Rebuild,
                 expected: (published.generation, published.version),
@@ -484,7 +487,7 @@ async fn source_and_index_publish_atomically_and_stale_data_rolls_back()
     );
     assert!(
         !store
-            .head_tokens(&[prefix.clone()])
+            .head_tokens(std::slice::from_ref(&prefix))
             .await?
             .get(&prefix)
             .unwrap()

@@ -783,16 +783,15 @@ impl<S: CatalogSegment> IndexCatalog<S> {
         covered_files: Option<&[CoveredDataFile]>,
         frontier: crate::index_source::SourceFrontier,
     ) -> Result<IndexCommitView<S>> {
-        if let Some(claim) = claim {
-            if claim.table_id != publication.source.table_id
+        if let Some(claim) = claim
+            && (claim.table_id != publication.source.table_id
                 || claim.partition_desc != publication.source.partition_desc
                 || claim.source_version > publication.source.source_partition_version
-                || claim.index_epoch > publication.source.index_epoch
-            {
-                return Err(LakeSoulMetaDataError::CommitConflict(
-                    "maintenance claim does not cover the prepared source shard".into(),
-                ));
-            }
+                || claim.index_epoch > publication.source.index_epoch)
+        {
+            return Err(LakeSoulMetaDataError::CommitConflict(
+                "maintenance claim does not cover the prepared source shard".into(),
+            ));
         }
         self.core.ensure_tables().await?;
         let kind = self.core.kind;
@@ -1788,10 +1787,7 @@ impl IndexCatalog<VectorSegmentEntry> {
             }
         }
         let json = serde_json::to_value(&segments)?;
-        let coverage_json = match &cut_coverage {
-            Some(coverage) => Some(Json(coverage)),
-            None => None,
-        };
+        let coverage_json = cut_coverage.as_ref().map(Json);
         let commit_id:i64=tx.query_one("insert into index_commit(shard_id,generation,version,header,segments,mutation_head,mutation_records,covered_files) values($1,$2,$3,$4,$5,$6,$7,$8) returning commit_id",&[&shard_id,&generation,&version,&header,&Json(&json),&mutation_head,&mutation_records,&coverage_json]).await?.try_get(0)?;
         crate::index_source::record_derived_source_from_current(
             &tx,
@@ -2261,12 +2257,12 @@ async fn try_commit<S: CatalogSegment>(
         }
     }
     read_lease::lock_index_prefix(&tx, kind, index_prefix).await?;
-    if let Some(claim) = claim {
-        if !crate::maintenance::validate_claim_in_transaction(&tx, claim).await? {
-            return Err(LakeSoulMetaDataError::CommitConflict(
-                "maintenance publication claim expired or was replaced".into(),
-            ));
-        }
+    if let Some(claim) = claim
+        && !crate::maintenance::validate_claim_in_transaction(&tx, claim).await?
+    {
+        return Err(LakeSoulMetaDataError::CommitConflict(
+            "maintenance publication claim expired or was replaced".into(),
+        ));
     }
     // ensure_shard() preceded this transaction and may have raced a drop.
     // Recheck under the same lock as drop/acquire/physical GC.
@@ -2393,12 +2389,12 @@ async fn try_commit<S: CatalogSegment>(
         )
         .await?;
     }
-    if let Some(claim) = claim {
-        if !crate::maintenance::validate_claim_in_transaction(&tx, claim).await? {
-            return Err(LakeSoulMetaDataError::CommitConflict(
-                "maintenance publication lost its lease before commit".into(),
-            ));
-        }
+    if let Some(claim) = claim
+        && !crate::maintenance::validate_claim_in_transaction(&tx, claim).await?
+    {
+        return Err(LakeSoulMetaDataError::CommitConflict(
+            "maintenance publication lost its lease before commit".into(),
+        ));
     }
     tx.commit().await?;
 

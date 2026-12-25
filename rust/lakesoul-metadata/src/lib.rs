@@ -2565,6 +2565,29 @@ fn row_to_uuid_list(row: &Row) -> Vec<entity::Uuid> {
         .collect()
 }
 
+/// Every transaction that inserts table-owned metadata must participate in the
+/// same parent-row protocol as DROP, including independent staging transactions.
+async fn lock_existing_tables(
+    transaction: &tokio_postgres::Transaction<'_>,
+    table_ids: Vec<&str>,
+) -> Result<()> {
+    for table_id in table_ids {
+        if transaction
+            .query_opt(
+                "select 1 from table_info where table_id = $1::TEXT for share",
+                &[&table_id],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(LakeSoulMetaDataError::NotFound(format!(
+                "table {table_id} no longer exists"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use prost::Message;
@@ -2622,27 +2645,4 @@ mod tests {
 
         Ok(())
     }
-}
-
-/// Every transaction that inserts table-owned metadata must participate in the
-/// same parent-row protocol as DROP, including independent staging transactions.
-async fn lock_existing_tables(
-    transaction: &tokio_postgres::Transaction<'_>,
-    table_ids: Vec<&str>,
-) -> Result<()> {
-    for table_id in table_ids {
-        if transaction
-            .query_opt(
-                "select 1 from table_info where table_id = $1::TEXT for share",
-                &[&table_id],
-            )
-            .await?
-            .is_none()
-        {
-            return Err(LakeSoulMetaDataError::NotFound(format!(
-                "table {table_id} no longer exists"
-            )));
-        }
-    }
-    Ok(())
 }

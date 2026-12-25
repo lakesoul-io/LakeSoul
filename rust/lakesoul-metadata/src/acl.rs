@@ -3475,11 +3475,11 @@ impl MetaDataClient {
             if count == 0 {
                 let granted_by = if creator.is_empty() {
                     changes
-                        .iter()
-                        .find_map(|change| match change {
+                        .first()
+                        .map(|change| match change {
                             SchemaAclChange::Grant { granted_by, .. }
                             | SchemaAclChange::Revoke { granted_by, .. } => {
-                                Some(granted_by.clone())
+                                granted_by.clone()
                             }
                         })
                         .unwrap_or_default()
