@@ -41,6 +41,7 @@ pub mod discard;
 pub mod error;
 mod jwt;
 pub mod partition_cleanup;
+pub mod staged_cleanup;
 use crate::DaoType::SelectOnePartitionVersionByTableIdAndDesc;
 use crate::metrics::MetadataRequestMetrics;
 use crate::pooled_client::QueryType::{RO, RW};

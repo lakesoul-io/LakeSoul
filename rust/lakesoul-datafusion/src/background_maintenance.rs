@@ -85,6 +85,15 @@ pub struct BackgroundMaintenanceArgs {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     history_retention_seconds: u64,
+    /// Age before abandoned staged `data_commit_info` rows may be reclaimed.
+    /// Keep this above the longest possible writer publication pause.
+    #[arg(
+        long,
+        env = "LAKESOUL_STALE_STAGE_RETENTION_SECONDS",
+        default_value_t = 86_400,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    stale_stage_retention_seconds: u64,
     /// Grace period for discard entries and retained-snapshot protection.
     #[arg(
         long,
@@ -253,6 +262,9 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
             discard_retention: Duration::from_secs(args.discard_retention_seconds),
             discard_page_size: args.discard_page_size,
             partitions_per_tick: args.partitions_per_tick,
+            stale_stage_retention: Duration::from_secs(
+                args.stale_stage_retention_seconds,
+            ),
             shadow: args.shadow,
         },
         source: source.clone(),
@@ -382,6 +394,7 @@ struct CleanConfig {
     discard_retention: Duration,
     discard_page_size: NonZeroUsize,
     partitions_per_tick: NonZeroUsize,
+    stale_stage_retention: Duration,
     shadow: bool,
 }
 
@@ -470,6 +483,50 @@ impl CleanRunner {
         }
     }
 
+    async fn sweep_stale_staged<F: Fn() -> bool>(
+        &self,
+        now_ms: i64,
+        ready: F,
+    ) -> Result<()> {
+        let cutoff =
+            now_ms.saturating_sub(self.config.stale_stage_retention.as_millis() as i64);
+        loop {
+            if !ready() {
+                break;
+            }
+            let report = self
+                .source
+                .sweep_stale_staged_commits(
+                    cutoff,
+                    self.config.discard_page_size.get(),
+                    self.config.shadow,
+                )
+                .await
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            if self.config.shadow {
+                for batch in &report.batches {
+                    info!(
+                        table_id = %batch.table_id,
+                        partition = %batch.partition_desc,
+                        commit_id = %batch.commit_id,
+                        paths = ?batch.paths,
+                        "stale staged commit preview"
+                    );
+                }
+                break;
+            }
+            if report.batches.is_empty() || report.deleted_commits == 0 {
+                break;
+            }
+            info!(
+                deleted = report.deleted_commits,
+                queued_paths = report.queued_paths,
+                "removed stale staged commits"
+            );
+        }
+        Ok(())
+    }
+
     async fn plan_source(
         &self,
         candidate: &CleanupCandidate,
@@ -505,6 +562,9 @@ impl CleanRunner {
         };
         let cutoff =
             now_ms.saturating_sub(self.config.discard_retention.as_millis() as i64);
+        if let Err(error) = self.sweep_stale_staged(now_ms, &ready).await {
+            error!(%error, "stale staged sweep failed");
+        }
         // If one phase consumes the whole tick, give the other phase first
         // turn next time.
         let first = cursor.partitions_first;
