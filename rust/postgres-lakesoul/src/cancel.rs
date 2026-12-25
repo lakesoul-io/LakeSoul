@@ -709,6 +709,15 @@ impl QueryCancellation {
         Ok(state)
     }
 
+    /// The deadline for one execution round: the client's
+    /// `statement_timeout` tightened by the server-owned execution deadline.
+    pub fn execution_timeout<C>(&self, client: &C) -> Option<Duration>
+    where
+        C: ClientInfo + ?Sized,
+    {
+        self.server.effective_timeout(statement_timeout(client))
+    }
+
     /// The statement a portal is currently executing, when one exists.
     pub fn execution_for(&self, portal: &str) -> Option<Arc<ExecutionState>> {
         self.portals.lock().get(portal).cloned()
