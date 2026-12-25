@@ -1240,6 +1240,7 @@ pub(crate) async fn spawn_fail_partition_workers(
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: Default::default(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker =
@@ -1484,6 +1485,7 @@ pub(crate) async fn spawn_gated_workers(
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: Default::default(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker =

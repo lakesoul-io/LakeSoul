@@ -148,7 +148,8 @@ use vortex_datafusion::VortexSource;
 
 use crate::distributed::locality::LocalityOptions;
 use crate::distributed::{
-    DistributedOptions, LakeSoulWorkerOptions, StaticWorkerResolver, WorkerDiscovery,
+    DistributedOptions, LakeSoulWorkerOptions, StaticWorkerResolver,
+    WorkerAdmissionConfig, WorkerDiscovery,
 };
 use crate::federation::external_file::{
     ExternalFileSpec, ExternalFileStoreConfig, ExternalFileTableProvider,
@@ -213,6 +214,7 @@ pub(crate) async fn spawn_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: Default::default(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         join_set.spawn(async move {
@@ -222,6 +224,33 @@ pub(crate) async fn spawn_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
         });
     }
     (urls, join_set)
+}
+
+/// Spawns in-process LakeSoul workers with caller-supplied options and returns
+/// their URLs and `Worker` handles, so tests can configure admission and
+/// inspect admission stats.
+pub(crate) async fn spawn_workers_with_options(
+    options: Vec<LakeSoulWorkerOptions>,
+) -> (Vec<String>, Vec<Worker>, JoinSet<()>) {
+    let mut urls = Vec::with_capacity(options.len());
+    let mut handles = Vec::with_capacity(options.len());
+    let mut join_set = JoinSet::new();
+    for options in options {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        urls.push(format!("http://127.0.0.1:{port}"));
+        let worker = crate::distributed::lakesoul_worker(&options).unwrap();
+        handles.push(worker.clone());
+        join_set.spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(worker.into_worker_server())
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+    }
+    (urls, handles, join_set)
 }
 
 fn distributed_factory(
@@ -250,7 +279,7 @@ fn distributed_factory_with(
 
 /// Like [`distributed_factory_with`], with an explicit
 /// `bytes_per_partition` (`None` keeps the library default).
-pub(super) fn distributed_factory_sized(
+pub(crate) fn distributed_factory_sized(
     client: MetaDataClientRef,
     worker_urls: Vec<String>,
     target_partitions: usize,
@@ -299,7 +328,7 @@ fn batch(schema: SchemaRef, part: Vec<i32>, value: Vec<i32>) -> RecordBatch {
 /// Creates two append-only (no primary key) range-partitioned tables and
 /// writes one file per partition value; three partitions fan out to three
 /// workers with `bytes_per_partition = 1`. Returns the table names.
-async fn seed_tables(client: MetaDataClientRef) -> Result<(String, String)> {
+pub(crate) async fn seed_tables(client: MetaDataClientRef) -> Result<(String, String)> {
     let suffix = TABLE_SUFFIX.fetch_add(1, Ordering::SeqCst);
     let t1_name = format!("distributed_t1_{suffix}");
     let t2_name = format!("distributed_t2_{suffix}");
@@ -1184,9 +1213,12 @@ async fn run_partition_proxy(
 struct GatedStore {
     inner: Arc<dyn object_store::ObjectStore>,
     gate: tokio::sync::watch::Receiver<bool>,
+    /// Whether every read waits at the gate instead of only the first read
+    /// per worker instance.
+    block_all_reads: bool,
     /// Whether this worker instance already reached the gate.
     reached: std::sync::atomic::AtomicBool,
-    /// Reads that have parked at the gate, incremented when a first read
+    /// Reads that have parked at the gate, incremented when a gated read
     /// arrives (the waiting happens after this counter is bumped, so a test
     /// that waits for `arrived > 0` knows the read is blocked mid-flight,
     /// not merely dispatched).
@@ -1227,7 +1259,7 @@ impl object_store::ObjectStore for GatedStore {
         // receiver is cloned because `borrow_and_update`/`changed` need
         // `&mut`; a fresh clone returns the current value from
         // `borrow_and_update`, so an already-open gate never blocks.
-        if !self.reached.swap(true, Ordering::SeqCst) {
+        if self.block_all_reads || !self.reached.swap(true, Ordering::SeqCst) {
             self.arrived.fetch_add(1, Ordering::SeqCst);
             let mut gate = self.gate.clone();
             while !*gate.borrow_and_update() {
@@ -1291,6 +1323,35 @@ pub(crate) async fn spawn_gated_workers(
     workers: usize,
     gate: tokio::sync::watch::Receiver<bool>,
 ) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
+    spawn_gated_workers_with_admission(workers, gate, WorkerAdmissionConfig::default())
+        .await
+}
+
+/// Like [`spawn_gated_workers`], with an explicit worker admission budget.
+pub(crate) async fn spawn_gated_workers_with_admission(
+    workers: usize,
+    gate: tokio::sync::watch::Receiver<bool>,
+    admission: WorkerAdmissionConfig,
+) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
+    spawn_gated_workers_inner(workers, gate, admission, false).await
+}
+
+/// Like [`spawn_gated_workers_with_admission`], but every file read parks at
+/// the gate until it opens, instead of only the first read per worker.
+pub(crate) async fn spawn_all_reads_gated_workers_with_admission(
+    workers: usize,
+    gate: tokio::sync::watch::Receiver<bool>,
+    admission: WorkerAdmissionConfig,
+) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
+    spawn_gated_workers_inner(workers, gate, admission, true).await
+}
+
+async fn spawn_gated_workers_inner(
+    workers: usize,
+    gate: tokio::sync::watch::Receiver<bool>,
+    admission: WorkerAdmissionConfig,
+    block_all_reads: bool,
+) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
     let mut urls = Vec::new();
     let mut arrived = Vec::new();
     let mut handles = Vec::new();
@@ -1314,6 +1375,7 @@ pub(crate) async fn spawn_gated_workers(
             Arc::new(GatedStore {
                 inner: Arc::new(object_store::local::LocalFileSystem::new()),
                 gate: gate.clone(),
+                block_all_reads,
                 reached: std::sync::atomic::AtomicBool::new(false),
                 arrived: Arc::clone(&arrived_at_gate),
             }),
@@ -1322,6 +1384,7 @@ pub(crate) async fn spawn_gated_workers(
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: admission.clone(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker = crate::distributed::lakesoul_worker(&options)
@@ -3609,6 +3672,7 @@ async fn spawn_observable_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: Default::default(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker = crate::distributed::lakesoul_worker(&options).unwrap();
@@ -3968,6 +4032,7 @@ fn test_a_read_failing_after_progress_fails_distributed_query() {
                     core_args: CoreArgs::default(),
                     memory_pool: ExecutionMemoryArgs::default().create_pool(),
                     memory_monitor: None,
+                    admission: Default::default(),
                     status_heartbeat_interval: std::time::Duration::from_secs(1),
                 },
             )?
@@ -5480,6 +5545,7 @@ fn test_a_failing_read_cleans_up_tasks_and_recovers() {
                     core_args: CoreArgs::default(),
                     memory_pool: ExecutionMemoryArgs::default().create_pool(),
                     memory_monitor: None,
+                    admission: Default::default(),
                     status_heartbeat_interval: std::time::Duration::from_secs(1),
                 },
             )?

@@ -87,6 +87,7 @@ pub mod worker;
 
 pub use datafusion_distributed::{
     MemoryMonitorConfig, MemoryPressureState, MemorySnapshot, MemoryStatusMonitor,
+    WorkerAdmissionConfig, WorkerAdmissionController,
 };
 pub use planner::LakeSoulDistributedQueryPlanner;
 pub use resolver::{

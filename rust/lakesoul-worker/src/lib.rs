@@ -21,7 +21,8 @@ use lakesoul_common::misc::JiffTime;
 use lakesoul_datafusion::cli::{CoreArgs, IvmArgs};
 use lakesoul_datafusion::distributed::{
     DISTRIBUTED_PROTOCOL_VERSION, LakeSoulWorkerOptions, MemoryMonitorConfig,
-    MemoryStatusMonitor, set_ivm_worker_options, spawn_lakesoul_worker,
+    MemoryStatusMonitor, WorkerAdmissionConfig, set_ivm_worker_options,
+    spawn_lakesoul_worker,
 };
 use lakesoul_datafusion::session::{ExecutionMemoryArgs, parse_memory_limit};
 use lakesoul_observability::{
@@ -94,6 +95,43 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     status_heartbeat_ms: u64,
+
+    /// Active tasks soft threshold before younger queries wait and sampling defers.
+    /// Zero disables the soft limit. Must be <= hard limit.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_SOFT_MAX_ACTIVE_TASKS",
+        default_value_t = WorkerAdmissionConfig::default().soft_max_active_tasks
+    )]
+    soft_max_active_tasks: usize,
+
+    /// Maximum active tasks across all queries on this worker. Must be greater
+    /// than or equal to the soft limit. Set both to zero to disable task limits.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_HARD_MAX_ACTIVE_TASKS",
+        default_value_t = WorkerAdmissionConfig::default().hard_max_active_tasks
+    )]
+    hard_max_active_tasks: usize,
+
+    /// Number of distinct task keys allowed to wait. Zero rejects immediately.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_ADMISSION_QUEUE_SIZE",
+        default_value_t = 256
+    )]
+    admission_queue_size: usize,
+
+    /// Maximum wait for one ExecuteTask request, in seconds.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_ADMISSION_WAIT_TIMEOUT_SECS",
+        default_value_t = WorkerAdmissionConfig::default()
+            .admission_wait_timeout
+            .as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    admission_wait_timeout_secs: u64,
 }
 
 /// Parse and run the standalone `lakesoul-worker` command line.
@@ -132,6 +170,10 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
         memory_cooldown_secs,
         pod_memory_limit,
         status_heartbeat_ms,
+        soft_max_active_tasks,
+        hard_max_active_tasks,
+        admission_queue_size,
+        admission_wait_timeout_secs,
     } = args;
     if !(memory_threshold > 0.0 && memory_threshold <= 1.0) {
         return Err(std::io::Error::new(
@@ -239,6 +281,12 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
                 core_args: core,
                 memory_pool,
                 memory_monitor: Some(memory_monitor),
+                admission: WorkerAdmissionConfig {
+                    soft_max_active_tasks,
+                    hard_max_active_tasks,
+                    queue_size: admission_queue_size,
+                    admission_wait_timeout: Duration::from_secs(admission_wait_timeout_secs),
+                },
                 status_heartbeat_interval: Duration::from_millis(status_heartbeat_ms),
             };
             let addr: SocketAddr = format!("{bind}:{port}").parse()?;
