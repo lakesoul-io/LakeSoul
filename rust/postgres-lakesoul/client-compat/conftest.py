@@ -120,6 +120,53 @@ def sqlalchemy_url():
     )
 
 
+SQLALCHEMY_DIALECTS = ["psycopg2", "psycopg"]
+
+
+@pytest.fixture(params=SQLALCHEMY_DIALECTS, ids=SQLALCHEMY_DIALECTS)
+def sqlalchemy_engine(request):
+    """An engine for each SQLAlchemy PostgreSQL dialect.
+
+    The dialects reach different server paths: `psycopg2` sends literals,
+    `psycopg` (v3) sends typed bound parameters.
+    """
+    from sqlalchemy import create_engine
+
+    engine = create_engine(
+        f"postgresql+{request.param}://{quote(USER, safe='')}:{quote(PASSWORD, safe='')}"
+        f"@{HOST}:{PORT}/{quote(DATABASE, safe='')}?sslmode={DEFAULT_SSLMODE}"
+    )
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def is_lakesoul():
+    """False when the suite runs against a reference PostgreSQL server."""
+    with closing(connect("psycopg3")) as connection:
+        with connection.cursor() as cursor:
+            return "LakeSoul" in one(cursor, "SELECT version()")[0]
+
+
+@pytest.fixture
+def schema_factory():
+    """Create uniquely named schemas and drop them, with their content."""
+    schemas: list[str] = []
+
+    def create(prefix: str = "client_schema") -> str:
+        name = unique_table(prefix)
+        with closing(connect("psycopg3")) as connection:
+            connection.execute(f"CREATE SCHEMA {name}")
+        schemas.append(name)
+        return name
+
+    yield create
+
+    with closing(connect("psycopg3")) as connection:
+        for schema in schemas:
+            connection.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
 @pytest.fixture
 def table_factory():
     """Create tables through psycopg2 and drop them at the end of the test."""

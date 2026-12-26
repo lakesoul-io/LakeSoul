@@ -46,6 +46,7 @@ use lakesoul_metadata::{MetaDataClientRef, pg_schema_of};
 use lakesoul_metadata_proto::entity::TableInfo;
 use parking_lot::RwLock;
 
+use crate::catalog_compat::reflection::IndexOperatorClass;
 use crate::catalog_compat::{catalog_table, relation_oids};
 
 const PG_CATALOG: &str = "pg_catalog";
@@ -72,6 +73,8 @@ pub(crate) struct IndexEntry {
     pub oid: i32,
     /// Vector indexes report whether the physical index has been built.
     pub available: bool,
+    /// `None` for a stored metric `CREATE INDEX` has no operator class for.
+    pub operator_class: Option<IndexOperatorClass>,
 }
 
 impl IndexEntry {
@@ -119,6 +122,9 @@ pub(crate) struct PgIndexCatalog {
     by_name: RwLock<BTreeMap<(String, String), IndexEntry>>,
     /// Effective entries keyed by the synthetic OID.
     by_oid: RwLock<BTreeMap<i32, IndexEntry>>,
+    /// `(schema, name)` of every relation the latest `pg_class` read reported,
+    /// for functions that take a relation OID.
+    relation_names: RwLock<HashMap<i32, (String, String)>>,
 }
 
 impl std::fmt::Debug for PgIndexCatalog {
@@ -139,6 +145,7 @@ impl PgIndexCatalog {
             relations: RwLock::new(BTreeMap::new()),
             by_name: RwLock::new(BTreeMap::new()),
             by_oid: RwLock::new(BTreeMap::new()),
+            relation_names: RwLock::new(HashMap::new()),
         }
     }
 
@@ -208,6 +215,23 @@ impl PgIndexCatalog {
         self.by_oid.read().get(&oid).cloned()
     }
 
+    /// Remember the OIDs of the relations this connection can see.
+    pub(crate) fn record_relations<'a>(
+        &self,
+        relations: impl Iterator<Item = (i32, &'a (String, String))>,
+    ) {
+        *self.relation_names.write() = relations
+            .map(|(oid, relation)| (oid, relation.clone()))
+            .collect();
+    }
+
+    /// The `(schema, name)` of a table, view or index OID.
+    pub(crate) fn relation_name(&self, oid: i32) -> Option<(String, String)> {
+        self.by_oid(oid)
+            .map(|entry| (entry.schema, entry.name))
+            .or_else(|| self.relation_names.read().get(&oid).cloned())
+    }
+
     pub(crate) fn name_in_use(&self, schema: &str, name: &str) -> bool {
         self.by_name
             .read()
@@ -240,6 +264,7 @@ fn entries_for_table(table: &TableInfo) -> Vec<IndexEntry> {
                 attnum: attnum(arrow_schema.as_ref(), &config.column),
                 oid: 0,
                 available,
+                operator_class: IndexOperatorClass::of_metric(&config.params.metric),
             });
         }
     } else {
@@ -263,6 +288,7 @@ fn entries_for_table(table: &TableInfo) -> Vec<IndexEntry> {
                 attnum: attnum(arrow_schema.as_ref(), &config.column),
                 oid: 0,
                 available: true,
+                operator_class: Some(IndexOperatorClass::Text),
             });
         }
     } else {
@@ -508,6 +534,12 @@ impl TableProvider for PgClassWithIndexes {
             }
         }
 
+        self.indexes.record_relations(
+            table_oids
+                .iter()
+                .map(|(relation, (oid, _))| (*oid, relation)),
+        );
+
         // Mark tables that own an index.
         let mut indexed_tables: BTreeSet<(String, String)> = BTreeSet::new();
         for entry in &entries {
@@ -631,10 +663,13 @@ impl TableProvider for PgIndexTable {
         let schema = self.stock.schema();
         let stock_plan = self.stock.scan(state, None, &[], None).await?;
         let mut batches = collect(stock_plan, state.task_ctx()).await?;
-        let table_oids = relation_oids(state).await?;
-        let rows: Vec<(IndexEntry, i32)> = self
-            .indexes
-            .entries()
+        let entries = self.indexes.entries();
+        let table_oids = if entries.is_empty() {
+            HashMap::new()
+        } else {
+            relation_oids(state).await?
+        };
+        let rows: Vec<(IndexEntry, i32)> = entries
             .into_iter()
             .filter_map(|entry| {
                 table_oids
@@ -822,7 +857,7 @@ fn array_i64(array: &ArrayRef, row: usize) -> Option<i64> {
     }
 }
 
-fn namespace_names(batches: &[RecordBatch]) -> DFResult<HashMap<i32, String>> {
+pub(crate) fn namespace_names(batches: &[RecordBatch]) -> DFResult<HashMap<i32, String>> {
     let mut names = HashMap::new();
     for batch in batches {
         let schema = batch.schema();
@@ -885,6 +920,12 @@ fn index_class_array(
             rows.iter().map(|(entry, _, _)| entry.oid),
         )),
         "relkind" => Arc::new(StringArray::from(vec![Some("i".to_string()); len])),
+        "relam" => Arc::new(Int32Array::from_iter_values(rows.iter().map(
+            |(entry, _, _)| match entry.kind {
+                IndexKind::Vector => IndexOperatorClass::VectorL2.access_method(),
+                IndexKind::Text => IndexOperatorClass::Text.access_method(),
+            },
+        ))),
         "relnatts" => Arc::new(Int16Array::from(vec![1i16; len])),
         "relpersistence" => Arc::new(StringArray::from(vec![Some("p".to_string()); len])),
         "relreplident" => Arc::new(StringArray::from(vec![Some("d".to_string()); len])),
@@ -931,14 +972,22 @@ fn index_row_array(field: &Field, rows: &[(IndexEntry, i32)]) -> DFResult<ArrayR
         "indkey" => Arc::new(StringArray::from_iter_values(
             rows.iter().map(|(entry, _)| entry.attnum.to_string()),
         )),
-        "indcollation" | "indclass" | "indoption" => {
+        "indclass" => Arc::new(StringArray::from_iter_values(rows.iter().map(
+            |(entry, _)| {
+                entry
+                    .operator_class
+                    .map_or(0, IndexOperatorClass::oid)
+                    .to_string()
+            },
+        ))),
+        "indcollation" | "indoption" => {
             Arc::new(StringArray::from(vec![Some("0".to_string()); len]))
         }
         _ => default_array(field, len)?,
     })
 }
 
-fn default_array(field: &Field, len: usize) -> DFResult<ArrayRef> {
+pub(crate) fn default_array(field: &Field, len: usize) -> DFResult<ArrayRef> {
     let nullable = field.is_nullable();
     Ok(match field.data_type() {
         DataType::Boolean => Arc::new(BooleanArray::from(
@@ -1008,6 +1057,7 @@ mod tests {
             attnum: 1,
             oid: 0,
             available: true,
+            operator_class: Some(IndexOperatorClass::VectorL2),
         }
     }
 

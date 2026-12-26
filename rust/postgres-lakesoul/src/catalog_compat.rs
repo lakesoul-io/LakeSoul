@@ -21,6 +21,8 @@
 //!   (`spark_comment`), `table_info.properties.comment` and
 //!   `pg.schemas.comment` (with `namespace.comment` for `public`).
 
+pub(crate) mod reflection;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -51,11 +53,16 @@ use lakesoul_metadata::acl::{
 
 use crate::comment::CommentCatalog;
 use crate::pg_index::{
-    PgClassWithIndexes, PgGetIndexDef, PgIndexCatalog, PgIndexTable, PgIndexesTable,
+    PgClassWithIndexes, PgGetIndexDef, PgIndexCatalog, PgIndexCatalogExtension,
+    PgIndexTable, PgIndexesTable,
 };
 use crate::policy_rules::PolicySession;
 use crate::schema_catalog::SchemaCatalog;
 use crate::view_catalog::ViewCatalog;
+
+use reflection::{
+    CatalogOverlay, OverlaidCatalogTable, PgTableIsVisible, VectorFunction,
+};
 
 const PG_CATALOG: &str = "pg_catalog";
 const INFORMATION_SCHEMA: &str = "information_schema";
@@ -123,6 +130,14 @@ pub(crate) fn register_udfs(
     context.register_udf(ScalarUDF::from(PgViewDefinition::new(Arc::clone(&views))));
     context.register_udf(ScalarUDF::from(PgViewOwner::new(Arc::clone(&views))));
     context.register_udf(ScalarUDF::from(PgGetViewDef::new(views)));
+    if let Some(search_path) = crate::search_path::handle_from_context(context) {
+        context.register_udf(ScalarUDF::from(PgTableIsVisible::new(
+            search_path,
+            Arc::clone(&indexes),
+        )));
+    }
+    context.register_udf(ScalarUDF::from(VectorFunction::Elements));
+    context.register_udf(ScalarUDF::from(VectorFunction::Subscripts));
     context.register_udf(ScalarUDF::from(PgGetIndexDef::new(indexes)));
     context.register_udf(ScalarUDF::from(PolicyRolesText::new(policy.clone())));
     context.register_udf(ScalarUDF::from(RoleMemberOf::new(policy)));
@@ -2733,10 +2748,35 @@ impl RelationPlanner for PgCatalogAclPlanner {
                     let source = context
                         .context_provider()
                         .get_table_source(table_ref.clone())?;
-                    let provider = table_provider_of(&source)?;
+                    let provider = Arc::new(OverlaidCatalogTable::new(
+                        table_provider_of(&source)?,
+                        CatalogOverlay::KeyIndexes,
+                    ));
                     let table: Arc<dyn TableProvider> =
                         Arc::new(PgIndexTable::new(provider, Arc::clone(&self.indexes)));
                     let plan = virtual_table_plan(table, table_ref)?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
+                "pg_constraint" | "pg_am" | "pg_opclass" => {
+                    let overlay = match table {
+                        "pg_constraint" => CatalogOverlay::KeyConstraints,
+                        "pg_am" => CatalogOverlay::AccessMethods,
+                        _ => CatalogOverlay::OperatorClasses,
+                    };
+                    let table_ref = TableReference::Partial {
+                        schema: PG_CATALOG.into(),
+                        table: table.into(),
+                    };
+                    let source = context
+                        .context_provider()
+                        .get_table_source(table_ref.clone())?;
+                    let provider = Arc::new(OverlaidCatalogTable::new(
+                        table_provider_of(&source)?,
+                        overlay,
+                    ));
+                    let plan = virtual_table_plan(provider, table_ref)?;
                     return Ok(RelationPlanning::Planned(Box::new(
                         PlannedRelation::new(plan, alias.clone()),
                     )));
@@ -3141,6 +3181,11 @@ fn pg_class_plan(
         ))
         .alias("relviewdef"),
     );
+    // LakeSoul keeps storage options as table properties, not `reloptions`.
+    let options = DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)));
+    expressions.push(
+        DfExpr::Literal(ScalarValue::try_from(&options)?, None).alias("reloptions"),
+    );
     let mut fields: Vec<(Option<TableReference>, Arc<Field>)> = schema
         .iter()
         .map(|(qualifier, field)| (qualifier.cloned(), Arc::new(field.as_ref().clone())))
@@ -3154,9 +3199,10 @@ fn pg_class_plan(
         Arc::new(Field::new("relcomment", DataType::Utf8, true)),
     ));
     fields.push((
-        qualifier,
+        qualifier.clone(),
         Arc::new(Field::new("relviewdef", DataType::Utf8, true)),
     ));
+    fields.push((qualifier, Arc::new(Field::new("reloptions", options, true))));
     let out_schema = Arc::new(DFSchema::new_with_metadata(
         fields,
         schema.metadata().clone(),
@@ -3185,6 +3231,12 @@ fn pg_attribute_plan(
     policy: Option<&Arc<PolicySession>>,
     comments: &Arc<CommentCatalog>,
 ) -> DFResult<LogicalPlan> {
+    let source: Arc<dyn TableSource> = Arc::new(DefaultTableSource::new(Arc::new(
+        OverlaidCatalogTable::new(
+            table_provider_of(&source)?,
+            CatalogOverlay::DeclaredNotNull,
+        ),
+    )));
     let scan = LogicalPlanBuilder::scan(table_ref.clone(), source, None)?.build()?;
     let schema = scan.schema().clone();
     let class_ref = TableReference::Partial {
@@ -4116,6 +4168,11 @@ pub(crate) async fn relation_oids(
                 oid.value(index),
             );
         }
+    }
+    if let Some(catalog) = state.config().get_extension::<PgIndexCatalogExtension>() {
+        catalog
+            .0
+            .record_relations(oids.iter().map(|(relation, oid)| (*oid, relation)));
     }
     Ok(oids)
 }
