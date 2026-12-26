@@ -32,7 +32,7 @@ BENCHMARK_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_QUERIES_DIR = BENCHMARK_ROOT / "workloads" / "tpch" / "queries"
 DEFAULT_ANSWERS_ROOT = BENCHMARK_ROOT / "workloads" / "tpch" / "answers"
 
-SCALES = ("0.1", "1", "10")
+SCALES = ("0.1", "1", "10", "100")
 LAYOUTS = ("pk", "nopk", "pkmonth")
 PROTOCOLS = ("simple", "extended")
 # One canonical name per query; the CLI validates an explicit --queries list
@@ -559,7 +559,8 @@ def parser() -> argparse.ArgumentParser:
         "--scale",
         choices=SCALES,
         default="0.1",
-        help="TPC-H scale factor; selects answers/sf<scale> by default",
+        help="TPC-H scale factor; selects answers/sf<scale> by default. "
+        "For SF100, run workloads/tpch/gen_answers.py --scales 100 first.",
     )
     result.add_argument(
         "--layout",

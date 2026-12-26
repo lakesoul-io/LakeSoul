@@ -82,8 +82,9 @@ the separate binary-codec SQL compatibility tests.
 - The default selection is exactly q01–q22. An explicit subset uses
   `--queries q06 q11`, not the sampling command's comma-separated syntax.
   Duplicate/unknown selections, missing SQL/answers and malformed CSV fail
-  before connection. `--queries-dir` and `--answers-dir` override the checked-in
-  asset paths; default answers are selected by `--scale 0.1|1|10`.
+  before connection. `--queries-dir` and `--answers-dir` override the default
+  asset paths. `--scale 0.1|1|10|100` selects `answers/sf<scale>`; for SF100,
+  [generate the answers first](../workloads/tpch/README.md#sf100-on-demand).
 - Data must already exist in the named LakeSoul namespace/PG database, with
   user tables in `public`. Use the pinned tpchgen-rs dataset, **not** DuckDB's
   `CALL dbgen`. `--layout pk|nopk|pkmonth` labels the supplied fixture; the CLI
