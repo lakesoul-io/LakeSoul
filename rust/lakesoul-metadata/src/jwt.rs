@@ -13,6 +13,18 @@ pub struct Claims {
     pub exp: usize,
 }
 
+/// Claims written by token issuers that also carry the workspace role used by
+/// MCP gateways. `Claims` intentionally keeps its historical shape so existing
+/// decoders and callers do not need to know about the extra field.
+#[derive(Serialize)]
+struct ClaimsWithRole<'a> {
+    sub: &'a str,
+    group: &'a str,
+    exp: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'a str>,
+}
+
 pub struct JwtServer {
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
@@ -32,6 +44,24 @@ impl JwtServer {
     ) -> Result<String, jsonwebtoken::errors::Error> {
         info!("claims is: {:?}", claims);
         encode(&Header::default(), &claims, &self.encoding_key)
+    }
+
+    /// Sign the historical claims plus an optional `role` claim for consumers
+    /// such as the MCP gateway. LakeSoul's own token verifier ignores the
+    /// extra claim.
+    pub fn create_token_with_role(
+        &self,
+        claims: &Claims,
+        role: Option<&str>,
+    ) -> Result<String, jsonwebtoken::errors::Error> {
+        let payload = ClaimsWithRole {
+            sub: &claims.sub,
+            group: &claims.group,
+            exp: claims.exp,
+            role,
+        };
+        info!("claims is: {:?}", claims);
+        encode(&Header::default(), &payload, &self.encoding_key)
     }
 
     pub fn decode_token(
@@ -67,6 +97,12 @@ mod tests {
                     .timestamp() as usize,
             };
             let token = jwt_server.create_token(&claims).unwrap();
+            let decoded_claims = jwt_server.decode_token(token.as_str()).unwrap();
+            assert_eq!(claims, decoded_claims);
+
+            let token = jwt_server
+                .create_token_with_role(&claims, Some("readwrite"))
+                .unwrap();
             let decoded_claims = jwt_server.decode_token(token.as_str()).unwrap();
             assert_eq!(claims, decoded_claims);
         }

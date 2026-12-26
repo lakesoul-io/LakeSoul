@@ -336,10 +336,27 @@ pub(crate) fn verify_token(
 }
 
 /// Signs a token for `user` in `group` that expires `ttl` from now.
+///
+/// Kept for callers that do not need an MCP role claim; tests and the token
+/// CLI use it or [`mint_token_with_role`].
+#[allow(dead_code)]
 pub(crate) fn mint_token(
     jwt: &JwtServer,
     user: &str,
     group: &str,
+    ttl: Duration,
+) -> Result<String, String> {
+    mint_token_with_role(jwt, user, group, None, ttl)
+}
+
+/// Signs a token for `user` in `group`, optionally including the workspace
+/// `role` claim consumed by MCP gateways. LakeSoul's pgwire verifier ignores
+/// the extra claim.
+pub(crate) fn mint_token_with_role(
+    jwt: &JwtServer,
+    user: &str,
+    group: &str,
+    role: Option<&str>,
     ttl: Duration,
 ) -> Result<String, String> {
     let now = std::time::SystemTime::now()
@@ -349,11 +366,14 @@ pub(crate) fn mint_token(
         .checked_add(ttl)
         .and_then(|exp| usize::try_from(exp.as_secs()).ok())
         .ok_or_else(|| format!("ttl {ttl:?} is too large"))?;
-    jwt.create_token(&Claims {
-        sub: user.to_string(),
-        group: group.to_string(),
-        exp,
-    })
+    jwt.create_token_with_role(
+        &Claims {
+            sub: user.to_string(),
+            group: group.to_string(),
+            exp,
+        },
+        role,
+    )
     .map_err(|error| format!("cannot sign the token: {error}"))
 }
 
