@@ -41,7 +41,7 @@ use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::shard_index_prefix;
 use lakesoul_io::index::reader::read_shard_batches;
 use lakesoul_io::text::reader::collect_text_values;
-use lakesoul_io::text::search::{search_resolved_shard_with, shard_stats};
+use lakesoul_io::text::search::{search_resolved_shard_with, shard_live_stats};
 use lakesoul_io::vector::reader::extract_vector_batch;
 use lakesoul_io::vector::search::search_resolved_shard as search_vector_shard;
 use lakesoul_metadata::index_catalog::{IndexCommitView, VectorSegmentEntry};
@@ -2426,7 +2426,7 @@ async fn collect_candidates(
                     .map_err(crate::error::internal)?;
                     search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
                     if !terms.is_empty() {
-                        match shard_stats(&store, &resolved, &terms).await {
+                        match shard_live_stats(&store, &resolved, &terms).await {
                             Ok(shard) => stats.merge(shard),
                             Err(error) => tracing::warn!(
                                 index = %prefix,

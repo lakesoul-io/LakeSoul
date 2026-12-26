@@ -307,24 +307,30 @@ pub(crate) async fn search_resolved_shard_with_identity_stats_filtered(
 
     // Multi-split plain queries need one BM25 statistics set for every split;
     // otherwise scores depend on which split a document happened to land in.
-    // A single split already is its own corpus, so keep that path untouched
-    // unless the caller supplied cross-shard statistics.
+    // A mutation-backed shard must use its live statistics even when no
+    // caller supplied them: inclusive statistics count base documents the
+    // mutation chain hides, so the default native/gateway path would score
+    // CDC commits differently from the SQL executor's live-statistics path.
+    // A single mutation-free split already is its own corpus, so keep that
+    // path untouched unless the caller supplied cross-shard statistics.
     let global_stats = if !is_plain_query(query) {
         None
     } else if let Some(stats) = supplied_stats {
         Some(Arc::new(stats.clone()))
-    } else if entry.prepared.len() > 1 {
+    } else if entry.prepared.len() > 1 || !entry.mutation.is_empty() {
         let terms = entry.prepared[0]
             .query_terms(query, analyzer)
             .map_err(|error| text_search_error(resolved, error))?;
         if terms.is_empty() {
             None
         } else {
-            Some(
-                entry
-                    .stats_for_terms(&terms)
-                    .map_err(|error| text_search_error(resolved, error))?,
-            )
+            let stats = if entry.mutation.is_empty() {
+                entry.stats_for_terms(&terms)
+            } else {
+                entry.live_stats_for_terms(&terms)
+            }
+            .map_err(|error| text_search_error(resolved, error))?;
+            Some(stats)
         }
     } else {
         None
@@ -436,6 +442,20 @@ pub async fn shard_stats_with_identity(
         )
     })?;
     Ok((*stats).clone())
+}
+
+/// Like [`shard_stats`], but returns live (mutation-visible) statistics for
+/// a mutation-backed commit.  The ES gateway uses this for its corpus-wide
+/// rescoring so a CDC delta commit does not score against base documents the
+/// mutation chain already hides.  Mutation-free commits return their
+/// inclusive statistics, which already equal the live corpus.
+pub async fn shard_live_stats(
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    terms: &[String],
+) -> IoResult<lakesoul_text::CorpusStats> {
+    let identity = fallback_store_identity(store);
+    shard_live_stats_with_identity(&identity, store, resolved, terms).await
 }
 
 /// Like [`shard_stats_with_identity`], but returns live (mutation-visible)
@@ -930,6 +950,137 @@ mod tests {
                     "prepared split {index} must not own split {other}'s documents"
                 );
             }
+        }
+    }
+    /// A mutation-backed multi-split shard must score with live BM25
+    /// statistics even when the caller (native reader / ES gateway) does not
+    /// supply cross-shard statistics.  Otherwise base documents hidden by the
+    /// CDC mutation chain still count in the corpus and delta commits rank
+    /// differently from the SQL executor's live-statistics path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mutation_backed_multi_split_uses_live_statistics_by_default() {
+        use crate::index::mutation::text_mutation_key;
+        use lakesoul_text::{
+            DEFAULT_WRITER_MEMORY_BUDGET, TextIndexConfig, TextSplitMode, TextSplitWriter,
+        };
+        use lakesoul_vector::rabitq::mutation::{
+            MutationBatch, delta_filename, write_delta,
+        };
+        use lakesoul_vector::rabitq::segment::IndexStore;
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let config = TextIndexConfig {
+            column_name: "body".to_string(),
+            tokenizer: "default".to_string(),
+            with_positions: true,
+            stored: false,
+        };
+        let prefix = format!(
+            "text_index/mutation-live/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        // Revision 2 updates id 1 and deletes id 2; ids 3 and 4 stay in the
+        // base split and id 5 is new in the delta split.
+        let split_docs: [Vec<(u64, &str)>; 2] = [
+            vec![
+                (1, "apple pie"),
+                (2, "banana bread"),
+                (3, "apple apple"),
+                (4, "cherry tart"),
+            ],
+            vec![(1, "apple tart"), (5, "apple crisp")],
+        ];
+        let mut entries = Vec::new();
+        for (index, docs) in split_docs.iter().enumerate() {
+            let mut writer = TextSplitWriter::new(
+                &config,
+                DEFAULT_WRITER_MEMORY_BUDGET,
+                TextSplitMode::Upsert,
+            )
+            .unwrap();
+            for (id, text) in docs {
+                writer.add_document(*id, text).unwrap();
+            }
+            let mut entry = writer.finish(&store, &prefix).await.unwrap();
+            entry.birth_version = if index == 0 { 0 } else { 2 };
+            entry.cdc_delta = index > 0;
+            entries.push(entry);
+        }
+        let mutation_key = delta_filename(1, "mutation-live");
+        let keys = vec![text_mutation_key(1), text_mutation_key(2)];
+        write_delta(
+            &IndexStore::new(store.clone(), prefix.clone()),
+            &mutation_key,
+            &MutationBatch::new(2, None, keys),
+        )
+        .await
+        .unwrap();
+        let resolved = ResolvedIndex {
+            kind: IndexKind::Text,
+            index_prefix: prefix,
+            commit_id: 2,
+            generation: 1,
+            version: 2,
+            header: Vec::new(),
+            segments: serde_json::to_value(&entries).unwrap(),
+            mutation_head: Some(mutation_key),
+            mutation_records: 1,
+        };
+        let identity = format!("mutation-live-{}", uuid::Uuid::new_v4().simple());
+        let query = "apple";
+        let shard = open_cached_shard(&identity, &store, &resolved)
+            .await
+            .unwrap();
+        let terms = shard.prepared[0].query_terms(query, None).unwrap();
+        let live = shard.live_stats_for_terms(&terms).unwrap();
+        let inclusive = shard.stats_for_terms(&terms).unwrap();
+        assert_eq!(live.num_docs, 4, "live corpus hides ids 1 and 2");
+        assert_eq!(inclusive.num_docs, 6, "physical corpus has all six rows");
+        // The gateway's corpus-wide rescoring path must choose live stats.
+        let gateway_stats = shard_live_stats(&store, &resolved, &terms).await.unwrap();
+        assert_eq!(gateway_stats.num_docs, 4);
+
+        let default_hits = search_resolved_shard_with_identity(
+            &identity, &store, &resolved, query, 10, None,
+        )
+        .await
+        .unwrap();
+        let live_hits = search_resolved_shard_with_identity_and_stats(
+            &identity,
+            &store,
+            &resolved,
+            query,
+            10,
+            None,
+            Some(live.as_ref()),
+        )
+        .await
+        .unwrap();
+        let by_id = |hits: &[Candidate]| {
+            hits.iter()
+                .map(|hit| (hit.id, hit.score.unwrap()))
+                .collect::<HashMap<_, _>>()
+        };
+        let default_scores = by_id(&default_hits);
+        let live_scores = by_id(&live_hits);
+        assert_eq!(
+            default_scores
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [1, 3, 5]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "stale ids 2 and old id 1 must be hidden"
+        );
+        assert_eq!(default_scores.len(), live_scores.len());
+        for (id, score) in &live_scores {
+            let default = default_scores.get(id).copied().unwrap_or(f32::NAN);
+            assert!(
+                (default - score).abs() < 1e-6,
+                "id {id}: default score {default} != live BM25 score {score}"
+            );
         }
     }
 }
