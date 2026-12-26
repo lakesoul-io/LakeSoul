@@ -1,0 +1,815 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! The extended protocol's implicit transaction.
+//!
+//! PostgreSQL runs everything a client sends up to `Sync` in one transaction,
+//! unless the client controls the transaction itself: the statements commit
+//! together at `Sync`, and the first error rolls all of them back and skips to
+//! `Sync`. Each expected transcript below names the frames by their protocol
+//! type byte and is what PostgreSQL 18 answers, except where a case says it
+//! pins a LakeSoul restriction.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use tokio_postgres::Client;
+
+use crate::pipeline_wire::{self as wire, Wire};
+use crate::support::{self, Harness};
+
+/// `ParseComplete`, `BindComplete`, `CommandComplete` of [`Wire::insert`].
+const INSERTED: &str = "1 2 C(INSERT 0 1)";
+
+fn expect(case: &str, actual: &str, expected: &str) -> Result<()> {
+    ensure!(
+        actual == expected,
+        "{case}:\n  expected {expected}\n  actual   {actual}"
+    );
+    Ok(())
+}
+
+/// The `pk_items` ids from `first` to `last` that `client` sees.
+async fn ids(client: &Client, first: i64, last: i64) -> Result<Vec<i64>> {
+    let rows = client
+        .query(
+            "SELECT id FROM pk_items WHERE id BETWEEN $1 AND $2 ORDER BY id",
+            &[&first, &last],
+        )
+        .await
+        .context("read pk_items")?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Checks the published ids from the connection itself and from a peer.
+async fn expect_ids(
+    h: &Harness,
+    wire: &mut Wire,
+    range: (i64, i64),
+    expected: &[i64],
+) -> Result<()> {
+    let (first, last) = range;
+    let peer = ids(&h.lake, first, last).await?;
+    ensure!(
+        peer == expected,
+        "a peer sees {peer:?}, expected {expected:?}"
+    );
+    wire.query(&format!(
+        "SELECT count(*) FROM pk_items WHERE id BETWEEN {first} AND {last}"
+    ))
+    .send()
+    .await?;
+    expect(
+        "the connection is usable and sees what is published",
+        &wire.read_until_ready().await?,
+        &format!("T D({}) C(SELECT 1) Z(I)", expected.len()),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_commits_or_rolls_back_at_sync() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            a_failing_statement_rolls_back_its_group(h).await?;
+            groups_are_separate_transactions(h).await?;
+            nothing_is_published_before_sync(h).await?;
+            every_message_can_fail_the_group(h).await?;
+            ddl_and_settings_follow_the_group(h).await?;
+            a_single_query_joins_the_group(h).await?;
+            a_multi_statement_query_ends_the_group(h).await
+        })
+    })
+    .await
+}
+
+/// The reported defect: `7, 7, 8` in one pipeline must leave no row.
+async fn a_failing_statement_rolls_back_its_group(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let before = h.authoritative_snapshot().await?;
+    let transcript = wire.insert(7601).insert(7601).insert(7602).finish().await?;
+    expect(
+        "duplicate key",
+        &transcript,
+        &format!("{INSERTED} 1 2 E(23505) Z(I)"),
+    )?;
+    ensure!(
+        h.authoritative_snapshot().await? == before,
+        "the failed group left metadata or files behind"
+    );
+    expect_ids(h, &mut wire, (7601, 7602), &[]).await
+}
+
+/// One write holds three groups. The failure of the second undoes neither the
+/// group before it nor the one after it.
+async fn groups_are_separate_transactions(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    wire.insert(7611).insert(7612).sync();
+    wire.insert(7613).insert(7613).insert(7614).sync();
+    wire.insert(7615).insert(7616).sync().send().await?;
+    for (group, expected) in [
+        ("first", format!("{INSERTED} {INSERTED} Z(I)")),
+        ("second", format!("{INSERTED} 1 2 E(23505) Z(I)")),
+        ("third", format!("{INSERTED} {INSERTED} Z(I)")),
+    ] {
+        expect(group, &wire.read_until_ready().await?, &expected)?;
+    }
+    expect_ids(h, &mut wire, (7611, 7616), &[7611, 7612, 7615, 7616]).await
+}
+
+/// `Flush` delivers results without ending the transaction, and the group's
+/// later statements read its earlier ones.
+async fn nothing_is_published_before_sync(h: &Harness) -> Result<()> {
+    const COUNT: &str = "SELECT count(*) FROM pk_items WHERE id BETWEEN 7621 AND 7622";
+    let mut wire = Wire::connect(h).await?;
+    expect("flush", &wire.insert(7621).flush(3).await?, INSERTED)?;
+    let peer = ids(&h.lake, 7621, 7622).await?;
+    ensure!(peer.is_empty(), "published before Sync: {peer:?}");
+    let transcript = wire.insert(7622).run(COUNT).flush(7).await?;
+    expect(
+        "read your writes",
+        &transcript,
+        &format!("{INSERTED} 1 2 D(2) C(SELECT 1)"),
+    )?;
+    let peer = ids(&h.lake, 7621, 7622).await?;
+    ensure!(peer.is_empty(), "published before Sync: {peer:?}");
+    expect("sync", &wire.finish().await?, "Z(I)")?;
+    expect_ids(h, &mut wire, (7621, 7622), &[7621, 7622]).await
+}
+
+/// An error in any message, not only in `Execute`, rolls the group back and
+/// skips the rest of it.
+async fn every_message_can_fail_the_group(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let before = h.authoritative_snapshot().await?;
+
+    wire.insert(7631)
+        .parse("", "SELECT missing_column FROM pk_items");
+    let transcript = wire.insert(7632).finish().await?;
+    expect("Parse", &transcript, &format!("{INSERTED} E(42703) Z(I)"))?;
+
+    wire.insert(7631).bind("", "no_such_statement", &[]);
+    let transcript = wire.insert(7632).finish().await?;
+    expect("Bind", &transcript, &format!("{INSERTED} E(26000) Z(I)"))?;
+
+    wire.insert(7631).describe_portal("no_such_portal");
+    let transcript = wire.insert(7632).finish().await?;
+    expect(
+        "Describe",
+        &transcript,
+        &format!("{INSERTED} E(34000) Z(I)"),
+    )?;
+
+    wire.insert(7631).execute("no_such_portal", 0);
+    let transcript = wire.insert(7632).finish().await?;
+    expect("Execute", &transcript, &format!("{INSERTED} E(34000) Z(I)"))?;
+
+    ensure!(
+        h.authoritative_snapshot().await? == before,
+        "a failed group left metadata or files behind"
+    );
+    expect_ids(h, &mut wire, (7631, 7632), &[]).await
+}
+
+/// Staged DDL and session settings end the way the group ends.
+async fn ddl_and_settings_follow_the_group(h: &Harness) -> Result<()> {
+    const CREATE: &str = "CREATE TABLE pipeline_ddl (id BIGINT PRIMARY KEY)";
+    const INSERT: &str = "INSERT INTO pipeline_ddl VALUES (1)";
+    const COUNT: &str = "SELECT count(*) FROM pipeline_ddl";
+    let mut wire = Wire::connect(h).await?;
+    let transcript = wire
+        .run("SET statement_timeout = '7s'")
+        .run(CREATE)
+        .run(INSERT)
+        .run(INSERT)
+        .finish()
+        .await?;
+    expect(
+        "failed DDL group",
+        &transcript,
+        &format!("1 2 C(SET) 1 2 C(CREATE TABLE) {INSERTED} 1 2 E(23505) Z(I)"),
+    )?;
+    let transcript = wire.run("SHOW statement_timeout").finish().await?;
+    expect("SET is undone", &transcript, "1 2 D(0) C(SELECT 1) Z(I)")?;
+    ensure!(
+        h.lake.query_one(COUNT, &[]).await.is_err(),
+        "the failed group published its table"
+    );
+
+    let transcript = wire.run(CREATE).run(INSERT).finish().await?;
+    expect(
+        "DDL group",
+        &transcript,
+        &format!("1 2 C(CREATE TABLE) {INSERTED} Z(I)"),
+    )?;
+    let rows: i64 = h.lake.query_one(COUNT, &[]).await?.get(0);
+    ensure!(rows == 1, "the table and its row commit together");
+    Ok(())
+}
+
+fn simple_insert(id: i64) -> String {
+    format!("INSERT INTO pk_items (id, val, label) VALUES ({id}, 1, 'simple')")
+}
+
+/// A `Query` with one statement joins the open transaction. It leaves it open
+/// if it succeeds, which `ReadyForQuery` reports, and rolls it back if it
+/// fails.
+async fn a_single_query_joins_the_group(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    wire.insert(7641).query(&simple_insert(7641)).send().await?;
+    expect(
+        "failing Query",
+        &wire.read_until_ready().await?,
+        &format!("{INSERTED} E(23505) Z(I)"),
+    )?;
+    expect_ids(h, &mut wire, (7641, 7649), &[]).await?;
+
+    // Both endings commit. PostgreSQL 18.6 answers the lone `Sync` with `Z(I)`
+    // too, but then fails the next statement with an internal error and loses
+    // the rows; the later group is what it handles.
+    for (id, later_group, expected) in [
+        (7641, None, &[7641, 7642][..]),
+        (7643, Some(7645), &[7641, 7642, 7643, 7644, 7645][..]),
+    ] {
+        wire.insert(id).query(&simple_insert(id + 1)).send().await?;
+        expect(
+            "Query",
+            &wire.read_until_ready().await?,
+            &format!("{INSERTED} C(INSERT 0 1) Z(T)"),
+        )?;
+        let peer = ids(&h.lake, id, id + 2).await?;
+        ensure!(peer.is_empty(), "Query published the group: {peer:?}");
+        let ending = match later_group {
+            Some(id) => (wire.insert(id).finish().await?, format!("{INSERTED} Z(I)")),
+            None => (wire.finish().await?, "Z(I)".to_string()),
+        };
+        expect("the end of the group", &ending.0, &ending.1)?;
+        expect_ids(h, &mut wire, (7641, 7649), expected).await?;
+    }
+    Ok(())
+}
+
+/// The last statement of a multi-statement `Query` ends the transaction, with
+/// the group before it.
+async fn a_multi_statement_query_ends_the_group(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    for (second, answer, expected) in [
+        (7656, "C(INSERT 0 1) E(23505) Z(I)", &[][..]),
+        (
+            7657,
+            "C(INSERT 0 1) C(INSERT 0 1) Z(I)",
+            &[7655, 7656, 7657][..],
+        ),
+    ] {
+        let batch = format!("{}; {}", simple_insert(7656), simple_insert(second));
+        wire.insert(7655).query(&batch).send().await?;
+        expect(
+            &batch,
+            &wire.read_until_ready().await?,
+            &format!("{INSERTED} {answer}"),
+        )?;
+        expect_ids(h, &mut wire, (7655, 7657), expected).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_transaction_control() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            an_explicit_block_survives_sync(h).await?;
+            begin_adopts_the_group(h).await?;
+            commit_and_rollback_end_the_group(h).await?;
+            savepoints_need_an_explicit_block(h).await
+        })
+    })
+    .await
+}
+
+/// `Sync` neither commits nor rolls back an explicit block, and a savepoint
+/// recovers one that a pipeline failed.
+async fn an_explicit_block_survives_sync(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let transcript = wire.run("BEGIN").insert(7651).finish().await?;
+    expect(
+        "BEGIN",
+        &transcript,
+        &format!("1 2 C(BEGIN) {INSERTED} Z(T)"),
+    )?;
+    let transcript = wire
+        .run("SAVEPOINT s")
+        .insert(7652)
+        .insert(7651)
+        .insert(7653)
+        .finish()
+        .await?;
+    expect(
+        "failed block",
+        &transcript,
+        &format!("1 2 C(SAVEPOINT) {INSERTED} 1 2 E(23505) Z(E)"),
+    )?;
+    let transcript = wire.run("SELECT 1").finish().await?;
+    expect("still failed", &transcript, "E(25P02) Z(E)")?;
+    let transcript = wire
+        .run("ROLLBACK TO SAVEPOINT s")
+        .insert(7654)
+        .finish()
+        .await?;
+    expect(
+        "recovered",
+        &transcript,
+        &format!("1 2 C(ROLLBACK) {INSERTED} Z(T)"),
+    )?;
+    let peer = ids(&h.lake, 7651, 7654).await?;
+    ensure!(peer.is_empty(), "Sync published the block: {peer:?}");
+    let transcript = wire.run("COMMIT").finish().await?;
+    expect("COMMIT", &transcript, "1 2 C(COMMIT) Z(I)")?;
+    expect_ids(h, &mut wire, (7651, 7654), &[7651, 7654]).await
+}
+
+/// `BEGIN` after a statement turns the implicit transaction, with what it
+/// already wrote, into the explicit block.
+async fn begin_adopts_the_group(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    for (end, expected) in [("ROLLBACK", &[][..]), ("COMMIT", &[7661, 7662][..])] {
+        let transcript = wire.insert(7661).run("BEGIN").insert(7662).finish().await?;
+        expect(
+            "BEGIN inside a group",
+            &transcript,
+            &format!("{INSERTED} 1 2 C(BEGIN) {INSERTED} Z(T)"),
+        )?;
+        let peer = ids(&h.lake, 7661, 7662).await?;
+        ensure!(peer.is_empty(), "Sync published the block: {peer:?}");
+        let transcript = wire.run(end).finish().await?;
+        expect(end, &transcript, &format!("1 2 C({end}) Z(I)"))?;
+        expect_ids(h, &mut wire, (7661, 7662), expected).await?;
+    }
+    Ok(())
+}
+
+/// `COMMIT` and `ROLLBACK` end the implicit transaction early; the statements
+/// after them start another one.
+async fn commit_and_rollback_end_the_group(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let transcript = wire
+        .insert(7671)
+        .run("COMMIT")
+        .insert(7672)
+        .insert(7672)
+        .finish()
+        .await?;
+    expect(
+        "COMMIT inside a group",
+        &transcript,
+        &format!("{INSERTED} 1 2 C(COMMIT) {INSERTED} 1 2 E(23505) Z(I)"),
+    )?;
+    expect_ids(h, &mut wire, (7671, 7672), &[7671]).await?;
+
+    let transcript = wire
+        .insert(7673)
+        .run("ROLLBACK")
+        .insert(7674)
+        .finish()
+        .await?;
+    expect(
+        "ROLLBACK inside a group",
+        &transcript,
+        &format!("{INSERTED} 1 2 C(ROLLBACK) {INSERTED} Z(I)"),
+    )?;
+    expect_ids(h, &mut wire, (7673, 7674), &[7674]).await
+}
+
+async fn savepoints_need_an_explicit_block(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    for command in [
+        "SAVEPOINT s",
+        "RELEASE SAVEPOINT s",
+        "ROLLBACK TO SAVEPOINT s",
+    ] {
+        let transcript = wire.insert(7681).run(command).finish().await?;
+        expect(
+            command,
+            &transcript,
+            &format!("{INSERTED} 1 2 E(25P01) Z(I)"),
+        )?;
+    }
+    expect_ids(h, &mut wire, (7681, 7681), &[]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_interruptions_leave_nothing_behind() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            a_closed_connection_rolls_back(h).await?;
+            a_cancelled_statement_rolls_back(h).await?;
+            a_failed_commit_is_reported_at_sync(h).await?;
+            waiting_inside_a_group_is_not_idle(h).await
+        })
+    })
+    .await
+}
+
+/// A client that leaves before `Sync`, politely or not, commits nothing.
+async fn a_closed_connection_rolls_back(h: &Harness) -> Result<()> {
+    let before = h.authoritative_snapshot().await?;
+    for terminate in [false, true] {
+        let mut wire = Wire::connect(h).await?;
+        let transcript = wire.insert(7691).insert(7692).flush(6).await?;
+        expect("staged", &transcript, &format!("{INSERTED} {INSERTED}"))?;
+        if terminate {
+            wire.terminate().send().await?;
+        }
+        drop(wire);
+        // The server deletes the staged files in a background task.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while h.authoritative_snapshot().await? != before {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "terminate={terminate}: the closed connection left its writes behind"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
+}
+
+/// The error itself ends the transaction: a peer can write the same key before
+/// the cancelled client sends `Sync`.
+async fn a_cancelled_statement_rolls_back(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let before = h.authoritative_snapshot().await?;
+    expect("staged", &wire.insert(7701).flush(3).await?, INSERTED)?;
+    let key = wire.cancel_key();
+    let repeat_cancel = async {
+        loop {
+            wire::cancel(h, &key).await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    };
+    let transcript = wire
+        .run("SELECT count(*) FROM generate_series(1, 4000000000)")
+        .flush(2)
+        .await?;
+    expect("the statement is prepared", &transcript, "1 2")?;
+    let transcript = tokio::select! {
+        frame = wire.read(1) => frame?,
+        cancelled = repeat_cancel => {
+            cancelled?;
+            unreachable!("the cancel loop only ends with an error")
+        }
+    };
+    expect("cancelled", &transcript, "E(57014)")?;
+    ensure!(
+        h.authoritative_snapshot().await? == before,
+        "the cancelled group left metadata or files behind"
+    );
+    h.lake
+        .execute(
+            "INSERT INTO pk_items (id, val, label) VALUES (7701, 2, 'peer')",
+            &[],
+        )
+        .await
+        .context("a peer writes the key before the cancelled client's Sync")?;
+    let transcript = wire.insert(7702).finish().await?;
+    expect("skipped to Sync", &transcript, "Z(I)")?;
+    expect_ids(h, &mut wire, (7701, 7702), &[7701]).await
+}
+
+/// The commit happens at `Sync`, so that is where a lost race is reported. The
+/// client gets the error and its `ReadyForQuery`, not a silent wait for
+/// another `Sync`.
+async fn a_failed_commit_is_reported_at_sync(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let transcript = wire
+        .run("SET statement_timeout = '7s'")
+        .insert(7711)
+        .insert(7712)
+        .flush(9)
+        .await?;
+    expect(
+        "staged",
+        &transcript,
+        &format!("1 2 C(SET) {INSERTED} {INSERTED}"),
+    )?;
+    h.lake
+        .execute(
+            "INSERT INTO pk_items (id, val, label) VALUES (7711, 2, 'peer')",
+            &[],
+        )
+        .await
+        .context("a peer wins the race")?;
+    expect("sync", &wire.finish().await?, "E(40001) Z(I)")?;
+    let transcript = wire.run("SHOW statement_timeout").finish().await?;
+    expect("SET is undone", &transcript, "1 2 D(0) C(SELECT 1) Z(I)")?;
+    expect_ids(h, &mut wire, (7711, 7712), &[7711]).await
+}
+
+/// `idle_in_transaction_session_timeout` does not count the time between the
+/// messages of a pipeline.
+async fn waiting_inside_a_group_is_not_idle(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let set = "SET idle_in_transaction_session_timeout = '100ms'";
+    expect("SET", &wire.run(set).finish().await?, "1 2 C(SET) Z(I)")?;
+    expect("staged", &wire.insert(7721).flush(3).await?, INSERTED)?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let transcript = wire.insert(7722).finish().await?;
+    expect("after a pause", &transcript, &format!("{INSERTED} Z(I)"))?;
+    expect_ids(h, &mut wire, (7721, 7722), &[7721, 7722]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_keeps_single_statement_semantics() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            reads_start_at_once(h).await?;
+            effects_of_reads_follow_the_group(h).await?;
+            suspended_portals_resume(h).await?;
+            completed_portals_do_not_run_again(h).await?;
+            an_error_drops_every_portal(h).await?;
+            messages_may_arrive_one_by_one(h).await?;
+            copy_joins_the_group(h).await?;
+            unstaged_statements_run_alone(h).await
+        })
+    })
+    .await
+}
+
+/// A read answers its `Execute` without a `Flush` or `Sync`, like PostgreSQL
+/// once its output buffer is full, and a cancel or the timeout stops it.
+async fn reads_start_at_once(h: &Harness) -> Result<()> {
+    // 20 MB: more than the socket buffers hold, so the cancel finds it sending.
+    const ROWS: &str = "SELECT repeat('x', 4096) FROM generate_series(1, 5000)";
+    let mut wire = Wire::connect(h).await?;
+    for (sql, frames, first) in [
+        (ROWS.to_string(), 3, "1 2 D("),
+        (format!("COPY ({ROWS}) TO STDOUT"), 4, "1 2 H d"),
+    ] {
+        wire.run(&sql).send().await?;
+        let transcript = wire.read(frames).await?;
+        ensure!(transcript.starts_with(first), "{sql}: got {transcript}");
+        wire::cancel(h, &wire.cancel_key()).await?;
+        let error = wire.read_until(b'E').await?;
+        expect(&sql, &error, "E(57014)")?;
+        expect(&sql, &wire.finish().await?, "Z(I)")?;
+    }
+
+    wire.run("SET statement_timeout = '200ms'").finish().await?;
+    let count = "SELECT count(*) FROM generate_series(1, 4000000000)";
+    wire.run(count).send().await?;
+    expect("timeout", &wire.read(3).await?, "1 2 E(57014)")?;
+    expect("timeout", &wire.finish().await?, "Z(I)")?;
+    wire.run("RESET statement_timeout").finish().await?;
+
+    // A write waits for the next message, but a cancel still reaches it.
+    wire.insert(7732).send().await?;
+    expect("prepared", &wire.read(2).await?, "1 2")?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    wire::cancel(h, &wire.cancel_key()).await?;
+    expect("cancelled write", &wire.read(1).await?, "E(57014)")?;
+    expect("cancelled write", &wire.finish().await?, "Z(I)")?;
+    expect_ids(h, &mut wire, (7732, 7732), &[]).await
+}
+
+/// `set_config` changes the session from inside a `SELECT`.
+async fn effects_of_reads_follow_the_group(h: &Harness) -> Result<()> {
+    const SET: &str = "SELECT set_config('application_name', 'pipeline', false)";
+    const SHOW: &str = "SELECT current_setting('application_name')";
+    let mut wire = Wire::connect(h).await?;
+    let answer = "1 2 D(pipeline) C(SELECT 1)";
+    let before = wire.run(SHOW).finish().await?;
+    let transcript = wire.run(SET).insert(7733).insert(7733).finish().await?;
+    expect(
+        "failed group",
+        &transcript,
+        &format!("{answer} {INSERTED} 1 2 E(23505) Z(I)"),
+    )?;
+    expect("undone", &wire.run(SHOW).finish().await?, &before)?;
+    for (case, sql) in [("alone", SET), ("kept", SHOW)] {
+        let transcript = wire.run(sql).finish().await?;
+        expect(case, &transcript, &format!("{answer} Z(I)"))?;
+    }
+    Ok(())
+}
+
+/// A portal resumes inside its group, and a suspended named portal of a single
+/// `Execute` still resumes after its `Sync`. PostgreSQL drops that portal
+/// (`34000`); LakeSoul has always kept it.
+async fn suspended_portals_resume(h: &Harness) -> Result<()> {
+    const ROWS: &str = "SELECT * FROM generate_series(1, 3)";
+    let mut wire = Wire::connect(h).await?;
+    wire.insert(7731).parse("", ROWS).bind("p", "", &[]);
+    let transcript = wire.execute("p", 1).execute("p", 0).finish().await?;
+    expect(
+        "inside a group",
+        &transcript,
+        &format!("{INSERTED} 1 2 D(1) s D(2) D(3) C(SELECT 2) Z(I)"),
+    )?;
+    expect_ids(h, &mut wire, (7731, 7731), &[7731]).await?;
+
+    wire.parse("", ROWS).bind("p", "", &[]);
+    let transcript = wire.execute("p", 1).finish().await?;
+    expect("suspended", &transcript, "1 2 D(1) s Z(I)")?;
+    let transcript = wire.execute("p", 1).finish().await?;
+    expect("suspended again", &transcript, "D(2) s Z(I)")?;
+    let transcript = wire.execute("p", 0).finish().await?;
+    expect("across Sync", &transcript, "D(3) C(SELECT 1) Z(I)")
+}
+
+/// A second `Execute` of a completed portal must not repeat its write. The
+/// portal is gone at once; PostgreSQL drops it at `Sync` and reports a repeat
+/// before that as `55000`.
+async fn completed_portals_do_not_run_again(h: &Harness) -> Result<()> {
+    const BUMP: &str = "UPDATE pk_items SET val = val + 1 WHERE id = $1";
+    let mut wire = Wire::connect(h).await?;
+    let answer = format!("{INSERTED} Z(I)");
+    expect("row", &wire.insert(7738).finish().await?, &answer)?;
+
+    wire.parse("bump", BUMP).bind("p", "bump", &[7738]);
+    let transcript = wire.execute("p", 0).finish().await?;
+    expect("alone", &transcript, "1 2 C(UPDATE 1) Z(I)")?;
+    let transcript = wire.execute("p", 0).finish().await?;
+    expect("after Sync", &transcript, "E(34000) Z(I)")?;
+
+    wire.bind("p", "bump", &[7738]).execute("p", 0);
+    let transcript = wire.execute("p", 0).finish().await?;
+    expect("in its group", &transcript, "2 C(UPDATE 1) E(34000) Z(I)")?;
+    let transcript = wire
+        .run("SELECT val FROM pk_items WHERE id = 7738")
+        .finish()
+        .await?;
+    expect("one update", &transcript, "1 2 D(2) C(SELECT 1) Z(I)")
+}
+
+/// An error ends the transaction and its portals, also if nothing was written
+/// yet: one that was only bound must not run later. Statements stay prepared.
+async fn an_error_drops_every_portal(h: &Harness) -> Result<()> {
+    const INSERT: &str = "INSERT INTO pk_items (id, val, label) VALUES ($1, 1, 'portal')";
+    let mut wire = Wire::connect(h).await?;
+    wire.parse("ins", INSERT)
+        .parse("rows", "SELECT * FROM generate_series(1, 3)");
+    expect("prepared", &wire.finish().await?, "1 1 Z(I)")?;
+
+    for (failing, error) in [
+        ("SELECT missing_column FROM pk_items", "E(42703)"),
+        ("SELECT CAST('x' AS BIGINT)", "1 2 E("),
+    ] {
+        wire.bind("bound", "ins", &[7739])
+            .bind("paged", "rows", &[]);
+        let transcript = wire.execute("paged", 2).run(failing).finish().await?;
+        ensure!(
+            transcript.starts_with(&format!("2 2 D(1) D(2) s {error}"))
+                && transcript.ends_with(" Z(I)"),
+            "{failing}: got {transcript}"
+        );
+        for portal in ["bound", "paged"] {
+            let transcript = wire.execute(portal, 0).finish().await?;
+            expect(portal, &transcript, "E(34000) Z(I)")?;
+        }
+    }
+    expect_ids(h, &mut wire, (7739, 7739), &[]).await?;
+    wire.bind("bound", "ins", &[7739]).execute("bound", 0);
+    let transcript = wire.finish().await?;
+    expect("still prepared", &transcript, "2 C(INSERT 0 1) Z(I)")?;
+    expect_ids(h, &mut wire, (7739, 7739), &[7739]).await
+}
+
+/// Only the order of the messages counts, not how they are packed: every
+/// message arrives here in a TCP segment of its own, after a pause.
+async fn messages_may_arrive_one_by_one(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    wire.insert(7735).insert(7735).sync().send_slowly().await?;
+    expect(
+        "a group",
+        &wire.read_until_ready().await?,
+        &format!("{INSERTED} 1 2 E(23505) Z(I)"),
+    )?;
+    expect_ids(h, &mut wire, (7735, 7735), &[]).await?;
+
+    // Not stageable, and still alone before its `Sync`.
+    for (sql, tag) in [
+        (
+            "CREATE INDEX slow_idx ON pk_items USING gin (label)",
+            "CREATE INDEX",
+        ),
+        ("DROP INDEX slow_idx", "DROP INDEX"),
+    ] {
+        wire.run(sql).sync().send_slowly().await?;
+        expect(
+            sql,
+            &wire.read_until_ready().await?,
+            &format!("1 2 C({tag}) Z(I)"),
+        )?;
+    }
+    Ok(())
+}
+
+const COPY: &str = "COPY pk_items (id, val, label) FROM STDIN";
+
+/// `COPY FROM STDIN` is one more statement of its group: it answers without a
+/// `Flush` or `Sync`, publishes at `Sync`, and statements can follow it.
+async fn copy_joins_the_group(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    let before = h.authoritative_snapshot().await?;
+    // What the group inserts before the COPY, copies, and inserts after it.
+    for (first, copied, last, answer, expected) in [
+        (Some(7741), 7741, None, "E(23505)", &[][..]),
+        (None, 7741, Some(7741), "C(COPY 1) 1 2 E(23505)", &[][..]),
+        (None, 7741, None, "C(COPY 1)", &[7741][..]),
+        (
+            Some(7742),
+            7743,
+            Some(7744),
+            "C(COPY 1) 1 2 C(INSERT 0 1)",
+            &[7741, 7742, 7743, 7744][..],
+        ),
+    ] {
+        if let Some(id) = first {
+            expect("before COPY", &wire.insert(id).flush(3).await?, INSERTED)?;
+        }
+        wire.run(COPY).send().await?;
+        expect("COPY", &wire.read(3).await?, "1 2 G")?;
+        // Clients may send a `Sync` with the `Execute`; COPY ignores it.
+        wire.sync()
+            .copy_data(&format!("{copied}\t1\tcopy\n"))
+            .copy_done();
+        if let Some(id) = last {
+            wire.insert(id);
+        }
+        expect("CopyDone", &wire.finish().await?, &format!("{answer} Z(I)"))?;
+        if expected.is_empty() {
+            ensure!(
+                h.authoritative_snapshot().await? == before,
+                "{answer}: the failed group left metadata or files behind"
+            );
+        }
+        expect_ids(h, &mut wire, (7741, 7744), expected).await?;
+    }
+
+    wire.run(COPY).copy_data("7745\t1\tcopy\n").copy_done();
+    let transcript = wire.flush(4).await?;
+    expect("staged COPY", &transcript, "1 2 G C(COPY 1)")?;
+    let peer = ids(&h.lake, 7745, 7745).await?;
+    ensure!(peer.is_empty(), "COPY published before Sync: {peer:?}");
+    drop(wire);
+    let mut wire = Wire::connect(h).await?;
+    expect_ids(h, &mut wire, (7745, 7745), &[]).await
+}
+
+/// LakeSoul cannot roll back `TRUNCATE` or index DDL. Alone before its `Sync`
+/// such a statement runs as it always did. In a longer group, or before a
+/// `Flush`, more could follow and fail: it is refused and the group is rolled
+/// back.
+async fn unstaged_statements_run_alone(h: &Harness) -> Result<()> {
+    const INDEX: &str = "CREATE INDEX pipeline_idx ON pk_items USING gin (label)";
+    let mut wire = Wire::connect(h).await?;
+    expect(
+        "CREATE INDEX",
+        &wire.run(INDEX).finish().await?,
+        "1 2 C(CREATE INDEX) Z(I)",
+    )?;
+    // Some drivers close the portal in the same write.
+    let transcript = wire
+        .run("DROP INDEX pipeline_idx")
+        .close(b'P', "")
+        .finish()
+        .await?;
+    expect("DROP INDEX", &transcript, "1 2 C(DROP INDEX) 3 Z(I)")?;
+
+    let before = h.authoritative_snapshot().await?;
+    // `Execute` refuses `TRUNCATE`. `Parse` already refuses index DDL, once the
+    // group has a transaction.
+    for (sql, refused) in [
+        ("TRUNCATE TABLE pk_items", "1 2 E(0A000)"),
+        (INDEX, "E(0A000)"),
+    ] {
+        let transcript = wire.insert(7751).run(sql).insert(7752).finish().await?;
+        expect(sql, &transcript, &format!("{INSERTED} {refused} Z(I)"))?;
+        let transcript = wire.run(sql).insert(7751).finish().await?;
+        expect(sql, &transcript, "1 2 E(0A000) Z(I)")?;
+    }
+    // An invalid `Close` fails, so it cannot be passed over to find `Sync`.
+    wire.run("TRUNCATE TABLE pk_items").close(b'x', "");
+    let transcript = wire.finish().await?;
+    expect("invalid Close", &transcript, "1 2 E(0A000) Z(I)")?;
+    let transcript = wire.run("TRUNCATE TABLE pk_items").flush(3).await?;
+    expect("Flush is not Sync", &transcript, "1 2 E(0A000)")?;
+    expect("its Sync", &wire.finish().await?, "Z(I)")?;
+    ensure!(
+        h.authoritative_snapshot().await? == before,
+        "a refused group left metadata or files behind"
+    );
+    expect(
+        "TRUNCATE",
+        &wire.run("TRUNCATE TABLE pk_items").finish().await?,
+        "1 2 C(TRUNCATE TABLE) Z(I)",
+    )?;
+    let left: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM pk_items", &[])
+        .await?
+        .get(0);
+    ensure!(left == 0, "TRUNCATE left {left} rows");
+    Ok(())
+}

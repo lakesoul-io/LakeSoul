@@ -344,9 +344,10 @@ pub struct ExecutionState {
     /// `Execute` that fetches it, so a resumed portal cannot start the result
     /// limits over.
     produced: ResultBudget,
-    /// Whether this execution ever produced a row stream. A statement that
-    /// answered without one (`SET`, a transaction command) is over as soon as
-    /// its response was sent, and only the caller knows that.
+    /// Whether this execution fetches from a row stream, which a resumed portal
+    /// inherits. A statement that answered without one (`SET`, a transaction
+    /// command) is over as soon as its response was sent, and only the caller
+    /// knows that.
     stream_started: AtomicBool,
     /// The outcome the execution that ran last ended its result on, while the
     /// rows of that result are on their way to the client. The report is
@@ -484,7 +485,12 @@ impl ExecutionState {
         // started); report it before replacing it.
         self.finish(StatementOutcome::Completed);
         *self.report.lock() = Some(StatementReport::new(Arc::clone(&self.identity)));
-        self.stream_started.store(false, Ordering::Relaxed);
+        // A suspended portal goes on with the stream it has: pgwire fetches from
+        // it without asking the handler again. Only a stream that already ended
+        // has nothing left that could end this execution.
+        if self.result_ended() {
+            self.stream_started.store(false, Ordering::Relaxed);
+        }
         self.arm(timeout);
         Ok(())
     }
@@ -718,6 +724,11 @@ impl QueryCancellation {
         self.server.effective_timeout(statement_timeout(client))
     }
 
+    /// The statement this connection is running, when one is in flight.
+    pub fn running(&self) -> Option<Arc<ExecutionState>> {
+        self.current.lock().clone()
+    }
+
     /// The statement a portal is currently executing, when one exists.
     pub fn execution_for(&self, portal: &str) -> Option<Arc<ExecutionState>> {
         self.portals.lock().get(portal).cloned()
@@ -750,6 +761,12 @@ impl QueryCancellation {
             self.finish_execution(&state);
             state.end(StatementOutcome::Abandoned);
         }
+    }
+
+    /// Forgets a portal whose statement goes on without it: a `COPY` keeps its
+    /// execution until its data has ended.
+    pub fn detach_portal(&self, portal: &str) {
+        self.portals.lock().remove(portal);
     }
 
     /// Forgets a prepared statement pgwire has closed or replaced: nothing

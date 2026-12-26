@@ -19,34 +19,48 @@
 //! Responses that mix rows and control frames go through [`ControlWriter`],
 //! which applies the cleanup deadline to the control frames alone.
 
+use std::collections::VecDeque;
 use std::io::{Error as IoError, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire::api::cancel::CancelHandler;
 use datafusion_postgres::pgwire::api::copy::CopyHandler;
 use datafusion_postgres::pgwire::api::query::send_ready_for_query;
 use datafusion_postgres::pgwire::api::{
-    ClientInfo, ErrorHandler, PgWireConnectionState, PgWireServerHandlers,
+    ClientInfo, DEFAULT_NAME, ErrorHandler, PgWireConnectionState, PgWireServerHandlers,
 };
 use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::PgWireFrontendMessage;
+use datafusion_postgres::pgwire::messages::extendedquery::{
+    TARGET_TYPE_BYTE_PORTAL, TARGET_TYPE_BYTE_STATEMENT,
+};
 use datafusion_postgres::pgwire::tokio::TlsAcceptor;
 use datafusion_postgres::pgwire::tokio::server::{
     negotiate_tls, process_error, process_message,
 };
 use datafusion_postgres::{TcpKeepalive, set_tcp_keepalive};
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, Stream, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 use tracing::{debug, info, warn};
+
+use crate::cancel::with_cancellation;
+use crate::server::connection_session;
+use crate::transaction::{
+    PipelineStart, abort_implicit_transaction, begin_pipeline, pipeline_start,
+};
 
 mod control;
 
 pub(crate) use control::ControlWriter;
 
 const STARTUP_TIMEOUT_MILLIS: u64 = 60_000;
+
+/// Messages [`sync_is_next`] reads ahead at most.
+const MAX_READ_AHEAD: usize = 8;
 
 /// Counts cleanup phases that exceeded the transport cleanup deadline.
 pub const TRANSPORT_CLEANUP_TIMEOUT_TOTAL: &str =
@@ -234,6 +248,69 @@ where
     }
 }
 
+/// Whether the message after an `Execute` is the `Sync` that ends its group.
+/// A valid `Close` is skipped, because some drivers close the portal before
+/// `Sync` and it cannot fail. Returns `None` if the connection ends first.
+///
+/// The messages read here stay in `read_ahead` for the connection loop.
+async fn sync_is_next<S, E>(
+    messages: &mut S,
+    read_ahead: &mut VecDeque<PgWireFrontendMessage>,
+) -> Option<bool>
+where
+    S: Stream<Item = Result<PgWireFrontendMessage, E>> + Unpin,
+{
+    for index in 0..MAX_READ_AHEAD {
+        if index == read_ahead.len() {
+            read_ahead.push_back(messages.next().await?.ok()?);
+        }
+        match &read_ahead[index] {
+            PgWireFrontendMessage::Close(close)
+                if matches!(
+                    close.target_type,
+                    TARGET_TYPE_BYTE_PORTAL | TARGET_TYPE_BYTE_STATEMENT
+                ) => {}
+            PgWireFrontendMessage::Sync(_) => return Some(true),
+            _ => return Some(false),
+        }
+    }
+    Some(false)
+}
+
+/// Opens the implicit transaction of a pipeline if executing `portal` starts
+/// one. Returns `false` if the connection ends first.
+async fn start_pipeline<C, E>(
+    client: &mut C,
+    read_ahead: &mut VecDeque<PgWireFrontendMessage>,
+    portal: &str,
+) -> PgWireResult<bool>
+where
+    C: HookClient + Stream<Item = Result<PgWireFrontendMessage, E>> + Unpin,
+{
+    match pipeline_start(client, portal) {
+        PipelineStart::No => return Ok(true),
+        PipelineStart::Now => {}
+        PipelineStart::UnlessAlone => {
+            // To the client the statement is running, so a cancel request has
+            // to find it. Waiting for the client uses no statement slot, and
+            // `statement_timeout` starts with the work.
+            let session = connection_session(client)?;
+            let waiting = session.cancellation.begin_statement(None, None)?;
+            waiting.discard();
+            let next =
+                with_cancellation(&waiting, sync_is_next(client, read_ahead)).await;
+            session.cancellation.finish_execution(&waiting);
+            match next.map_err(|interruption| interruption.error())? {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => return Ok(false),
+            }
+        }
+    }
+    begin_pipeline(client).await?;
+    Ok(true)
+}
+
 async fn serve_connection<H>(
     tcp_socket: TcpStream,
     tls_acceptor: Option<TlsAcceptor>,
@@ -266,9 +343,12 @@ where
     let copy_handler = handlers.copy_handler();
     let cancel_handler = handlers.cancel_handler();
     let error_handler = handlers.error_handler();
+    let mut read_ahead = VecDeque::new();
 
     loop {
-        let message = if matches!(
+        let message = if let Some(message) = read_ahead.pop_front() {
+            Some(Ok(message))
+        } else if matches!(
             socket.state(),
             PgWireConnectionState::AwaitingStartup
                 | PgWireConnectionState::AuthenticationInProgress
@@ -287,14 +367,34 @@ where
         if matches!(message, PgWireFrontendMessage::Terminate(_)) {
             break;
         }
-        let is_extended_query = match socket.state() {
+        // After an error, an extended-query message skips to `Sync`. `Sync`
+        // itself has nothing to skip: its error is followed by ReadyForQuery.
+        let skips_to_sync = match socket.state() {
             PgWireConnectionState::CopyInProgress(is_extended_query) => is_extended_query,
-            _ => message.is_extended_query(),
+            _ => {
+                message.is_extended_query()
+                    && !matches!(message, PgWireFrontendMessage::Sync(_))
+            }
         };
+        let started = match &message {
+            PgWireFrontendMessage::Execute(execute)
+                if matches!(socket.state(), PgWireConnectionState::ReadyForQuery) =>
+            {
+                let portal = execute.name.as_deref().unwrap_or(DEFAULT_NAME);
+                start_pipeline(&mut socket, &mut read_ahead, portal).await
+            }
+            _ => Ok(true),
+        };
+        if matches!(started, Ok(false)) {
+            break;
+        }
+        // pgwire discards what follows an extended COPY until `Sync`, although
+        // the group goes on after `CopyDone`, so that path is handled here too.
         // pgwire writes directly to Framed in just two dispatch paths. Keep
         // cancellation and COPY execution outside the deadline, bounding only
         // the dedicated socket close and simple COPY's final ReadyForQuery.
         let result = match (socket.state(), message) {
+            _ if let Err(error) = started => Err(error),
             (_, PgWireFrontendMessage::CancelRequest(cancel)) => {
                 cancel_handler.on_cancel_request(cancel).await;
                 run_with_cleanup(Some(&control), async {
@@ -305,13 +405,14 @@ where
                 break;
             }
             (
-                PgWireConnectionState::CopyInProgress(false),
+                PgWireConnectionState::CopyInProgress(is_extended_query),
                 PgWireFrontendMessage::CopyDone(done),
             ) => {
                 let result = copy_handler.on_copy_done(&mut socket, done).await;
                 // As in pgwire, leave COPY even on failure before process_error.
                 socket.set_state(PgWireConnectionState::ReadyForQuery);
                 match result {
+                    Ok(()) if is_extended_query => Ok(()),
                     Ok(()) => {
                         let status = socket.transaction_status();
                         run_with_cleanup(
@@ -340,6 +441,11 @@ where
         match result {
             Ok(()) => {}
             Err(mut error) => {
+                // The error ends an implicit transaction here, not at `Sync`:
+                // its locks and files must not wait for the client.
+                if !control.force_close_requested() {
+                    abort_implicit_transaction(&mut socket).await;
+                }
                 error_handler.on_error(&socket, &mut error);
                 let is_fatal = error.is_fatal();
                 if control.force_close_requested() {
@@ -347,7 +453,7 @@ where
                     break;
                 }
                 let processed = run_with_cleanup(Some(&control), async {
-                    process_error(&mut socket, error, is_extended_query)
+                    process_error(&mut socket, error, skips_to_sync)
                         .await
                         .map_err(PgWireError::from)
                 })

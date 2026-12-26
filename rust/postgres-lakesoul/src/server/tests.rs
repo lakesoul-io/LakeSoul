@@ -1878,6 +1878,73 @@ async fn a_suspended_portal_holds_its_slot() {
     assert!(!state.cancellation.cancel(), "nothing is in flight");
 }
 
+/// Resuming a portal does not end its statement: every page keeps the slot, and
+/// whatever ends the result returns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_portal_keeps_its_slot_until_its_result_ends() {
+    let factory = test_factory().await;
+    let router = LakeSoulQueryRouter::new();
+    for ending in ["drain", "drain and execute again", "close", "result limit"] {
+        let mut client = MockClient::new();
+        let limits = Limits {
+            max_queries_per_user: 1,
+            max_result_rows: if ending == "result limit" { 2 } else { 0 },
+            ..Limits::default()
+        };
+        let state =
+            attach_session_with_limits(&factory, &mut client, "user_a", limits).await;
+        router
+            .on_parse(&mut client, unnamed_parse(THREE_ROWS))
+            .await
+            .expect("parse");
+        router
+            .on_bind(&mut client, unnamed_bind())
+            .await
+            .expect("bind");
+        for page in 1..=2 {
+            router
+                .on_execute(&mut client, Execute::new(None, 1))
+                .await
+                .expect("a page");
+            assert_eq!(sent_data_rows(&client), page);
+            assert!(
+                state.cancellation.begin_statement(None, None).is_err(),
+                "{ending}: page {page} gave the slot back"
+            );
+        }
+        let rest = Execute::new(None, 0);
+        match ending {
+            "close" => router
+                .on_close(&mut client, Close::new(TARGET_TYPE_BYTE_PORTAL, None))
+                .await
+                .expect("close"),
+            "result limit" => {
+                router
+                    .on_execute(&mut client, rest)
+                    .await
+                    .expect_err("the third row passes the result limit");
+            }
+            _ => {
+                router
+                    .on_execute(&mut client, rest)
+                    .await
+                    .expect("the last page");
+                if ending != "drain" {
+                    router
+                        .on_execute(&mut client, Execute::new(None, 0))
+                        .await
+                        .expect("a finished portal has no more rows");
+                }
+                assert_eq!(sent_data_rows(&client), 3, "{ending}");
+            }
+        }
+        state
+            .cancellation
+            .begin_statement(None, None)
+            .unwrap_or_else(|error| panic!("{ending} kept the slot: {error}"));
+    }
+}
+
 /// A statement the server cancels must give its slot back: otherwise a
 /// connection would be stuck at its own limit until it disconnects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

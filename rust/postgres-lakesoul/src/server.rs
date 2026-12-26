@@ -485,8 +485,10 @@ impl LakeSoulQueryRouter {
         // `ReadyForQuery` and no further statement runs.
         let mut copy_started = false;
         // A multi-statement message outside an explicit block runs in one
-        // implicit transaction (PostgreSQL's simple-query rule).
-        let mut implicit = false;
+        // implicit transaction, which ends with it (PostgreSQL's simple-query
+        // rule). A single statement only joins the implicit transaction of an
+        // unfinished pipeline, which stays open until `Sync`.
+        let mut ends_implicit_block = false;
         let mut outcome: PgWireResult<()> = async {
             // `RESET TIME ZONE` is a multi-word PostgreSQL parameter name that
             // sqlparser cannot parse; a single-statement form is rewritten
@@ -535,6 +537,7 @@ impl LakeSoulQueryRouter {
             // contain DDL: the metadata commit cannot be rolled back by the
             // implicit batch (DDL is staged only in explicit blocks).
             crate::ddl::refuse_ddl_in_batch(&statements)?;
+            ends_implicit_block = statements.len() > 1;
             // PostgreSQL applies a `SET LOCAL` in such a batch to the rest of
             // its implicit block; open that block before running statements.
             // Messages with explicit transaction control keep their own
@@ -563,7 +566,6 @@ impl LakeSoulQueryRouter {
                         )
                         .await;
                         crate::transaction::begin_implicit_block(&state, client)?;
-                        implicit = true;
                         transaction_status = client.transaction_status();
                     }
                 }
@@ -677,14 +679,15 @@ impl LakeSoulQueryRouter {
                     if let Err(error) = sent {
                         execution.end_after_send(StatementOutcome::Failed);
                         state.cancellation.finish_execution(&execution);
+                        if is_copy_in {
+                            crate::copy_in::discard_copy(client);
+                        }
                         return Err(error);
                     }
                     if is_copy_in {
                         // The client now streams CopyData; pgwire owns the
                         // state transition and sends `ReadyForQuery` after
-                        // `CopyDone`.
-                        execution.end_after_send(StatementOutcome::Completed);
-                        state.cancellation.finish_execution(&execution);
+                        // `CopyDone`. The copy ends the statement.
                         client.set_state(PgWireConnectionState::CopyInProgress(false));
                         copy_started = true;
                         break;
@@ -732,21 +735,13 @@ impl LakeSoulQueryRouter {
             execution.discard();
             state.cancellation.finish_execution(&execution);
         }
-        if implicit {
-            if outcome.is_ok() && !failed {
-                if let Err(error) =
-                    crate::transaction::commit_implicit_block(client).await
-                {
-                    outcome = Err(error);
-                }
-            } else if let Err(error) =
-                crate::transaction::rollback_implicit_block(client).await
-            {
-                tracing::warn!(%error, "rolling back the implicit batch transaction failed");
-            }
-            transaction_status = client.transaction_status();
-        }
         client.set_transaction_status(transaction_status);
+        if outcome.is_err() || failed {
+            crate::transaction::abort_implicit_transaction(client).await;
+        } else if ends_implicit_block {
+            outcome = crate::transaction::finish_implicit_block(client).await;
+        }
+        let transaction_status = client.transaction_status();
         // A failed statement can change settings too: a `COMMIT` that fails
         // restores the block's. The statement's own error comes first if the
         // connection is gone.
@@ -2164,15 +2159,22 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             Err(interruption) => {
                 execution.end(interruption.outcome());
                 release_portal(client, &state.cancellation, &portal, &execution);
+                crate::copy_in::discard_copy(client);
                 return Err(interruption.error());
             }
         };
+        // A `COPY` that waits for its data is still running: it keeps the slot,
+        // the token and the deadline, and ends the execution itself.
+        let copying = result.is_ok()
+            && matches!(client.state(), PgWireConnectionState::CopyInProgress(_));
         // The execution is over (a suspended portal runs nothing until the next
         // `Execute`), so a cancel request arriving now must not reach this
         // portal's token. A suspended portal keeps its statement - and its
         // slot: it still holds rows - until its result ends, is closed, or the
         // connection goes away.
-        state.cancellation.finish_execution(&execution);
+        if !copying {
+            state.cancellation.finish_execution(&execution);
+        }
         if result.is_ok()
             && std::mem::take(&mut *recovered_block(client).0.lock())
             && client.transaction_status() == TransactionStatus::Error
@@ -2185,7 +2187,8 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             // keeps that ending, a completed one takes the failure.
             execution.end_after_send(StatementOutcome::Failed);
             release_portal(client, &state.cancellation, &portal, &execution);
-        } else if !execution.ran_a_stream() {
+            crate::copy_in::discard_copy(client);
+        } else if !execution.ran_a_stream() && !copying {
             // A response without rows (`SET`, a transaction command) has no
             // stream to end the statement, so the `Execute` that sent it does:
             // otherwise a named portal would hold the connection's statement
@@ -2199,6 +2202,23 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             // reported, and the collection - which can run far ahead of that
             // client - does not free the connection's quota early.
             execution.end_after_send(StatementOutcome::Completed);
+        }
+        let completed = result.is_ok()
+            && matches!(
+                client.portal_store().get_portal(&portal),
+                Some(pgwire::api::store::Entry::Value(portal))
+                    if crate::transaction::is_unstarted(&portal)
+            );
+        if completed {
+            // pgwire leaves a portal without rows in its initial state, so
+            // another `Execute` would run the statement again. PostgreSQL
+            // never does. A running COPY keeps its execution until it ends.
+            client.portal_store().rm_portal(&portal);
+            if copying {
+                state.cancellation.detach_portal(&portal);
+            } else {
+                state.cancellation.forget_portal(&portal);
+            }
         }
         result
     }
@@ -2232,8 +2252,10 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         writer.finish(sent).await
     }
 
-    /// `Sync` ends the implicit transaction and lets pgwire drop the unnamed
-    /// portal, so its statement goes with it.
+    /// `Sync` commits the implicit transaction and lets pgwire drop the unnamed
+    /// portal, so its statement goes with it. The commit can fail; the error
+    /// then takes the place of `on_sync`, and the connection loop follows it
+    /// with `ReadyForQuery`.
     async fn on_sync<C>(&self, client: &mut C, message: PgSync) -> PgWireResult<()>
     where
         C: ClientInfo
@@ -2248,8 +2270,12 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         let state = connection_session(client)?;
         state.cancellation.forget_portal(DEFAULT_NAME);
         let mut writer = ControlWriter::new(client);
+        let committed = crate::transaction::finish_implicit_block(&mut writer).await;
         report_changes(&mut writer).await?;
-        let sent = state.service.on_sync(&mut writer, message).await;
+        let sent = match committed {
+            Ok(()) => state.service.on_sync(&mut writer, message).await,
+            Err(error) => Err(error),
+        };
         writer.finish(sent).await
     }
 
@@ -2502,6 +2528,13 @@ impl ErrorHandler for LoggingErrorHandler {
     {
         if let Ok(session) = connection_session(client) {
             crate::transaction::abort_metadata(&session);
+        }
+        if let PgWireError::PortalNotFound(name) = error {
+            // pgwire reports the SQLSTATE of a missing prepared statement.
+            *error = sqlstate_error(
+                &SqlState::INVALID_CURSOR_NAME,
+                format!("portal \"{name}\" does not exist"),
+            );
         }
         warn!("Sending error: {error}")
     }

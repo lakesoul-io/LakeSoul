@@ -20,6 +20,10 @@ mod metadata_faults;
 #[path = "support/write_race.rs"]
 mod write_race;
 
+/// Raw wire client shared by the pipeline and session lifecycle contracts.
+#[path = "contracts/pipeline_wire.rs"]
+mod pipeline_wire;
+
 #[path = "contracts/acl_contract.rs"]
 mod acl_contract;
 
