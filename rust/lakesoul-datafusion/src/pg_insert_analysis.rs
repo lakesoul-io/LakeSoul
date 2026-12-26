@@ -28,14 +28,15 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use arrow::array::AsArray;
 use arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::{DFSchema, DFSchemaRef};
+use datafusion::common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::{
-    Expr, ExprWithAlias, Ident, Insert, ObjectName, Query, SelectItem, SetExpr,
-    Statement, Value, Values,
+    ArrayElemTypeDef, DataType as SqlDataType, Expr, ExprWithAlias, Ident, Insert,
+    ObjectName, Query, SelectItem, SetExpr, Statement, Value, Values,
 };
 
 use crate::pg_assignment::{self, AssignmentError};
@@ -46,6 +47,8 @@ pub const UNDEFINED_COLUMN: &str = "42703";
 pub const DUPLICATE_COLUMN: &str = "42701";
 /// SQLSTATE `syntax_error` (source/target column count mismatch).
 pub const SYNTAX_ERROR: &str = "42601";
+/// SQLSTATE `undefined_parameter`.
+pub const UNDEFINED_PARAMETER: &str = "42P02";
 /// SQLSTATE `feature_not_supported`.
 pub const FEATURE_NOT_SUPPORTED: &str = "0A000";
 
@@ -456,6 +459,129 @@ fn check_array_item(item: &Expr, element: &Field) -> Option<Result<(), Assignmen
     }
 }
 
+/// Check bound parameters against the declared length of the `varchar(n)` or
+/// `char(n)` column, or array element, they are inserted into.
+///
+/// [`analyse`] applies this rule to literals; a parameter has no value until
+/// the statement executes. Only cells of a `VALUES` source are checked: its
+/// rows are always proposed for insertion, while a `SELECT` source may filter
+/// out every row that carries the parameter.
+pub fn check_bound_values(
+    insert: &Insert,
+    schema: &Schema,
+    params: &ParamValues,
+) -> Result<(), InsertAnalysisError> {
+    let Some(values) = insert
+        .source
+        .as_deref()
+        .filter(|query| query.limit_clause.is_none() && query.fetch.is_none())
+        .and_then(values)
+    else {
+        return Ok(());
+    };
+    for (position, index) in resolve_targets(insert, schema)?.into_iter().enumerate() {
+        let column = schema.field(index);
+        let limited = match column.data_type() {
+            DataType::List(element) => element,
+            _ => column,
+        };
+        if !has_character_length(limited) {
+            continue;
+        }
+        for expr in values
+            .rows
+            .iter()
+            .filter_map(|row| row.content.get(position))
+        {
+            check_bound_expr(expr, limited, params)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_character_length(field: &Field) -> bool {
+    let metadata = field.metadata();
+    metadata.contains_key("pg.typmod")
+        && matches!(
+            metadata.get("pg.type").map(String::as_str),
+            Some("varchar" | "bpchar")
+        )
+}
+
+/// Check every parameter `expr` stores as text limited by `target`.
+fn check_bound_expr(
+    expr: &Expr,
+    target: &Field,
+    params: &ParamValues,
+) -> Result<(), InsertAnalysisError> {
+    match expr {
+        Expr::Nested(inner) => check_bound_expr(inner, target, params),
+        // Drivers spell the type of a text parameter without a length. A cast
+        // to `varchar(n)` truncates in PostgreSQL and is not an assignment.
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } if is_unlimited_text(data_type) => check_bound_expr(inner, target, params),
+        Expr::Array(array) => array
+            .elem
+            .iter()
+            .try_for_each(|item| check_bound_expr(item, target, params)),
+        Expr::Value(value) => {
+            let Value::Placeholder(id) = &value.value else {
+                return Ok(());
+            };
+            let bound = params.get_placeholders_with_values(id).map_err(|error| {
+                InsertAnalysisError {
+                    sqlstate: UNDEFINED_PARAMETER,
+                    message: error.strip_backtrace(),
+                }
+            })?;
+            check_character_length(&bound.value, target).map_err(Into::into)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a cast to `data_type`, a string type or an array of one, keeps every
+/// character of its input.
+fn is_unlimited_text(data_type: &SqlDataType) -> bool {
+    match data_type {
+        SqlDataType::Text
+        | SqlDataType::Varchar(None)
+        | SqlDataType::CharacterVarying(None) => true,
+        SqlDataType::Array(ArrayElemTypeDef::SquareBracket(element, _)) => {
+            is_unlimited_text(element)
+        }
+        _ => false,
+    }
+}
+
+fn check_character_length(
+    value: &ScalarValue,
+    target: &Field,
+) -> Result<(), AssignmentError> {
+    let check = |text: &str| {
+        pg_assignment::check_literal(pg_assignment::Literal::String(text), target)
+    };
+    match value {
+        ScalarValue::List(list) => {
+            let elements = list.values();
+            if let Some(texts) = elements.as_string_opt::<i32>() {
+                texts.iter().flatten().try_for_each(check)
+            } else if let Some(texts) = elements.as_string_view_opt() {
+                texts.iter().flatten().try_for_each(check)
+            } else {
+                Ok(())
+            }
+        }
+        value => match value.try_as_str().flatten() {
+            Some(text) => check(text),
+            None => Ok(()),
+        },
+    }
+}
+
 /// The type an individual `VALUES` expression carries before the target
 /// column supplies its context, or `None` when the expression cannot be typed
 /// on its own (for example an unresolved parameter).
@@ -617,6 +743,77 @@ mod tests {
         analyse_sql(sql, &schema_with_n(DataType::Int64))
             .await
             .expect_err("expected the INSERT source to be rejected")
+    }
+
+    fn length_limited_schema() -> Schema {
+        let metadata = std::collections::HashMap::from(
+            [("pg.type", "varchar"), ("pg.typmod", "8")]
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        let limited = |name: &str| {
+            Field::new(name, DataType::Utf8, true).with_metadata(metadata.clone())
+        };
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            limited("v"),
+            Field::new("a", DataType::List(limited("item").into()), true),
+        ])
+    }
+
+    fn check_bound(sql: &str, value: ScalarValue) -> Option<&'static str> {
+        let params = ParamValues::from(vec![value]);
+        check_bound_values(&insert(sql), &length_limited_schema(), &params)
+            .err()
+            .map(|error| error.sqlstate)
+    }
+
+    #[test]
+    fn bound_values_must_fit_the_declared_length() {
+        let text = |value: &str| ScalarValue::Utf8(Some(value.to_string()));
+        for sql in [
+            "INSERT INTO t (id, v) VALUES (1, 'ok'), (2, $1)",
+            "INSERT INTO t (v, id) VALUES ($1::VARCHAR, 1)",
+            "INSERT INTO t VALUES (1, NULL, ARRAY['ok', $1])",
+        ] {
+            assert_eq!(check_bound(sql, text("éééé")), None, "{sql}");
+            assert_eq!(
+                check_bound(sql, text("abcde")),
+                Some(pg_assignment::STRING_DATA_RIGHT_TRUNCATION),
+                "{sql}"
+            );
+        }
+        let array = |last: &str| {
+            ScalarValue::List(ScalarValue::new_list_nullable(
+                &[text("ab"), ScalarValue::Utf8(None), text(last)],
+                &DataType::Utf8,
+            ))
+        };
+        for value in [
+            "$1",
+            "$1::text[]",
+            "$1::VARCHAR[]",
+            "$1::character varying[]",
+        ] {
+            let sql = format!("INSERT INTO t (id, a) VALUES (1, {value})");
+            assert_eq!(check_bound(&sql, array("éééé")), None, "{sql}");
+            assert_eq!(
+                check_bound(&sql, array("abcde")),
+                Some(pg_assignment::STRING_DATA_RIGHT_TRUNCATION),
+                "{sql}"
+            );
+        }
+    }
+
+    /// The parameter may only reach rows the query filters out.
+    #[test]
+    fn bound_values_of_a_filtering_source_are_not_checked() {
+        for sql in [
+            "INSERT INTO t (id, v) SELECT 1, $1 WHERE false",
+            "INSERT INTO t (id, v) VALUES (1, $1) LIMIT 0",
+        ] {
+            let value = ScalarValue::Utf8(Some("abcde".to_string()));
+            assert_eq!(check_bound(sql, value), None, "{sql}");
+        }
     }
 
     /// A boolean row must not become `1` just because another row of the same

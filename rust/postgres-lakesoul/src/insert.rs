@@ -291,6 +291,7 @@ impl QueryHook for InsertStatementHook {
                         {
                             return Err(stale_upsert_error(&table_name));
                         }
+                        check_bound_values(insert, &planned.plan, params)?;
                         let returning = upsert_returning_rows(
                             insert,
                             &planned,
@@ -319,6 +320,7 @@ impl QueryHook for InsertStatementHook {
                     } else {
                         logical_plan.clone()
                     };
+                    check_bound_values(insert, &write_plan, params)?;
                     let write_plan = bind_insert(write_plan, params)?;
                     let write_plan = crate::policy_rules::guard_insert(
                         session_context,
@@ -1919,6 +1921,19 @@ async fn execute_write(
     }
     let (rows, tag) = execute_insert_plan(write_plan, session_context).await?;
     Ok((rows, tag, returning))
+}
+
+/// Apply the literal length rules to bound values, now that they are known.
+fn check_bound_values(
+    insert: &Insert,
+    plan: &LogicalPlan,
+    params: &ParamValues,
+) -> PgWireResult<()> {
+    let LogicalPlan::Dml(dml) = plan else {
+        return Err(internal("the INSERT plan is not a DML node"));
+    };
+    pg_insert_analysis::check_bound_values(insert, &dml.target.schema(), params)
+        .map_err(insert_analysis_error)
 }
 
 fn bind_insert(plan: LogicalPlan, params: &ParamValues) -> PgWireResult<LogicalPlan> {
