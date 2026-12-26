@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-本页演示最小可用流程：建表时声明文本列、写入数据、通过 Daft/SQL 检索，以及手动重建。接口细节见 [API 参考](api.md)，参数见[配置](configuration.md)。
+本页演示最小可用流程：建表时声明文本列、写入数据、通过 Daft/SQL 检索，以及维护与重建。接口细节见 [API 参考](api.md)，参数见[配置](configuration.md)。
 
 ## 前置条件
 
@@ -55,6 +55,19 @@ docs = catalog.create_table(
 - `tokenizer`：英文通常用 `default`（需要英文词干时用 `en_stem`），中文用 `jieba`。
 - `with_positions=True` 支持短语查询；`stored=False` 表示不在索引里保存原文（原文仍从数据文件读取）。
 
+PostgreSQL 端点也可以直接用 DDL 声明文本索引：建表时设置 `text_index_columns` 属性，或在已有表上声明 `CREATE INDEX`。
+
+```sql
+-- PostgreSQL 端点：建表时声明
+CREATE TABLE docs (id BIGINT NOT NULL PRIMARY KEY, body TEXT)
+WITH (text_index_columns = '[{"column":"body","tokenizer":"jieba"}]');
+
+-- 或在已有表上声明文本索引
+CREATE INDEX docs_body_idx ON docs USING gin (body);
+```
+
+只有显式设置 `index_maintenance='deferred'` 时，`CREATE INDEX` 才只声明不构建；未设置或 `off` 时会在返回前同步构建已有数据。`CREATE INDEX`、`REINDEX TABLE` 与 `lakesoul_rebuild_index` 的完整语义见[索引管理](index-management.md)和[PostgreSQL 索引 DDL](../postgres/index-ddl.md#后台索引维护)。
+
 ## 2. 写入数据
 
 ```python
@@ -72,12 +85,14 @@ batch = pa.record_batch(
 docs.write_arrow(batch)
 ```
 
-`write_arrow` 只提交数据：自动文本维护由统一的 `lakesoul index_maintenance` 后台 worker 在提交后追平。`write_daft` 与 `write_ray` 行为一致，`auto_build_index` 仅为源码兼容保留。若没有 worker 且需要立即发布索引，可显式调用 `build_text_index()`：
+`write_arrow` 只提交数据：自动文本维护由统一的 `lakesoul index_maintenance` 后台进程在提交后追平。`write_daft` 与 `write_ray` 行为一致，`auto_build_index` 仅为源码兼容保留。若没有维护进程且需要立即发布索引，可显式调用 `build_text_index()`：
 
 ```python
 docs.write_arrow(batch)
-docs.build_text_index()  # 显式同步构建；后台 worker 同样会追平
+docs.build_text_index()  # 显式同步构建；统一维护进程同样会追平
 ```
+
+自动维护在 CDC base 证明有效时做增量追平；`build_text_index()` 等显式构建对 CDC 表始终全量重建。CDC 增量、显式全量与 `rebuild_mode=none` 的区别见[索引管理](index-management.md)。
 
 ## 3. 检索
 
@@ -110,6 +125,14 @@ LIMIT 5;
 - 有限 `LIMIT` 配合 `text_match` 时规划器会走索引候选路径；`ORDER BY text_score(...) DESC` 决定相关性顺序。
 - 也可以使用 `ORDER BY score DESC` 按投影别名排序。
 
+说明：
+
+- 普通查询（非显式 Tantivy 语法）的跨 bucket 分数使用查询级 live BM25 统计；`text_score` 可以投影，SQL 宽投影只物化 top-k 行，不再因此强制逐候选回表。
+- `ORDER BY text_score DESC` 的未分区单主键查询可走 index-only、宽投影、mutation 覆盖或 pending-tail；带残余谓词（在 `LIMIT` 前求值）、按非 `text_score` 排序、仅过滤且 pending bucket、`LIMIT+OFFSET > 10,000` 或分区 SQL 会回退精确校验/扫描。
+- 普通查询把自然语言按分词器切分为词项后做 OR；自然语言中的 `-`、`+`、括号、冒号按普通标点处理。只有显式语法（引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^`）才走查询解析器；引号短语需要 `with_positions=true`，且显式语法查询仍按 shard 本地统计（不参与查询级 live 统计）。
+
+详见[文本 SQL 参考](sql-reference.md)与[架构](architecture.md)。
+
 ### 通过 scan API
 
 需要纯 Python/Arrow 的全局 BM25 top-k 时，可以使用与 DataFusion SQL 相同语义的排序选项：
@@ -128,7 +151,7 @@ rows = (
 )
 ```
 
-排序模式会自动使用与 SQL `LIMIT` 相同的每 bucket 候选预算 `max(10 × limit, 100)`，返回按 BM25 降序（同分按主键升序）的全局 top-k；不显式请求 `text_search_scores=true` 时不会输出内部分数列。
+排序模式会自动使用与 SQL `LIMIT` 相同的每 bucket 候选预算 `max(10 × limit, 100)`，返回按 BM25 降序（同分按主键升序）的全局 top-k；不显式请求 `text_search_scores=true` 时不会输出内部分数列。多 bucket 普通查询在每 bucket 恰一个文本 shard 时使用查询级 live BM25 统计，否则回落 native 默认；显式语法仍按 shard 本地统计。`columns=("id",)` 的 Python 有序 scan 在覆盖证明成立时可走窄快路径；payload 投影回退校验，且 Python 有序 scan 不实现 pending-tail、不扫描未覆盖的活动文件，索引未追平时请等待维护追平或改用 SQL 有序查询。
 
 ```python
 # 低层候选模式：不排序，适合自定义合并
@@ -160,7 +183,7 @@ docs.write_arrow(
 )
 ```
 
-旧的索引 split 可能仍包含 `"lazy dog"` 的旧版本，但检索会对当前行文本做精确校验，所以旧文本不会返回；`"updated dog"` 可以正常命中。大量更新后，旧版本仍可能占用每个 bucket 的候选预算，可按需重建索引：
+旧索引项不会作为结果返回：SQL 健康快路径通过覆盖证明/mutation 链在 top-k 前过滤旧版本，回退路径对当前行做精确校验；索引追平后（满足条件的 SQL 有序普通查询还可通过 pending-tail 覆盖未追平的新文件）`"updated dog"` 可正常命中，Python 有序 scan 与 Daft 需等统一维护追平。大量更新或删除后，`rebuild_mode=auto` 会按 delta/base 或 mutation 陈旧比例自动 compaction；`rebuild_mode=none` 只关闭这种自动压缩，不阻止必要的修复性重建。因此通常不需要每次更新后手动重建；修改分词器/CDC change column 后需要立即生效，或想在维护窗口回收磁盘时，可显式重建：
 
 ```python
 # 从当前活跃数据文件重建所有 shard
@@ -170,12 +193,12 @@ docs.build_text_index(rebuild=True)
 docs.build_text_index(column="body", rebuild=True)
 ```
 
-也可以按分区重建，或使用模块级入口；见 [API 参考](api.md) 和[索引管理](index-management.md)。
+自动维护在 CDC base 证明有效时做增量追平（`cdc_delta` + mutation 链）；显式构建对 CDC 表始终全量重建。SQL 的宽投影/pending-tail 与 Python 有序 scan 的窄快路径边界见 [架构](architecture.md)；按分区重建或模块级入口见 [API 参考](api.md) 和[索引管理](index-management.md)。
 
 ## 下一步
 
 - [API 参考](api.md)：Python、scan、Daft、SQL 和 Rust crate 接口。
 - [配置](configuration.md)：构建参数、维护模式、缓存与读写选项。
-- [架构与缓存](architecture.md)：split 生命周期、查询/构建数据流和精确校验。
-- [文本 SQL 参考](sql-reference.md) 与[索引管理](index-management.md)。
-- [性能基准](benchmarks.md)：全量语料优化复测和参数建议。
+- [架构与缓存](architecture.md)：split 生命周期、构建/查询数据流和精确校验。
+- [文本 SQL 参考](sql-reference.md)、[索引管理](index-management.md)与 [PostgreSQL 索引 DDL](../postgres/index-ddl.md)。
+- [性能基准](benchmarks.md)：历史 T1–T8 口径与 T9 四入口复测。

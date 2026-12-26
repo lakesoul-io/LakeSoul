@@ -7,7 +7,7 @@ sidebar_label: 性能基准
 
 LakeSoul 的全文检索基于 **倒排索引**（Tantivy），随数据写入增量维护。每次写入都会在数据文件之外生成不可变的索引 *delta*；compaction 将它们合并成新的 split，并清除被删除行的索引项。检索时先取每个 split 的 BM25 top-k，按主键合并候选，再对候选行的当前文本做**精确校验**后才返回。本文记录用于量化该行为的 benchmark 套件、在真实检索语料上的实测结果，以及每个实验的结论。
 
-> **版本说明**：T1–T7 是此前在本地 NVMe 上完成的场景矩阵（100K/2M 文档子集，32 核），用于分析更新、重建、分词器和 SQL/网关路径。2026-12 对查询主键列解析、构建删除路径和 bundle 上传做了优化，并按生产表路径重测了端到端 Python scan / DataFusion SQL（真实 MinIO，主表 1 shard，4-bucket 对照）；详见 [T8 端到端复测](#t8--2026-12-端到端复测python-scan--datafusion-sqlminio)。两轮实验的机器、数据规模和访问路径不同，T1–T7 的绝对延迟不能直接横向比较。
+> **版本说明**：T1–T7 是此前在本地 NVMe 上完成的场景矩阵（100K/2M 文档子集，32 核），用于分析更新、重建、分词器和 SQL/网关路径。2026-12 对查询主键列解析、构建删除路径和 bundle 上传做了优化，并按生产表路径重测了端到端 Python scan / DataFusion SQL（真实 MinIO，主表 1 shard，4-bucket 对照）；详见 [T8 端到端复测](#t8--2026-12-端到端复测python-scan--datafusion-sqlminio)。2026-12-26 进一步在真实 MinIO 上完成 [T9 数据集级四入口真实 CDC 复测](#t9--2026-12-数据集级四入口真实-cdc-复测minio)：五个数据集串行、真实 insert/update/delete CDC、四个入口（含 ES 网关）、CDC 后查询与文本索引 compaction，并修复 mutation-backed 查询的 live BM25 统计口径。T1–T7 的机器、数据规模和访问路径与 T8/T9 不同，绝对延迟不能直接横向比较；T8 的部分统计量/CDC 描述已被后续实现取代，见 T9-9。
 
 Benchmark 由一个自包含的 Rust 场景执行器
 （`rust/lakesoul-datafusion/benches/text_index_bench.rs`）实现，由
@@ -28,6 +28,7 @@ Benchmark 由一个自包含的 Rust 场景执行器
 | **T6** | 端到端 DataFusion SQL | 通过 SQL 路径写入的吞吐，以及 `text_match` + `text_score` 查询延迟如何？ |
 | **T7** | 端到端 ES 网关 | 通过 Elasticsearch 兼容 HTTP API 的批量写入与 `_search` 表现如何？ |
 | **T8** | 端到端复测（Python scan / DataFusion SQL） | 经 Python SDK 写入并构建索引后，Python 有序 scan 与 DataFusion SQL 的真实端到端延迟、QPS、构建/RSS 及一致性如何？旧引擎级结果作为附录对照。 |
+| **T9** | 数据集级四入口真实 CDC 复测 | 真实 insert/update/delete CDC 与文本索引 compaction 下，Python native / DataFusion SQL / `pg_endpoint` / ES 网关的构建、维护、QPS/p50/p90/p99、得分、质量、RSS、一致性与资源释放如何？ |
 
 ## 测试环境
 
@@ -260,6 +261,8 @@ SQL 路径的质量与 scan API 一致，但延迟约为其 14 倍（117 ms 对 
 
 ### T8 — 2026-12 端到端复测：Python scan / DataFusion SQL（MinIO）
 
+> **历史口径提示（2026-12-26）**：T8 中“CDC 写会从完整活动快照重建受影响 shard”“按 shard 的 BM25 统计量”“额外谓词在 LIMIT 后求值”等描述已被后续实现取代；普通查询的统计口径、增量 CDC 与谓词下推更正见 [T9-9](#t9-9-对-t8-口径的更正与边界)。T8 数字保留为当时历史记录。
+
 > **口径说明**：此前 T8 直接调用 `lakesoul-text` 的 `PreparedTextIndex`/`write_split`（crate 级 harness），只衡量索引引擎内部路径，不能代表生产端到端延迟。本版按真实表路径重测：Python SDK 流式写入数据到 MinIO 并调用 `build_text_index()`；查询走 Python 有序 scan 与 DataFusion SQL，二者查同一张表、同一份索引。随后对查询执行链做了修复，并在满足精确覆盖条件时启用 index-only 快路径；旧引擎级结果保留在文末附录。
 
 **口径**：
@@ -371,16 +374,278 @@ SciFact 4b 的质量得分为 nDCG@10 0.660019、Recall@100 0.889222。
 2. **中文查询被解析为短语。** 当字段带位置索引时，Tantivy 会把不含空白的字面量转成短语查询，于是中文整句只能匹配包含该整句的文档。T2Retrieval 的 nDCG 只有 0.038、几乎没有候选；将普通查询文本按分词结果做 OR 组合后升到 0.642（recall@100 80.5%），与独立的 jieba BM25 基线一致。
 3. **自然语言查询被误判为显式语法。** 旧 `has_query_syntax` 把任意 `-`、`+`、括号、冒号、`*` 等字符都切到 QueryParser；SciFact/TREC-COVID 的 `COVID-19`、`0-dimensional`、`G-CSF`、`(SIDS)` 等被当作否定/短语/分组，nDCG 明显低于其他实现。2026-12-21 已改为只有明确语法形式才走 QueryParser，自然语言标点按普通文本分析；SciFact/TREC-COVID 的 nDCG 从 0.6269/0.4399 恢复到 0.6611/0.5702，详见 T8。
 
+### T9 — 2026-12 数据集级四入口真实 CDC 复测（MinIO）
+
+> **口径与历史说明**：T9 在真实 MinIO 上按数据集**串行**执行“构建 → 初始查询 → 真实 CDC（insert / update / delete）→ 统一维护追平 → 查询 → 文本索引 compaction → 查询 → 释放”的完整闭环，同时覆盖四个入口：Python native、DataFusion SQL、`pg_endpoint`、ES 兼容网关 `_search`。与 T1–T8 不同，T9 的每个数据集都使用启用了 CDC 的表（`use_cdc=true`、`lakesoul_cdc_change_column=op`）；共享表通过 Python SDK 写入真实 CDC ops，ES 表是另一张同样启用 CDC 的 LakeSoul 表，由 `_delete_by_query` + `_bulk` 应用等价变更。每个数据集结束后删除共享表、ES 表、MinIO 前缀与本地临时文件，并校验对象、表、维护队列与进程全部释放，再开始下一个数据集。
+>
+> T1–T8 仍是历史记录，其中的统计量、CDC 维护与谓词下推描述以 T9-9 的更正为准；T9 的数字与 T8 不可直接相减。
+
+#### T9 测试环境与表配置
+
+| 项目 | 值 |
+|---|---|
+| 机器 | Linux 5.15，16 核 CPU，60 GB 内存；单机本地 MinIO（`127.0.0.1:9000`）、PostgreSQL 14 元数据；未设置 cgroup 限额 |
+| 版本 | 分支 `feature/lakesoul-text-performance`，基线 `9a87ff476` + T9 live 统计修复；`lakesoul` / `lakesoul-es-gateway` / Python 扩展哈希见 T9 报告 |
+| 表布局 | 每数据集 1 个 hash bucket，单分区；共享表与 ES 表各一张，均启用 `use_cdc=true`、change column `op` |
+| 索引配置 | 英文 `default`、中文 `jieba`；`with_positions=false`、`stored=false`；`rebuild_mode=auto`、`max_delta_ratio=1.0` |
+| 初始写入 | Python `write_arrow` 写入 `op=insert`，随后显式 `build_text_index()`；ES 侧同语料经 `_bulk` 灌入，由统一维护构建索引 |
+| 查询形状 | top-100；单客户端顺序查询；每入口独立子进程；warmup 20 条（8.8M 数据集的 ES 为 5 条）；`k=100` |
+| 计时口径 | native/SQL/`pg_endpoint` 用 ID-only 计时遍（与 T8 及此前三入口基准一致）；ES `_search` 为端到端 HTTP 计时，包含候选检索/回表校验与 `_source`（本基准只请求 `source_id`），与 ID-only QPS 非同等工作量；另测得分投影，不计入 QPS |
+| 质量口径 | 基于 qrels 的 nDCG@10 / nDCG@100 / MRR@10 / Recall@100；与 native 的 top-10 顺序、top-100 集合、分数差对比 |
+| 维护口径 | 网关 `index_maintenance_executor=external`、`pg_endpoint --index-maintenance-executor external`；每个窗口由基准启动同一 `lakesoul index_maintenance` 进程并等待队列收敛，见下 |
+
+#### T9 负载：真实 CDC、查询采样与 compaction
+
+- **真实 CDC**：每个数据集按 `updates = min(max(500, n/10), 100000)`、`deletes = min(max(200, n/20), 25000)`、`inserts = min(max(200, n/20), 25000)` 生成真实 `insert` / `update` / `delete` 行；变更行避开被评测查询的 qrel 文档，避免质量变化混入“评测文档被删”。共享表经 Python writer 以 `op` 列写入；ES 表中 `update` 实现为 delete + insert，`delete` 为 delete，`insert` 为 insert，删除走 `_delete_by_query`，插入走 `_bulk`。
+- **CDC 正确性标记**：每类 update/delete/insert 选取 marker 文档，旧文本带 `zzold`/`zzdel`、新文本带 `zznew`/`zzins` 标记（纯字母，避免分词差异）；另写入哨兵 token `lakesoulr39updatetoken`。初始阶段校验旧标记不存在、哨兵不可见；CDC 后与 compaction 后校验旧标记全部不可见、新标记与哨兵可见且 top-1 精确。小/中语料每类 8 个 marker（32 次标记查询/入口/阶段）；8.8M 语料为控制 ES 扫描成本每类 4 个（16 次）。
+- **compaction 口径**：T9 的 compaction 是**文本索引显式重建**（`lakesoul_rebuild_index(..., 'text')`），把 CDC 后的 base + delta split 合并为一个完整 split；**不对数据文件做数据 compaction**，共享表/ES 表的 CDC 数据文件仍保留。旧索引 generation 在自动 GC 宽限期内保留（默认 `gc_grace_seconds=3600`、`gc_keep_generations=1`）；T9 只测重建、追平与之后查询，不测宽限期后的 GC 回收。
+- **统一维护**：网关与 `pg_endpoint` 均配置外部维护执行器，由基准在每个阶段启动同一 `lakesoul index_maintenance` 可执行文件（与生产默认 `local` 模式监督的子进程是同一 binary），等待维护队列收敛后停止；这排除了隐藏维护子进程对 RSS 与耗时的干扰。查询阶段均发生在维护追平之后，pending 为空；未测 pending 期间的检索行为。
+- **查询集与采样**：SciFact（300 条）、TREC-COVID（50 条）使用全部有标注查询；T2Retrieval 使用 100 条等距采样；MS MARCO / mMARCO 各使用 50 条等距采样。8.8M 语料上 ES 网关的单次 `_search` 需要回表读取候选行做精确校验并返回 `_source`（本基准只请求 `source_id`），成本随数据文件数与字节数增长，因此 ES 只跑这 50 条中的前 20 条（warmup 5 条），且得分投影只跑前 10 条；native/SQL/`pg_endpoint` 仍跑全部 50 条、得分投影 10 条。采样集的 nDCG/延迟只代表该采样集；ES 的 20 条是 50 条等距采样的前缀，不是独立均匀采样。
+- **得分投影**：native 独立运行 `text_search_scores=true`；SQL / `pg_endpoint` 运行 `SELECT id, text_score(...) AS score ...`；ES 的 `_search` 本身返回 `_score`，计时与得分同一次。SQL / `pg_endpoint` 的宽得分投影与 ID-only 首遍计划不同，故单列；QPS 以 ID-only 首遍为准，避免把投影成本混入主延迟。
+
+#### T9 结果
+
+#### T9-1 数据规模与真实 CDC 变更
+
+| 数据集 | 文档数 | 查询 native/SQL/PG | 查询 ES | 更新 | 删除 | 插入 | 变更合计 | tokenizer | 标记查询/入口/阶段 | shared 数据/索引 (MiB) | ES 文件/数据/索引 (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| scifact | 5,183 | 300 | 300 | 518 | 259 | 259 | 1,036 | default | 32（16 旧 + 16 新） | 2.5 / 1.4 | 6 / 2.9 / 1.5 |
+| trec-covid | 171,332 | 50 | 50 | 17,133 | 8,566 | 8,566 | 34,265 | default | 32（16 旧 + 16 新） | 61.8 / 27.7 | 150 / 73.2 / 31.4 |
+| t2retrieval | 118,605 | 100 | 100 | 11,860 | 5,930 | 5,930 | 23,720 | jieba | 32（16 旧 + 16 新） | 99.6 / 57.0 | 192 / 139.2 / 60.1 |
+| msmarco-passage | 8,841,823 | 50 | 20 | 100,000 | 25,000 | 25,000 | 150,000 | default | 16（8 旧 + 8 新） | 960.5 / 656.7 | 3098 / 1,360 / 830.4 |
+| mmarco-zh | 8,841,823 | 50 | 20 | 100,000 | 25,000 | 25,000 | 150,000 | jieba | 16（8 旧 + 8 新） | 988.8 / 721.3 | 2956 / 1,588 / 895.0 |
+
+查询列为计时查询数；ES 在大数据集上按首 N 条采样（见 T9-7）。`标记查询/入口/阶段` 为每阶段每入口的 stale + new 标记查询总数：小/中语料每类 update/delete/insert 各 8 个 marker（16 旧 + 16 新 = 32 次），8.8M 语料每类 4 个（8 旧 + 8 新 = 16 次）。
+
+#### T9-2 索引构建、CDC 写入与 compaction
+
+| 数据集 | shared write (s) | shared index (s) | shared total (s) | ES bulk (s, docs/s) | ES catch-up (s) | ES build total (s) | 初始维护 (s) | CDC shared 写 (s) | CDC ES 写 (s) | CDC 维护 shared/ES (s) | compaction shared/ES (s) | compaction 维护 (s) | wall (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| scifact | 0.46 | 0.29 | 0.75 | 0.36 (14,478) | 0.16 | 0.57 | 0.16 | 0.08 | 0.12 | 0.08/0.16 | 0.29/0.29 | 0.16 | 182 |
+| trec-covid | 6.10 | 4.58 | 10.68 | 8.13 (21,072) | 5.47 | 13.65 | 5.47 | 0.83 | 4.84 | 2.00/0.83 | 4.70/5.15 | 0.16 | 252 |
+| t2retrieval | 8.63 | 30.57 | 39.20 | 8.60 (13,797) | 34.04 | 42.69 | 34.04 | 0.53 | 3.91 | 6.98/3.48 | 30.72/32.82 | 0.16 | 766 |
+| msmarco-passage | 76.47 | 133.38 | 209.85 | 242.81 (36,414) | 161.30 | 404.18 | 161.30 | 1.29 | 77.23 | 3.93/2.19 | 126.73/160.17 | 0.16 | 1,911 |
+| mmarco-zh | 72.97 | 341.95 | 414.92 | 228.11 (38,761) | 391.28 | 619.45 | 391.28 | 1.35 | 82.44 | 10.20/5.52 | 339.37/391.19 | 0.16 | 2,601 |
+
+共享表构建包含 Python `write_arrow` 与显式 `build_text_index`；ES 构建包含 `_bulk` 灌数、统一维护 `index_maintenance` 初始追平；CDC 维护与 compaction 均通过同一 `lakesoul index_maintenance` 进程完成。CDC 维护列取“表追平”耗时（shared/ES），MS MARCO 的维护进程退出等待使该窗口墙钟为 34.45 s；compaction shared/ES 为显式 `lakesoul_rebuild_index(...,'text')` 重建耗时，compaction 维护列为随后的统一维护复核耗时。CDC ES 写包含“update/delete 先删旧行、update/insert 再插入新行”，因此 MS MARCO 的 150,000 条变更表现为 125,000 次删除 + 125,000 次插入。
+
+#### T9-3a 初始阶段查询性能（建索引后、CDC 前）
+
+| 数据集 | 入口 | 计时查询数 | QPS | p50 (ms) | p90 (ms) | p99 (ms) | mean (ms) | max (ms) | 分数投影 p50 (ms) | 分数投影查询数 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| scifact | Python native | 300 | 160.4 | 6.13 | 6.70 | 9.40 | 6.23 | 11.44 | 6.21 | 300 |
+| scifact | DataFusion SQL | 300 | 99.5 | 8.70 | 9.43 | 13.11 | 10.05 | 355.17 | 26.88 | 300 |
+| scifact | pg_endpoint | 300 | 102.7 | 9.58 | 10.42 | 12.07 | 9.74 | 13.02 | 31.28 | 300 |
+| scifact | ES gateway | 300 | 12.9 | 77.02 | 82.02 | 87.81 | 77.29 | 112.48 | 77.02 | 300 |
+| trec-covid | Python native | 50 | 64.9 | 14.53 | 18.69 | 49.00 | 15.42 | 49.00 | 14.55 | 50 |
+| trec-covid | DataFusion SQL | 50 | 56.2 | 16.87 | 20.75 | 50.76 | 17.80 | 50.76 | 180.47 | 50 |
+| trec-covid | pg_endpoint | 50 | 53.2 | 17.73 | 22.40 | 51.79 | 18.79 | 51.79 | 232.99 | 50 |
+| trec-covid | ES gateway | 50 | 2.5 | 392.79 | 413.22 | 569.34 | 397.80 | 569.34 | 392.79 | 50 |
+| t2retrieval | Python native | 100 | 131.4 | 7.47 | 8.79 | 11.44 | 7.61 | 13.88 | 7.41 | 100 |
+| t2retrieval | DataFusion SQL | 100 | 98.3 | 10.06 | 11.54 | 15.35 | 10.17 | 16.04 | 269.49 | 100 |
+| t2retrieval | pg_endpoint | 100 | 92.4 | 10.70 | 12.15 | 13.94 | 10.83 | 15.36 | 373.25 | 100 |
+| t2retrieval | ES gateway | 100 | 1.0 | 939.51 | 1,134 | 1,272 | 962.71 | 1,307 | 939.51 | 100 |
+| msmarco-passage | Python native | 50 | 28.4 | 30.49 | 57.05 | 104.64 | 35.21 | 104.64 | 39.93 | 10 |
+| msmarco-passage | DataFusion SQL | 50 | 26.5 | 33.11 | 59.08 | 106.80 | 37.72 | 106.80 | 555.46 | 10 |
+| msmarco-passage | pg_endpoint | 50 | 25.8 | 33.53 | 60.55 | 107.92 | 38.78 | 107.92 | 169.01 | 10 |
+| msmarco-passage | ES gateway | 20 | 0.3 | 3,975 | 4,207 | 4,458 | 3,999 | 4,458 | 3,975 | 20 |
+| mmarco-zh | Python native | 50 | 40.7 | 20.02 | 46.43 | 77.03 | 24.56 | 77.03 | 12.22 | 10 |
+| mmarco-zh | DataFusion SQL | 50 | 37.5 | 22.70 | 46.95 | 78.99 | 26.67 | 78.99 | 139.68 | 10 |
+| mmarco-zh | pg_endpoint | 50 | 22.3 | 27.29 | 55.57 | 701.50 | 44.86 | 701.50 | 149.68 | 10 |
+| mmarco-zh | ES gateway | 20 | 0.3 | 3,963 | 4,213 | 4,281 | 3,977 | 4,281 | 3,963 | 20 |
+
+SciFact 初始阶段 SQL 单次 max 355.17 ms（q167；p50 8.70 ms、p99 13.11 ms，仅 1/300 条；后续两阶段 max 为 14.95/16.09 ms），未复现、未归因；其余初始值处于单 split 快路径量级。
+
+#### T9-3b CDC 后查询性能（增量维护追平、compaction 前）
+
+| 数据集 | 入口 | 计时查询数 | QPS | p50 (ms) | p90 (ms) | p99 (ms) | mean (ms) | max (ms) | 分数投影 p50 (ms) | 分数投影查询数 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| scifact | Python native | 300 | 132.3 | 7.31 | 8.77 | 11.17 | 7.56 | 12.20 | 7.42 | 300 |
+| scifact | DataFusion SQL | 300 | 98.1 | 9.95 | 11.60 | 13.99 | 10.19 | 14.95 | 32.86 | 300 |
+| scifact | pg_endpoint | 300 | 89.3 | 10.96 | 12.52 | 14.81 | 11.20 | 15.39 | 36.89 | 300 |
+| scifact | ES gateway | 300 | 12.3 | 80.51 | 86.72 | 95.24 | 81.07 | 115.56 | 80.51 | 300 |
+| trec-covid | Python native | 50 | 19.4 | 49.39 | 62.38 | 104.36 | 51.47 | 104.36 | 44.41 | 50 |
+| trec-covid | DataFusion SQL | 50 | 12.9 | 51.25 | 68.09 | 580.76 | 77.55 | 580.76 | 232.88 | 50 |
+| trec-covid | pg_endpoint | 50 | 11.2 | 53.08 | 108.91 | 558.17 | 89.10 | 558.17 | 282.12 | 50 |
+| trec-covid | ES gateway | 50 | 2.1 | 465.60 | 482.23 | 518.40 | 465.34 | 518.40 | 465.60 | 50 |
+| t2retrieval | Python native | 100 | 36.0 | 26.89 | 43.74 | 66.10 | 27.77 | 81.30 | 29.26 | 100 |
+| t2retrieval | DataFusion SQL | 100 | 33.2 | 29.63 | 46.82 | 68.40 | 30.16 | 83.30 | 318.87 | 100 |
+| t2retrieval | pg_endpoint | 100 | 32.6 | 30.13 | 47.27 | 68.79 | 30.71 | 82.98 | 405.42 | 100 |
+| t2retrieval | ES gateway | 100 | 1.0 | 1,007 | 1,197 | 1,304 | 1,025 | 1,440 | 1,007 | 100 |
+| msmarco-passage | Python native | 50 | 0.7 | 1,409 | 2,119 | 2,965 | 1,415 | 2,965 | 1,259 | 10 |
+| msmarco-passage | DataFusion SQL | 50 | 0.7 | 1,408 | 2,116 | 2,967 | 1,415 | 2,967 | 1,410 | 10 |
+| msmarco-passage | pg_endpoint | 50 | 0.7 | 1,383 | 2,084 | 2,903 | 1,392 | 2,903 | 1,433 | 10 |
+| msmarco-passage | ES gateway | 20 | 0.2 | 5,402 | 6,164 | 8,605 | 5,530 | 8,605 | 5,402 | 20 |
+| mmarco-zh | Python native | 50 | 1.0 | 1,037 | 2,038 | 2,547 | 978.65 | 2,547 | 110.89 | 10 |
+| mmarco-zh | DataFusion SQL | 50 | 1.0 | 1,054 | 2,079 | 2,592 | 998.37 | 2,592 | 311.10 | 10 |
+| mmarco-zh | pg_endpoint | 50 | 1.0 | 1,037 | 2,033 | 2,553 | 982.50 | 2,553 | 273.91 | 10 |
+| mmarco-zh | ES gateway | 20 | 0.2 | 4,831 | 7,264 | 7,745 | 5,211 | 7,745 | 4,831 | 20 |
+
+native/SQL/pg_endpoint 的 QPS 与 p50/p90/p99 来自 ID-only 计时遍（与 T8 及此前三入口基准口径一致）；ES 的 `_search` 为端到端 HTTP 计时，包含候选检索、回表精确校验/全局重打分与 `_source`（本基准只请求 `source_id`），故 ES QPS 与 ID-only QPS 不是同等工作量，不能直接当作引擎性能倍数（其成本随 ES 数据文件数/字节数增长，见 T9-7）。分数投影 p50 为另行测量、不计入 QPS 的得分投影耗时；SQL/pg_endpoint 的宽得分投影明显慢于 ID-only 首遍。mMARCO CDC 后三入口 p50 1,037–1,054 ms、p90 2,033–2,079 ms、p99 2,547–2,592 ms、QPS 1.00–1.02；逐查询延迟从 34 ms 到 2,547 ms，取决于查询词项的 postings 规模。mMARCO 得分遍只采样前 10 条，其 ID-only 延迟中位约 110 ms（前 10 条内三入口中位 109.5–112.3 ms），因此 native 得分 p50 110.89 ms 与该子集一致，不能与 50 条全量 p50 1,037 ms 直接比较；SQL/PG 得分 p50 311.10/273.91 ms 才体现宽投影增量。
+
+#### T9-3c compaction 后查询性能
+
+| 数据集 | 入口 | 计时查询数 | QPS | p50 (ms) | p90 (ms) | p99 (ms) | mean (ms) | max (ms) | 分数投影 p50 (ms) | 分数投影查询数 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| scifact | Python native | 300 | 159.6 | 6.15 | 6.70 | 8.91 | 6.26 | 10.72 | 6.33 | 300 |
+| scifact | DataFusion SQL | 300 | 112.8 | 8.73 | 9.31 | 10.56 | 8.86 | 16.09 | 31.20 | 300 |
+| scifact | pg_endpoint | 300 | 101.9 | 9.68 | 10.47 | 12.76 | 9.82 | 14.68 | 35.57 | 300 |
+| scifact | ES gateway | 300 | 12.6 | 79.37 | 85.16 | 89.93 | 79.55 | 100.89 | 79.37 | 300 |
+| trec-covid | Python native | 50 | 65.0 | 14.66 | 18.52 | 47.60 | 15.39 | 47.60 | 14.66 | 50 |
+| trec-covid | DataFusion SQL | 50 | 55.5 | 17.33 | 21.10 | 50.17 | 18.00 | 50.17 | 199.81 | 50 |
+| trec-covid | pg_endpoint | 50 | 53.0 | 17.81 | 22.26 | 50.68 | 18.87 | 50.68 | 247.97 | 50 |
+| trec-covid | ES gateway | 50 | 2.3 | 429.49 | 446.02 | 485.86 | 430.15 | 485.86 | 429.49 | 50 |
+| t2retrieval | Python native | 100 | 134.7 | 7.33 | 8.64 | 10.00 | 7.42 | 11.37 | 7.91 | 100 |
+| t2retrieval | DataFusion SQL | 100 | 98.7 | 9.93 | 11.30 | 12.62 | 10.13 | 13.95 | 294.48 | 100 |
+| t2retrieval | pg_endpoint | 100 | 89.7 | 10.91 | 12.42 | 14.82 | 11.15 | 14.92 | 390.99 | 100 |
+| t2retrieval | ES gateway | 100 | 1.0 | 977.97 | 1,180 | 1,310 | 1,002 | 1,345 | 977.97 | 100 |
+| msmarco-passage | Python native | 50 | 27.7 | 30.70 | 58.54 | 105.47 | 36.10 | 105.47 | 41.10 | 10 |
+| msmarco-passage | DataFusion SQL | 50 | 9.6 | 35.95 | 102.39 | 953.46 | 104.66 | 953.46 | 217.92 | 10 |
+| msmarco-passage | pg_endpoint | 50 | 24.9 | 35.01 | 62.86 | 109.70 | 40.22 | 109.70 | 205.88 | 10 |
+| msmarco-passage | ES gateway | 20 | 0.2 | 4,085 | 4,257 | 4,539 | 4,091 | 4,539 | 4,085 | 20 |
+| mmarco-zh | Python native | 50 | 39.6 | 21.18 | 45.17 | 77.67 | 25.23 | 77.67 | 12.82 | 10 |
+| mmarco-zh | DataFusion SQL | 50 | 35.4 | 24.40 | 48.38 | 79.97 | 28.22 | 79.97 | 208.54 | 10 |
+| mmarco-zh | pg_endpoint | 50 | 33.5 | 25.20 | 49.08 | 91.64 | 29.82 | 91.64 | 175.99 | 10 |
+| mmarco-zh | ES gateway | 20 | 0.2 | 4,163 | 4,360 | 4,553 | 4,114 | 4,553 | 4,163 | 20 |
+
+MS MARCO 的 SQL compaction 后 QPS 9.6 由 q25–q31 连续 7 条中的 4 条慢查询主导（509.12 / 953.46 / 919.98 / 897.39 ms，qids 115704/925766/669979/114037）；p50 35.95 ms、p90 102.39 ms。同阶段 native/PG 同 4 条为 10.8–36.3 / 14.4–40.4 ms，top-100 完全一致；这 4 条在初始阶段为 20.9/37.7/17.2/20.9 ms。SQL 其余 46 条均值 42.46 ms、QPS≈23.55（q0–q24 均值 39.2 ms、q32–q49 均值 40.0 ms），q26/27/30 也轻度抬高（102/74/75 ms），异常集中在 q25–q31 的连续窗口；更像一次落在 SQL 阶段窗口内的短时环境/IO/调度停顿或 SQL 进程内停顿，而非查询内容导致的持续慢，未归因、未复跑。mMARCO compaction 后三入口 p50 21.18–25.20 ms、QPS 33.5–39.6，ES 4,163 ms（QPS 0.2），与初始 20.02–27.29 ms 同一量级；ES QPS 同为端到端 `_search`，compaction 只重建文本索引、不减少数据文件，故 ES 不会恢复到 CDC 前水平（MS 0.18→0.24、mMARCO 0.19→0.24 为文件数不变下的波动）。另：mMARCO 初始阶段 PG 有单条 701.50 ms（q3，p50 27.29 ms、p90 55.57 ms；同查询 native/SQL 为 11.1/13.3 ms），只出现一次、未归因；TREC-COVID CDC 后 SQL 3/50、PG 5/50 超过 200 ms（p99 580.76/558.17 ms；compaction 后回落至 50.17/50.68 ms），未归因。
+
+#### T9-4 质量、得分与一致性
+
+| 数据集 | 阶段 | native nDCG@10 | SQL/PG nDCG@10 | ES nDCG@10 | ES 子集 native nDCG@10 | native top1 均分 | SQL/PG top1 均分 | ES top1 均分 | SQL/PG top10 精确 | ES top10 集合 | ES top100 集合 | ES 分数差 mean / max |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| scifact | initial | 0.6611 | 0.6611 | 0.6617 | 同全量 | 32.52 | 32.52 | 32.23 | 300/300；300/300 | 243/300 | 49/300 | 0.1157 / 1.3280 |
+| scifact | after_upsert | 0.6640 | 0.6640 | 0.6643 | 同全量 | 32.71 | 32.71 | 32.42 | 300/300；300/300 | 228/300 | 38/300 | 0.1188 / 1.3816 |
+| scifact | after_compaction | 0.6640 | 0.6640 | 0.6643 | 同全量 | 32.71 | 32.71 | 32.42 | 300/300；300/300 | 228/300 | 38/300 | 0.1188 / 1.3816 |
+| trec-covid | initial | 0.5696 | 0.5696 | 0.5594 | 同全量 | 26.18 | 26.18 | 25.99 | 50/50；50/50 | 28/50 | 1/50 | 0.1929 / 1.2576 |
+| trec-covid | after_upsert | 0.5677 | 0.5677 | 0.5590 | 同全量 | 26.48 | 26.48 | 26.28 | 50/50；50/50 | 26/50 | 2/50 | 0.1985 / 1.3018 |
+| trec-covid | after_compaction | 0.5681 | 0.5681 | 0.5590 | 同全量 | 26.48 | 26.48 | 26.28 | 50/50；50/50 | 26/50 | 2/50 | 0.1985 / 1.3018 |
+| t2retrieval | initial | 0.5559 | 0.5559 | 0.5546 | 同全量 | 36.64 | 36.64 | 36.45 | 100/100；100/100 | 80/100 | 16/100 | 0.1365 / 1.7095 |
+| t2retrieval | after_upsert | 0.5593 | 0.5593 | 0.5569 | 同全量 | 36.82 | 36.82 | 36.62 | 100/100；100/100 | 81/100 | 11/100 | 0.1387 / 1.7273 |
+| t2retrieval | after_compaction | 0.5593 | 0.5593 | 0.5569 | 同全量 | 36.82 | 36.82 | 36.62 | 100/100；100/100 | 81/100 | 11/100 | 0.1387 / 1.7273 |
+| msmarco-passage | initial | 0.1947 | 0.1947 | 0.1546 | 0.1612 | 29.96 | 29.96 | 29.42 | 50/50；50/50 | 20/20 | 0/20 | 0.0873 / 0.9600 |
+| msmarco-passage | after_upsert | 0.1951 | 0.1951 | 0.1555 | 0.1621 | 29.96 | 29.96 | 29.42 | 50/50；50/50 | 20/20 | 0/20 | 0.0876 / 0.9610 |
+| msmarco-passage | after_compaction | 0.1951 | 0.1951 | 0.1555 | 0.1621 | 29.96 | 29.96 | 29.42 | 50/50；50/50 | 20/20 | 0/20 | 0.0876 / 0.9610 |
+| mmarco-zh | initial | 0.0852 | 0.0852 | 0.0315 | 0.0315 | 46.26 | 46.26 | 41.67 | 50/50；50/50 | 17/20 | 0/20 | 0.1368 / 1.3161 |
+| mmarco-zh | after_upsert | 0.0852 | 0.0852 | 0.0315 | 0.0315 | 46.25 | 46.25 | 41.67 | 50/50；50/50 | 16/20 | 1/20 | 0.1352 / 1.3177 |
+| mmarco-zh | after_compaction | 0.0852 | 0.0852 | 0.0315 | 0.0315 | 46.25 | 46.25 | 41.67 | 50/50；50/50 | 16/20 | 1/20 | 0.1352 / 1.3177 |
+
+SQL/pg_endpoint 的 top-10 顺序与 native 在全部阶段完全一致（上表为 SQL；PG 同值；pgwire 浮点差见正文）；ES 与 native 的 BM25 公式/IDF 口径不同，不要求逐条 score/顺序相等。`ES 子集 native nDCG@10` 仅在 ES 采样查询时给出同子集对照；“同全量”表示 ES 使用全部查询。MS MARCO 的 ES 仅对 50 条中的前 20 条采样：同 20 条子集上 native nDCG@10 为 0.1612/0.1621，ES 为 0.1546/0.1555；ES 与 native 的 top-10 集合 20/20 完全一致、顺序完全一致 7/20（初始）与 6/20（CDC/compaction 后），top-100 集合完全相等 0/20 但逐查询重合约 97.8%（1,956/2,000）。mMARCO 的 ES 同样取前 20 条：该子集上 native/SQL/PG 与 ES 的 nDCG@10 均为 0.0315（全量 50 条 native 为 0.0852，前 20 条本身质量较低，不能直接对比全量）；ES 与 native 的 top-10 集合逐查询重合约 97.5%–98.0%（196/200 初始、195/200 之后），顺序完全一致 7–8/20，top-100 逐查询重合约 97.8%（1,955–1,957/2,000），top-100 集合完全相等 0–1/20。mMARCO 的 CDC 后 vs compaction 后：native/SQL/PG 的 top-10 与 top-100 集合均 50/50 一致，nDCG@10 与 top1 均分相同；top-10 顺序 49/50（唯一差异是两条文档 55.609318 分并列、tie 顺序不同），top-100 顺序 37/50（并列/微浮点差异，公共文档最大分差 7.6e-6）；ES 20/20 逐查询完全一致。
+
+#### T9-5 RSS 峰值（MiB）
+
+| 数据集 | shared 构建 HWM | 初始维护 HWM | CDC 维护 HWM | compaction 维护 HWM | 网关 HWM | PG server HWM | native worker | SQL ID-only steady / 峰值 | pg_endpoint client | ES client |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| scifact | 241 | 152 | 154 | 154 | 234 | 585 | 138 | 178 / 533 | 42 | 29 |
+| trec-covid | 814 | 607 | 292 | 166 | 832 | 1046 | 175 | 214 / 785 | 47 | 34 |
+| t2retrieval | 1237 | 983 | 387 | 157 | 951 | 1620 | 249 | 291 / 1375 | 41 | 28 |
+| msmarco-passage | 2997 | 5071 | 427 | 156 | 5996 | 6215 | 790 | 770 / 1128 | 47 | 34 |
+| mmarco-zh | 3071 | 4601 | 467 | 168 | 6097 | 5060 | 861 | 883 / 1304 | 47 | 34 |
+
+各 worker 为独立子进程的 `VmHWM`（查询 worker 取三阶段最大）；网关/PG server 取阶段采样与 CDC 写入、compaction 窗口最大；维护进程取初始/CDC/compaction 三窗口最大。**不可跨列直接比较**：native worker 与 SQL worker 是进程内引擎（Python + PyArrow + Rust/DataFusion + 加载的索引/候选行/宽投影都算在同一进程），所以 8.84M 上 native 峰值 790/861 MiB、SQL 稳态 770/883 MiB 主要对应 shared 索引 656.7/721.3 MiB 加进程基线；`pg_endpoint client`（41–47 MiB）与 `ES client`（28–34 MiB）只是薄客户端（psycopg / http.client），查询引擎在独立的 `PG server HWM`（585–6,215 MiB，含 compaction 重建）与 `网关 HWM`（234–6,097 MiB，含 ES CDC 写入/查询）列里，薄客户端只持有返回的 ID/分数。基线差也体现在 setup：native 约 106–115 MiB、SQL 约 125–134 MiB，而 pg client 38–46 MiB、ES client 26–34 MiB（import 约 25–34 MiB）。`SQL ID-only steady` 是 warmup 后、宽得分投影前的稳态 RSS，峰值则包含 300/100/50/10 条（或采样）`text_score` 宽投影；例如 SciFact 为 178 → 533 MiB、TREC-COVID 214 → 785 MiB、T2Retrieval 291 → 1,375 MiB、MS MARCO 770 → 1,128 MiB、mMARCO 883 → 1,304 MiB（T2 文档长，宽投影峰值最突出）。PG server 的峰值同样包含得分投影，且两个 8.8M 数据集的 PG server 峰值主要来自 compaction 重建（同一 `pg_endpoint` 进程内执行 `lakesoul_rebuild_index`）：MS MARCO 6,215 MiB、mMARCO 5,060 MiB，不是查询；仅看查询阶段，PG server 峰值为 MS MARCO 1,116 MiB（CDC 后）、mMARCO 1,274 MiB（CDC 后），与 native/SQL 同量级。mMARCO 与 MS MARCO 网关的 HWM 6,097/5,996 MiB 出现在 ES CDC 写入与 CDC 后查询阶段；mMARCO 初始维护 worker 4,601 MiB 来自 `jieba` 重建 ES 索引，是五数据集维护峰值第二高（最高为 MS MARCO 5,071 MiB）。T9 未新增缓存或独立维护进程，RSS 硬线沿用 2026-12 下旬受控 A/B 结论（多桶并行维护最坏 +8.5%、三入口查询 RSS ≤+1.4%）。
+
+#### T9-6 CDC 验证、释放与环境探针
+
+| 数据集 | CDC 验证 initial / after_upsert / after_compaction | 标记检查/入口/阶段 | 哨兵 initial / after_upsert / after_compaction 命中 | S3 剩余对象 | 剩余表 | 队列残余 | 进程/子进程已停 | 释放对象数 | 释放字节 | S3 list p50/p99 开始→结束 (ms) | wall (s) |
+|---|---|---:|---|---:|---:|---:|---|---:|---:|---|---:|
+| scifact | 通过 / 通过 / 通过 | 32 | 0 / 100 / 100 | 0 | 0 | 0 | 是 | 22 | 12.8 MiB | 2.17/3.95 → 2.00/3.60 | 182 |
+| trec-covid | 通过 / 通过 / 通过 | 32 | 0 / 100 / 100 | 0 | 0 | 0 | 是 | 199 | 288.8 MiB | 2.04/3.72 → 2.03/4.52 | 252 |
+| t2retrieval | 通过 / 通过 / 通过 | 32 | 0 / 100 / 100 | 0 | 0 | 0 | 是 | 238 | 541.6 MiB | 2.02/3.80 → 2.36/4.35 | 766 |
+| msmarco-passage | 通过 / 通过 / 通过 | 16 | 0 / 100 / 100 | 0 | 0 | 0 | 是 | 3256 | 5,376 MiB | 2.06/3.86 → 1.98/3.47 | 1,911 |
+| mmarco-zh | 通过 / 通过 / 通过 | 16 | 0 / 100 / 100 | 0 | 0 | 0 | 是 | 3111 | 5,903 MiB | 2.05/3.56 → 1.98/3.67 | 2,601 |
+
+哨兵为 `lakesoulr39updatetoken`（期望命中的是全部 update+insert 文档；返回 top-k=100，故 after 阶段 hits=100 且全部属于期望集合即通过）。“标记检查/入口/阶段”为每阶段每入口的 stale+new 标记查询总数（32 或 16）；小/中语料每类 marker 8 个，8.8M 语料每类 4 个，另加哨兵查询。`初始 / CDC 后 / compaction 后` 三阶段均校验；S3 探针为 40 次 list 的 p50/p99，用于量化共享 MinIO 环境的尾部；`pg_select1_ms` 另见正文/JSON。
+
+#### T9-7 结论与观察
+
+**构建与 CDC 维护**
+
+- 共享表构建由 Python 写数据与显式 `build_text_index` 组成；T2Retrieval 文档长（压缩后数据约 100 MiB），构建索引 30.57 s；TREC-COVID 171,332 篇只需 4.58 s；MS MARCO 8.84M 篇写入 76.47 s + 构建索引 133.38 s（数据/索引 960.5/656.7 MiB）；中文 mMARCO 8.84M 篇在 `jieba` 下写入 72.97 s + 构建索引 341.95 s（约为英文 `default` 的 2.6×），数据/索引 988.8/721.3 MiB。ES 侧 bulk 吞吐在 13.8K–38.8K docs/s；小/中语料的大头是初始维护追平（T2Retrieval 34.04 s、TREC-COVID 5.47 s），MS MARCO 的 ES `_bulk` 灌数 242.81 s（36,414 docs/s，3,098 个批次/文件）与初始追平 161.30 s 合计约 404 s；mMARCO 的 ES `_bulk` 228.11 s（38,761 docs/s，2,956 批/文件）与初始追平（`jieba` 建索引）391.28 s，合计约 619 s。
+- 真实 CDC 写入：共享表按 `op` 批量写入，耗时在亚秒到秒级（MS MARCO 150,000 行 1.29 s，87 个数据文件）；ES 侧由 `_delete_by_query`（按 `source_id` 精确删除，需扫描表）与 `_bulk` 组成，删除成本明显高于插入：TREC-COVID 删 25,699 行 2.94 s、插 25,699 行 1.65 s；T2Retrieval 删/插各 17,790 行 2.26 s/1.31 s；MS MARCO 删 125,000 行分 3 块共 72.93 s（约 1,714 行/s）、插 125,000 行 3.76 s（33,263 行/s），写后 ES 表 3,161 个数据文件；mMARCO 的 ES 删/插 125,000/125,000 行合计 82.44 s（删 3 块 78.17 s、插 43 批 3.72 s），写后 ES 表 3,017 个数据文件，共享表 86 个数据文件；mMARCO 共享表 150,000 行写入 1.35 s（86 个数据文件）。CDC 后统一维护把两表追平：T2Retrieval shared 6.98 s / ES 3.48 s，TREC-COVID shared 2.00 s / ES 0.83 s，MS MARCO shared 3.93 s / ES 2.19 s，mMARCO shared 10.20 s / ES 5.52 s（`jieba` 增量建索引慢于英文），SciFact 均为亚秒级；增量 CDC 使用 `cdc_delta` split + mutation 链，不再全量重建。
+- 文本索引 compaction 的耗时与一次全量重建同量级：SciFact 0.29 s、TREC-COVID 4.70/5.15 s、T2Retrieval 30.72/32.82 s、MS MARCO shared 126.73 s / ES 160.17 s、mMARCO shared 339.37 s / ES 391.19 s；之后统一维护仅需约 0.16 s 复核并推进 commit（全部数据集 0.16 s；MS MARCO 的 CDC 维护进程窗口含约 30 s 退出等待，表追平本身为 3.93/2.19 s）。compaction 只重建文本索引，数据文件与 CDC delta 保留（MS MARCO 仍为 87/3,161 个数据文件，mMARCO 仍为 86/3,017 个；mMARCO 索引重建后 shared/ES 索引由 734/912 MiB 变为 1,456/1,805 MiB，即新旧 generation 并存。自动 GC 存在，默认 `gc_enabled=true`、`gc_grace_seconds=3600`、`gc_keep_generations=1`，写后每 16 次写（进程内摊销）/维护循环每 300 s 触发、`lakesoul index_maintenance --once` 也会 sweep；T9 在 compaction 后数分钟内即查询并释放表，未等 1 h 宽限期，因此旧 generation 按设计保留）。
+
+**查询性能（完整表格见 T9-3a/b/c）**
+
+- **初始与 compaction 后**：native/SQL/`pg_endpoint` 在所有数据集上都处于毫秒级（SciFact 6–10 ms、TREC-COVID 15–18 ms、T2Retrieval 7–11 ms、MS MARCO 30–36 ms、mMARCO 20–27 ms）；这是单 split、无 mutation 的索引快路径量级。compaction 把 CDC 后的 base + delta 合并回单 split 后，p50/p99 基本恢复到初始水平（TREC-COVID native 49.4 → 14.7 ms；T2Retrieval 26.9 → 7.3 ms；MS MARCO SQL/PG 1,408/1,383 → 36/35 ms；mMARCO native/SQL/PG 1,037/1,054/1,037 → 21.18/24.40/25.20 ms，ES 4,831 → 4,163 ms）。mMARCO 初始阶段 PG 有一条 701.50 ms 尾延迟（q3；p50 27.29 ms、p90 55.57 ms；同查询 native/SQL 为 11.1/13.3 ms），只出现一次，未归因；SciFact 初始阶段 SQL 有一条 355.17 ms 单次尾（q167；p50 8.70 ms、p99 13.11 ms；后续两阶段 max 为 14.95/16.09 ms），同样未复现、未归因。
+- **CDC 后（未 compaction）**：索引是 base + delta 多 split，且存在 mutation 链，普通查询必须使用 live 统计（排除被 mutation 隐藏的 base 文档并重算语料文档数、token 总数与词项 df）。在 8.84M 语料上这项成本被显著放大：MS MARCO native 1,408.79 ms、SQL 1,407.72 ms、PG 1,382.70 ms（p50），QPS 约 0.7；mMARCO native 1,037.12 ms、SQL 1,054.23 ms、PG 1,036.89 ms（p50），QPS 1.00–1.02；三者 p50 几乎相同，说明共同瓶颈在 live BM25 统计计算，而不是某个入口的客户端、协议或网络开销。mMARCO 的逐查询延迟从 34 ms 到 2,547 ms（p90 约 2.0–2.1 s、p99 约 2.5–2.6 s），随查询词项的 postings 规模变化；中文 `jieba` 查询的 p50 低于英文 MS MARCO，但高 postings 查询仍达 2 s 级。T2Retrieval（118,605 篇）同口径为 26.89 ms，SciFact 为 7.31 ms；成本随语料与词项 postings 规模增长。compaction 后 mutation 为空，查询直接使用索引内统计，MS MARCO 恢复至 30.70/35.95/35.01 ms、QPS 27.7/9.6/24.9（SQL 的 QPS 受 q25–q31 内 4 条 0.51–0.95 s 慢查询影响，见下），mMARCO 恢复至 21.18/24.40/25.20 ms、QPS 39.6/35.4/33.5。**这是本阶段“不加缓存”下保证 live 统计正确性的代价；现有 shard 内 live 统计缓存未做跨查询/跨进程优化，应作为后续缓存阶段的首要优化项。**
+- **SQL / `pg_endpoint` 尾延迟与 QPS 口径**：TREC-COVID CDC 后 SQL 3/50、PG 5/50 条超过 200 ms（SQL 378/454/581 ms、PG 216–558 ms），p99 580.76/558.17 ms，而同阶段 native p99 104.36 ms；T2Retrieval 三者 p99 为 66–69 ms。MinIO 环境探针在同一窗口的 list p50/p99 仅 2–5 ms，说明该尾延迟主要来自查询侧（CDC 后高 df 词项的 live 统计计算与 DataFusion/pgwire 路径），而非 MinIO list 尾；本阶段未加缓存，compaction 后 TREC-COVID p99 回落到 50.17/50.68 ms。MS MARCO compaction 后 SQL 的 QPS 9.6 并非整体慢：4/50 条慢查询集中在连续 q25–q31（q25=509.12、q28=953.46、q29=919.98、q31=897.39 ms），p50 35.95 ms、p90 102.39 ms；其余 46 条均值 42.46 ms、QPS≈23.55（q0–q24 均值 39.2 ms、q32–q49 均值 40.0 ms），q26/27/30 也轻度抬高（102/74/75 ms）。同 4 条在 native/PG 为 10.8–36.3/14.4–40.4 ms、top-100 完全一致；初始阶段为 20.9/37.7/17.2/20.9 ms。异常呈连续块状，更像一次落在 SQL 阶段窗口内的短时环境/IO/调度停顿或 SQL 进程内停顿，而非查询内容导致的持续慢；因当时只有 SQL 在跑、无系统监控/profiling，未归因，表已释放未复跑。另有 mMARCO 初始 PG 单条 701.50 ms、SciFact 初始 SQL 单条 355.17 ms（见上），均只出现一次、未归因。mMARCO CDC 后三入口 p99 2,547–2,592 ms 与 p50 1,037–1,054 ms 的差距来自高 postings 查询，属于 live 统计的分布尾部，不是单条异常。QPS 为顺序单客户端 `n / 总墙钟`，对少数慢查询极敏感，应与 p50/p90/p99 一起解读。
+- **ES 网关**：ES 计时是 `_search` 端到端 HTTP，包含候选检索、精确校验（回表读取候选行、重新分词并计算全局 BM25）与 `_source`（本基准只请求 `source_id`）；从实现与规模曲线看，主导项是候选回表校验/重打分，`_source` 只是很小的一字段回填，不是成本主体。延迟：SciFact 77–81 ms（6 文件、2.9 MiB）、TREC-COVID 393–466 ms（150–172 文件、73–96 MiB）、T2Retrieval 940–1,007 ms（192–217 文件、139–183 MiB）、MS MARCO 3,975–5,402 ms（3,098–3,161 文件、1,360–1,397 MiB）、mMARCO 3,963–4,831 ms（2,956–3,017 文件、1,588–1,631 MiB）；QPS 分别约 12–13、2.1–2.5、1.0、0.18–0.25、0.19–0.25（顺序单客户端，QPS≈1/均值）。**ES QPS 与 native/SQL/PG 的 ID-only QPS 不是同等工作量，不能直接当作引擎性能倍数**：ES 每查询最多取 1,000 个候选回表校验并完成全局重打分，且当前网关没有 index-only/跳过校验的快路径；即便与 native 得分投影 p50（初始/compaction 后 6–41 ms，8.84M 只采样前 10 条）相比仍高 1–2 个数量级。CDC 后 ES 数据文件数增加（如 MS 3,098→3,161、mMARCO 2,956→3,017），ES 延迟上升、QPS 下降；文本索引 compaction 不减少数据文件，因此 ES QPS 不会恢复到 CDC 前水平。8.84M 上 ES 入口进程每阶段约 80–111 s，整阶段墙钟约 133–142 s（CDC 后含 native/SQL/PG live 统计为 417–560 s），且只跑 50 条中的前 20 条（见 T9-3）。本阶段未优化网关快路径/缓存，是后续优化重点。
+- **得分投影**：native 的分数投影与 ID-only 基本同量级；SQL / `pg_endpoint` 投影 `text_score(...)` 会走宽投影/校验计划，耗时显著更高：SciFact 27–37 ms、TREC-COVID 180–282 ms、T2Retrieval 269–405 ms；MS MARCO 初始 SQL 555.46 ms、PG 169.01 ms（ID-only 33.11/33.53 ms），CDC 后随 live 统计升至 1,409.71/1,432.58 ms，compaction 后 217.92/205.88 ms；mMARCO 初始 SQL/PG 139.68/149.68 ms、native 12.22 ms，CDC 后 311.10/273.91 ms、native 110.89 ms，compaction 后 208.54/175.99 ms、native 12.82 ms；8.8M 上只采样前 10 条，mMARCO CDC 后 native 110.89 ms 对应前 10 条 ID-only 延迟中位约 112 ms，不能与 50 条全量 p50 1,037 ms 直接比较。生产上若只需要 ID 列表，应避免在 SQL 中宽投影 `text_score`；需要分数时参考 T9-3 的分数投影列。
+- 首个查询的冷启动、以及每阶段 20 条 warmup 不计入 QPS/p50；每入口独立进程，避免跨入口缓存或共享状态；单客户端顺序查询，不包含并发。
+
+**质量、得分与一致性（见 T9-4）**
+
+- **native / SQL / `pg_endpoint` 三者逐查询一致**：在全部五个数据集的全部三阶段、同一阶段内，top-10 顺序与 top-100 集合均完全一致（SciFact 300/300、TREC-COVID 50/50、T2Retrieval 100/100、MS MARCO 50/50、mMARCO 50/50）；nDCG@10 与 top-1 均分一致，SQL 分数差为 0，pgwire 仅浮点末位差异（MS MARCO 实测 max 1.89e-6，mMARCO max 3.63e-6，SciFact/T2 约 3.7e-6，全部 ≤ 3.8e-6）。
+- **ES 与 native 的差异来自 BM25 实现/分词口径，且采样时须同子集比较**：SciFact/TREC-COVID/T2Retrieval 上两者 nDCG@10 可高可低（SciFact 0.6617 vs 0.6611，TREC-COVID 0.5594 vs 0.5696，T2Retrieval 0.5546 vs 0.5559）；top-10 集合重合约 52%–100%（三阶段范围：TREC-COVID 26–28/50、T2Retrieval 80–81/100、SciFact 228–243/300、MS MARCO 20/20、mMARCO 16–17/20；若按逐位置元素重合，mMARCO 为 195–196/200）。MS MARCO 的 ES 只跑 50 条中的前 20 条，不能把其 0.1546 与 50 条全量的 0.1947 直接比较：同为这 20 条子集时 native 为 0.1612/0.1621、ES 为 0.1546/0.1555，且 top-10 集合 20/20 完全一致、顺序完全一致 7/20（初始）与 6/20（CDC/compaction 后），top-100 逐查询重合约 97.8%（1,956/2,000）。mMARCO 同样只跑前 20 条，该子集上 native/SQL/PG 与 ES 的 nDCG@10 **均为 0.0315**（全量 50 条 native 为 0.0852：前 20 条本身质量较低，不能拿 ES 的 0.0315 对比全量 0.0852）；ES 与 native 的 top-10 集合 16–17/20 相等、顺序完全一致 7–8/20，top-100 逐查询重合约 97.8%（1,955–1,957/2,000），top-100 集合完全相等 0–1/20。这些是网关 BM25 公式/IDF 与 tokenization 的实现差异，不是索引缺失或 CDC 可见性错误。
+- **CDC 后与 compaction 后的 ES 一致性**：修复后，在全部五个数据集上，ES 的 `after_upsert` 与 `after_compaction` 逐查询 top-10 顺序、top-100 集合、分数全部一致（SciFact 300/300、TREC-COVID 50/50、T2Retrieval 100/100、MS MARCO 20/20、mMARCO 20/20，分数差 0）。这是网关改用 live 统计的直接证据。
+- **CDC 后多 split 与 compaction 后单 split 的 native 差异**：SciFact、T2Retrieval 与 MS MARCO 在 `after_upsert` 与 `after_compaction` 之间逐查询完全一致（300/300、100/100、50/50）。TREC-COVID 有 10/50 条查询的 top-10 顺序变化（top-10 集合 49/50、top-100 集合 47/50 相同），nDCG@10 从 0.5677 变为 0.5681；mMARCO 的 top-10 与 top-100 **集合均 50/50 相同**、nDCG/top1 均分相同，但 top-10 顺序 49/50（唯一差异是两条文档并列 55.609318 分、tie 顺序不同），top-100 顺序 37/50（并列/微浮点差异，公共文档最大分差 7.6e-6）。TREC-COVID 的差异来自 CDC 后按 base/delta split 分别取候选后再按 live 统计全局重排，与 compaction 后单 split 全量排序存在候选预算相关的小幅差异；mMARCO 的差异仅是近乎相等分数的 tie 顺序，并无候选丢失。两者排序分数均与 live 语料一致，不是陈旧文档可见性错误（CDC 标记与哨兵全部通过）。ES 自身对候选做全量校验与重打分，两阶段完全一致。
+- **CDC 标记与哨兵**：三阶段、四入口、全部五个数据集的标记查询与哨兵验证均通过（T9-6）：旧 `zzold`/`zzdel` 不可见，新 `zznew`/`zzins` 可见且排第一，哨兵在初始阶段不可见、CDC 后与 compaction 后返回 top-100 全部属于 update+insert 文档（mMARCO 每阶段每入口 8 个旧 marker、8 个新 marker，共 16 次标记查询；哨兵 expected=125,000，after/compaction 命中 100 且全部属于期望集合）。质量变化（如 TREC-COVID nDCG 0.5696 → 0.5677/0.5681）来自真实 CDC 语料变化与多 split 候选差异，不是标记/可见性失败。
+
+**RSS（见 T9-5）**
+
+- T9 未新增缓存、未新增独立文本维护进程，也未修改数据/索引格式；修复只改变“取 live 还是 inclusive 统计”的选择，不引入常驻结构。RSS 不增的受控 A/B 证据来自 2026-12 下旬的受控复测：并行维护最坏 +8.5%（8 bucket，446.1 vs 411.1 MiB），4 bucket 三路并行曾以 +10.05% 被驳回；查询 RSS 变化 ≤ +1.4%。T9 报告的是真实 CDC 全流程的绝对峰值，不替代该受控 A/B 结论。
+- 主要峰值来源：共享表构建 Python 进程、统一维护进程、Python/SQL 查询 worker、网关进程与 PG server。长文档/大语料会显著抬高它们：MS MARCO 的 shared 构建 HWM 2,997 MiB、初始维护 HWM 5,071 MiB；mMARCO 的 shared 构建 HWM 3,071 MiB、初始维护 HWM 4,601 MiB（`jieba` 重建 ES 索引，为五数据集维护峰值第二高）；网关 HWM MS MARCO 5,996 MiB、mMARCO 6,097 MiB（均出现在 ES CDC 写入与 CDC 后查询阶段，一次 `_search` 要在 3,000 左右文件上回表做候选校验（`_source` 仅请求 `source_id`））；PG server HWM MS MARCO 6,215 MiB、mMARCO 5,060 MiB，其主要峰值来自 compaction 重建（同一 `pg_endpoint` 进程内执行 `lakesoul_rebuild_index`），而非查询（mMARCO CDC 后查询阶段 PG server 峰值仅 1,274 MiB）。它们随语料与文件数增长，不是新缓存。
+- 查询 worker 的峰值为 `VmHWM`，包含 warmup、计时遍与得分投影；QPS 只取 ID-only 计时遍。SQL worker 的 ID-only steady 明显低于含宽投影的峰值（SciFact 178 vs 531 MiB、TREC-COVID 214 vs 785 MiB、T2Retrieval 291 vs 1,375 MiB、MS MARCO 770 vs 1,128 MiB、mMARCO 883 vs 1,304 MiB）；native worker 峰值 MS MARCO 790 MiB、mMARCO 861 MiB。PG server 峰值同样包含得分投影与 8.8M 的 compaction 重建。维护 worker 的峰值取初始/CDC/compaction 三窗口最大（compaction 重建的 HWM 计入 PG server，因为重建经由 `pg_endpoint` 的 `lakesoul_rebuild_index`；compaction 维护复核窗口仅 168 MiB）；查询 worker 与网关峰值不含初建维护进程。注意 `pg_endpoint client` 与 `ES client` 是薄客户端（38–47/28–34 MiB），查询引擎内存在 `PG server`/`网关` 列；native/SQL worker 是进程内引擎，不能与薄客户端直接比较。
+
+**释放与环境**
+
+- 每个数据集结束后：删除共享表与 ES 表、停止网关/pg_endpoint 及其子进程、删除 MinIO 前缀下全部对象与本地 `upsert.jsonl.gz`；校验 `objects_remaining=0`、`tables_remaining=0`、`queue_rows_remaining=0`、`maintenance_gone=true`、`gateway_child_gone=true`（T9-6）。mMARCO 释放 3,111 个对象、5,903 MiB，本地 `upsert.jsonl.gz` 18.6 MB；MS MARCO 释放 3,256 个对象、5,376 MiB。全部五个数据集串行完成，未并行占用多份索引；mMARCO 全程墙钟 2,601 s。
+- MinIO 环境探针在数据集开始/结束时各做 40 次 list：p50 约 2–3 ms、p99 约 4–6 ms（T9-6）；尾延迟分析时可作为共享对象存储基线。
+
+#### T9-8 修复：CDC mutation 后 live BM25 统计口径
+
+T9 期间发现并修复两处**只影响文本检索统计口径**的问题，未改 LakeSoul 表/快照/MOR/CDC/commit 语义，也未新增缓存或维护进程：
+
+1. **native 默认路径**：`rust/lakesoul-io/src/text/search.rs` 中，mutation-backed 多 split 的 plain 查询在调用方未显式传入统计量时使用了 inclusive stats（把被 mutation 隐藏的 base 文档计入 corpus）；现改为默认使用 `live_stats_for_terms`。mutation-free 多 split 仍使用 inclusive stats（其本身即 live 语料），单 split 仍使用本地统计；显式语法查询保持原有分片本地 stats 语义。
+2. **ES 网关全局重打分**：`rust/lakesoul-es-gateway/src/search.rs` 的候选校验/全局重打分原先调用 `shard_stats`（inclusive）；新增 `shard_live_stats` 包装并改用之，使网关与 SQL 执行器、native 默认路径使用同一 live 语料统计。
+3. **回归**：新增 `mutation_backed_multi_split_uses_live_statistics_by_default`（`lakesoul-io`），构造 base+delta 两 split 与 mutation 链（update/delete/new），断言默认路径与显式 live 统计逐 ID 分数一致、`shard_live_stats` 返回 live `num_docs`，且旧/删除文档被隐藏。修复前该测试报 `id 3: default score 0.6075201 != live BM25 score 0.4904281`；修复后通过。
+4. **端到端证据**：修复前 SciFact ES 在 `after_upsert` 的 nDCG@10 为 0.6657、top1 均分 32.49（与 `after_compaction` 的 0.6643/32.42 不一致）；修复后 `after_upsert` 与 `after_compaction` 完全一致（0.6643/32.42，top-10 300/300，分数差 0）。TREC-COVID、T2Retrieval、MS MARCO 与 mMARCO 同样在修复后达到两阶段完全一致（T9-4；mMARCO 20/20），native/SQL/PG 在同一阶段的 top-10 顺序逐查询一致（mMARCO 50/50）。
+
+#### T9-9 对 T8 口径的更正与边界
+
+- **统计量**：T8 中“按 shard 的 BM25 统计量”及其 4-bucket 质量差（0.660019 vs 1b 0.661084）是当时口径；T8 之后普通查询改为查询级统计（当前：mutation-backed 走 live，mutation-free 多 split 走 inclusive，单 split 走本地），2026-12 下旬三入口受控复测中 1b/4b 的 nDCG@10 均为 0.6611。T9 未重跑 4-bucket；T9 各表显式使用 1 bucket。
+- **CDC 维护**：T8 所述“CDC 写从完整活动快照重建受影响 shard”已过时；当前增量 CDC 使用 `cdc_delta` split + mutation 链，只有证明失效、链损坏、analyzer/header 变化或显式/auto compaction 才全量重建。T9 全部数据集均走增量 CDC 并验证标记/哨兵。
+- **谓词与 LIMIT**：T8 记录的“额外谓词在 LIMIT 后求值”已修复；残余谓词会在 LIMIT 前强制精确求值（T8 之后的查询门禁修复）。T9 未使用额外谓词，不覆盖该路径。
+- **快路径与 pending**：T8 的 index-only 快路径条件在后续查询门禁中已扩展（覆盖证明、mutation-backed、CDC 可见性证明、投影形状、pending-tail 等，见[架构](architecture.md#4-查询数据流)）；T9 查询均在维护追平后执行，未测 pending 期间行为。T9 观测到 CDC 后查询成本主要随 live 统计计算增长（native/SQL/PG 的 p50 几乎相同），compaction 后 mutation 为空、直接使用索引内统计而恢复；T9 未逐查询验证快路径命中，也未对“live 统计 vs 回表校验”做消融，因此不把 CDC 后延迟简单归因于“未走快路径”。SQL 的 pending-tail 行为不在 T9 覆盖范围。
+- **ES 网关成本与 QPS 口径**：T9 的 ES 延迟是 `_search` 端到端 HTTP（候选检索 + 回表精确校验/全局重打分 + `_source`；本基准只请求 `source_id`），不是索引引擎内部延迟；从实现与规模曲线看，候选回表校验是主成本，`_source` 不是。当前网关没有 index-only/跳过校验的快路径，本阶段未加入缓存改造。**ES QPS 与 native/SQL/PG 的 ID-only QPS 不是同等工作量，不能直接换算为引擎性能倍数**；8.8M 上 ES 只跑 50 条中的前 20 条（marker 每类 4 个，但全部标记/哨兵查询仍执行），也不能与 50 条全量查询集直接对比。ES 延迟/文件数曲线：SciFact 77 ms（6 文件）→ TREC 393–466 ms（150–172）→ T2 940–1,007 ms（192–217）→ 8.84M 3,963–5,402 ms（约 3,000 文件）；CDC 后文件数增加使 ES 变慢，文本索引 compaction 不减少数据文件，故 ES 不恢复。
+- **compaction 范围与自动 GC**：T9 只做文本索引 compaction/重建，不做数据文件 compaction；数据文件数与 CDC delta 保留。自动 GC 是存在的：默认 `gc_enabled=true`、`gc_grace_seconds=3600`、`gc_keep_generations=1`，写后摊销（每 16 次写）、维护循环每 300 s 以及 `lakesoul index_maintenance --once` 都会 sweep；但 T9 在 compaction 后数分钟内即查询并释放表，未等 1 h 宽限期，因此旧 generation 按设计保留（mMARCO 索引 734/912→1,456/1,805 MiB 含旧 generation），T9 未验证宽限期后旧文件被自动删除。
+- **CDC 后 vs compaction 后排序**：mMARCO 的 top-10/top-100 集合与 nDCG/top1 均分一致，但 top-10 顺序 49/50（并列 55.609318 分的 tie 顺序）、top-100 顺序 37/50（并列/微浮点差异，公共文档最大分差 7.6e-6）；TREC-COVID top-10 顺序 40/50（top-10 集合 49/50）、top-100 集合 47/50。不要把“nDCG 相同”写成“逐查询顺序相同”；也不要把 tie 顺序差异当成候选丢失。
+- **RSS 口径**：native/SQL worker 是进程内引擎（Python + PyArrow + Rust/DataFusion + 索引/候选行/宽投影），8.84M 上 native 峰值 790/861 MiB、SQL 稳态 770/883 MiB 主要对应 shared 索引 656.7/721.3 MiB 加约 100–160 MiB 进程基线；`pg_endpoint client`（41–47 MiB）与 `ES client`（28–34 MiB）只是薄客户端，引擎内存在 `PG server HWM`（585–6,215 MiB）与 `网关 HWM`（234–6,097 MiB）列，薄客户端只持有返回行。SQL 峰值包含宽 `text_score` 投影（T2Retrieval 291→1,375 MiB、TREC 214→785 MiB、SciFact 178→533 MiB），native 峰值不含宽投影；不能把 worker 与薄客户端跨列比较。详见 T9-5 表注。
+- **尾部延迟与 QPS**：QPS 为顺序单客户端 `n / 总墙钟`，对少数慢查询极敏感。MS MARCO compaction 后 SQL 的 QPS 9.6 来自 q25–q31 内 4 条 0.51–0.95 s 慢查询（其余 46 条 QPS≈23.5、p50 35.95 ms），同查询 native/PG 11–40 ms、top-100 一致；块状分布更像一次短时环境/IO/调度停顿，未归因。TREC-COVID CDC 后 SQL/PG p99 580.76/558.17 ms、SciFact 初始 SQL 单条 355.17 ms、mMARCO 初始 PG 单条 701.50 ms 均保留原值，详见 T9-3 表注。
+- **环境**：单机 MinIO + 本地 PostgreSQL，无真实云 S3/跨机 RTT；未设 cgroup，RSS 为 VmHWM；未测并发写/维护与并发查询、未测向量检索、未测 4-bucket、未测 pending 查询与额外谓词。
+- **查询采样**：T2Retrieval 100 条、MS MARCO/mMARCO 50 条（ES 20 条、warmup 5 条、得分 10 条）为等距采样；SciFact/TREC-COVID 为全查询。ES 的 nDCG/重合率在采样时以同子集对照（T9-4 的 `ES 子集 native nDCG@10`）；mMARCO 的前 20 条子集 native/ES nDCG 均为 0.0315，而全量 50 条 native 为 0.0852，说明采样前缀质量明显低于全量，绝对不能跨子集比较。p99 在 20 条 ES 样本上统计意义有限，仅作量级参考。
+
+#### T9-10 复现
+
+T9 的基准脚本、原始 JSON、日志与报告位于基准工作区 `/home/zhibin/text_benchmarks/r39/`（不随产品仓库提交）：`scripts/r39_bench.py`（MinIO 全流程）、`scripts/summarize_r39.py`（汇总表）、`results/<dataset>/`（每阶段四入口 JSON、`dataset_result.json`、`eval.json`）、`results/summary_tables.md` 与 `REPORT.md`。
+
+```sh
+# 单个数据集（串行；内部会构建、真实 CDC、compaction、查询、清理）
+python scripts/r39_bench.py run --dataset scifact --maint-timeout 1200
+# 8.8M 数据集（查询采样以控制 ES 扫描耗时，见 T9 负载说明）
+python scripts/r39_bench.py run --dataset msmarco-passage --query-limit 50 \
+  --es-query-limit 20 --es-warmup 5 --score-limit 10 --maint-timeout 1800
+# 中文 8.8M 数据集（mMARCO-zh）
+python scripts/r39_bench.py run --dataset mmarco-zh --query-limit 50 \
+  --es-query-limit 20 --es-warmup 5 --score-limit 10 --maint-timeout 1800
+# 汇总
+python scripts/summarize_r39.py
+```
+
+T9 使用的二进制为分支上带 live 统计修复的 `lakesoul`、`lakesoul-es-gateway` 与 Python 扩展；哈希、提交与逐阶段原始输出见 `/home/zhibin/text_benchmarks/r39/REPORT.md`。
+
 ## 结论
 
-- **让索引累积 delta 即可。** 由于校验是精确的，陈旧索引项不会降低文本检索质量；生产默认 `auto@1.0` 只在远超本文负载的写入量下才重建，不触发时零成本。
-- **重建是为了磁盘，不是为了质量。** 重建压缩大量小 split 并清除已删除条目的索引项（删除模式是唯一候选余量下降的模式）；它不会让查询更快，还会因统计量变化微调 nDCG。
+- **让索引累积 delta 即可，但 CDC 后应尽早 compaction。** 由于校验是精确的，陈旧索引项不会降低文本检索质量；生产默认 `auto@1.0` 不触发时无需为质量重建。但 T9 显示：CDC 增量后索引为 base+delta 多 split + mutation，普通查询必须计算 live BM25 统计（排除被隐藏文档并重算文档数/token 数/词项 df），p50/p99 明显高于单 split；显式 compaction 合并回单 split 后延迟恢复（TREC-COVID native p50 49.4 → 14.7 ms，T2Retrieval 26.9 → 7.3 ms，MS MARCO 30.5 → 1,408.8 → 30.7 ms；ES 网关对比见 T9-7）。
+- **重建/compaction 仍不是为了质量。** T9 中 CDC 后与 compaction 后 nDCG 基本不变（TREC-COVID 因多 split 候选差异仅 0.0004；MS MARCO 0.1947 → 0.1951）；它的收益是回收磁盘/清理墓碑并恢复单 split 快路径。T1–T7 的“不会让查询更快”只适用于当时无 CDC 增量维护的场景。
+- **真实 CDC 必须统一 live 统计口径。** mutation 链隐藏的 base 文档不能计入 BM25 的文档频率/平均长度；native 默认路径与 ES 网关全局重打分在 T9 中修复为使用 live 统计（mutation-free 多 split 保持 inclusive，单 split 保持本地，显式语法保持分片局部统计）。修复后 native/SQL/`pg_endpoint` 在同一阶段逐查询一致，ES 的 CDC 后与 compaction 后逐查询一致；详情与证据见 T9-8。
 - **分词器按语言选择。** 英文用 `en_stem`，中文必须用 `jieba`；除非需要短语查询或直接从索引读原文，否则关闭位置索引与原文存储。
-- **少用 shard。** 延迟随 shard 数近似线性增长，按 split 的 BM25 统计量还会让全局排序变近似；每个分区从 1 个 shard 起步，只有写入并行度需要时才增加。
+- **少用 shard，并区分统计范围。** 延迟随 shard 数近似线性增长；普通查询使用查询级统计（mutation-backed 走 live，mutation-free 多 split 走 inclusive，单 split 走本地），但多 split 候选预算仍会让排序与单 split 有细微差异（T9 的 TREC-COVID 为 10/50 条 top-10 顺序变化；SciFact、T2Retrieval、MS MARCO 无差异）。每个分区从 1 个 shard 起步，只有写入并行度需要时才增加。
 - **候选数 100 是甜点。** Recall@100 在此饱和；更多候选只增延迟，在本文语料上无收益。
-- **端到端入口按实测选择。** 旧结论“scan 一定更快 / SQL 多约 100 ms”不成立：1 shard 下 Python 有序 scan 与 DataFusion SQL 同量级，4 bucket 时 SQL 更快（见 T8）；HTTP 网关是兼容层，不是最低延迟路径。
+- **端到端入口按实测选择。** 旧结论“scan 一定更快 / SQL 多约 100 ms”不成立：1 shard 下 Python 有序 scan 与 DataFusion SQL 同量级，4 bucket 时 SQL 更快（见 T8）。T9 进一步显示 native/SQL/`pg_endpoint` 在 CDC 全流程逐查询一致且延迟接近；ES 网关 `_search` 是端到端 HTTP 计价，主成本是候选回表校验/全局重打分（`_source` 本基准只请求 `source_id`），与 native/SQL/PG 的 ID-only QPS 非同等工作量；延迟随数据文件数增长（SciFact 约 77 ms/6 文件、T2Retrieval 约 940 ms/192–217 文件、8.8M 约 4.0–5.4 s/约 3,000 文件），适合兼容层而非最低延迟路径；当前网关没有 index-only 快路径，8.8M 按 20/50 条采样测量。
 - **查询语法决定小集质量。** 自然语言查询中的 `-`、`+`、括号、冒号、中间 `*` 应按普通文本分析；只有引号短语、独立 `AND/OR/NOT/TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^` 才走 QueryParser。修复后 SciFact/TREC-COVID 的 nDCG@10 从 0.6269/0.4399 恢复到 **0.6611/0.5702**，与 bm25s/Tantivy/Lucene 持平；T2Retrieval/mMARCO 与 bm25s/Lucene 剩余的约 0.005/0.011 差距来自 jieba 实现差异。
 - **热路径已去重。** 查询只对每个不可变 split 打开一次 reader 和主键列；构建对严格递增唯一主键流跳过逐文档删除，并通过流式 bundle 上传避免整索引内存副本。这些改动不改变索引格式、upsert/compaction 语义，详见 T8。
+- **RSS 约束**：T9 未新增缓存、未新增独立维护进程；2026-12 下旬受控 A/B 实测中并行维护最坏 +8.5%、三入口查询 ≤+1.4%，继续作为 RSS 不增证据；T9 给出真实 CDC 全流程的绝对峰值（T9-5）：MS MARCO shared 构建 2,997 MiB、初始维护 5,071 MiB、网关 5,996 MiB、PG server 6,215 MiB（主要来自 compaction 重建）。
 
 ## 复现
 
@@ -400,6 +665,22 @@ uv run --with matplotlib python script/benchmark/text/plot.py \
     --results benchmark-results/text-<timestamp>
 ```
 
+T9 使用独立的 MinIO 四入口真实 CDC 基准脚本（`/home/zhibin/text_benchmarks/r39/scripts/r39_bench.py`，不随产品仓库提交）：
+
+```sh
+# 串行运行单个数据集（内部完成构建、真实 CDC、compaction、查询与释放）
+python /home/zhibin/text_benchmarks/r39/scripts/r39_bench.py run --dataset scifact --maint-timeout 1200
+# 8.8M 数据集按 T9 采样口径控制 ES 扫描成本
+python /home/zhibin/text_benchmarks/r39/scripts/r39_bench.py run --dataset msmarco-passage \
+  --query-limit 50 --es-query-limit 20 --es-warmup 5 --score-limit 10 --maint-timeout 1800
+# 中文 8.8M 数据集
+python /home/zhibin/text_benchmarks/r39/scripts/r39_bench.py run --dataset mmarco-zh \
+  --query-limit 50 --es-query-limit 20 --es-warmup 5 --score-limit 10 --maint-timeout 1800
+python /home/zhibin/text_benchmarks/r39/scripts/summarize_r39.py
+```
+
+完整口径、原始 JSON 与报告：`/home/zhibin/text_benchmarks/r39/REPORT.md`、`/home/zhibin/text_benchmarks/r39/results/`。
+
 常用场景参数：`--scenario build|search|stream|trigger|sql`、`--limit`、`--query-limit`、`--tokenizer`、`--no-positions`、`--stored`、`--shards`、`--candidates`、`--candidate-sweep`、`--policy`、`--max-delta-ratio`、`--drift`、`--rounds`、`--per-round`、`--work-dir`（配合 `search` 复用已构建的表）与 `--out`（JSON 结果）。
 
 ## 参见
@@ -407,4 +688,5 @@ uv run --with matplotlib python script/benchmark/text/plot.py \
 - [快速开始](quickstart.md)、[API 参考](api.md)、[配置](configuration.md)、[架构与缓存](architecture.md)：全量复测对应的接口与实现说明。
 - [Python/Daft 文本检索](../../python/text-search.md)：API、SQL 接口与排序函数。
 - [ES 兼容网关](../../connectors/elasticsearch-gateway.md)：T7 使用的 HTTP 契约。
+- T9 完整报告与原始结果：`/home/zhibin/text_benchmarks/r39/REPORT.md`、`/home/zhibin/text_benchmarks/r39/results/`（基准工作区，不随仓库提交）。
 - [向量索引 Benchmark](../vector-search/benchmarks.md)：ANN 索引的同类研究（那里陈旧候选**确实**会损失召回）。
