@@ -20,9 +20,11 @@
 mod copy_text;
 mod decode;
 mod metadata_json;
+mod metrics;
 mod multi;
 mod mysql;
 mod plan;
+mod progress;
 mod runner;
 mod schema;
 mod sink;
@@ -30,6 +32,7 @@ mod snapshot;
 mod source;
 pub(crate) mod sql;
 mod state;
+pub(crate) mod status;
 pub(crate) mod subscription_runner;
 pub(crate) mod supervisor;
 
@@ -452,6 +455,53 @@ pub fn replication_url(url: &str) -> String {
     } else {
         format!("{url}?replication=database")
     }
+}
+
+/// Source URL safe to show in status output: host, port, database and
+/// non-secret options stay, while user/password credentials are removed.
+pub(crate) fn redacted_source_url(source_url: &str) -> String {
+    if let Ok(mut url) = url::Url::parse(source_url) {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        let query: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(key, value)| {
+                if is_secret_url_key(&key) {
+                    (key.into_owned(), "***".to_string())
+                } else {
+                    (key.into_owned(), value.into_owned())
+                }
+            })
+            .collect();
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            pairs.clear();
+            for (key, value) in query {
+                pairs.append_pair(&key, &value);
+            }
+        }
+        return url.to_string();
+    }
+    source_url
+        .split_whitespace()
+        .map(|part| {
+            if let Some((key, _)) = part.split_once('=')
+                && is_secret_url_key(key)
+            {
+                format!("{key}=***")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_secret_url_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "user" | "username" | "password" | "passfile" | "sslpassword"
+    )
 }
 
 pub fn run(
@@ -1250,6 +1300,32 @@ mod tests {
         assert_eq!(
             replication_url("postgresql://u:p@h/db?replication=database"),
             "postgresql://u:p@h/db?replication=database"
+        );
+    }
+
+    #[test]
+    fn source_url_redaction_keeps_host_and_removes_credentials() {
+        assert_eq!(
+            redacted_source_url(
+                "postgresql://user:secret@db.internal:5432/app?sslmode=require"
+            ),
+            "postgresql://db.internal:5432/app?sslmode=require"
+        );
+        assert_eq!(
+            redacted_source_url("mysql://user:secret@mysql.internal:3306/app"),
+            "mysql://mysql.internal:3306/app"
+        );
+        assert_eq!(
+            redacted_source_url(
+                "postgresql://user:secret@db.internal:5432/app?user=user&password=secret&sslmode=require"
+            ),
+            "postgresql://db.internal:5432/app?user=***&password=***&sslmode=require"
+        );
+        assert_eq!(
+            redacted_source_url(
+                "host=db.internal port=5432 user=alice password=secret dbname=app"
+            ),
+            "host=db.internal port=5432 user=*** password=*** dbname=app"
         );
     }
 

@@ -4,10 +4,11 @@
 
 //! Initial consistent snapshot for MySQL subscriptions.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::MemoryPool;
 use futures::future::try_join_all;
 use lakesoul_io::writer::async_writer::FlushOutput;
@@ -27,8 +28,10 @@ use super::sink::{MySqlTableSink, values_from_snapshot_row};
 use super::types::MySqlType;
 use crate::Result;
 use crate::subscribe::plan::commit_id_for_mysql;
+use crate::subscribe::progress::{SnapshotCounters, SnapshotProgress};
 use crate::subscribe::schema::TargetOptions;
 use crate::subscribe::sink::commit_outputs_with_id;
+use crate::subscribe::state::SubscriptionMetadata;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotLocking {
@@ -73,6 +76,8 @@ pub async fn run_snapshot(
     plans: Vec<MySqlTablePlan>,
     mut sequence: u64,
     options: &SnapshotOptions,
+    metadata: &SubscriptionMetadata,
+    subscription_id: &str,
 ) -> Result<(Vec<MySqlTablePlan>, SnapshotOutcome)> {
     for plan in &plans {
         if plan.has_commits || plan.target_sequence != 0 {
@@ -168,6 +173,28 @@ pub async fn run_snapshot(
     let snapshot_result: Result<()> = async {
         for plan in plans {
             let start_sequence = sequence;
+            let stats = mysql_table_stats(
+                &mut snapshot_conn,
+                &source.database,
+                &plan.source.name,
+            )
+            .await?;
+            metadata
+                .set_mysql_snapshot_table_started(
+                    subscription_id,
+                    &plan.source.database,
+                    &plan.source.name,
+                    stats.rows_estimated,
+                    stats.bytes_estimated,
+                )
+                .await?;
+            let progress = SnapshotProgress::start(
+                metadata.clone(),
+                subscription_id.to_string(),
+                plan.source.database.clone(),
+                plan.source.name.clone(),
+            );
+            let counters = progress.counters();
             let mut sink = MySqlTableSink::new(plan, Arc::clone(&options.memory_pool));
             let mut outputs: Vec<FlushOutput> = Vec::new();
             let rows = snapshot_table(
@@ -176,8 +203,10 @@ pub async fn run_snapshot(
                 &mut sink,
                 options,
                 &mut outputs,
+                &counters,
             )
             .await?;
+            progress.finish().await;
             total_rows = total_rows.saturating_add(rows);
             if !outputs.is_empty() {
                 commit_outputs_with_id(
@@ -191,6 +220,13 @@ pub async fn run_snapshot(
                 .await?;
                 sequence = sequence.saturating_add(1);
             }
+            metadata
+                .set_mysql_snapshot_table_done(
+                    subscription_id,
+                    &sink.plan.source.database,
+                    &sink.plan.source.name,
+                )
+                .await?;
             if sequence > start_sequence {
                 sink.plan.target_sequence = sequence.saturating_sub(1);
                 sink.plan.has_commits = true;
@@ -256,6 +292,8 @@ pub async fn run_snapshot_parallel(
     options: &SnapshotOptions,
     meta: &MetaDataClientRef,
     target_options: &TargetOptions,
+    metadata: &SubscriptionMetadata,
+    subscription_id: &str,
 ) -> Result<SnapshotOutcome> {
     for plan in plans {
         if plan.has_commits || plan.target_sequence != 0 {
@@ -276,7 +314,30 @@ pub async fn run_snapshot_parallel(
         .await
         .map_err(|error| report!("acquire MySQL snapshot catalog connection: {error}"))?;
     let mut units = Vec::new();
+    let mut progress_reports = Vec::with_capacity(plans.len());
+    let mut counters_by_table: HashMap<String, Arc<SnapshotCounters>> =
+        HashMap::with_capacity(plans.len());
     for plan in plans {
+        let stats =
+            mysql_table_stats(&mut catalog_conn, &source.database, &plan.source.name)
+                .await?;
+        metadata
+            .set_mysql_snapshot_table_started(
+                subscription_id,
+                &plan.source.database,
+                &plan.source.name,
+                stats.rows_estimated,
+                stats.bytes_estimated,
+            )
+            .await?;
+        let progress = SnapshotProgress::start(
+            metadata.clone(),
+            subscription_id.to_string(),
+            plan.source.database.clone(),
+            plan.source.name.clone(),
+        );
+        counters_by_table.insert(plan.source.name.clone(), progress.counters());
+        progress_reports.push(progress);
         units.extend(build_work_units(&mut catalog_conn, plan, parallelism).await?);
     }
     drop(catalog_conn);
@@ -287,11 +348,13 @@ pub async fn run_snapshot_parallel(
     let queue = Arc::new(Mutex::new(VecDeque::from(units)));
     let next_sequence = Arc::new(AtomicU64::new(sequence));
     let total_rows = Arc::new(AtomicU64::new(0));
+    let counters_by_table = Arc::new(counters_by_table);
     let mut workers = Vec::with_capacity(connections.len());
     for mut conn in connections {
         let queue = Arc::clone(&queue);
         let next_sequence = Arc::clone(&next_sequence);
         let total_rows = Arc::clone(&total_rows);
+        let counters_by_table = Arc::clone(&counters_by_table);
         let meta = meta.clone();
         let options = options.clone();
         let target_options = target_options.clone();
@@ -306,6 +369,15 @@ pub async fn run_snapshot_parallel(
                 let Some(unit) = unit else {
                     break;
                 };
+                let counters = counters_by_table
+                    .get(&unit.source.name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        report!(
+                            "MySQL snapshot has no progress counter for {}",
+                            unit.source.qualified_name()
+                        )
+                    })?;
                 let rows = snapshot_work_unit(
                     &mut conn,
                     &unit,
@@ -313,6 +385,7 @@ pub async fn run_snapshot_parallel(
                     &target_options,
                     &options,
                     &next_sequence,
+                    &counters,
                 )
                 .await?;
                 total_rows.fetch_add(rows, Ordering::SeqCst);
@@ -322,6 +395,18 @@ pub async fn run_snapshot_parallel(
         });
     }
     try_join_all(workers).await?;
+    for progress in progress_reports {
+        progress.finish().await;
+    }
+    for plan in plans {
+        metadata
+            .set_mysql_snapshot_table_done(
+                subscription_id,
+                &plan.source.database,
+                &plan.source.name,
+            )
+            .await?;
+    }
 
     let sequence = next_sequence.load(Ordering::SeqCst);
     Ok(SnapshotOutcome {
@@ -425,6 +510,7 @@ async fn snapshot_work_unit(
     target_options: &TargetOptions,
     options: &SnapshotOptions,
     next_sequence: &AtomicU64,
+    counters: &SnapshotCounters,
 ) -> Result<u64> {
     let plan = MySqlTablePlan::new(
         meta,
@@ -445,6 +531,7 @@ async fn snapshot_work_unit(
         options,
         unit.range.as_ref(),
         &mut outputs,
+        counters,
     )
     .await?;
     if outputs.is_empty() {
@@ -477,9 +564,11 @@ async fn snapshot_table_range(
     options: &SnapshotOptions,
     range: Option<&NumericRange>,
     outputs: &mut Vec<FlushOutput>,
+    counters: &SnapshotCounters,
 ) -> Result<u64> {
     let Some(range) = range else {
-        return snapshot_table(conn, &table.database, sink, options, outputs).await;
+        return snapshot_table(conn, &table.database, sink, options, outputs, counters)
+            .await;
     };
     if table.primary_key.len() != 1 {
         bail!(
@@ -532,6 +621,7 @@ async fn snapshot_table_range(
             .map_err(|error| report!("stream MySQL snapshot rows: {error}"))?
         {
             let values = values_from_snapshot_row(table, &row)?;
+            counters.add(1, snapshot_row_bytes(&values));
             sink.apply_insert(values)?;
             total = total.saturating_add(1);
             batch_rows += 1;
@@ -653,6 +743,55 @@ fn i128_to_value(value: i128, unsigned: bool) -> Result<Value> {
     }
 }
 
+struct MySqlTableStats {
+    rows_estimated: Option<u64>,
+    bytes_estimated: Option<u64>,
+}
+
+async fn mysql_table_stats(
+    conn: &mut Conn,
+    database: &str,
+    table: &str,
+) -> Result<MySqlTableStats> {
+    let row: Option<Row> = conn
+        .exec_first(
+            "SELECT TABLE_ROWS, DATA_LENGTH FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (database, table),
+        )
+        .await
+        .map_err(|error| {
+            report!("read MySQL snapshot statistics for {database}.{table}: {error}")
+        })?;
+    let rows_estimated = row
+        .as_ref()
+        .and_then(|row| row.get::<u64, _>(0))
+        .filter(|rows| *rows > 0);
+    let bytes_estimated = row
+        .as_ref()
+        .and_then(|row| row.get::<u64, _>(1))
+        .filter(|bytes| *bytes > 0);
+    Ok(MySqlTableStats {
+        rows_estimated,
+        bytes_estimated,
+    })
+}
+
+fn snapshot_row_bytes(values: &[ScalarValue]) -> u64 {
+    values
+        .iter()
+        .map(|value| match value {
+            ScalarValue::Utf8(Some(value))
+            | ScalarValue::LargeUtf8(Some(value))
+            | ScalarValue::Utf8View(Some(value)) => value.len() as u64,
+            ScalarValue::Binary(Some(value))
+            | ScalarValue::LargeBinary(Some(value))
+            | ScalarValue::BinaryView(Some(value)) => value.len() as u64,
+            _ => 16,
+        })
+        .sum()
+}
+
 async fn snapshot_boundary(conn: &mut Conn) -> Result<MySqlOffset> {
     let status = master_status(conn).await?;
     let gtid = if status.gtid.trim().is_empty() {
@@ -674,6 +813,7 @@ async fn snapshot_table(
     sink: &mut MySqlTableSink,
     options: &SnapshotOptions,
     outputs: &mut Vec<FlushOutput>,
+    counters: &SnapshotCounters,
 ) -> Result<u64> {
     let table = sink.plan.source.clone();
     let primary_key = table.primary_key.clone();
@@ -734,6 +874,7 @@ async fn snapshot_table(
             .map_err(|error| report!("stream MySQL snapshot rows: {error}"))?
         {
             let values = values_from_snapshot_row(&table, &row)?;
+            counters.add(1, snapshot_row_bytes(&values));
             sink.apply_insert(values)?;
             total = total.saturating_add(1);
             batch_rows += 1;

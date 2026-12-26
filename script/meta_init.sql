@@ -536,7 +536,8 @@ create table if not exists subscription.subscriptions
     log_path              text,
     last_error            text,
     created_at            bigint not null,
-    updated_at            bigint not null
+    updated_at            bigint not null,
+    streaming_started_at  bigint
 );
 
 create table if not exists subscription.tables
@@ -560,6 +561,10 @@ create table if not exists subscription.tables
     last_error          text,
     created_at          bigint not null,
     updated_at          bigint not null,
+    snapshot_rows_done      bigint not null default 0,
+    snapshot_rows_estimated bigint,
+    snapshot_bytes_done     bigint not null default 0,
+    snapshot_bytes_estimated bigint,
     primary key (subscription_id, source_schema, source_table),
     unique (subscription_id, target_namespace, target_table),
     -- Two subscriber processes must not write the same target table.
@@ -572,7 +577,12 @@ create table if not exists subscription.progress
     processed_lsn    numeric(20, 0) not null default 0,
     updated_at       bigint not null,
     owner            text,
-    lease_expires_at bigint
+    lease_expires_at bigint,
+    source_position          text,
+    source_position_sampled_at bigint,
+    lag_bytes                bigint,
+    last_commit_at           bigint,
+    last_applied_at          bigint
 );
 
 -- A MySQL position is a GTID set plus a binlog file/offset, so it lives in
