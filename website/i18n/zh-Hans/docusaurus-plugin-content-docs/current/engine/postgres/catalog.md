@@ -151,7 +151,7 @@ SELECT set_config('search_path', 'marts, public', false);
 - `SET search_path` 遵循事务块：`COMMIT` 保留它，`ROLLBACK` 恢复之前的 path。`SET LOCAL search_path` 在事务块结束时失效。
 - path 中的 `$user` 表示当前用户；如果对应 schema 不存在则跳过。名称统一折叠为小写，查询路径只接受小写 schema 名。
 - extended protocol 的 prepared statement 在 `Parse` 阶段解析 relation 名；修改 path 后需要重新 Parse。
-- `pg_table_is_visible` 仍然把所有可见 relation 报告为 visible，因此 psql 的 `\dt`/`\d` 列表不会按 path 过滤；多个 schema 有同名对象时请写限定名。
+- `pg_table_is_visible` 遵循该 path，因此不带 schema 的 psql `\dt`、`\di` 和 `\d` 只显示未限定名能找到的 relation。要列出其他 schema，请使用 `\dt marts.*` 这样的限定模式。
 
 ## Database DDL
 
@@ -210,7 +210,7 @@ DROP SCHEMA IF EXISTS marts;
   - namespace 权限仍是上限：`USAGE` 还需要 namespace 可读，显式 `CREATE` 授权还需要 namespace 可写。
   - `PUBLIC` 表示 schema 所属 domain 的全体用户（与表授权同一映射）；跨 domain 用户写作 `domain.user`，跨 domain 只能授 `USAGE`。
   - 转授沿用表授权的 grantor 链：持有 `WITH GRANT OPTION` 者可再授权，`RESTRICT` 在存在从属授权时拒绝撤销，`CASCADE` 一并撤销。
-  - `GRANT`/`REVOKE ON SCHEMA public` 被拒绝，`public` 沿用 namespace 写权限。授权要求 `--rbac`，且与表授权一样在事务块外执行。`psql \dn+` 会显示最终的 `nspacl`。
+  - `GRANT`/`REVOKE ON SCHEMA public` 被拒绝，`public` 沿用 namespace 写权限。授权要求 `--rbac`，且与表授权一样在事务块外执行。`has_schema_privilege(schema, 'USAGE'|'CREATE')` 返回最终生效的权限。
 - schema 名为小写、不能包含 `.`、不能以 `pg_` 开头；`public`、`pg_catalog`、`information_schema` 是保留名称。
 - 另一个连接创建的 schema，要等本连接的 catalog 快照刷新后才可见；新连接立即可见。需要马上使用时请重新连接。
 
@@ -252,7 +252,6 @@ CREATE INDEX daily_sales_idx ON marts.daily_sales USING hnsw (embedding);
 - `GRANT`/`REVOKE ON SCHEMA public` 不支持；`public` 沿用 namespace 权限。schema 授权与表授权一样在事务块外执行。
 - 不支持 `SET LOCAL SCHEMA`；请使用 `SET LOCAL search_path`。
 - prepared statement 在 `Parse` 阶段绑定 relation 名；修改 path 后需要重新 Parse。
-- `pg_table_is_visible` 始终把可见 relation 报告为 visible，因此 psql 列表不按 path 过滤。
 - type、function、operator 目前不通过 `search_path` 解析。
 - 其他连接创建的 schema/表要等 catalog 快照刷新后才可见，与其他目录元数据一致。
 

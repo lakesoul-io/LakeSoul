@@ -27,12 +27,12 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 领域 | 语句 |
 | --- | --- |
 | 查询 | 带 join、聚合、窗口、CTE、`UNION`/`INTERSECT`/`EXCEPT`、子查询的 `SELECT` |
-| DDL | `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`、`DROP SCHEMA [IF EXISTS] [CASCADE]`、`ALTER SCHEMA ... RENAME/OWNER TO`、`COMMENT ON SCHEMA`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE ... SET SCHEMA`、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`DROP INDEX`、`REINDEX TABLE`/`REINDEX INDEX`、主键、`PARTITIONED BY`、`WITH (...)` |
+| DDL | 用于 LakeSoul namespace 的 `CREATE DATABASE [IF NOT EXISTS]`、`CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`、`DROP SCHEMA [IF EXISTS] [CASCADE]`、`ALTER SCHEMA ... RENAME/OWNER TO`、`COMMENT ON SCHEMA`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE ... SET SCHEMA`、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`DROP INDEX`、`REINDEX TABLE`/`REINDEX INDEX`、主键、`PARTITIONED BY`、`WITH (...)` |
 | 写入 | `INSERT ... VALUES` 与 `INSERT ... SELECT`（均支持 `RETURNING *`/列引用）、`COPY ... FROM STDIN`（TEXT、CSV 和 binary）和 `COPY ... TO STDOUT`（TEXT、CSV 和 binary）、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、dbt snapshot 使用的单源等值 `UPDATE ... FROM`（其他形态会被拒绝）、`DELETE`（CDC tombstone、分区清空或分区重写）和 `TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
-| 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、表/列/schema/database 级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`pg_namespace.nspacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
+| 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、表/列/schema/database 级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数（可用 `has_schema_privilege` 检查当前用户的 schema 访问权限）；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |
-| 事务 | Autocommit、`READ COMMITTED`；LakeSoul 写入使用 deferred publication 的 `BEGIN`/`COMMIT`/`ROLLBACK` |
-| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`pg_views`、`pg_get_viewdef`、`pg_index`、`pg_indexes`、`pg_get_indexdef`、psql `\di`/`\d` 的索引段、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
+| 事务 | Autocommit、`READ COMMITTED`；LakeSoul 写入和表/schema DDL 使用 deferred publication 的 `BEGIN`/`COMMIT`/`ROLLBACK` 与 savepoint |
+| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`/`\du`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`pg_views`、`pg_get_viewdef`、`pg_index`、`pg_indexes`、`pg_get_indexdef`、psql `\di`/`\d` 的索引段、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` 和 `psycopg`（版本 3）dialect 下的 SQLAlchemy reflection |
 | 会话 | `SHOW`/`SHOW ALL`、`SET TIME ZONE`、`statement_timeout`、`search_path`、`ivfflat.probes`、`RESET`、`DISCARD ALL` |
 | 报表 | `date_trunc`、`date_part`/`extract`、PostgreSQL 日期/时间 pattern 的 `to_char`、`generate_series`、`DISTINCT ON`、`ROLLUP`/`GROUPING SETS`/`CUBE` |
 | 向量 | `vector(n)`、`<->`、`<#>`、`<=>`、`ORDER BY ... LIMIT k`、精确回退、ANN |
@@ -71,7 +71,8 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 `REINDEX INDEX` 按该名字解析；`pg_class` 为每个索引报告 `relkind = 'i'`，并
 把所属表的 `relhasindex` 置为 true；`pg_index`/`pg_indexes` 提供 catalog 行，
 `pg_get_indexdef` 提供定义。psql `\di` 可以列出索引，`\d table` 显示
-`Indexes:` 段；直接用 `\d index_name` 描述索引本身尚未实现。`CREATE INDEX`
+`Indexes:` 段；直接用 `\d index_name` 描述索引本身尚未实现。
+主键没有 B-tree 索引，因此 `\di` 和 `\d table` 不会列出主键索引。`CREATE INDEX`
 会检查索引名与同一 schema 的表、视图和索引是否冲突；其他连接并发创建、或
 直接在声明里写 `name` 仍可能绕过检查。其他引擎创建的索引保留默认名，需要
 自定义名字时先 DROP 再重建。用 `ALTER TABLE ... SET (text_index_columns =
@@ -96,9 +97,9 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 
 会话设置（包括 `search_path`）遵循事务块：`COMMIT` 保留普通 `SET`，`ROLLBACK`
 撤销它，`SET LOCAL` 在事务块结束时失效。详见
-[会话设置](transactions-and-catalog.md#会话设置)。`pg_table_is_visible` 仍把所有可见
-关系报告为 visible，因此 psql 的 `\dt`/`\d` 列表不会按 path 过滤；同名对象
-较多时请使用限定名。
+[会话设置](transactions-and-catalog.md#会话设置)。`pg_table_is_visible` 同样遵循
+该 path，因此不带 schema 的 psql `\dt`、`\di` 和 `\d` 只显示未限定名能找到的关系。要列出其他
+schema，请使用 `\dt schema.*`。
 
 扩展协议（prepared statement）在 `Parse` 阶段解析关系名；修改 `search_path`
 后需要重新 Parse，才能按新 path 绑定。
@@ -109,9 +110,13 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 
 - `DELETE ... USING`、临时表上的 `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`、`CREATE MATERIALIZED VIEW`
 - `COPY ... TO` 文件或程序、`COPY ... FROM` 文件或程序、导入的多维 binary 数组/vector 值，以及 [COPY](copy.md) 中列出的选项
-- 多语句 simple-query batch 内的 `COPY` 和表 DDL，以及其中与角色、`GRANT`/`REVOKE`
-  或策略语句混用的写入；显式事务块内的
-  `CREATE INDEX`、`REINDEX`、IVM 维护、订阅、非 CDC `DELETE` 重写和 `TRUNCATE`
+- 多语句 simple-query batch（即使自带 `BEGIN`）内的 `COPY`、`TRUNCATE`、
+  `CREATE`/`DROP SCHEMA` 以及表、视图和索引的 DDL，还有其中与角色、`GRANT`/`REVOKE`
+  或策略语句混用的写入
+- 显式事务块内的 `CREATE INDEX`、`DROP INDEX`、`REINDEX`、`TRUNCATE`、
+  `CREATE DATABASE`、`ALTER TABLE ... OWNER TO`、IVM 维护和订阅，以及非 CDC
+  `DELETE`（不带 `RETURNING` 且不受行策略约束的普通主键表除外）
+- SQL 语句 `PREPARE`、`EXECUTE` 和 `DEALLOCATE`（wire protocol 的 prepared statement 可用）
 - 显式事务块内的 `CREATE POLICY`、RLS 变更、`GRANT` 和 `REVOKE`；以及没有
   `--rbac` 时的上述语句
 - 调用者受 RLS 约束时，CDC 表（或使用 custom merge operator 的表）上的整行
@@ -146,6 +151,7 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 | `0A000` | 功能不支持 |
 | `23505` | 重复主键 |
 | `25P02` | 当前事务已中止 |
+| `25P03` | 事务空闲超时，连接被关闭 |
 | `40001` | 序列化失败；重试 |
 | `42601` | 语法错误或列数不匹配 |
 | `22P02` | 列类型的文本表示非法 |
@@ -172,21 +178,22 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 （包括 `bytea`）、`COPY ... FROM STDIN`（TEXT/CSV/binary）和 `COPY ... TO STDOUT`
 （psycopg2、psycopg3 和 pgjdbc `CopyManager` 的 TEXT/CSV/binary）、batch、UPSERT、事务、重复键恢复、
 catalog 发现
-（`SHOW`、`pg_settings`、`pg_roles`、psql `\d`/`\dt`/`\du`/`\l`/`\dn`）、
+（`SHOW`、`pg_settings`、`pg_roles`、psql `\d`/`\dt`/`\di`/`\l`/`\dn`）、
 SQLAlchemy reflection、forward-only named cursor、fetch-size cursor 和
 Metabase 风格的启动语句。
 
 核心 Python 和 JDBC 工作流已通过基线，包括 psql `\d`、`bytea` 往返和
-`psycopg2` dialect 下的 SQLAlchemy reflection。Named cursor 目前只支持
+SQLAlchemy reflection。Named cursor 目前只支持
 forward-only、非 holdable；`WITH HOLD`、`SCROLL` 和 backward fetch 会显式拒绝。
 已知缺口会显式保留，而不是隐藏：`RETURNING` 表达式，以及
-`pg_dump --data-only`（它使用 REPEATABLE READ 事务和
-`OPERATOR(pg_catalog.=)` 语法，当前 parser 不接受）。数字 `to_char`
+`pg_dump --data-only`（它在打开 REPEATABLE READ 事务时就会失败，其表发现查询还使用
+当前 parser 不接受的 `OPERATOR(pg_catalog.=) ANY`）。数字 `to_char`
 pattern 未实现，会显式报错。`current_user` 会在进入兼容 parser 前被保留，因此可以
 和 `session_user` 同时选择。`psql \du` 已可用；在 `--rbac` 下会显示真实 role OID
-和 `memberof`。按 role 的表/列授权和 `SET ROLE` 已支持。SQLAlchemy
-的 `psycopg3` dialect 尚未纳入基线；它的 reflection 现在走已支持的 `SAVEPOINT`
-路径，但其余 reflection 查询仍有缺口。具体版本和每个缺口的状态见该目录的
+和 `memberof`。按 role 的表/列授权和 `SET ROLE` 已支持。psql 18 的详细形式
+`\d+`、`\dt+`、`\di+`、`\l+`、`\dn+` 和 `\du+` 会失败。SQLAlchemy reflection 通过两种
+dialect 覆盖 `public` 和自定义 schema 中的列、主键、comment 以及已声明的向量/文本索引。
+版本要求和每个缺口的状态见该目录的
 README。
 
 ## 版本策略

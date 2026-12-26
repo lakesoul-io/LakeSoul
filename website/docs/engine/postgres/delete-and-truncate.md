@@ -65,8 +65,12 @@ See [Row-level security and column privileges](row-level-security.md).
   Other non-CDC rewrites are still refused inside a block. CDC tombstones
   can also be staged inside a block.
 - The transactional primary-key path supports predicate subqueries with
-  `IN`, uncorrelated `NOT IN`, `EXISTS`, and `NOT EXISTS`. Nested or
-  correlated `NOT IN`, and quantified `ANY`/`ALL`, return `0A000`.
+  `IN`, uncorrelated `NOT IN`, `EXISTS`, and `NOT EXISTS`. An `IN` or `NOT IN`
+  subquery must be a top-level `AND` condition of its `WHERE`. One nested in
+  another expression, such as `OR`, returns `0A000`, and so does a correlated
+  `NOT IN`. Quantified comparisons with a subquery are not supported:
+  `> ALL (SELECT ...)` returns `0A000`, and `= ANY (SELECT ...)` fails during
+  planning with `XX000`. Use `IN` in place of `= ANY`.
 - In a multi-statement simple-query message, `DELETE` follows the rules of an
   explicit block and commits or rolls back with the whole message; `TRUNCATE` is
   refused there.

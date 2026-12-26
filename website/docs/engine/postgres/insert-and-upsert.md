@@ -187,8 +187,14 @@ Invalid JSON and a positional row of the wrong width are rejected with
 
 ## Bulk write guidance
 
-Each `INSERT` or `COPY` statement is one commit and is acknowledged after the
-metadata commit. To ingest high volumes through the PG wire endpoint:
+In autocommit, an `INSERT` or `COPY` into a LakeSoul table that is sent alone as
+a simple query is one commit and is acknowledged after the metadata commit.
+Writes in an extended-protocol group are published together at `Sync`, and
+writes in an explicit block at `COMMIT`. In both cases a statement can be
+acknowledged before its rows are published. See
+[Transactions](transactions-and-catalog.md).
+
+To ingest high volumes through the PG wire endpoint:
 
 - Send **batches, not single rows**. Put many rows in one `VALUES` list, bind a
   JSON array as above, or use [`COPY ... FROM STDIN`](copy.md). For vector.dev's

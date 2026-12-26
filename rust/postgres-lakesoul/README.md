@@ -109,9 +109,9 @@ LAKESOUL_SLT_FILTER=queries.slt cargo -q test --profile test-fast -p postgres-la
   there is no automatic answer-update mode. Both legacy/v2 CI compatibility
   commands explicitly include `--test sqllogic`.
 
-The standalone normal corpus has 14 files and 220 SQL records (130 queries, 90
+The standalone normal corpus has 17 files and 358 SQL records (230 queries, 128
 statements). Distributed mode runs those same files plus the 11-record remote-write
-script (15 files, 231 records total). Records include expected errors, not just
+script (18 files, 369 records total). Records include expected errors, not just
 successful commands; enabling worker discovery alone is not accepted as remote
 execution evidence. `pg/semantic_boundaries.slt` distinguishes `ROWS`, `RANGE`
 and `GROUPS` using tied and gapped sort keys, and checks aggregate `FILTER` on
@@ -126,27 +126,21 @@ The upstream regression fixtures are pinned to PostgreSQL **REL_18_6**, full
 commit `724edf9bde9d356724ad384a2e196edc3c9f80f7`. Original SQL, `.out`,
 `COPYRIGHT`, hashes and selected ranges are checked in under
 [`tests/upstream/postgresql/`](tests/upstream/postgresql/README.md). Every derived
-record has original SQL/output line references. The first selection contains
-60 queries and 41 setup statements from `subselect.sql` and `join.sql`; SQL is
-unchanged and answers come from PostgreSQL's checked-in outputs. Of these,
-58 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
-ordinary four protocol/execution runners, including eight `join.sql` queries
-enabled by the `USING` join fix and two `subselect.sql` queries enabled by the
-PostgreSQL-compatible FLOAT text formatter. The second selection adds 22
-self-contained queries from `aggregates.sql` and `window.sql`: 20 run in the
-normal gate, including six `RANGE` frame queries near the
-`smallint`/`int`/`bigint` limits enabled by the `generate_series` alias fix, the
-bounded sliding-frame `bool_and`/`bool_or` query enabled by the `retract_batch`
-fix, and the `lag`/`lead` query over an unconstrained `::numeric` enabled by
-the minimal-scale numeric formatter. CI needs no source downloads.
+record has original SQL/output line references. SQL is unchanged and answers come
+from PostgreSQL's checked-in outputs. Of the 950 queries in `subselect.sql`,
+`join.sql`, `aggregates.sql` and `window.sql`, three batches select **113**, with
+41 setup statements; the other **837** are not run. **102** selected queries pass
+and run with their setup in `tests/slt/pg/upstream/` under the ordinary four
+protocol/execution runners. CI needs no source downloads.
 
-The four incompatible queries across both batches keep strict PostgreSQL
-answers in `tests/known_defects/upstream/`. They cover scalar UNION parsing
-and outer references in aggregate FILTER. They are not counted as passing
-coverage. A named ignored test first validates the
-reference PostgreSQL answers, then checks
-every LakeSoul query in all four protocol/execution combinations and reports all
-failures; a fixture failure still stops that suite. Run it explicitly:
+The remaining **11** selected queries are incompatible and keep strict PostgreSQL
+answers in `tests/known_defects/upstream/`. They cover result types and precision
+of `sum`, `avg` and `var_pop`, the type of an untyped NULL, and an IN subquery
+whose result column reads the outer query. They are not counted as passing
+coverage. A named ignored test first validates the reference PostgreSQL answers,
+then checks every LakeSoul query in all four protocol/execution combinations and
+reports all failures; a fixture failure still stops that suite. Run it
+explicitly:
 
 ```sh
 cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic upstream_postgresql_known_defects -- --exact --ignored --nocapture
@@ -160,6 +154,23 @@ preserving duplicate rows; handwritten cases also check explicit ordering.
 Before the set-operation fix, the complete default target passed with
 **6 passed / 3 ignored** on each merge mode. Only the upstream reproduction
 remains ignored.
+
+`tests/slt/pg/scalar_set_operations.slt` checks set operations that start with a
+parenthesized query inside an expression, such as `((SELECT 1) UNION SELECT 1)`.
+sqlparser refuses them, so a statement that does not parse is retried with the
+set operation in a derived table. Such an operation cannot be correlated.
+
+`tests/slt/pg/outer_reference_aggregates.slt` checks aggregates in a scalar
+subquery that read the enclosing query. As in PostgreSQL, an aggregate belongs to
+the innermost query whose columns its arguments, ORDER BY and FILTER read. An
+aggregate over the subquery's own rows may read outer columns only in FILTER, in
+conditions joined by AND that read outer columns alone or that equate an outer
+with an inner column. The operands of a FILTER that reads outer columns must be
+unable to fail: `sum(10 / x) FILTER (WHERE outer.k > 0)` is refused because it
+would divide by zero for rows the condition excludes. Other shapes, including an
+aggregate argument that mixes both queries, GROUP BY or HAVING in the subquery,
+and EXISTS, IN or a derived table around the aggregate, are reported as
+unsupported.
 
 `tests/slt/pg/set_all.slt` checks `INTERSECT ALL` and `EXCEPT ALL` with
 unequal duplicate and NULL counts, several columns, nesting, `0.0`/`-0.0` and
@@ -670,13 +681,14 @@ COMMIT;
 - **Read-your-writes.** A scan inside the block applies staged file additions and removals to the published snapshot in statement order (`table_provider::overlay_staged_files`). A later statement sees rows inserted or updated by the block and does not see rows it deleted. Rollback unlinks only new files created by the block, never an old file removed from the block's read view.
 - Reads inside a block are per-statement `READ COMMITTED` over the published snapshot plus the block's own staged writes; another connection's committed change is visible to the block's later statements, never to the block's own earlier ones. While a block has staged writes, the vector/text index rewrites are skipped (`fallback_reason=staged_writes`): the shards describe published files only, so the exact scan answers instead. `ORDER BY vec <-> … LIMIT` and `text_match(…)` are therefore exact and correct inside a block, in both rerank modes; `text_score(…)` is refused there (the score is produced by the index node), so a client that needs scores searches after `COMMIT`. `REPEATABLE READ`/`SERIALIZABLE` are refused with `0A000`.
 - Each statement validates the partitions it wrote against the versions it saw, and `COMMIT` keeps one requirement per partition. A partition one statement saw absent (`-1`) and another saw at a version, or two versions for the same partition, mean a peer committed in between: `COMMIT` answers `40001` and publishes nothing (`transaction_contract::a_peer_commit_between_statements_is_a_serialization_failure`).
-- Table DDL is staged with the block's data: `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE` publish in the same metadata transaction as `COMMIT`, `ROLLBACK` leaves neither table nor files behind, and later statements of the block see the pending definition through a connection-local catalog overlay. `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT` are supported; `ROLLBACK TO` also recovers a failed block.
-- Refused inside a block: `CREATE INDEX`/`REINDEX`, `TRUNCATE`, IVM maintenance, subscriptions, users/grants (`0A000`); `COMMIT`/`ROLLBACK AND CHAIN` (`0A000`); `DISCARD ALL` (`25001`). `COPY ... FROM STDIN` is staged like an insert. Multi-statement simple-query batches (implicit transactions) stage INSERT/UPDATE/DELETE together; DDL mixed into such a batch is still refused, and `DISCARD ALL` in one is `25001`, as in PostgreSQL.
+- Table and schema DDL is staged with the block's data: `CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`ALTER`/`DROP SCHEMA` and `COMMENT ON SCHEMA` publish in the same metadata transaction as `COMMIT`, `ROLLBACK` leaves no table, schema or file behind, and later statements of the block see the pending definition through a connection-local catalog overlay. `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT` are supported; `ROLLBACK TO` also recovers a failed block.
+- Refused inside a block: `CREATE INDEX`/`DROP INDEX`/`REINDEX`, `TRUNCATE`, `CREATE DATABASE`, `ALTER TABLE ... OWNER TO`, IVM maintenance, subscriptions, users/grants (`0A000`); `COMMIT`/`ROLLBACK AND CHAIN` (`0A000`); `DISCARD ALL` (`25001`). `COPY ... FROM STDIN` is staged like an insert. Multi-statement simple-query batches (implicit transactions) stage INSERT/UPDATE/DELETE together, and `DISCARD ALL` in one is `25001`, as in PostgreSQL. DDL on tables, views and indexes, `CREATE SCHEMA` and `DROP SCHEMA` are refused with `0A000` in every multi-statement message, including one with its own `BEGIN` or one sent inside an open block.
+- **Pipelines.** The extended-protocol statements before one `Sync` run in one implicit transaction. They commit together at `Sync`, where a lost race is reported, and the first error rolls the group back and skips to `Sync`. Table DDL and `COPY ... FROM STDIN` stage into the group. `TRUNCATE` and index DDL need autocommit and cannot join a group. Each one runs only when `Sync` follows it, with at most a `Close` in between. After a write in the same group, or when another statement or a `Flush` comes before `Sync`, it is refused with `0A000`. In an explicit block, `Sync` keeps the block open, and `ROLLBACK TO SAVEPOINT` recovers a block that a pipeline failed (`pipeline_transactions`).
 - **Read-only blocks.** `BEGIN READ ONLY`, `SET TRANSACTION READ ONLY` and, for blocks opened without an access mode, `default_transaction_read_only` (set by `SET`, or by `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY`, which leaves an open block's mode alone) mark the block read-only: statements that change data or schema (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE TABLE`, `CREATE TABLE`/`DROP TABLE`/`ALTER TABLE`, `CREATE INDEX`, `COPY ... FROM`, `COMMENT`, `ALTER VIEW`, `ALTER SCHEMA`, `CREATE DATABASE`, `GRANT`/`REVOKE`, and the write inside `EXPLAIN ANALYZE`) are refused with `25006` ("cannot execute <tag> in a read-only transaction") and the failure ends the block like any other error (`transaction_contract::read_only_block_refuses_writes`, `transaction_regressions`). Reads still run, and `SET TRANSACTION READ WRITE` switches the block back before a statement, as in PostgreSQL. `ROLLBACK TO SAVEPOINT` restores the access mode the block had at the savepoint, and `READ WRITE` inside a savepoint of a read-only block is `25001`. Boundary: switching to read-write after a statement is accepted instead of PostgreSQL's `25001`, because the front end does not count statement snapshots.
 - After `COMMIT` publishes the data, the coordinator maintains inline text indexes once per table over everything the block published. Vector indexes are updated by deferred maintenance or an explicit build. Staged files stay out of both indexes and `ROLLBACK` publishes neither data nor index shards. A text index build failure after publication is logged as a warning and `COMMIT` still succeeds (`vector_contract::transaction`).
 - The metadata publication runs detached from the statement, so a cancel request or `statement_timeout` cannot make a `COMMIT` delete files it may have published: the task publishes or deletes exactly once. A cancellation during the (post-publication) index build costs shards, never data (`server::tests::dropping_a_published_block_deletes_nothing`).
 - **`COMMIT` outcomes.** A race or a definite abort of the metadata transaction answers `40001` (or the server's `40P01`/`55P03`/`57014`), publishes no table of the block and deletes its files. When the metadata `COMMIT` was sent but its reply was lost, or the publication task panicked, the block may be published: `COMMIT` answers `40003`, keeps the files and is not replayed, so the client has to check for the block's changes before retrying; GC reclaims kept files that turn out unpublished. For a lost reply on a block with DDL, the coordinator starts a catalog reload and waits up to a second; if the reload takes longer, it continues in the background. Settings go back to their values at `BEGIN`, as for every failed `COMMIT`. Any other failure is `XX000` and is also definite: it happened before the metadata `COMMIT`, or the metadata server rejected the `COMMIT` itself (a deferred constraint, `40002`), so nothing was published. Either way the connection is idle afterwards (`commit_outcome_contract`, with a deadlock injected at the metadata `COMMIT` and a proxy that drops its reply, over a primary-key and an append-only table and over a block that creates a table; `server::tests::commit_failures_map_to_postgres_sqlstates`).
-- **Bounds and cleanup.** `--max-staged-files-per-transaction` / `--max-staged-bytes-per-transaction` (`LAKESOUL_PG_MAX_STAGED_*`) refuse a write that would exceed them with `54000` and keep the block's accepted writes staged (`transaction::staged_limit_tests`); the counter `lakesoul_transaction_staged_limit_total{resource}` records refusals; `lakesoul_open_transactions` and `lakesoul_staged_files` are gauges owned by the block state, and `lakesoul_transaction_commits_total{outcome}` counts block ends as `commit`, `rollback`, `failure` or `unknown` (a `40003` COMMIT whose metadata reply was lost is `unknown`; `commit_outcome_contract::lost_commit_reply_counts_as_unknown_outcome`). A connection that goes away with an open block hands its staged files to a deletion task (`Drop for ConnectionSession`); without a live runtime the files are left to GC. `idle_in_transaction_session_timeout` is enforced lazily (2026-12-14): `SET idle_in_transaction_session_timeout` and `set_config` accept PostgreSQL time values (`ms`/`us`/`s`/`min`/`h`/`d`, case-sensitive, or bare milliseconds, at most `INT_MAX` ms; `0` disables; invalid values are `22023`), a startup value (a startup parameter or `-c` in libpq `options`) is the connection's default that `SET ... TO DEFAULT`/`RESET` return to, and `SHOW` uses PostgreSQL's display form (`5s`, `100ms`). Idle time is the wait between statements, as in PostgreSQL: the clock restarts when a statement (or a `COPY` data message) finishes, so a long statement is never idle time. At the next statement boundary past the timeout the block's metadata transaction is rolled back, its staged files and temporary tables are deleted, and that statement is answered `FATAL 25P03` (pgwire closes the connection on a fatal response). A client that never sends another message keeps its block - and its files - until it disconnects, when they are deleted.
+- **Bounds and cleanup.** `--max-staged-files-per-transaction` / `--max-staged-bytes-per-transaction` (`LAKESOUL_PG_MAX_STAGED_*`) refuse a write that would exceed them with `54000` and keep the block's accepted writes staged (`transaction::staged_limit_tests`); the counter `lakesoul_transaction_staged_limit_total{resource}` records refusals; `lakesoul_open_transactions` and `lakesoul_staged_files` are gauges owned by the block state, and `lakesoul_transaction_commits_total{outcome}` counts block ends as `commit`, `rollback`, `failure` or `unknown` (a `40003` COMMIT whose metadata reply was lost is `unknown`; `commit_outcome_contract::lost_commit_reply_counts_as_unknown_outcome`). A connection that goes away with an open block hands its staged files to a deletion task (`Drop for ConnectionSession`); without a live runtime the files are left to GC. `idle_in_transaction_session_timeout` is enforced lazily (2026-12-14): `SET idle_in_transaction_session_timeout` and `set_config` accept PostgreSQL time values (`ms`/`us`/`s`/`min`/`h`/`d`, case-sensitive, or bare milliseconds, at most `INT_MAX` ms; `0` disables; invalid values are `22023`), a startup value (a startup parameter or `-c` in libpq `options`) is the connection's default that `SET ... TO DEFAULT`/`RESET` return to, and `SHOW` uses PostgreSQL's display form (`5s`, `100ms`). Idle time is the wait between statements, as in PostgreSQL: the clock restarts when a statement (or a `COPY` data message) finishes, so a long statement is never idle time. A pause inside an implicit pipeline transaction does not count either. At the next statement boundary past the timeout the block's metadata transaction is rolled back, its staged files and temporary tables are deleted, and that statement is answered `FATAL 25P03` (pgwire closes the connection on a fatal response). A client that never sends another message keeps its connection slot, its block and its files until it disconnects, when the files are deleted.
 
 ### Autocommit append publication
 

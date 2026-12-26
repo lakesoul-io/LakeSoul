@@ -12,9 +12,11 @@ that ordinary PostgreSQL driver workflows can execute.
 | Client | Path |
 | --- | --- |
 | `psycopg2` | connect, SELECT, parameterized types including `bytea` and `jsonb`, `jsonb` operators (`->`, `->>`, `?`), `DELETE`/`TRUNCATE` (including `RETURNING`), `executemany`, `execute_values`, `COPY ... FROM STDIN` (TEXT/CSV/binary) and `COPY ... TO STDOUT` (TEXT/CSV, `copy_expert`/`copy_from`), UPSERT, transaction rollback/commit, duplicate-key SQLSTATE, `information_schema`/`pg_catalog`, `SHOW`/`SHOW ALL`, `current_setting`/`set_config`, `pg_settings`, `pg_roles`, `to_char`, `psql \d`/`\dt`/`\l`/`\dn`, named cursors |
-| `psycopg3` | the same paths through its extended protocol and batch implementation, including `cursor.copy()`/`write_row`, CopyFail aborts and named cursors |
-| `SQLAlchemy` | `SELECT`/write through the `psycopg2` dialect, plus reflection of columns and the primary key |
+| `psycopg3` | the same paths through its extended protocol and batch implementation, including `cursor.copy()`/`write_row`, CopyFail aborts and named cursors, plus pipelines and `executemany` that commit or roll back as one transaction |
+| `SQLAlchemy` | `SELECT`/write through the `psycopg2` dialect, plus reflection through the `psycopg2` and `psycopg` (version 3) dialects in `test_reflection.py` (columns, primary keys, comments and declared indexes, in `public` and custom schemas) |
 | `test_types.py` | psycopg2 + psycopg3 semantic types: `uuid`, `uuid[]`, `money`, `numeric(60,10)`/`numeric(76,0)`, `varchar(n)`/`char(n)`, `time`/`timestamp(p)`/`timestamptz`, arrays of int/text/numeric/varchar/money, OIDs and `pg_attribute` metadata, plus explicit refusals |
+| `test_driver_differences.py` | parameters bound with explicit type OIDs and formats, covering `numeric(60,10)` comparisons and `varchar(n)`/`char(n)` lengths in `INSERT ... VALUES`, plus the two decimal forms where LakeSoul differs from PostgreSQL |
+| `test_array_subscripts.py` | array element values and type OIDs, binary results, out-of-range indexes, index parameters and predicates |
 | `test_batch_insert.py` | the vector.dev sink shape `INSERT INTO t SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` (plain, `DO NOTHING`, `DO UPDATE`, NULL values and `RETURNING`) and large multi-row `VALUES`, through both drivers; `BEGIN … COMMIT` folds several JSON inserts into one metadata commit |
 | `test_pgvector.py` | pgvector type discovery, `Vector` parameters and `<->`/`<#>`/`<=>` distance, vector column round trip, `format_type`, SQLAlchemy `Vector` reflection/select, and `CREATE TABLE`/`CREATE INDEX` DDL (including `vector_index_columns` declarations, refused index forms and SQLAlchemy index creation) |
 | pgjdbc | connect, DDL, prepared batch `addBatch`/`executeBatch`, prepared `jsonb` SELECT/INSERT, prepared `DELETE`/`TRUNCATE`, prepared SELECT, `CopyManager.copyIn` (TEXT/CSV/binary), transaction rollback, `DatabaseMetaData`, `setFetchSize`, UPSERT; semantic types and `ParameterMetaData` in `JdbcTypeSmoke`, pgvector type/query and `CREATE TABLE`/`CREATE INDEX` DDL via `com.pgvector:pgvector` in `JdbcVectorSmoke` |
@@ -67,7 +69,8 @@ Set `POSTGRES_LAKESOUL_BIN` when the binary lives elsewhere, and
 `LAKESOUL_PG_URL` / `LAKESOUL_PG_USERNAME` / `LAKESOUL_PG_PASSWORD` to point at
 a non-default metadata database. `uv` is used to create a disposable Python
 environment when available; otherwise install `requirements.txt` yourself.
-The JDBC half requires Maven and JDK 11 or newer.
+The JDBC half requires Maven and JDK 11 or newer. Tests that run `psql` are
+skipped when it is not installed.
 
 The runner starts its own server on a free loopback port and a temporary
 warehouse, then removes both on exit. It generates a self-signed certificate
@@ -78,16 +81,10 @@ with `openssl` and starts the server with `--tls-cert`, `--tls-key` and
 
 ## Current local baseline
 
-The first run used:
+The Python clients resolve within the version ranges in `requirements.txt`.
+`jdbc/pom.xml` pins pgjdbc 42.7.7 and `com.pgvector:pgvector` 0.1.6.
 
-- psycopg2 2.9.13, psycopg 3.3.9, SQLAlchemy 2.0.57
-- pgjdbc 42.7.7 (pinned in `jdbc/pom.xml`)
-
-The extended type/pgvector baseline adds `pgvector` (Python) 0.5.x and
-`com.pgvector:pgvector` 0.1.6 (pinned in `jdbc/pom.xml`).
-
-Result: **all Python tests pass**; the pgjdbc workflow also passes without a
-recorded gap. The tests already cover:
+The tests cover:
 
 - connect and `SELECT` over TLS (`sslmode=prefer` and `sslmode=require`), with
   `sslmode=disable` refused by the server;
@@ -99,7 +96,7 @@ recorded gap. The tests already cover:
 - `information_schema`/`pg_catalog` table and column discovery, including psql `\d`;
 - forward-only named cursors through psycopg2 and psycopg3, and the `pg_cursors` view;
 - `SHOW`, `SHOW ALL`, `current_setting`/`set_config`, `pg_settings`, `pg_roles`
-  and PostgreSQL `to_char` date patterns, including the psql `\dt`/`\l`/`\dn`
+  and PostgreSQL `to_char` date patterns, including the psql `\dt`/`\di`/`\l`/`\dn`
   metadata commands;
 - `COPY ... FROM STDIN` in TEXT, CSV and binary, and `COPY ... TO STDOUT` in
   TEXT and CSV, including
@@ -109,7 +106,7 @@ recorded gap. The tests already cover:
   `\copy TO` and CopyFail aborts;
 - `INSERT ... VALUES ... RETURNING`, table-free `INSERT ... SELECT ... RETURNING` and
   `UPDATE ... RETURNING` for `*`, column references and aliases, including SQLAlchemy Core;
-- SQLAlchemy reflection of columns and primary keys through the `psycopg2` dialect;
+- SQLAlchemy reflection through the `psycopg2` and `psycopg` dialects;
 - pgjdbc `DatabaseMetaData.getTables`/`getColumns`/`getPrimaryKeys`, `setFetchSize`, and UPSERT;
 - Metabase-style startup `SET`/`SHOW` statements.
 
@@ -159,21 +156,19 @@ The remaining known gaps are:
 
 | Gap | Detail |
 | --- | --- |
-| `pg_dump --data-only` | still blocked by its REPEATABLE READ transaction and `OPERATOR(pg_catalog.=)` syntax; `COPY TO` itself is supported |
+| `pg_dump --data-only` | fails first at `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY` (`0A000`). Its table discovery query also uses `OPERATOR(pg_catalog.=) ANY (...)`, which the parser refuses. `COPY TO` itself is supported |
 | `COPY ... TO` a file/program | explicitly refused with `0A000`; use `COPY ... TO STDOUT` |
-| `psql \du` | the role list query uses `ARRAY(subquery)`, which the pinned planner cannot execute; `pg_roles` itself answers |
-| `current_user, session_user` | both work separately; one projection selecting both is limited by the parser's `current_user -> session_user` rewrite |
+| `psql` detail commands | `\d+`, `\dt+`, `\di+`, `\l+`, `\dn+` and `\du+` fail with psql 18. The forms without `+` work |
+| SQL `PREPARE`/`EXECUTE`/`DEALLOCATE` | refused with `0A000`. Prepared statements of the wire protocol work |
+| psycopg3 automatic preparation | once psycopg3 has prepared a statement, its cache cleanup after a rollback, `DROP` or `ALTER` can send `DEALLOCATE ALL` and raise `0A000`, although the earlier command already took effect. `prepare_threshold=None` prevents automatic preparation |
 | numeric `to_char` | explicit error; date/time patterns are implemented |
 | psycopg2 `register_vector` | call with `arrays=False`: LakeSoul reports `vector` but not the `_vector` array type that the adapter's default registration expects |
-| psycopg2 standalone large numeric predicate | an unspecified-OID `Decimal` parameter is inferred as `float8` outside a typed INSERT and loses precision; psycopg3 binds the numeric OID and stays exact |
+| decimal literals | a literal such as `0.1` is `float8`. psycopg2 sends a `Decimal` as a literal, so comparing a 40-digit value loses precision. psycopg3 binds a `numeric` parameter and compares exactly |
+| `$1::numeric` without a precision | values are limited to 28 digits, and longer ones return `22P02` |
+| bare `SELECT $1` without a declared parameter type | the result column is reported as `unknown` (OID 705). PostgreSQL reports `text` |
 | `money[]` in psycopg2 | no built-in array loader; the driver returns PostgreSQL's array text form (`{$3.25}`) instead of a Python list |
-| array subscript results | `arr[1]` is reported as text by the wire layer; cast with `::text` when comparing across both drivers |
-| binary array parameters | an over-long `varchar(n)` element sent as a bound binary array is not rejected; only SQL array literals are checked element by element |
-| SQLAlchemy DDL transactions | DDL is refused inside a transaction block; use an autocommit connection (`isolation_level="AUTOCOMMIT"`) for `CREATE TABLE`/`CREATE INDEX`. The psycopg3 SQLAlchemy dialect also issues nested transactions during type discovery and is not certified |
-
-SQLAlchemy reflection is certified through the `psycopg2` dialect. The
-`psycopg3` dialect's reflection uses `SAVEPOINT`, which is now supported, but
-the dialect is not certified yet because other reflection queries remain gaps.
+| bound `varchar(n)`/`char(n)` lengths | `INSERT ... VALUES` refuses an over-long value or array element with `22001` when the parameter is used directly or through a cast without a length, such as `$1::text`. Excess trailing spaces are refused too, and PostgreSQL drops them. Casts with a length, such as `$1::varchar(4)`, and other expressions are not checked and can differ from PostgreSQL. Bound values in `INSERT ... SELECT` are not checked, and the suite does not measure bound values in `UPDATE` |
+| SQLAlchemy index DDL | `CREATE INDEX` and `DROP INDEX` are refused inside a transaction block, so run them on an autocommit connection (`isolation_level="AUTOCOMMIT"`). `CREATE TABLE` and `DROP TABLE` work in SQLAlchemy's default transaction |
 
 `version()` now returns a PostgreSQL-compatible baseline string
 (`PostgreSQL 14.0 (LakeSoul ... / DataFusion ...)`) so SQLAlchemy can

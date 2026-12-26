@@ -30,10 +30,10 @@ covered today.
 | Queries | `SELECT` with joins, aggregates, windows, CTEs, `UNION`/`INTERSECT`/`EXCEPT`, subqueries |
 | DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`, `DROP SCHEMA [IF EXISTS] [CASCADE]`, `ALTER SCHEMA ... RENAME/OWNER TO`, `COMMENT ON SCHEMA`, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE ... SET SCHEMA`, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `DROP INDEX`, `REINDEX TABLE`/`REINDEX INDEX`, primary keys, `PARTITIONED BY`, `WITH (...)` |
 | Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), the single-source equality form of `UPDATE ... FROM` that dbt snapshots use (other shapes are refused), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
-| Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, table/column/schema/database `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `pg_namespace.nspacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
+| Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, table/column/schema/database `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions, including `has_schema_privilege` for the current user's schema access; requires `--rbac` |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
-| Transactions | Autocommit and `READ COMMITTED`; `BEGIN`/`COMMIT`/`ROLLBACK` with deferred publication for LakeSoul writes |
-| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `pg_views`, `pg_get_viewdef`, `pg_index`, `pg_indexes`, `pg_get_indexdef`, psql `\di`/`\d` index sections, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
+| Transactions | Autocommit and `READ COMMITTED`; `BEGIN`/`COMMIT`/`ROLLBACK` and savepoints with deferred publication for LakeSoul writes and table/schema DDL |
+| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`/`\du`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `pg_views`, `pg_get_viewdef`, `pg_index`, `pg_indexes`, `pg_get_indexdef`, psql `\di`/`\d` index sections, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` and `psycopg` (version 3) dialects |
 | Session | `SHOW`/`SHOW ALL`, `SET TIME ZONE`, `statement_timeout`, `search_path`, `ivfflat.probes`, `RESET`, `DISCARD ALL` |
 | Reporting | `date_trunc`, `date_part`/`extract`, `to_char` with PostgreSQL date/time patterns, `generate_series`, `DISTINCT ON`, `ROLLUP`/`GROUPING SETS`/`CUBE` |
 | Vector | `vector(n)`, `<->`, `<#>`, `<=>`, `ORDER BY ... LIMIT k`, exact fallback, ANN |
@@ -80,7 +80,8 @@ PostgreSQL's default `<table>_<column>_idx` name. `DROP INDEX` and
 `relkind = 'i'` and sets `relhasindex` on its table, `pg_index`/`pg_indexes`
 expose the catalog rows and `pg_get_indexdef` the definition. psql `\di`
 lists them and `\d table` shows the `Indexes:` section; describing an index
-itself with `\d index_name` is not implemented. `CREATE INDEX`
+itself with `\d index_name` is not implemented. A primary key has no B-tree
+index, so `\di` and `\d table` do not list one. `CREATE INDEX`
 enforces index-name uniqueness against the schema's tables, views and
 indexes; a concurrent create in another connection, or a name embedded
 directly in a declaration, can still bypass that check. An index created by
@@ -110,9 +111,9 @@ relation. `current_schema()`, `current_schemas()`, `set_config('search_path',
 Session settings follow transaction blocks, `search_path` included: `COMMIT`
 keeps a plain `SET`, `ROLLBACK` undoes it, and `SET LOCAL` lasts until the block
 ends. See [Session settings](transactions-and-catalog.md#session-settings).
-`pg_table_is_visible` still reports every relation it can see as visible, so
-psql's `\dt`/`\d` listings are not filtered by the path; qualify the name when
-a listing contains the same name in several schemas.
+`pg_table_is_visible` follows the path as well, so psql's `\dt`, `\di` and
+`\d` without a schema show only the relations that an unqualified name finds. Use
+`\dt schema.*` to list another schema.
 
 An extended-protocol prepared statement resolves its relation names at `Parse`.
 After changing `search_path`, parse the statement again to bind the new path.
@@ -125,10 +126,15 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - `COPY ... TO` a file or program, `COPY ... FROM` a file or program,
   multidimensional binary arrays/vector values on import, and the COPY options
   listed in [COPY](copy.md)
-- `COPY` and table DDL inside a multi-statement simple-query batch, and a write
-  combined there with a role, `GRANT`/`REVOKE` or policy statement;
-  `CREATE INDEX`, `REINDEX`, IVM maintenance, subscriptions, a non-CDC `DELETE`
-  rewrite and `TRUNCATE` inside an explicit transaction block
+- `COPY`, `TRUNCATE`, `CREATE`/`DROP SCHEMA` and DDL on tables, views and indexes
+  inside a multi-statement simple-query batch, even one with its own `BEGIN`,
+  and a write combined there with a role, `GRANT`/`REVOKE` or policy statement
+- `CREATE INDEX`, `DROP INDEX`, `REINDEX`, `TRUNCATE`, `CREATE DATABASE`,
+  `ALTER TABLE ... OWNER TO`, IVM maintenance and subscriptions inside an
+  explicit transaction block, and a non-CDC `DELETE` there unless it targets an
+  ordinary primary-key table without `RETURNING` or applicable row policies
+- The SQL statements `PREPARE`, `EXECUTE` and `DEALLOCATE` (prepared statements
+  of the wire protocol work)
 - `CREATE POLICY`, RLS changes, `GRANT` and `REVOKE` inside an explicit
   transaction block, and any of them without `--rbac`
 - the full-row `INSERT ... ON CONFLICT DO UPDATE` on a CDC table (or a table
@@ -169,6 +175,7 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 | `0A000` | Feature not supported |
 | `23505` | Duplicate key |
 | `25P02` | Current transaction is aborted |
+| `25P03` | Idle transaction timed out and the connection is closed |
 | `40001` | Serialization failure; retry |
 | `42601` | Syntax error or column-count mismatch |
 | `22P02` | Invalid text representation for a column type |
@@ -200,25 +207,27 @@ parameterized writes including `bytea`, `COPY ... FROM STDIN` (TEXT, CSV and
 binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary through psycopg2,
 psycopg3 and pgjdbc `CopyManager`), batches, UPSERT,
 transactions, duplicate-key recovery, catalog discovery (`SHOW`, `pg_settings`,
-`pg_roles`, psql `\d`/`\dt`/`\du`/`\l`/`\dn`), SQLAlchemy reflection,
+`pg_roles`, psql `\d`/`\dt`/`\di`/`\l`/`\dn`), SQLAlchemy reflection,
 forward-only named cursors, fetch-size cursors and Metabase-style startup
 statements.
 
 The current baseline passes the core Python and JDBC workflows, including psql
-`\d`, `bytea` round-trips and SQLAlchemy reflection through the `psycopg2`
-dialect. Named cursors are forward-only and non-holdable; `WITH HOLD`,
+`\d`, `bytea` round-trips and SQLAlchemy reflection. Named
+cursors are forward-only and non-holdable; `WITH HOLD`,
 `SCROLL` and backward fetches are explicitly refused. Known gaps are kept
 visible rather than hidden: `RETURNING` expressions, and
-`pg_dump --data-only` (it opens a REPEATABLE READ transaction and
-uses `OPERATOR(pg_catalog.=)` syntax this parser does not accept). Numeric
+`pg_dump --data-only` (it stops at its REPEATABLE READ transaction, and its
+table discovery query uses `OPERATOR(pg_catalog.=) ANY`, which this parser does
+not accept). Numeric
 `to_char` patterns are not
 implemented and fail explicitly. `current_user` is preserved for `SET ROLE`
 by a pre-parser rewrite, so it can be selected together with `session_user`.
 `psql \du` works with real role OIDs and `memberof` values under `--rbac`;
-role-targeted table/column grants and `SET ROLE` are supported. SQLAlchemy's
-`psycopg3` dialect is not part of the baseline yet; its reflection now uses
-the supported `SAVEPOINT` path, but other reflection queries remain gaps. See
-the README in that directory for exact versions and the status of each gap.
+role-targeted table/column grants and `SET ROLE` are supported. The detailed
+psql forms `\d+`, `\dt+`, `\di+`, `\l+`, `\dn+` and `\du+` fail with psql 18.
+SQLAlchemy reflection covers columns, primary keys, comments and declared
+vector/text indexes in `public` and custom schemas through both dialects. See
+the README in that directory for version requirements and the status of each gap.
 
 ## Version policy
 
