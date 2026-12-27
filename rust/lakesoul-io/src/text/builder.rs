@@ -71,6 +71,9 @@ enum StreamingAttempt {
     NotSorted,
 }
 
+/// Ordered documents and all raw primary keys, read in a single pass.
+type ReadDocuments = (Vec<(u64, String)>, Vec<u64>);
+
 /// Builds text index splits from a shard's data files.
 pub struct TextShardIndexBuilder {
     store: Arc<dyn ObjectStore>,
@@ -617,15 +620,13 @@ impl TextShardIndexBuilder {
     /// non-CDC delta never reads its data files twice.  Keys include rows
     /// whose text is empty or skipped: such a row can still make an older
     /// split's document stale.
-    fn read_documents<'a>(
-        &'a self,
-    ) -> LocalBoxFuture<'a, Result<(Vec<(u64, String)>, Vec<u64>)>> {
-        let future: LocalBoxFuture<'a, Result<(Vec<(u64, String)>, Vec<u64>)>> =
+    fn read_documents<'a>(&'a self) -> LocalBoxFuture<'a, Result<ReadDocuments>> {
+        let future: LocalBoxFuture<'a, Result<ReadDocuments>> =
             Box::pin(Self::read_documents_impl(self));
         future
     }
 
-    async fn read_documents_impl(&self) -> Result<(Vec<(u64, String)>, Vec<u64>)> {
+    async fn read_documents_impl(&self) -> Result<ReadDocuments> {
         let cdc_column = self.cdc_column.clone();
         let filter_deletes = cdc_column.is_some();
         let batches = read_shard_batches_with_cdc(

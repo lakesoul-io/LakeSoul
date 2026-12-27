@@ -1313,10 +1313,7 @@ async fn run_shard_builds_parallel(
         }
     };
     if text_maint_trace() {
-        let built = results
-            .iter()
-            .filter(|result| matches!(result, Ok(_)))
-            .count();
+        let built = results.iter().filter(|result| result.is_ok()).count();
         let failed = total.saturating_sub(built);
         eprintln!(
             "text_maint_trace parallel_end shards={total} jobs={jobs} ok={built} failed={failed} wall_ms={:.3} caller_thread={} epoch_ms={:.3}",
