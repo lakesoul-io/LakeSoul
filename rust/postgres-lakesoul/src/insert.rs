@@ -615,7 +615,12 @@ fn plan_table_id(plan: &LogicalPlan) -> Option<String> {
         return None;
     };
     let provider = datafusion::datasource::source_as_provider(target).ok()?;
-    let provider: &dyn std::any::Any = provider.as_ref();
+    provider_table_id(provider.as_ref())
+}
+
+/// The `table_id` of a LakeSoul table, or `None` for any other provider.
+pub(crate) fn provider_table_id(provider: &dyn TableProvider) -> Option<String> {
+    let provider: &dyn std::any::Any = provider;
     provider
         .downcast_ref::<LakeSoulTableProvider>()
         .map(|provider| provider.table_info().table_id.clone())
@@ -645,10 +650,7 @@ async fn resolved_table_id(
             return Err(write_error(error));
         }
     };
-    let provider: &dyn std::any::Any = provider.as_ref();
-    Ok(provider
-        .downcast_ref::<LakeSoulTableProvider>()
-        .map(|provider| provider.table_info().table_id.clone()))
+    Ok(provider_table_id(provider.as_ref()))
 }
 
 fn upsert_plan_error(error: UpsertPlanError) -> PgWireError {
@@ -1695,8 +1697,13 @@ pub(crate) fn check_write_target(
 /// to the target type. Building the `Dml` node directly avoids registering a
 /// staging relation in the connection's catalog, which RBAC would hide from the
 /// planner. The commit still happens once, after the source stream ends.
+///
+/// `table_id` is the table the COPY started on. The name is looked up again
+/// here, so a table that was dropped and recreated in between is refused with
+/// `42P01` instead of receiving the rows.
 pub(crate) async fn execute_copy_write(
     table: &datafusion::sql::sqlparser::ast::ObjectName,
+    table_id: Option<&str>,
     columns: &[String],
     source: Arc<dyn TableProvider>,
     session_context: &SessionContext,
@@ -1715,6 +1722,12 @@ pub(crate) async fn execute_copy_write(
                 format!("relation \"{table_name}\" does not exist: {error}"),
             )
         })?;
+    if provider_table_id(provider.as_ref()).as_deref() != table_id {
+        return Err(user_error(
+            UNDEFINED_TABLE,
+            format!("relation \"{table_name}\" was dropped and recreated during COPY"),
+        ));
+    }
     let kind = check_write_target(
         provider.as_ref(),
         status,
