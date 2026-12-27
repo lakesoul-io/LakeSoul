@@ -1249,6 +1249,46 @@ fn sqllogic_avg() {
 }
 
 #[test]
+fn sqllogic_avg_bigint() {
+    run_script_for_mv(
+        "avgbigint",
+        include_str!("slt/avg_bigint.slt"),
+        avg_mv_schema_for(&source_schema(), &group_keys(&["g"]), "v").unwrap(),
+        group_keys(&["g"]),
+    );
+}
+
+#[test]
+fn sqllogic_avg_bigint_rollup() {
+    run_script_for_mv(
+        "avgbigintrollup",
+        include_str!("slt/avg_bigint_rollup.slt"),
+        grouping_sets_mv_schema_for(
+            &source_schema(),
+            &group_keys(&["g"]),
+            &[],
+            Some("v"),
+            None,
+            true,
+            &[],
+            &[],
+        )
+        .unwrap(),
+        group_keys(&["__ivm_grouping", "g"]),
+    );
+}
+
+#[test]
+fn sqllogic_avg_bigint_global() {
+    run_script_for_mv(
+        "avgbigintglobal",
+        include_str!("slt/avg_bigint_global.slt"),
+        avg_mv_schema_for(&source_schema(), &[], "v").unwrap(),
+        Vec::new(),
+    );
+}
+
+#[test]
 fn sqllogic_avg_null() {
     let schema = nullable_source_schema();
     run_script_for_source(

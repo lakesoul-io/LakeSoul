@@ -1,0 +1,22 @@
+# AVG over BIGINT without GROUP BY: the sum of the large values does not fit in
+# BIGINT, the average does.
+
+statement ok
+/*ivm-append __SRC__: k=1,g=a,v=4611686018427387904,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT AVG(v) FROM __SRC__
+
+statement ok
+/*ivm-expect-action bootstrap*/
+
+statement ok
+/*ivm-append __SRC__: k=2,g=a,v=4611686018427387904,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT AVG(v) FROM __SRC__
+
+query I
+SELECT CAST(avg_v AS BIGINT) FROM __MV__
+----
+4611686018427387904

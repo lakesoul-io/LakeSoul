@@ -3382,6 +3382,15 @@ fn signed_delta_exprs(
     (sum, count, nonnull)
 }
 
+/// Aliases of the tables that a correlated subquery refers to from outside.
+/// Columns of the inner table are resolved first: with a group key `s`,
+/// `s.s` would be read as a field of that column, so a plain `s` or `src`
+/// is not safe here.
+const SOURCE_ALIAS: &str = "__ivm_current_source";
+const OLD_SOURCE_ALIAS: &str = "__ivm_previous_source";
+const STORED_ALIAS: &str = "__ivm_stored";
+const RECOMPUTED_ALIAS: &str = "__ivm_recomputed";
+
 fn key_join_condition(left: &str, right: &str, keys: &[String]) -> String {
     keys.iter()
         .map(|key| format!("{left}.{} = {right}.{}", quote_ident(key), quote_ident(key)))
@@ -3942,14 +3951,14 @@ fn affected_groups_sql(
     let pks = quoted_list(&source.primary_keys);
     let old_filter = format!(
         "{}{}",
-        source_delete_filter("o", change_column(source)),
+        source_delete_filter(OLD_SOURCE_ALIAS, change_column(source)),
         filter_clause(filter),
     );
-    let pk_match = key_join_condition("o", "p", &source.primary_keys);
+    let pk_match = key_join_condition(OLD_SOURCE_ALIAS, "p", &source.primary_keys);
     format!(
         "with delta_groups as (select distinct {keys} from delta{plain_where}), \
          delta_pks as (select distinct {pks} from delta), \
-         old_groups as (select distinct {keys} from old o \
+         old_groups as (select distinct {keys} from old {OLD_SOURCE_ALIAS} \
                         where {old_filter} \
                           and exists (select 1 from delta_pks p where {pk_match})) \
          select * from delta_groups union select * from old_groups"

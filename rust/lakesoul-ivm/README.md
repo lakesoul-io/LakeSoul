@@ -305,7 +305,9 @@ Supported within the shapes above:
   `MEDIAN`, `APPROX_DISTINCT`, `STRING_AGG`, `ARRAY_AGG`, the bit / regression
   functions, ...) in one view; the affected groups are recomputed from their
   current rows, and a SUM/COUNT/AVG-only mix keeps the incremental sum/count
-  view.  A **computed select expression over the aggregates** (`SELECT g,
+  view.  That view recomputes an `AVG` over `BIGINT` from the source rows,
+  because a `BIGINT` sum can overflow: such a refresh scans the source.
+  A **computed select expression over the aggregates** (`SELECT g,
   SUM(v) * 2 AS s2 ... GROUP BY g`) routes to the same general view: the raw
   aggregate columns stay materialized (HAVING and the expression reference
   them) and each computed expression appends one view column.  A computed
