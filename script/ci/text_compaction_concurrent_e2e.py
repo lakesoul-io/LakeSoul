@@ -26,6 +26,7 @@ Artifacts are ``unified.log``, ``worker.log`` and ``maintenance.log`` under
 ``E2E_ARTIFACT_DIR``; credentials and bucket come from ``RUSTFS_*`` /
 ``LAKESOUL_PG_*`` just like the staged script.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -82,9 +83,17 @@ def start_unified(table_id: str):
     deadline = time.time() + 30
     while time.time() < deadline:
         if proc.poll() is not None:
-            fail(f"unified index_maintenance exited rc={proc.returncode}: {(RUNDIR / 'unified.log').read_text(errors='ignore')[-1500:]}")
-        if "index maintenance runner started" in (RUNDIR / "unified.log").read_text(errors="ignore"):
-            scope = "global" if os.environ.get("E2E_UNIFIED_GLOBAL") == "1" else "table-scoped"
+            fail(
+                f"unified index_maintenance exited rc={proc.returncode}: {(RUNDIR / 'unified.log').read_text(errors='ignore')[-1500:]}"
+            )
+        if "index maintenance runner started" in (RUNDIR / "unified.log").read_text(
+            errors="ignore"
+        ):
+            scope = (
+                "global"
+                if os.environ.get("E2E_UNIFIED_GLOBAL") == "1"
+                else "table-scoped"
+            )
             log(
                 f"long-running unified index_maintenance started ({scope}; vector worker + "
                 "text catch-up in one process)"
@@ -131,7 +140,9 @@ def vector_covered_files(commits) -> set[str]:
     }
 
 
-def expected_vector_ids(live: dict[int, str], query_id: int, top_k: int = 5) -> list[int]:
+def expected_vector_ids(
+    live: dict[int, str], query_id: int, top_k: int = 5
+) -> list[int]:
     query = vec_for(query_id, live[query_id])
     scored = sorted(
         (
@@ -160,7 +171,9 @@ def check_vector_search(catalog, table, live, label):
     log(f"{label}: vector exact top-5 OK {got}")
 
 
-def wait_vector_until(catalog, table, table_path, live, expect_active, label, timeout, services):
+def wait_vector_until(
+    catalog, table, table_path, live, expect_active, label, timeout, services
+):
     """Wait until every vector shard covers exactly the active data files."""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -209,13 +222,17 @@ def poll_exact_until(catalog, table, live, terms, condition, label, timeout, ser
             fail(f"{label}: query failed during transition: {error}")
         ticks += 1
         if condition_now:
-            log(f"{label}: transition done after {ticks} query ticks; results exact throughout")
+            log(
+                f"{label}: transition done after {ticks} query ticks; results exact throughout"
+            )
             return ticks
         time.sleep(0.08)
     fail(f"{label}: condition not met in {timeout}s")
 
 
-def wait_fast_until(catalog, table, table_path, live, terms, expect_active, label, timeout, services):
+def wait_fast_until(
+    catalog, table, table_path, live, terms, expect_active, label, timeout, services
+):
     """Wait for the unified text worker to converge to an index-only proof."""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -233,13 +250,22 @@ def wait_fast_until(catalog, table, table_path, live, terms, expect_active, labe
         check_exact(catalog, table, live, terms)
         if proof_ready:
             got, err = base.run_with_stderr(
-                lambda: base.query_text(catalog, table, "apple", limit=1000, by_score=True)
+                lambda: base.query_text(
+                    catalog, table, "apple", limit=1000, by_score=True
+                )
             )
-            if sorted(got) == base.expected_ids(live, "apple") and "text_index_only candidates=" in err:
-                log(f"{label}: converged after {timeout - (deadline - time.time()):.1f}s; active={len(active)} splits={sum(len(c['segments']) for c in commits)} fast=yes")
+            if (
+                sorted(got) == base.expected_ids(live, "apple")
+                and "text_index_only candidates=" in err
+            ):
+                log(
+                    f"{label}: converged after {timeout - (deadline - time.time()):.1f}s; active={len(active)} splits={sum(len(c['segments']) for c in commits)} fast=yes"
+                )
                 return commits
         time.sleep(0.15)
-    fail(f"{label}: text maintenance did not converge to index-only within {timeout}s (active={base.active_files(catalog, table)}, commits={base.text_commits(table_path)})")
+    fail(
+        f"{label}: text maintenance did not converge to index-only within {timeout}s (active={base.active_files(catalog, table)}, commits={base.text_commits(table_path)})"
+    )
 
 
 def run(catalog):
@@ -252,7 +278,9 @@ def run(catalog):
             base.pa.field("vec", base.pa.list_(base.pa.float32(), DIM)),
         ]
     )
-    log("=== scenario concurrent: long-running unified maintenance + data compaction ===")
+    log(
+        "=== scenario concurrent: long-running unified maintenance + data compaction ==="
+    )
     base.drop_table_if_exists(catalog, table)
     t = catalog.create_table(
         table,
@@ -273,7 +301,9 @@ def run(catalog):
 
     def apply(rows):
         now_ms = int(time.time() * 1000)
-        data = [{"id": i, "body": b, "ts": now_ms, "vec": vec_for(i, b)} for i, b in rows]
+        data = [
+            {"id": i, "body": b, "ts": now_ms, "vec": vec_for(i, b)} for i, b in rows
+        ]
         for i, b in rows:
             live[i] = b
         base.write_rows(t, data, schema)
@@ -284,20 +314,40 @@ def run(catalog):
         # Write 4 rounds while the long-running unified worker is already up.
         apply([(i, f"base group{i % 11} item{i}") for i in range(160)])
         apply([(i, f"updated apple round1 group{i % 11}") for i in range(40)])
-        apply([(i, f"changed cherry round2 group{i % 11}") for i in range(20, 60)] + [(i, f"inserted banana round2 group{i % 11}") for i in range(160, 180)])
-        apply([(i, f"final durian round3 group{i % 11}") for i in range(20)] + [(i, f"inserted fig round3 group{i % 11}") for i in range(180, 200)] + [(200, "")])
+        apply(
+            [(i, f"changed cherry round2 group{i % 11}") for i in range(20, 60)]
+            + [(i, f"inserted banana round2 group{i % 11}") for i in range(160, 180)]
+        )
+        apply(
+            [(i, f"final durian round3 group{i % 11}") for i in range(20)]
+            + [(i, f"inserted fig round3 group{i % 11}") for i in range(180, 200)]
+            + [(200, "")]
+        )
         log(f"wrote 4 rounds, live rows={len(live)}")
         active0 = base.active_files(catalog, table)
         check(len(active0) == 16, f"expected 16 active files, got {len(active0)}")
-        check_exact(catalog, table, live, ["apple", "cherry", "durian", "banana", "fig", "base", "group3"])
+        check_exact(
+            catalog,
+            table,
+            live,
+            ["apple", "cherry", "durian", "banana", "fig", "base", "group3"],
+        )
         terms = ["apple", "cherry", "durian", "banana", "fig", "base", "group3"]
-        wait_fast_until(catalog, table, info.table_path, live, terms, 16, "initial", 90, services)
-        wait_vector_until(catalog, table, info.table_path, live, 16, "initial-vector", 90, services)
+        wait_fast_until(
+            catalog, table, info.table_path, live, terms, 16, "initial", 90, services
+        )
+        wait_vector_until(
+            catalog, table, info.table_path, live, 16, "initial-vector", 90, services
+        )
         check_vector_search(catalog, table, live, "initial-vector")
 
         base.seed_mirror(catalog, table)
         worker, h1, maintenance, h2 = base.start_worker_and_maintenance()
-        services = [(unified, "unified index_maintenance"), (worker, "worker"), (maintenance, "background_maintenance")]
+        services = [
+            (unified, "unified index_maintenance"),
+            (worker, "worker"),
+            (maintenance, "background_maintenance"),
+        ]
         try:
             # Poll exact queries while compaction commits and cleanup deletes
             # the 16 retired files.
@@ -308,7 +358,14 @@ def run(catalog):
                 table,
                 live,
                 poll_terms,
-                lambda: int(rc.psql(f"select count(*) from partition_info where table_id='{table_id}' and commit_op='CompactionCommit';")) >= 1,
+                lambda: (
+                    int(
+                        rc.psql(
+                            f"select count(*) from partition_info where table_id='{table_id}' and commit_op='CompactionCommit';"
+                        )
+                    )
+                    >= 1
+                ),
                 "compaction-commit",
                 90,
                 services,
@@ -332,22 +389,63 @@ def run(catalog):
                 table,
                 live,
                 poll_terms,
-                lambda: all(not rc.s3_exists(store, base.to_uri(p)) and not rc.s3_exists(store, base.to_uri(p) + ".blobref") for p in retired)
-                and int(rc.psql("select count(*) from discard_compressed_file_info;")) == 0,
+                lambda: (
+                    all(
+                        not rc.s3_exists(store, base.to_uri(p))
+                        and not rc.s3_exists(store, base.to_uri(p) + ".blobref")
+                        for p in retired
+                    )
+                    and int(
+                        rc.psql("select count(*) from discard_compressed_file_info;")
+                    )
+                    == 0
+                ),
                 "cleanup",
                 90,
                 services,
             )
             log("cleanup done; queries stayed exact through compaction+cleanup")
-            commits = wait_fast_until(catalog, table, info.table_path, live, terms, 4, "after-compaction", 90, services)
-            wait_vector_until(catalog, table, info.table_path, live, 4, "after-compaction-vector", 90, services)
-            base.check_queries(catalog, table, live, terms, "concurrent-after-compaction", expect_fast=True)
+            commits = wait_fast_until(
+                catalog,
+                table,
+                info.table_path,
+                live,
+                terms,
+                4,
+                "after-compaction",
+                90,
+                services,
+            )
+            wait_vector_until(
+                catalog,
+                table,
+                info.table_path,
+                live,
+                4,
+                "after-compaction-vector",
+                90,
+                services,
+            )
+            base.check_queries(
+                catalog,
+                table,
+                live,
+                terms,
+                "concurrent-after-compaction",
+                expect_fast=True,
+            )
             check_vector_search(catalog, table, live, "after-compaction-vector")
 
             # Second cycle: writes while the unified worker and data compactor
             # are both running; then another compaction/cleanup.
-            apply([(i, f"updated kiwi cycle2 group{i % 11}") for i in range(60, 90)] + [(i, f"inserted lime cycle2 group{i % 11}") for i in range(201, 221)])
-            apply([(i, f"updated mango cycle2 group{i % 11}") for i in range(70, 100)] + [(i, f"inserted olive cycle2 group{i % 11}") for i in range(221, 241)])
+            apply(
+                [(i, f"updated kiwi cycle2 group{i % 11}") for i in range(60, 90)]
+                + [(i, f"inserted lime cycle2 group{i % 11}") for i in range(201, 221)]
+            )
+            apply(
+                [(i, f"updated mango cycle2 group{i % 11}") for i in range(70, 100)]
+                + [(i, f"inserted olive cycle2 group{i % 11}") for i in range(221, 241)]
+            )
             live_terms = terms + ["kiwi", "lime", "mango", "olive"]
             log(f"cycle2 wrote 2 rounds, live rows={len(live)}")
             check_exact(catalog, table, live, live_terms)
@@ -358,7 +456,14 @@ def run(catalog):
                 table,
                 live,
                 poll_terms + ["kiwi", "mango"],
-                lambda: int(rc.psql(f"select count(*) from partition_info where table_id='{table_id}' and commit_op='CompactionCommit';")) >= 2,
+                lambda: (
+                    int(
+                        rc.psql(
+                            f"select count(*) from partition_info where table_id='{table_id}' and commit_op='CompactionCommit';"
+                        )
+                    )
+                    >= 2
+                ),
                 "cycle2-compaction-commit",
                 90,
                 services,
@@ -375,23 +480,59 @@ def run(catalog):
             )
             after2 = base.active_files(catalog, table)
             retired2 = before2 - set(after2)
-            check(len(retired2) == 12, f"expected 12 retired files in cycle2, got {len(retired2)}")
+            check(
+                len(retired2) == 12,
+                f"expected 12 retired files in cycle2, got {len(retired2)}",
+            )
             poll_exact_until(
                 catalog,
                 table,
                 live,
                 poll_terms + ["kiwi", "mango"],
-                lambda: all(not rc.s3_exists(store, base.to_uri(p)) and not rc.s3_exists(store, base.to_uri(p) + ".blobref") for p in retired2)
-                and int(rc.psql("select count(*) from discard_compressed_file_info;")) == 0,
+                lambda: (
+                    all(
+                        not rc.s3_exists(store, base.to_uri(p))
+                        and not rc.s3_exists(store, base.to_uri(p) + ".blobref")
+                        for p in retired2
+                    )
+                    and int(
+                        rc.psql("select count(*) from discard_compressed_file_info;")
+                    )
+                    == 0
+                ),
                 "cycle2-cleanup",
                 90,
                 services,
             )
-            commits2 = wait_fast_until(catalog, table, info.table_path, live, live_terms, 4, "cycle2-after-compaction", 90, services)
-            wait_vector_until(catalog, table, info.table_path, live, 4, "cycle2-after-compaction-vector", 90, services)
-            base.check_queries(catalog, table, live, live_terms, "concurrent-cycle2", expect_fast=True)
+            commits2 = wait_fast_until(
+                catalog,
+                table,
+                info.table_path,
+                live,
+                live_terms,
+                4,
+                "cycle2-after-compaction",
+                90,
+                services,
+            )
+            wait_vector_until(
+                catalog,
+                table,
+                info.table_path,
+                live,
+                4,
+                "cycle2-after-compaction-vector",
+                90,
+                services,
+            )
+            base.check_queries(
+                catalog, table, live, live_terms, "concurrent-cycle2", expect_fast=True
+            )
             check_vector_search(catalog, table, live, "cycle2-after-compaction-vector")
-            check(not base.split_filenames(commits2) & base.split_filenames(commits), "cycle2 rebuild reused old split filenames")
+            check(
+                not base.split_filenames(commits2) & base.split_filenames(commits),
+                "cycle2 rebuild reused old split filenames",
+            )
             log("concurrent scenario PASS")
             hold = float(os.environ.get("E2E_HOLD_SECONDS", "0"))
             if hold > 0:
@@ -408,7 +549,11 @@ def run(catalog):
             rc.stop_process(unified)
 
     unified_log = (RUNDIR / "unified.log").read_text(errors="ignore")
-    bad = [line for line in unified_log.splitlines() if " ERROR " in line or " WARN " in line]
+    bad = [
+        line
+        for line in unified_log.splitlines()
+        if " ERROR " in line or " WARN " in line
+    ]
     check(not bad, f"unified index_maintenance logged warnings/errors: {bad[:5]}")
     check(
         "built pending text index shards" in unified_log,
@@ -456,11 +601,15 @@ def check_connection_errors() -> None:
             continue
         bad = [line for line in text.splitlines() if " ERROR " in line]
         check(not bad, f"{name}.log logged errors: {bad[:5]}")
-    log("connection lifecycle clean: no connection closed / pool errors in process logs")
+    log(
+        "connection lifecycle clean: no connection closed / pool errors in process logs"
+    )
 
 
 def main():
-    log(f"start concurrent run={base.RUN_ID} artifact={RUNDIR} warehouse={rc.WAREHOUSE}")
+    log(
+        f"start concurrent run={base.RUN_ID} artifact={RUNDIR} warehouse={rc.WAREHOUSE}"
+    )
     if os.environ.get("E2E_RESET_META") == "1":
         log("resetting metadata database (E2E_RESET_META=1)")
         base.reset_metadata()

@@ -28,6 +28,7 @@ supplies CI/local defaults):
 * ``E2E_RESET_META=1`` -- run ``script/meta_cleanup.sql`` and clear the
   maintenance queues first (used by CI where one metadata DB is shared).
 """
+
 from __future__ import annotations
 
 import json
@@ -117,7 +118,9 @@ def to_uri(path: str) -> str:
 
 
 def active_files(catalog: LakeSoulCatalog, table: str) -> list[str]:
-    files, _ = catalog._client.get_data_files_and_pks_by_table_name(table, namespace="default")
+    files, _ = catalog._client.get_data_files_and_pks_by_table_name(
+        table, namespace="default"
+    )
     return [to_uri(p) for p in files]
 
 
@@ -163,9 +166,7 @@ def query_text(catalog, table, term, *, limit=1000, where_extra="", by_score=Tru
 
 def query_count(catalog, table, where=""):
     extra = f" WHERE {where}" if where else ""
-    sql = (
-        f'SELECT count(*) AS n FROM "lakesoul"."default"."{table}"{extra}'
-    )
+    sql = f'SELECT count(*) AS n FROM "lakesoul"."default"."{table}"{extra}'
     rows = catalog.session().sql(sql)
     return int(rows.column("n").to_pylist()[0])
 
@@ -178,7 +179,9 @@ def expected_ids(rows: dict[int, str], term: str) -> list[int]:
     return sorted(i for i, body in rows.items() if term in tokens(body))
 
 
-def check_queries(catalog, table, rows, terms, phase, *, expect_fast: bool | None = None):
+def check_queries(
+    catalog, table, rows, terms, phase, *, expect_fast: bool | None = None
+):
     """Check count, filtered/ordered and score queries; verify fast-path profile."""
     mark = f"{table}/{phase}"
     n = query_count(catalog, table)
@@ -187,16 +190,24 @@ def check_queries(catalog, table, rows, terms, phase, *, expect_fast: bool | Non
     for term in terms:
         exp = expected_ids(rows, term)
         got = query_text(catalog, table, term, limit=1000, by_score=False)
-        check(sorted(got) == exp, f"{mark}: term {term!r} index ids {sorted(got)} != expected {exp}")
+        check(
+            sorted(got) == exp,
+            f"{mark}: term {term!r} index ids {sorted(got)} != expected {exp}",
+        )
         # Score-ordered top-k via the normal query path, and exact-path reference
         # forced by a residual predicate (disables index-only fast path).
         got_order, err = run_with_stderr(
             lambda: query_text(catalog, table, term, limit=50, by_score=True)
         )
         ref_order, ref_err = run_with_stderr(
-            lambda: query_text(catalog, table, term, limit=50, by_score=True, where_extra="id >= 0")
+            lambda: query_text(
+                catalog, table, term, limit=50, by_score=True, where_extra="id >= 0"
+            )
         )
-        check(got_order == ref_order, f"{mark}: score order differs from exact for {term!r}: {got_order} != {ref_order}")
+        check(
+            got_order == ref_order,
+            f"{mark}: score order differs from exact for {term!r}: {got_order} != {ref_order}",
+        )
         check(
             "text_index_only" not in ref_err,
             f"{mark}: residual filter unexpectedly used index-only path for {term!r}",
@@ -204,7 +215,10 @@ def check_queries(catalog, table, rows, terms, phase, *, expect_fast: bool | Non
         if "text_index_only candidates=" in err:
             profile_fast += 1
         if expect_fast is True:
-            check("text_index_only candidates=" in err, f"{mark}: expected index-only fast path for {term!r}; stderr={err[-800:]}")
+            check(
+                "text_index_only candidates=" in err,
+                f"{mark}: expected index-only fast path for {term!r}; stderr={err[-800:]}",
+            )
         elif expect_fast is False:
             check(
                 "text_index_only candidates=" not in err,
@@ -218,7 +232,9 @@ def check_queries(catalog, table, rows, terms, phase, *, expect_fast: bool | Non
             got_filter == [i for i in exp if i >= 30],
             f"{mark}: residual filter ids wrong for {term!r}: {got_filter}",
         )
-    log(f"{mark}: {len(terms)} terms OK; profile fast queries {profile_fast}/{len(terms)}; rows={n}")
+    log(
+        f"{mark}: {len(terms)} terms OK; profile fast queries {profile_fast}/{len(terms)}; rows={n}"
+    )
     return profile_fast
 
 
@@ -273,16 +289,29 @@ def split_data_files(commits) -> set[str]:
     }
 
 
-def check_text_coverage(table, table_path, active, phase, *, expect_one_split_per_shard=True, allow_cdc=False):
+def check_text_coverage(
+    table,
+    table_path,
+    active,
+    phase,
+    *,
+    expect_one_split_per_shard=True,
+    allow_cdc=False,
+):
     commits = text_commits(table_path)
-    check(len(commits) == 4, f"{table}/{phase}: expected 4 text shards, got {len(commits)}: {commits}")
+    check(
+        len(commits) == 4,
+        f"{table}/{phase}: expected 4 text shards, got {len(commits)}: {commits}",
+    )
     covered = split_data_files(commits)
     check(
         covered == set(active),
         f"{table}/{phase}: text proof data_files {sorted(covered)} != active data files {sorted(active)}",
     )
     for c in commits:
-        check(len(c["segments"]) > 0, f"{table}/{phase}: empty segments for {c['prefix']}")
+        check(
+            len(c["segments"]) > 0, f"{table}/{phase}: empty segments for {c['prefix']}"
+        )
         if expect_one_split_per_shard:
             check(
                 len(c["segments"]) == 1,
@@ -295,7 +324,10 @@ def check_text_coverage(table, table_path, active, phase, *, expect_one_split_pe
                     f"{table}/{phase}: CDC rebuild split lacks cdc_visibility_complete: {seg}",
                 )
             else:
-                check(seg.get("clean_chain") is True, f"{table}/{phase}: rebuilt split is not clean_chain: {seg}")
+                check(
+                    seg.get("clean_chain") is True,
+                    f"{table}/{phase}: rebuilt split is not clean_chain: {seg}",
+                )
     log(
         f"{table}/{phase}: text coverage OK: {len(commits)} shards, "
         f"{sum(len(c['segments']) for c in commits)} splits, {len(covered)} data files, "
@@ -319,7 +351,9 @@ def run_index_maintenance_once(table_id: str, label: str) -> str:
     with (RUNDIR / "index_maintenance_once.log").open("a") as f:
         f.write(f"\n=== {label} rc={res.returncode} ===\n{res.stdout}\n{res.stderr}\n")
     if res.returncode != 0:
-        fail(f"index_maintenance --once ({label}) failed rc={res.returncode}: {res.stdout}\n{res.stderr}")
+        fail(
+            f"index_maintenance --once ({label}) failed rc={res.returncode}: {res.stdout}\n{res.stderr}"
+        )
     m = re.search(r"text_built=(\d+)", res.stdout)
     check(m is not None, f"cannot parse text_built from {res.stdout!r}")
     built = int(m.group(1))
@@ -406,7 +440,11 @@ def wait_compaction(table_id: str, target: int, worker, maintenance, timeout=120
             fail(f"worker exited rc={worker.returncode}")
         if maintenance.poll() is not None:
             fail(f"background_maintenance exited rc={maintenance.returncode}")
-        n = int(rc.psql(f"select count(*) from partition_info where table_id='{table_id}' and commit_op='CompactionCommit';"))
+        n = int(
+            rc.psql(
+                f"select count(*) from partition_info where table_id='{table_id}' and commit_op='CompactionCommit';"
+            )
+        )
         if n >= target:
             return n
         time.sleep(0.5)
@@ -421,7 +459,12 @@ def wait_cleanup(retired: set[str], worker, maintenance, timeout=120):
             fail(f"worker exited rc={worker.returncode}")
         if maintenance.poll() is not None:
             fail(f"background_maintenance exited rc={maintenance.returncode}")
-        leftovers = [p for p in retired if rc.s3_exists(store, to_uri(p)) or rc.s3_exists(store, to_uri(p) + ".blobref")]
+        leftovers = [
+            p
+            for p in retired
+            if rc.s3_exists(store, to_uri(p))
+            or rc.s3_exists(store, to_uri(p) + ".blobref")
+        ]
         if not leftovers:
             break
         time.sleep(0.5)
@@ -491,13 +534,26 @@ def scenario_non_cdc(catalog: LakeSoulCatalog, mirrors: dict):
 
     # 4 write rounds => 4 files per bucket (16 active files) before compaction.
     apply([(i, f"base group{i % 11} item{i}") for i in range(200)])
-    apply([(i, f"updated apple round1 group{i % 11}") for i in range(60)] + [(i, f"inserted banana round1 group{i % 11}") for i in range(200, 240)])
-    apply([(i, f"changed cherry round2 group{i % 11}") for i in range(30, 90)] + [(i, f"inserted banana round2 group{i % 11}") for i in range(240, 280)])
-    apply([(i, f"final durian round3 group{i % 11}") for i in range(20)] + [(i, f"inserted fig round3 group{i % 11}") for i in range(280, 300)] + [(300, "")])
+    apply(
+        [(i, f"updated apple round1 group{i % 11}") for i in range(60)]
+        + [(i, f"inserted banana round1 group{i % 11}") for i in range(200, 240)]
+    )
+    apply(
+        [(i, f"changed cherry round2 group{i % 11}") for i in range(30, 90)]
+        + [(i, f"inserted banana round2 group{i % 11}") for i in range(240, 280)]
+    )
+    apply(
+        [(i, f"final durian round3 group{i % 11}") for i in range(20)]
+        + [(i, f"inserted fig round3 group{i % 11}") for i in range(280, 300)]
+        + [(300, "")]
+    )
     log(f"wrote 4 rounds, live rows={len(live)}")
 
     before = active_files(catalog, table)
-    check(len(before) == 16, f"expected 16 active data files before compaction, got {len(before)}: {before}")
+    check(
+        len(before) == 16,
+        f"expected 16 active data files before compaction, got {len(before)}: {before}",
+    )
     build = run_index_maintenance_once(table_id, "noncdc initial build")
     check("text_built=4" in build, f"expected 4 rebuilt shards, output: {build}")
     active = active_files(catalog, table)
@@ -525,8 +581,13 @@ def scenario_non_cdc(catalog: LakeSoulCatalog, mirrors: dict):
         else:
             fail(f"active data files did not drop to 4: {active_files(catalog, table)}")
         retired = set(before) - set(after)
-        check(len(retired) == 16, f"expected all 16 pre-compaction data files retired, got {len(retired)}")
-        log(f"compaction OK: active data files {len(before)} -> {len(after)}, retired {len(retired)}")
+        check(
+            len(retired) == 16,
+            f"expected all 16 pre-compaction data files retired, got {len(retired)}",
+        )
+        log(
+            f"compaction OK: active data files {len(before)} -> {len(after)}, retired {len(retired)}"
+        )
         wait_cleanup(retired, worker, maintenance)
 
         # Control plane still carries the old text proof: queries must fall back
@@ -545,10 +606,15 @@ def scenario_non_cdc(catalog: LakeSoulCatalog, mirrors: dict):
             expect_fast=False,
         )
         out = run_index_maintenance_once(table_id, "noncdc after data compaction")
-        check("text_built=4" in out, f"expected rebuild of 4 shards after data compaction, output: {out}")
+        check(
+            "text_built=4" in out,
+            f"expected rebuild of 4 shards after data compaction, output: {out}",
+        )
         commits2 = check_text_coverage(table, info.table_path, after, "rebuilt")
         new_splits = split_filenames(commits2)
-        check(new_splits.isdisjoint(initial_splits), "rebuild reused old split filenames")
+        check(
+            new_splits.isdisjoint(initial_splits), "rebuild reused old split filenames"
+        )
         table_root = info.table_path.rstrip("/")
         keys_after_rebuild = rc.scenarios._list_files(table_root)
         leaked = sorted(
@@ -556,8 +622,13 @@ def scenario_non_cdc(catalog: LakeSoulCatalog, mirrors: dict):
             for name in initial_splits
             if any(key.endswith("/" + name) for key in keys_after_rebuild)
         )
-        check(not leaked, f"old text split objects were not GC'd (gc_grace_seconds=0): {leaked}")
-        log(f"text GC OK: old splits {len(initial_splits)} removed, new splits {len(new_splits)}")
+        check(
+            not leaked,
+            f"old text split objects were not GC'd (gc_grace_seconds=0): {leaked}",
+        )
+        log(
+            f"text GC OK: old splits {len(initial_splits)} removed, new splits {len(new_splits)}"
+        )
         check_queries(
             catalog,
             table,
@@ -569,21 +640,46 @@ def scenario_non_cdc(catalog: LakeSoulCatalog, mirrors: dict):
 
         # Cycle 2: new upserts while the compacted data files are active; text
         # catch-up appends a mutation-backed chain, query remains exact+fast.
-        apply([(i, f"updated kiwi cycle2 group{i % 11}") for i in range(100, 130)] + [(i, f"inserted lime cycle2 group{i % 11}") for i in range(301, 321)])
-        apply([(i, f"updated mango cycle2 group{i % 11}") for i in range(110, 140)] + [(i, f"inserted olive cycle2 group{i % 11}") for i in range(321, 341)])
+        apply(
+            [(i, f"updated kiwi cycle2 group{i % 11}") for i in range(100, 130)]
+            + [(i, f"inserted lime cycle2 group{i % 11}") for i in range(301, 321)]
+        )
+        apply(
+            [(i, f"updated mango cycle2 group{i % 11}") for i in range(110, 140)]
+            + [(i, f"inserted olive cycle2 group{i % 11}") for i in range(321, 341)]
+        )
         log(f"cycle2 wrote 2 rounds, live rows={len(live)}")
         active2 = active_files(catalog, table)
-        check(len(active2) == 12, f"expected 12 active files after cycle2 writes, got {len(active2)}")
+        check(
+            len(active2) == 12,
+            f"expected 12 active files after cycle2 writes, got {len(active2)}",
+        )
         out = run_index_maintenance_once(table_id, "noncdc cycle2 incremental")
         check("text_built=4" in out, f"expected 4 incremental shards, output: {out}")
         commits3 = text_commits(info.table_path)
         covered3 = split_data_files(commits3)
-        check(covered3 == set(active2), f"incremental text proof does not cover active files: {sorted(covered3)} vs {sorted(active2)}")
+        check(
+            covered3 == set(active2),
+            f"incremental text proof does not cover active files: {sorted(covered3)} vs {sorted(active2)}",
+        )
         check_queries(
             catalog,
             table,
             live,
-            ["apple", "cherry", "durian", "banana", "fig", "base", "round1", "kiwi", "lime", "mango", "olive", "group3"],
+            [
+                "apple",
+                "cherry",
+                "durian",
+                "banana",
+                "fig",
+                "base",
+                "round1",
+                "kiwi",
+                "lime",
+                "mango",
+                "olive",
+                "group3",
+            ],
             "cycle2-incremental",
             expect_fast=True,
         )
@@ -599,31 +695,70 @@ def scenario_non_cdc(catalog: LakeSoulCatalog, mirrors: dict):
                 break
             time.sleep(0.5)
         else:
-            fail(f"cycle2 active data files did not drop to 4: {active_files(catalog, table)}")
+            fail(
+                f"cycle2 active data files did not drop to 4: {active_files(catalog, table)}"
+            )
         retired2 = set(before2) - set(after2)
-        check(len(retired2) == 12, f"expected all 12 pre-compaction files retired in cycle2, got {len(retired2)}")
+        check(
+            len(retired2) == 12,
+            f"expected all 12 pre-compaction files retired in cycle2, got {len(retired2)}",
+        )
         log(f"cycle2 compaction OK: {len(before2)} -> {len(after2)} active data files")
         wait_cleanup(retired2, worker, maintenance)
         check_queries(
             catalog,
             table,
             live,
-            ["apple", "cherry", "durian", "banana", "fig", "base", "round1", "kiwi", "lime", "mango", "olive", "group3"],
+            [
+                "apple",
+                "cherry",
+                "durian",
+                "banana",
+                "fig",
+                "base",
+                "round1",
+                "kiwi",
+                "lime",
+                "mango",
+                "olive",
+                "group3",
+            ],
             "cycle2-before-text-catchup",
             expect_fast=False,
         )
-        out = run_index_maintenance_once(table_id, "noncdc cycle2 after data compaction")
-        check("text_built=4" in out, f"expected rebuild of 4 shards in cycle2, output: {out}")
+        out = run_index_maintenance_once(
+            table_id, "noncdc cycle2 after data compaction"
+        )
+        check(
+            "text_built=4" in out,
+            f"expected rebuild of 4 shards in cycle2, output: {out}",
+        )
         commits4 = check_text_coverage(table, info.table_path, after2, "cycle2-rebuilt")
         check_queries(
             catalog,
             table,
             live,
-            ["apple", "cherry", "durian", "banana", "fig", "base", "round1", "kiwi", "lime", "mango", "olive", "group3"],
+            [
+                "apple",
+                "cherry",
+                "durian",
+                "banana",
+                "fig",
+                "base",
+                "round1",
+                "kiwi",
+                "lime",
+                "mango",
+                "olive",
+                "group3",
+            ],
             "cycle2-after-text-catchup",
             expect_fast=True,
         )
-        check(not split_filenames(commits4) & split_filenames(commits3), "cycle2 rebuild reused old splits")
+        check(
+            not split_filenames(commits4) & split_filenames(commits3),
+            "cycle2 rebuild reused old splits",
+        )
         log("non-CDC scenario PASS")
     finally:
         rc.stop_process(maintenance)
@@ -674,16 +809,33 @@ def scenario_cdc(catalog: LakeSoulCatalog, mirrors: dict):
     # 4 CDC write rounds => 4 files per bucket before compaction.
     apply([(i, f"base plain{i} group{i % 7}", "insert") for i in range(160)])
     apply([(i, f"updated apple round1 group{i % 7}", "update") for i in range(40)])
-    apply([(i, f"deleted banana round1 group{i % 7}", "delete") for i in range(40, 70)] + [(i, f"inserted cherry round1 group{i % 7}", "insert") for i in range(160, 180)])
-    apply([(i, f"updated durian round2 group{i % 7}", "update") for i in range(20, 50)] + [(i, f"inserted elder round2 group{i % 7}", "insert") for i in range(180, 200)])
+    apply(
+        [(i, f"deleted banana round1 group{i % 7}", "delete") for i in range(40, 70)]
+        + [
+            (i, f"inserted cherry round1 group{i % 7}", "insert")
+            for i in range(160, 180)
+        ]
+    )
+    apply(
+        [(i, f"updated durian round2 group{i % 7}", "update") for i in range(20, 50)]
+        + [
+            (i, f"inserted elder round2 group{i % 7}", "insert")
+            for i in range(180, 200)
+        ]
+    )
     log(f"CDC wrote 4 rounds, visible rows={len(live)}")
 
     before = active_files(catalog, table)
-    check(len(before) == 16, f"expected 16 active CDC data files before compaction, got {len(before)}: {before}")
+    check(
+        len(before) == 16,
+        f"expected 16 active CDC data files before compaction, got {len(before)}: {before}",
+    )
     build = run_index_maintenance_once(table_id, "cdc initial build")
     check("text_built=4" in build, f"expected 4 rebuilt CDC shards, output: {build}")
     active = active_files(catalog, table)
-    commits = check_text_coverage(table, info.table_path, active, "initial", allow_cdc=True)
+    commits = check_text_coverage(
+        table, info.table_path, active, "initial", allow_cdc=True
+    )
     check_queries(
         catalog,
         table,
@@ -692,13 +844,27 @@ def scenario_cdc(catalog: LakeSoulCatalog, mirrors: dict):
         "cdc-initial",
         expect_fast=True,
     )
-    check(len(live) == 180, f"test setup: expected 180 CDC-visible rows, got {len(live)}")
-    check(expected_ids(live, "banana") == [], "test setup: deleted banana rows should not be visible")
-    check(all(i not in live for i in range(50, 70)), "test setup: deleted ids 50..69 still in live map")
+    check(
+        len(live) == 180, f"test setup: expected 180 CDC-visible rows, got {len(live)}"
+    )
+    check(
+        expected_ids(live, "banana") == [],
+        "test setup: deleted banana rows should not be visible",
+    )
+    check(
+        all(i not in live for i in range(50, 70)),
+        "test setup: deleted ids 50..69 still in live map",
+    )
     # 0..19 stay apple; 20..39 were updated to durian; 40..49 were deleted and then
     # resurrected by the later update (CDC upsert semantics).
-    check(set(expected_ids(live, "apple")) == set(range(0, 20)), "CDC apple visibility drifted")
-    check(set(expected_ids(live, "durian")) == set(range(20, 50)), "CDC durian visibility drifted")
+    check(
+        set(expected_ids(live, "apple")) == set(range(0, 20)),
+        "CDC apple visibility drifted",
+    )
+    check(
+        set(expected_ids(live, "durian")) == set(range(20, 50)),
+        "CDC durian visibility drifted",
+    )
 
     seed_mirror(catalog, table)
     worker, h1, maintenance, h2 = start_worker_and_maintenance(50162, 19192)
@@ -711,9 +877,14 @@ def scenario_cdc(catalog: LakeSoulCatalog, mirrors: dict):
                 break
             time.sleep(0.5)
         else:
-            fail(f"CDC active data files did not drop to 4: {active_files(catalog, table)}")
+            fail(
+                f"CDC active data files did not drop to 4: {active_files(catalog, table)}"
+            )
         retired = set(before) - set(after)
-        check(len(retired) == 16, f"expected all 16 pre-compaction CDC data files retired, got {len(retired)}")
+        check(
+            len(retired) == 16,
+            f"expected all 16 pre-compaction CDC data files retired, got {len(retired)}",
+        )
         log(f"CDC compaction OK: {len(before)} -> {len(after)} active data files")
         wait_cleanup(retired, worker, maintenance)
 
@@ -727,7 +898,9 @@ def scenario_cdc(catalog: LakeSoulCatalog, mirrors: dict):
         )
         out = run_index_maintenance_once(table_id, "cdc after data compaction")
         check("text_built=4" in out, f"expected rebuild of 4 CDC shards, output: {out}")
-        commits2 = check_text_coverage(table, info.table_path, after, "cdc-rebuilt", allow_cdc=True)
+        commits2 = check_text_coverage(
+            table, info.table_path, after, "cdc-rebuilt", allow_cdc=True
+        )
         check_queries(
             catalog,
             table,
@@ -736,7 +909,10 @@ def scenario_cdc(catalog: LakeSoulCatalog, mirrors: dict):
             "cdc-after-text-catchup",
             expect_fast=True,
         )
-        check(not split_filenames(commits2) & split_filenames(commits), "CDC rebuild reused old splits")
+        check(
+            not split_filenames(commits2) & split_filenames(commits),
+            "CDC rebuild reused old splits",
+        )
         log("CDC scenario PASS")
     finally:
         rc.stop_process(maintenance)

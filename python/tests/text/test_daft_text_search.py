@@ -189,7 +189,9 @@ def test_text_search_drops_stale_rows() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-def _sql_text_ids_scores(table, query: str, limit: int) -> tuple[list[int], list[float]]:
+def _sql_text_ids_scores(
+    table, query: str, limit: int
+) -> tuple[list[int], list[float]]:
     literal = "'" + query.replace("'", "''") + "'"
     sql = (
         f'SELECT id, text_score(body, {literal}) AS "__lakesoul_text_score" '
@@ -200,10 +202,7 @@ def _sql_text_ids_scores(table, query: str, limit: int) -> tuple[list[int], list
     rows = table.catalog.session().sql(sql)
     return (
         [int(value) for value in rows.column("id").to_pylist()],
-        [
-            float(value)
-            for value in rows.column("__lakesoul_text_score").to_pylist()
-        ],
+        [float(value) for value in rows.column("__lakesoul_text_score").to_pylist()],
     )
 
 
