@@ -9,6 +9,8 @@
 //! arrays), so the semantic type is carried in field metadata. The wire layer
 //! and `pg_catalog` read that metadata; the DDL and ALTER paths write it.
 
+mod subscript;
+
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
@@ -284,9 +286,11 @@ fn is_pg_specific(data_type: &SqlDataType) -> bool {
     )
 }
 
-/// Install the PostgreSQL type planner on an existing session state.
+/// Install the PostgreSQL type planner, and the array subscript planner that
+/// reads its field metadata, on an existing session state.
 pub(crate) fn install(context: &datafusion::prelude::SessionContext) -> DFResult<()> {
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::planner::ExprPlanner;
 
     let existing = context.state_ref().read().clone();
     let inner: Arc<dyn datafusion::logical_expr::planner::TypePlanner> =
@@ -294,8 +298,14 @@ pub(crate) fn install(context: &datafusion::prelude::SessionContext) -> DFResult
             datafusion_postgres::datafusion_pg_catalog::pg_catalog::oid_type_planner::PgOidTypePlanner,
         );
     let planner = Arc::new(PgTypePlanner { inner: Some(inner) });
+    // Planners are consulted in order, and DataFusion's own planner claims
+    // every subscript.
+    let mut expr_planners: Vec<Arc<dyn ExprPlanner>> =
+        vec![Arc::new(subscript::ArraySubscriptPlanner)];
+    expr_planners.extend_from_slice(existing.expr_planners());
     let new_state = SessionStateBuilder::new_from_existing(existing)
         .with_type_planner(planner)
+        .with_expr_planners(expr_planners)
         .build();
     *context.state_ref().write() = new_state;
     Ok(())
