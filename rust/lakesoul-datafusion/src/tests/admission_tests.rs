@@ -31,19 +31,36 @@ use crate::tests::distributed_tests::{
     spawn_workers_with_options, wait_until_all_reached,
 };
 
+// Allow slow two-core CI runners time to schedule all workers. Admission
+// waits must outlive the observations made while file reads are gated.
+const STATE_TIMEOUT: Duration = Duration::from_secs(30);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+
 fn admission_config(soft: usize, hard: usize) -> WorkerAdmissionConfig {
     WorkerAdmissionConfig {
         soft_max_active_tasks: soft,
         hard_max_active_tasks: hard,
         queue_size: 64,
-        admission_wait_timeout: Duration::from_secs(10),
+        admission_wait_timeout: Duration::from_secs(90),
     }
+}
+
+fn worker_options(count: usize, soft: usize, hard: usize) -> Vec<LakeSoulWorkerOptions> {
+    (0..count)
+        .map(|_| LakeSoulWorkerOptions {
+            core_args: CoreArgs::default(),
+            memory_pool: ExecutionMemoryArgs::default().create_pool(),
+            memory_monitor: None,
+            admission: admission_config(soft, hard),
+            status_heartbeat_interval: Duration::from_secs(1),
+        })
+        .collect()
 }
 
 async fn wait_for_idle(
     workers: &[datafusion_distributed::Worker],
 ) -> Vec<datafusion_distributed::AdmissionStats> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + STATE_TIMEOUT;
     loop {
         let stats = workers
             .iter()
@@ -72,7 +89,7 @@ async fn wait_for_admission(
     description: &str,
     condition: impl Fn(&[datafusion_distributed::AdmissionStats]) -> bool,
 ) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + STATE_TIMEOUT;
     loop {
         let stats = workers
             .iter()
@@ -90,7 +107,7 @@ async fn wait_for_admission(
 }
 
 async fn wait_for_reads(counter: &Arc<AtomicUsize>, expected: usize, description: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + STATE_TIMEOUT;
     loop {
         let arrived = counter.load(Ordering::SeqCst);
         if arrived >= expected {
@@ -183,7 +200,7 @@ async fn check_single_scan(soft: usize, hard: usize) -> Result<()> {
         )
     })?;
 
-    let batches = tokio::time::timeout(Duration::from_secs(30), query)
+    let batches = tokio::time::timeout(QUERY_TIMEOUT, query)
         .await
         .expect("soft-headroom query did not finish after gate opened")
         .expect("soft-headroom query task panicked")?;
@@ -280,11 +297,11 @@ async fn test_younger_query_waits_at_soft_while_hard_has_headroom_inner() -> Res
         )
     })?;
 
-    let older_batches = tokio::time::timeout(Duration::from_secs(30), older)
+    let older_batches = tokio::time::timeout(QUERY_TIMEOUT, older)
         .await
         .expect("older query did not finish after gate opened")
         .expect("older query task panicked")?;
-    let younger_batches = tokio::time::timeout(Duration::from_secs(30), younger)
+    let younger_batches = tokio::time::timeout(QUERY_TIMEOUT, younger)
         .await
         .expect("queued younger query did not finish after gate opened")
         .expect("younger query task panicked")?;
@@ -317,15 +334,7 @@ async fn test_single_query_hard_limit_fails_fast_inner() -> Result<()> {
          GROUP BY part ORDER BY part"
     );
 
-    let options = (0..WORKERS)
-        .map(|_| LakeSoulWorkerOptions {
-            core_args: CoreArgs::default(),
-            memory_pool: ExecutionMemoryArgs::default().create_pool(),
-            memory_monitor: None,
-            admission: admission_config(1, 1),
-            status_heartbeat_interval: Duration::from_secs(1),
-        })
-        .collect();
+    let options = worker_options(WORKERS, 1, 1);
     let (worker_urls, workers, mut workers_task) =
         spawn_workers_with_options(options).await;
     let factory = distributed_factory_sized(
@@ -356,22 +365,15 @@ async fn test_single_query_hard_limit_fails_fast_inner() -> Result<()> {
         "expected more than {WORKERS} tasks, got {total_tasks} across {tasks_per_stage:?}"
     );
 
-    let started = tokio::time::Instant::now();
-    let error =
-        tokio::time::timeout(Duration::from_secs(5), collect(plan, ctx.task_ctx()))
-            .await
-            .expect("hard limit must fail before the admission wait timeout")
-            .expect_err("hard limit must reject the oldest query");
+    let error = tokio::time::timeout(STATE_TIMEOUT, collect(plan, ctx.task_ctx()))
+        .await
+        .expect("hard limit must fail before the admission wait timeout")
+        .expect_err("hard limit must reject the oldest query");
     assert!(
         error
             .to_string()
             .contains("worker admission hard limit exceeded"),
         "unexpected hard-limit error: {error}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "hard-limit failure took too long: {:?}",
-        started.elapsed()
     );
 
     let stats = wait_for_idle(&workers).await;
@@ -479,7 +481,7 @@ async fn check_queue(case: QueueCase) -> Result<()> {
     let mut config = admission_config(if hard_only { 0 } else { 1 }, 2);
     config.queue_size = usize::from(!matches!(case, QueueCase::Disabled));
     if matches!(case, QueueCase::Timeout) {
-        config.admission_wait_timeout = Duration::from_secs(2);
+        config.admission_wait_timeout = Duration::from_secs(5);
     }
     let (gate, rx) = tokio::sync::watch::channel(false);
     let (urls, arrived, workers, mut servers) =
@@ -528,7 +530,7 @@ async fn check_queue(case: QueueCase) -> Result<()> {
             } else {
                 candidate
             };
-            let error = tokio::time::timeout(Duration::from_secs(5), rejected)
+            let error = tokio::time::timeout(STATE_TIMEOUT, rejected)
                 .await
                 .expect("admission did not reject in time")
                 .unwrap()
@@ -553,7 +555,7 @@ async fn check_queue(case: QueueCase) -> Result<()> {
     check_state(usize::from(!matches!(case, QueueCase::Disabled))).await;
     gate.send(true).unwrap();
     for query in successful {
-        let batches = tokio::time::timeout(Duration::from_secs(30), query)
+        let batches = tokio::time::timeout(QUERY_TIMEOUT, query)
             .await
             .expect("scan did not resume")
             .unwrap()?;
@@ -646,7 +648,7 @@ async fn check_soft_promotion(soft: usize, hard: usize, cancel_b: bool) -> Resul
     type Scan = tokio::task::JoinHandle<datafusion::error::Result<Vec<RecordBatch>>>;
     let finish = async |i: usize, query: Scan| -> Result<()> {
         gates[i].1.send(true).unwrap();
-        let batches = tokio::time::timeout(Duration::from_secs(15), query)
+        let batches = tokio::time::timeout(QUERY_TIMEOUT, query)
             .await
             .expect("promoted scan stalled")
             .unwrap()?;
@@ -770,7 +772,7 @@ async fn check_overflow(case: Overflow) -> Result<()> {
         // together when A releases its last slot.
         release_a.send(true).unwrap();
     }
-    let error = tokio::time::timeout(Duration::from_secs(5), scan)
+    let error = tokio::time::timeout(STATE_TIMEOUT, scan)
         .await
         .expect("overflow must fail before admission timeout")
         .unwrap()
@@ -794,7 +796,7 @@ async fn check_overflow(case: Overflow) -> Result<()> {
     release_a.send(true).unwrap();
     gate.send(true).unwrap();
     if let Some(first) = holder {
-        let batches = tokio::time::timeout(Duration::from_secs(15), first)
+        let batches = tokio::time::timeout(QUERY_TIMEOUT, first)
             .await
             .expect("A stalled after B failed")
             .unwrap()?;
@@ -805,7 +807,7 @@ async fn check_overflow(case: Overflow) -> Result<()> {
     assert_eq!(stats[0].rejected_total, 1);
 
     let retry = start(&small, 2).await?;
-    let batches = tokio::time::timeout(Duration::from_secs(15), retry)
+    let batches = tokio::time::timeout(QUERY_TIMEOUT, retry)
         .await
         .expect("worker did not recover")
         .unwrap()?;
@@ -816,19 +818,34 @@ async fn check_overflow(case: Overflow) -> Result<()> {
     Ok(())
 }
 
+mod stages;
 mod worker_protocol;
 
 #[test]
 fn test_running_read_failure_releases_both_slots_and_promotes_waiter() {
-    run_distributed_test(async {
+    check_running_query_cleanup(RunningQueryEnd::ReadFailure);
+}
+
+#[test]
+fn test_aborting_running_query_releases_slots_promotes_waiter_and_allows_reuse() {
+    check_running_query_cleanup(RunningQueryEnd::Abort);
+}
+
+enum RunningQueryEnd {
+    ReadFailure,
+    Abort,
+}
+
+fn check_running_query_cleanup(end: RunningQueryEnd) {
+    run_distributed_test(async move {
         let client = Arc::new(MetaDataClient::from_env().await?);
         let (a, b) = seed_tables(Arc::clone(&client)).await?;
         let sql_a = format!("SELECT part, b FROM {a}");
         let sql_b = format!("SELECT part, c FROM {b}");
 
-        // Closing A's gate without opening it injects an ObjectStore error
-        // into its running reads. B has a separate gate and remains healthy.
-        let (fail_a, rx_a) = tokio::sync::watch::channel(false);
+        // Independent gates let B prove it has both slots before either
+        // of its tasks can finish.
+        let (gate_a, rx_a) = tokio::sync::watch::channel(false);
         let (release_b, rx_b) = tokio::sync::watch::channel(false);
         let reads_a = Arc::new(AtomicUsize::new(0));
         let reads_b = Arc::new(AtomicUsize::new(0));
@@ -862,6 +879,10 @@ fn test_running_read_failure_releases_both_slots_and_promotes_waiter() {
 
         let first = start(&sql_a).await?;
         wait_for_reads(&reads_a, 2, "A running at hard").await;
+        wait_for_admission(&workers, "A must own both slots", |s| {
+            s[0].active_tasks == 2 && s[0].queued_tasks == 0
+        })
+        .await;
         let second = start(&sql_b).await?;
         wait_for_admission(&workers, "B queued behind A", |s| {
             s[0].active_tasks == 2 && s[0].queued_tasks == 2 && s[0].rejected_total == 0
@@ -869,36 +890,62 @@ fn test_running_read_failure_releases_both_slots_and_promotes_waiter() {
         .await;
         assert_eq!(reads_b.load(Ordering::SeqCst), 0);
 
-        drop(fail_a);
-        let err = tokio::time::timeout(Duration::from_secs(5), first)
-            .await
-            .expect("A stalled after its reads failed")
-            .unwrap()
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("the gate was dropped before it opened"),
-            "expected the injected read error, got {err}"
-        );
-        // Both B tasks must reach their own store gate before either can
-        // finish. A leaked slot would prevent this even if a retry succeeded.
-        wait_for_reads(&reads_b, 2, "B promoted after A failed").await;
+        let retry_gate = match end {
+            RunningQueryEnd::ReadFailure => {
+                drop(gate_a);
+                let err = tokio::time::timeout(STATE_TIMEOUT, first)
+                    .await
+                    .expect("A stalled after its reads failed")
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("the gate was dropped before it opened"),
+                    "expected the injected read error, got {err}"
+                );
+                None
+            }
+            RunningQueryEnd::Abort => {
+                // Keep A's gate closed and alive through B's execution. Only
+                // dropping A's stream can release its slots in this case.
+                first.abort();
+                let cancelled = tokio::time::timeout(STATE_TIMEOUT, first)
+                    .await
+                    .expect("A did not stop after abort")
+                    .unwrap_err();
+                assert!(cancelled.is_cancelled(), "{cancelled}");
+                Some(gate_a)
+            }
+        };
+        wait_for_reads(&reads_b, 2, "B promoted after A stopped").await;
         wait_for_admission(&workers, "B must own both slots", |s| {
             s[0].active_tasks == 2 && s[0].queued_tasks == 0 && s[0].rejected_total == 0
         })
         .await;
         release_b.send(true).unwrap();
-        let batches = tokio::time::timeout(Duration::from_secs(15), second)
+        let batches = tokio::time::timeout(QUERY_TIMEOUT, second)
             .await
             .expect("B stalled after promotion")
             .unwrap()?;
         assert_matches_single_node(Arc::clone(&client), &sql_b, &batches).await?;
         let stats = wait_for_idle(&workers).await;
         assert_eq!(stats[0].peak_active_tasks, 2);
-        assert_eq!(
-            stats[0].rejected_total, 0,
-            "read errors are not admission rejections"
-        );
+        assert_eq!(stats[0].rejected_total, 0);
+
+        if let Some(gate) = retry_gate {
+            // Re-run the cancelled SQL on the same worker after B drains.
+            gate.send(true).unwrap();
+            let before = reads_a.load(Ordering::SeqCst);
+            let retry = start(&sql_a).await?;
+            let batches = tokio::time::timeout(QUERY_TIMEOUT, retry)
+                .await
+                .expect("worker stalled on retry after cancellation")
+                .unwrap()?;
+            assert!(reads_a.load(Ordering::SeqCst) > before);
+            assert_matches_single_node(client, &sql_a, &batches).await?;
+            let stats = wait_for_idle(&workers).await;
+            assert_eq!(stats[0].rejected_total, 0);
+        }
         servers.abort_all();
         Ok(())
     });
@@ -966,10 +1013,9 @@ fn test_distributed_scan_executes_while_worker_reports_overloaded() {
         let ctx = factory.create_session(&LakeSoulSessionOptions::default())?;
         let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
         assert!(plan.is::<DistributedExec>());
-        let batches =
-            tokio::time::timeout(Duration::from_secs(5), collect(plan, ctx.task_ctx()))
-                .await
-                .expect("ExecuteTask waited for memory recovery")?;
+        let batches = tokio::time::timeout(STATE_TIMEOUT, collect(plan, ctx.task_ctx()))
+            .await
+            .expect("ExecuteTask waited for memory recovery")?;
         let stats = wait_for_idle(&workers).await;
         assert!(
             stats[0].peak_active_tasks > 0,

@@ -3303,7 +3303,7 @@ fn shape_matrix_cases(tables: &ShapeTables) -> Vec<ShapeCase> {
 ///
 /// Network boundaries expose the plan of their local stage as a child, so a
 /// single walk reaches the merge operators of distributed stages as well.
-fn count_merge_nodes(plan: &Arc<dyn ExecutionPlan>) -> usize {
+pub(super) fn count_merge_nodes(plan: &Arc<dyn ExecutionPlan>) -> usize {
     let mut count = 0;
     plan.apply(|node| {
         if node.is::<MergeParquetExec>()

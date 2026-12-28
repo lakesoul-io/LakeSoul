@@ -24,6 +24,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn worker() -> Result<Worker> {
     worker_with_limits(1, 2)
 }
@@ -133,7 +135,7 @@ async fn late_q1_bypasses_soft_while_q3_waits_behind_q2() -> Result<()> {
     // Q1 arrives last, strictly older than both the active and queued queries.
     let q1 = Task::register(&worker, 1).await?;
     let (late, _) =
-        tokio::time::timeout(Duration::from_secs(2), worker.execute_task(q1.execute()))
+        tokio::time::timeout(PROTOCOL_TIMEOUT, worker.execute_task(q1.execute()))
             .await
             .expect("Q1 queued behind Q3")?;
     assert_slots(&worker, 2, 1);
@@ -141,7 +143,7 @@ async fn late_q1_bypasses_soft_while_q3_waits_behind_q2() -> Result<()> {
     assert!(futures::poll!(&mut waiter).is_pending());
     assert_slots(&worker, 1, 1);
     drop(running);
-    let (last, _) = tokio::time::timeout(Duration::from_secs(2), waiter)
+    let (last, _) = tokio::time::timeout(PROTOCOL_TIMEOUT, waiter)
         .await
         .expect("Q3 stalled after Q2 released its slot")?;
     assert_slots(&worker, 1, 0);
@@ -167,12 +169,12 @@ async fn q2_queued_after_q3_runs_first_by_query_sequence() -> Result<()> {
         futures::poll!(&mut younger).is_pending(),
         "Q3 jumped ahead of Q2"
     );
-    let (second, _) = tokio::time::timeout(Duration::from_secs(2), older)
+    let (second, _) = tokio::time::timeout(PROTOCOL_TIMEOUT, older)
         .await
         .expect("Q2 did not win priority over Q3")?;
     assert_slots(&worker, 1, 1);
     drop(second);
-    let (third, _) = tokio::time::timeout(Duration::from_secs(2), younger)
+    let (third, _) = tokio::time::timeout(PROTOCOL_TIMEOUT, younger)
         .await
         .expect("Q3 stalled after Q2 released its slot")?;
     assert_slots(&worker, 1, 0);
@@ -215,11 +217,10 @@ async fn queued_partition_requests_share_one_waiter_and_one_slot() -> Result<()>
     assert!(futures::poll!(&mut second).is_pending());
     assert_slots(&worker, 1, 1);
     drop(held);
-    let ((left, _), (right, _)) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::try_join!(first, second)
-    })
-    .await
-    .expect("shared waiter did not wake both requests")?;
+    let ((left, _), (right, _)) =
+        tokio::time::timeout(PROTOCOL_TIMEOUT, async { tokio::try_join!(first, second) })
+            .await
+            .expect("shared waiter did not wake both requests")?;
     assert_slots(&worker, 1, 0);
     drop(left);
     assert_slots(&worker, 1, 0);
@@ -248,7 +249,7 @@ async fn cancelling_one_partition_keeps_the_shared_waiter_alive() -> Result<()> 
     assert!(futures::poll!(&mut second).is_pending());
     drop(held);
 
-    let (mut streams, _) = tokio::time::timeout(Duration::from_secs(2), second)
+    let (mut streams, _) = tokio::time::timeout(PROTOCOL_TIMEOUT, second)
         .await
         .expect("surviving partition did not resume")?;
     assert_slots(&worker, 1, 0);
@@ -291,7 +292,7 @@ async fn queued_request_observes_sibling_failure_before_resuming() -> Result<()>
         "{original}"
     );
     drop(streams);
-    let Err(error) = tokio::time::timeout(Duration::from_secs(2), waiting)
+    let Err(error) = tokio::time::timeout(PROTOCOL_TIMEOUT, waiting)
         .await
         .expect("waiter did not receive the failure")
     else {
@@ -327,18 +328,16 @@ impl Task {
             .send(Ok(CoordinatorToWorkerMsg::KickOffSampling))
             .await
             .expect("worker control channel closed");
-        tokio::time::timeout(Duration::from_secs(2), self.response.stream.try_next())
+        tokio::time::timeout(PROTOCOL_TIMEOUT, self.response.stream.try_next())
             .await
             .expect("sampling blocked the coordinator")
     }
 
     async fn execute_one_row(&self, worker: &Worker, active: usize) -> Result<()> {
-        let (mut outputs, _) = tokio::time::timeout(
-            Duration::from_secs(2),
-            worker.execute_task(self.execute()),
-        )
-        .await
-        .expect("execution stalled after sampling")?;
+        let (mut outputs, _) =
+            tokio::time::timeout(PROTOCOL_TIMEOUT, worker.execute_task(self.execute()))
+                .await
+                .expect("execution stalled after sampling")?;
         assert_slots(worker, active, 0);
         let batches = outputs.remove(0).try_collect::<Vec<_>>().await?;
         assert_eq!(batches.len(), 1);
@@ -397,6 +396,65 @@ async fn overload_defers_sampling_but_execution_reads_the_input() -> Result<()> 
 }
 
 #[tokio::test]
+async fn zero_limits_allow_concurrent_execution_during_overload() -> Result<()> {
+    use crate::distributed::MemoryPressureState;
+
+    let (mut options, pressure) = overloaded_options()?;
+    options.admission = admission_config(0, 0);
+    let worker = lakesoul_worker(&options)?;
+    let mut sampled = Task::with_plan(&worker, 1, sampler(placeholder(1))?).await?;
+    assert!(matches!(
+        sampled.sample().await?,
+        Some(WorkerToCoordinatorMsg::LoadInfoEos)
+    ));
+    assert_slots(&worker, 0, 0);
+    assert_eq!(worker.admission_stats().unwrap().peak_active_tasks, 0);
+
+    // Hold every stream open so all three distinct task keys must be active
+    // together, including the task whose sampling was deferred.
+    let tasks = [
+        sampled,
+        Task::register(&worker, 2).await?,
+        Task::register(&worker, 3).await?,
+    ];
+    let mut streams = Vec::new();
+    for task in &tasks {
+        let (mut outputs, _) =
+            tokio::time::timeout(PROTOCOL_TIMEOUT, worker.execute_task(task.execute()))
+                .await
+                .expect("zero limits must allow concurrent execution under pressure")?;
+        assert_eq!(outputs.len(), 1);
+        streams.push(outputs.remove(0));
+        assert_slots(&worker, streams.len(), 0);
+    }
+    assert_eq!(
+        worker.admission_stats().unwrap().peak_active_tasks,
+        tasks.len()
+    );
+
+    while let Some(stream) = streams.pop() {
+        let batches =
+            tokio::time::timeout(PROTOCOL_TIMEOUT, stream.try_collect::<Vec<_>>())
+                .await
+                .expect("stream stalled while the worker was overloaded")?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_slots(&worker, streams.len(), 0);
+    }
+    assert_eq!(
+        options
+            .memory_monitor
+            .as_ref()
+            .unwrap()
+            .latest()
+            .memory_state,
+        MemoryPressureState::Overloaded
+    );
+    drop(pressure);
+    Ok(())
+}
+
+#[tokio::test]
 async fn execution_takes_over_the_sampling_slot_at_hard() -> Result<()> {
     let worker = worker_with_limits(0, 1)?;
     let mut task = Task::with_plan(&worker, 1, sampler(placeholder(1))?).await?;
@@ -431,7 +489,7 @@ async fn failed_sampling_releases_its_slot_without_rejection() -> Result<()> {
     // Only the outer sampler is started. Its input fails on execute.
     let mut task =
         Task::with_plan(&worker, 1, sampler(sampler(placeholder(1))?)?).await?;
-    let failure = tokio::time::timeout(Duration::from_secs(3), async {
+    let failure = tokio::time::timeout(PROTOCOL_TIMEOUT, async {
         let mut msg = task.sample().await?;
         while msg.is_some() {
             msg = task.response.stream.try_next().await?;

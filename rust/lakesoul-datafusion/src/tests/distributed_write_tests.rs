@@ -136,7 +136,7 @@ pub(crate) struct TableFixture {
 
 /// Creates an append-only Parquet table of [`write_schema`], optionally
 /// range-partitioned by `part`, and returns its fixture.
-async fn create_append_table(
+pub(super) async fn create_append_table(
     client: &MetaDataClientRef,
     prefix: &str,
     range_partitioned: bool,
