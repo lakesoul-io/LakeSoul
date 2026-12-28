@@ -2777,12 +2777,18 @@ class LakeSoulScan:
         from lakesoul._lib._reader import _text_global_stats
 
         partitions = scan_config.scan_partitions
+        file_exist_cols = {
+            file_path: columns
+            for partition in partitions
+            for file_path, columns in partition.file_exist_cols.items()
+        }
         global_stats = _text_global_stats(
             [partition.files for partition in partitions],
             [partition.primary_keys for partition in partitions],
             [partition.partition_info for partition in partitions],
             list(scan_config.object_store_options.items()),
             list(scan_config.reader_options.items()),
+            file_exist_cols or None,
         )
         if global_stats is None:
             return scan_config

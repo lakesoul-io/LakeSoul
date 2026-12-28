@@ -31,6 +31,9 @@ use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use crate::Result;
 use crate::install_module;
 
+/// Physical top-level columns per active data file, keyed by file URL.
+type FileExistColumns = HashMap<String, Vec<String>>;
+
 pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     let m = PyModule::new(py, "_reader")?;
     parent.add_submodule(&m)?;
@@ -147,17 +150,36 @@ fn text_search_columns(options: &Option<Vec<(String, String)>>) -> Vec<String> {
         .collect()
 }
 
+/// Whether a file may carry the requested text column.
+///
+/// A sparse write records that the column is absent from the physical file, so
+/// that file contributes no text rows and needs no text-index coverage. Missing
+/// or legacy `file_exist_cols` metadata is unknown, not empty, and remains
+/// conservative so an uncovered file is still rejected.
+fn file_may_contain_text_column(
+    file: &str,
+    column: &str,
+    file_exist_cols: Option<&FileExistColumns>,
+) -> bool {
+    match file_exist_cols.and_then(|columns| columns.get(file)) {
+        Some(columns) => columns.iter().any(|candidate| candidate == column),
+        None => true,
+    }
+}
+
 /// Validate that every active file/analyzer identity a Python or Daft text
 /// scan will search is actually covered by its resolved text shards.
 ///
 /// Unlike the SQL executor, the native reader has no prefix+tail hybrid and
 /// will not scan uncovered files.  Silently resolving only the covered shards
 /// would return partial results, so fail with an explicit maintenance hint
-/// instead.
+/// instead. Files whose authoritative metadata proves the text column is
+/// physically absent cannot contribute rows and are exempt from coverage.
 fn validate_resolved_text_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
     shards: &[ResolvedIndex],
+    file_exist_cols: Option<&FileExistColumns>,
 ) -> Result<()> {
     use crate::index::option_value;
 
@@ -246,7 +268,13 @@ fn validate_resolved_text_shards(
                      Run text index maintenance to rebuild it"
                 ));
             }
-            let pending = lakesoul_common::index::pending_shard_files(&files, &segments);
+            let text_containing_files: Vec<String> = files
+                .iter()
+                .filter(|file| file_may_contain_text_column(file, &column, file_exist_cols))
+                .cloned()
+                .collect();
+            let pending =
+                lakesoul_common::index::pending_shard_files(&text_containing_files, &segments);
             if !pending.is_empty() {
                 return Err(rootcause::report!(
                     "text index for column '{column}' at '{prefix}' does not cover {} active \
@@ -265,6 +293,7 @@ fn validate_resolved_text_shards(
 async fn resolve_text_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
+    file_exist_cols: Option<&FileExistColumns>,
 ) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
     let Some(catalogs) = index_catalogs().await else {
         return Err(rootcause::report!(
@@ -279,7 +308,7 @@ async fn resolve_text_shards(
         |view| serde_json::to_value(&view.segments).ok(),
     )
     .await;
-    validate_resolved_text_shards(file_urls, options, &shards)?;
+    validate_resolved_text_shards(file_urls, options, &shards, file_exist_cols)?;
     Ok((shards, leases))
 }
 
@@ -288,11 +317,13 @@ async fn resolve_all_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
     vector_columns: &[String],
+    file_exist_cols: Option<&FileExistColumns>,
 ) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
     let (mut shards, mut leases) =
         resolve_vector_shards(file_urls, vector_columns, options).await?;
     if !text_search_columns(options).is_empty() {
-        let (text_shards, text_leases) = resolve_text_shards(file_urls, options).await?;
+        let (text_shards, text_leases) =
+            resolve_text_shards(file_urls, options, file_exist_cols).await?;
         shards.extend(text_shards);
         leases.extend(text_leases);
     }
@@ -303,6 +334,7 @@ fn resolve_reader_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
     vector_columns: &[String],
+    file_exist_cols: Option<&FileExistColumns>,
 ) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
     // Process-wide catalogs own bb8 pools and connection drivers. Both kinds
     // must initialize and use those drivers on the process-wide runtime,
@@ -311,6 +343,7 @@ fn resolve_reader_shards(
         file_urls,
         options,
         vector_columns,
+        file_exist_cols,
     ))
 }
 
@@ -489,13 +522,14 @@ fn ordered_text_global_stats(
 /// them to every task through `text_search_global_stats`, so each task keeps
 /// the shared global BM25 contract without materializing rows through Python.
 #[pyfunction]
-#[pyo3(signature = (file_urls,primary_keys,partition_info,oss_conf,options=None))]
+#[pyo3(signature = (file_urls,primary_keys,partition_info,oss_conf,options=None,file_exist_cols=None))]
 fn _text_global_stats(
     file_urls: Vec<Vec<String>>,
     primary_keys: Vec<Vec<String>>,
     partition_info: Vec<Vec<(String, String)>>,
     oss_conf: Vec<(String, String)>,
     options: Option<Vec<(String, String)>>,
+    file_exist_cols: Option<FileExistColumns>,
 ) -> PyResult<Option<String>> {
     if file_urls.len() != primary_keys.len() || file_urls.len() != partition_info.len() {
         return Err(PyRuntimeError::new_err(format!(
@@ -512,9 +546,11 @@ fn _text_global_stats(
         .zip(partition_info)
         .map(|((files, pks), part_info)| {
             let (shards, leases) =
-                resolve_reader_shards(&files, &options, &[]).map_err(|error| {
-                    PyRuntimeError::new_err(format!("text statistics lease failed: {error}"))
-                })?;
+                resolve_reader_shards(&files, &options, &[], file_exist_cols.as_ref()).map_err(
+                    |error| {
+                        PyRuntimeError::new_err(format!("text statistics lease failed: {error}"))
+                    },
+                )?;
             Ok(ResolvedBucket {
                 files,
                 primary_keys: pks,
@@ -531,7 +567,7 @@ fn _text_global_stats(
 }
 
 #[pyfunction]
-#[pyo3(signature = (batch_size,thread_num,schema,file_urls,primary_keys,partition_info,oss_conf,partition_schema=None,filter=None,options=None))]
+#[pyo3(signature = (batch_size,thread_num,schema,file_urls,primary_keys,partition_info,oss_conf,partition_schema=None,filter=None,options=None,file_exist_cols=None))]
 fn _sync_reader(
     batch_size: usize,
     thread_num: usize,
@@ -543,6 +579,7 @@ fn _sync_reader(
     partition_schema: Option<PyArrowType<Schema>>,
     filter: Option<Vec<u8>>,
     options: Option<Vec<(String, String)>>,
+    file_exist_cols: Option<FileExistColumns>,
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
     let schema = Arc::new(schema.0);
     let partition_schema = partition_schema.map(|s| Arc::new(s.0));
@@ -568,8 +605,13 @@ fn _sync_reader(
     // Keep the process-wide runtime entered while leases are resolved, the
     // reader starts, and error paths drop partially constructed readers.
     let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
-    let (shards, leases) = resolve_reader_shards(&file_urls, &options, &vector_columns)
-        .map_err(|error| PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}")))?;
+    let (shards, leases) = resolve_reader_shards(
+        &file_urls,
+        &options,
+        &vector_columns,
+        file_exist_cols.as_ref(),
+    )
+    .map_err(|error| PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}")))?;
 
     let checked_vector = leases.iter().any(|lease| lease.is_checked());
     let config = builder
@@ -595,7 +637,7 @@ fn _sync_reader(
 }
 
 #[pyfunction]
-#[pyo3(signature = (batch_size,thread_num,schema,file_urls,primary_keys,partition_info,oss_conf,partition_schema=None,filter=None,options=None))]
+#[pyo3(signature = (batch_size,thread_num,schema,file_urls,primary_keys,partition_info,oss_conf,partition_schema=None,filter=None,options=None,file_exist_cols=None))]
 fn _one_reader(
     batch_size: usize,
     thread_num: usize,
@@ -607,6 +649,7 @@ fn _one_reader(
     partition_schema: Option<PyArrowType<Schema>>,
     filter: Option<Vec<u8>>,
     options: Option<Vec<(String, String)>>,
+    file_exist_cols: Option<FileExistColumns>,
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
     let schema = Arc::new(schema.0);
     log::debug!("schema: {:?}", schema);
@@ -635,10 +678,11 @@ fn _one_reader(
         .zip(primary_keys)
         .zip(partition_info)
         .map(|((files, pks), part_info)| {
-            let (shards, leases) = resolve_reader_shards(&files, &options, &vector_columns)
-                .map_err(|error| {
-                    PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
-                })?;
+            let (shards, leases) =
+                resolve_reader_shards(&files, &options, &vector_columns, file_exist_cols.as_ref())
+                    .map_err(|error| {
+                        PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
+                    })?;
             Ok(ResolvedBucket {
                 files,
                 primary_keys: pks,

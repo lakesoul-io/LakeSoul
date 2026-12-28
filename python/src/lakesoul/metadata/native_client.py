@@ -95,6 +95,20 @@ class LakeSoulScanPlanPartition:
     primary_keys: list[str]
     bucket_id: int = 0
     partition_info: list[tuple[str, str]] = field(default_factory=list)
+    # Top-level columns physically present in each active file, known only when
+    # the table declares text indexes. An absent file entry means "unknown".
+    file_exist_cols: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def _table_declares_text_index(properties: object) -> bool:
+    """Whether table properties configure at least one text index column."""
+    if not isinstance(properties, str):
+        return False
+    try:
+        parsed = json.loads(properties or "{}")
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, Mapping) and bool(parsed.get("text_index_columns"))
 
 
 def _partition_desc_to_info(partition_desc: str) -> list[tuple[str, str]]:
@@ -440,6 +454,26 @@ class NativeMetadataClient:
             snapshot,
         )
 
+    def get_data_file_infos_of_single_partition(
+        self,
+        partition_info: PartitionInfo,
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """Active files together with their physical top-level columns.
+
+        Columns come from the authoritative data-commit metadata. A file whose
+        metadata predates column recording has an empty tuple and is treated as
+        unknown by readers, never as "contains no columns".
+        """
+        snapshot = [
+            (commit_id.high, commit_id.low) for commit_id in partition_info.snapshot
+        ]
+        infos = self._inner.get_data_file_infos_of_single_partition(
+            partition_info.table_id,
+            partition_info.partition_desc,
+            snapshot,
+        )
+        return [(path, tuple(columns)) for path, columns in infos]
+
     def get_arrow_schema_by_table_name(
         self,
         table_name: str,
@@ -568,6 +602,18 @@ class NativeMetadataClient:
         else:
             partition_infos = self.get_all_partition_info(table_info.table_id)
 
+        include_file_columns = _table_declares_text_index(table_info.properties)
+
+        def _files_with_columns(
+            partition: PartitionInfo,
+        ) -> Sequence[tuple[str, tuple[str, ...]]]:
+            if include_file_columns:
+                return self.get_data_file_infos_of_single_partition(partition)
+            return [
+                (path, ())
+                for path in self.get_data_files_of_single_partition(partition)
+            ]
+
         plan_partitions = []
         if not partition_infos:
             pass
@@ -576,14 +622,17 @@ class NativeMetadataClient:
             # )
         if not pk_cols:
             for partition in partition_infos:
-                data_files = self.get_data_files_of_single_partition(partition)
+                file_infos = _files_with_columns(partition)
                 plan_partitions.append(
                     LakeSoulScanPlanPartition(
-                        data_files,
+                        [path for path, _ in file_infos],
                         [],
                         partition_info=_partition_desc_to_info(
                             partition.partition_desc
                         ),
+                        file_exist_cols={
+                            path: columns for path, columns in file_infos if columns
+                        },
                     )
                 )
         else:
@@ -591,13 +640,16 @@ class NativeMetadataClient:
             bucket_id_pattern = r".*_(\d+)(?:\..*)?$"
             for partition in partition_infos:
                 files = collections.defaultdict(list)
-                for path in self.get_data_files_of_single_partition(partition):
+                file_exist_cols: dict[str, tuple[str, ...]] = {}
+                for path, columns in _files_with_columns(partition):
                     match = re.search(bucket_id_pattern, path)
                     if not match:
                         raise ValueError(
                             f"Cannot determine bucket id from file name {path}"
                         )
                     files[int(match.group(1))].append(path)
+                    if columns:
+                        file_exist_cols[path] = columns
                 for bucket_id, bucket_files in files.items():
                     plan_partitions.append(
                         LakeSoulScanPlanPartition(
@@ -607,6 +659,11 @@ class NativeMetadataClient:
                             partition_info=_partition_desc_to_info(
                                 partition.partition_desc
                             ),
+                            file_exist_cols={
+                                path: file_exist_cols[path]
+                                for path in bucket_files
+                                if path in file_exist_cols
+                            },
                         )
                     )
         return plan_partitions

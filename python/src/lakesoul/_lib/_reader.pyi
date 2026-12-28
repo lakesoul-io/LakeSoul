@@ -11,6 +11,7 @@ def _sync_reader(
     partition_schema: pyarrow.Schema | None = None,
     filter: bytes | None = None,
     options: list[tuple[str, str]] | None = None,
+    file_exist_cols: dict[str, list[str]] | None = None,
 ) -> pyarrow.RecordBatchReader: ...
 def _one_reader(
     batch_size: int,
@@ -23,4 +24,5 @@ def _one_reader(
     partition_schema: pyarrow.Schema | None = None,
     filter: bytes | None = None,
     options: list[tuple[str, str]] | None = None,
+    file_exist_cols: dict[str, list[str]] | None = None,
 ) -> pyarrow.RecordBatchReader: ...
