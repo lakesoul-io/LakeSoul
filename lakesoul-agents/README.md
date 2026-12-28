@@ -1,9 +1,16 @@
-# LakeSoul 4.0 MCP Server
+# LakeSoul Agents
+
+Agent-facing services for LakeSoul 4.0. This directory is the home for
+LakeSoul's agent-facing capabilities; its first component is the MCP server
+below. A semantic layer REST API (metrics, semantics, lineage) is planned to
+join it here later.
+
+## LakeSoul 4.0 MCP Server
 
 A FastMCP service exposing LakeSoul 4.0 through the PostgreSQL wire endpoint, with
 LakeSoul JWT authentication, role-gated tools and portable Agent Skills.
 
-## Scope (v1)
+### Scope (v1)
 
 Included:
 
@@ -25,7 +32,7 @@ Not included in v1:
 - Full vector index build/coverage status (only `pg_indexes` declarations are returned)
 - Embedding generation or RAG orchestration
 
-## Configuration
+### Configuration
 
 Environment variables:
 
@@ -57,7 +64,7 @@ The JWT is passed by the MCP client in `Authorization: Bearer <jwt>`. MCP
 validates it and uses the same token to authenticate to pgwire; the token is
 never put in tool arguments, logs or tool results.
 
-## JWT claims
+### JWT claims
 
 ```json
 {
@@ -85,10 +92,10 @@ lakesoul token --user alice --group team_a --role readwrite --ttl 1h
 The default role is `readonly`. LakeSoul pgwire ignores the extra `role` claim;
 its own RBAC/ACL checks still apply to every statement.
 
-## Run
+### Run
 
 ```bash
-cd mcp
+cd lakesoul-agents
 uv sync --extra dev
 export LAKESOUL_JWT_SECRET='<the LakeSoul signing secret>'
 export LAKESOUL_PG_HOST=127.0.0.1
@@ -104,7 +111,7 @@ For `lakesoul_drop_vector_index` with `dry_run=false`, the endpoint must also
 allow SQL index DDL (`LAKESOUL_ALLOW_INDEX_DDL=1`); otherwise use `dry_run=true`
 to inspect the plan.
 
-## Two-step confirmation
+### Two-step confirmation
 
 Destructive, DDL and administrative tools require confirmation. The first call
 returns `status: "confirmation_required"` with a preview and a short-lived
@@ -114,13 +121,13 @@ with the user, then call the same tool with the same arguments plus
 
 This works in any MCP client and does not depend on client-side elicitation.
 
-## Audit logging
+### Audit logging
 
 Each tool call emits one structured JSON log record on the
 `lakesoul_mcp.audit` logger with `tool`, `sub`, `group`, `role`, `status` and
 `duration_ms`. Tool arguments, results, tokens and credentials are not logged.
 
-## Credential handling
+### Credential handling
 
 `lakesoul_create_subscription` accepts a connection string, and
 `lakesoul_create_foreign_server` / `lakesoul_create_user_mapping` accept source
@@ -129,9 +136,9 @@ not written to MCP storage, logs or audit summaries, and errors/results are
 redacted. LakeSoul itself persists subscription definitions and FDW user
 mappings in its metadata PostgreSQL; protect that database accordingly.
 
-## Skills
+### Skills
 
-The portable skills live in `mcp/skills/`:
+The portable skills live in `lakesoul-agents/skills/`:
 
 - `lakesoul`
 - `lakesoul-query`
@@ -145,10 +152,10 @@ Markdown. Copy or install the directories into the skills location supported by
 Codex, OpenCode, Claude Code or another Agent Skills client. The MCP URL and
 JWT are supplied by each client's MCP server configuration, not by the skills.
 
-## Tests
+### Tests
 
 ```bash
-cd mcp
+cd lakesoul-agents
 uv run pytest
 uv run ruff check src tests
 ```

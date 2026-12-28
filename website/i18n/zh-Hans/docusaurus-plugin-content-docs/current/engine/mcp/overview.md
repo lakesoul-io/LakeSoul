@@ -11,8 +11,11 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-LakeSoul MCP 服务是 `mcp/` 目录下的独立 [FastMCP](https://gofastmcp.com/)
-服务。它通过 PostgreSQL 协议入口提供 LakeSoul 4.0 的能力，让 AI Agent 可以查看
+LakeSoul MCP 服务是 `lakesoul-agents/` 目录下的独立 [FastMCP](https://gofastmcp.com/)
+服务。该目录是 LakeSoul 面向 Agent 的能力的统一入口：MCP 服务是当前组件，后续还会
+在这里加入面向 semantic layer 的 REST API（指标、语义、血缘等）。
+
+MCP 服务通过 PostgreSQL 协议入口提供 LakeSoul 4.0 的能力，让 AI Agent 可以查看
 catalog、执行 SQL、进行向量检索、执行增量 SQL、管理订阅以及查询联邦表。服务同时
 附带一组通用的 Agent Skills。
 
@@ -142,7 +145,7 @@ md5("!@" + LAKESOUL_PG_USERNAME + "#" + LAKESOUL_PG_PASSWORD + "&*")
 ## 安装和运行
 
 ```bash
-cd mcp
+cd lakesoul-agents
 uv sync --extra dev
 
 export LAKESOUL_JWT_SECRET='<the LakeSoul signing secret>'
@@ -233,7 +236,7 @@ LakeSoul 自己会把订阅定义和 FDW user mapping 持久化到元数据 Post
 
 ## Skills
 
-通用 Agent Skills 位于 `mcp/skills/`：
+通用 Agent Skills 位于 `lakesoul-agents/skills/`：
 
 | Skill | 用途 |
 | --- | --- |

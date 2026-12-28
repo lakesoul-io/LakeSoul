@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [project]
-name = "lakesoul-mcp"
+name = "lakesoul-agents"
 version = "0.1.0"
-description = "MCP server for LakeSoul 4.0"
+description = "Agent-facing services for LakeSoul 4.0: MCP server and future semantic layer API"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"

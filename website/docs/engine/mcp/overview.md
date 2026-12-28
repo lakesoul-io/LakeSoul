@@ -12,10 +12,15 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 The LakeSoul MCP server is a standalone [FastMCP](https://gofastmcp.com/)
-service in the `mcp/` directory. It exposes LakeSoul 4.0 through the
-PostgreSQL wire endpoint so AI agents can inspect the catalog, run SQL, search
-vectors, execute incremental SQL, manage subscriptions and query federated
-tables. A set of portable Agent Skills ships alongside the server.
+service in the `lakesoul-agents/` directory. That directory is the home for
+LakeSoul's agent-facing capabilities: the MCP server is the current component,
+and a semantic layer REST API for metrics, semantics and lineage is planned to
+join it later.
+
+The MCP server exposes LakeSoul 4.0 through the PostgreSQL wire endpoint so AI
+agents can inspect the catalog, run SQL, search vectors, execute incremental
+SQL, manage subscriptions and query federated tables. A set of portable Agent
+Skills ships alongside the server.
 
 ## What it provides
 
@@ -155,7 +160,7 @@ shared signing secret, as with the other LakeSoul services.
 ## Install and run
 
 ```bash
-cd mcp
+cd lakesoul-agents
 uv sync --extra dev
 
 export LAKESOUL_JWT_SECRET='<the LakeSoul signing secret>'
@@ -256,7 +261,7 @@ Tool arguments, results, JWTs and credentials are not logged.
 
 ## Skills
 
-Portable Agent Skills are in `mcp/skills/`:
+Portable Agent Skills are in `lakesoul-agents/skills/`:
 
 | Skill | Use |
 | --- | --- |
