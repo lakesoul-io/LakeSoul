@@ -50,7 +50,11 @@ pub(crate) const TAGS_FUNCTION: &str = "lakesoul_tags";
 /// TAGS becomes a plain SELECT of the `lakesoul_tags` table function.
 pub(crate) fn rewrite(sql: &str) -> Option<String> {
     let trimmed = sql.trim_start();
-    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("show tags") {
+    // `get`: byte 9 can be inside a character of an unrelated statement.
+    if trimmed
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("show tags"))
+    {
         let name = trimmed[9..].trim().trim_end_matches(';').trim();
         let name = name
             .strip_prefix("FOR TABLE ")
@@ -766,6 +770,9 @@ mod tests {
         assert!(rewrite("SELECT 1").is_none());
         assert!(rewrite("SHOW server_version").is_none());
         assert!(rewrite("ALTER TABLE t ADD COLUMN x INT").is_none());
+        // A character across the end of the `SHOW TAGS` prefix.
+        assert!(rewrite("SELECT '测试'").is_none());
+        assert!(rewrite("SHOW TAG测").is_none());
     }
 
     #[test]
