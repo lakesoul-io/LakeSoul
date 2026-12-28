@@ -3062,7 +3062,8 @@ class LakeSoulScan:
                 str(bool(cfg.get("with_positions", True))).lower(),
             )
             reader_options.setdefault(
-                "text_search_expected_stored", str(bool(cfg.get("stored", False))).lower()
+                "text_search_expected_stored",
+                str(bool(cfg.get("stored", False))).lower(),
             )
         limit = _text_order_limit_from_options(reader_options)
         if limit is None:

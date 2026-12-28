@@ -922,9 +922,7 @@ def main() -> None:
         raise SystemExit("usage: text_compaction_e2e.py [all|noncdc|cdc]")
     only = sys.argv[1] if len(sys.argv) > 1 else "all"
     if only not in ("all", "noncdc", "cdc"):
-        raise SystemExit(
-            f"invalid scenario {only!r}; expected all, noncdc, or cdc"
-        )
+        raise SystemExit(f"invalid scenario {only!r}; expected all, noncdc, or cdc")
     log(f"start run={RUN_ID} artifact={RUNDIR} warehouse={rc.WAREHOUSE}")
     if os.environ.get("E2E_RESET_META") == "1":
         log("resetting metadata database (E2E_RESET_META=1)")

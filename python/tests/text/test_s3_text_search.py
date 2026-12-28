@@ -466,9 +466,7 @@ def test_s3_ordered_scan_infers_bucket_without_explicit_option() -> None:
         expected = _sql_ids(table, "apple")
 
         options = {
-            key: value
-            for key, value in _s3_options().items()
-            if key != "fs.s3a.bucket"
+            key: value for key, value in _s3_options().items() if key != "fs.s3a.bucket"
         }
         without_bucket = LakeSoulCatalog.from_env(
             namespace=NAMESPACE,
