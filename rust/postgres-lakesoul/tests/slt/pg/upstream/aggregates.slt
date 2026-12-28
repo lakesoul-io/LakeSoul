@@ -77,3 +77,121 @@ from (values (2),(3)) t1(outer_c); -- inner query is aggregation query
 ----
 1
 1
+
+# upstream-sql: sql/aggregates.sql:970-972
+# upstream-expected: expected/aggregates.out:2405-2411
+query I rowsort
+select (select count(*) filter (where outer_c <> 0)
+        from (values (1)) t0(inner_c))
+from (values (2),(3)) t1(outer_c); -- outer query is aggregation query
+----
+2
+
+# upstream-sql: sql/aggregates.sql:973-975
+# upstream-expected: expected/aggregates.out:2413-2420
+query I rowsort
+select (select count(inner_c) filter (where outer_c <> 0)
+        from (values (1)) t0(inner_c))
+from (values (2),(3)) t1(outer_c); -- inner query is aggregation query
+----
+1
+1
+
+# upstream-sql: sql/aggregates.sql:27-27
+# upstream-expected: expected/aggregates.out:28-32
+query I rowsort
+SELECT any_value(v) FROM (VALUES (1), (2), (3)) AS v (v);
+----
+1
+
+# upstream-sql: sql/aggregates.sql:29-29
+# upstream-expected: expected/aggregates.out:40-44
+query I rowsort
+SELECT any_value(v) FROM (VALUES (NULL), (1), (2)) AS v (v);
+----
+1
+
+# upstream-sql: sql/aggregates.sql:88-88
+# upstream-expected: expected/aggregates.out:298-302
+query I rowsort
+select sum(null::int4) from generate_series(1,3);
+----
+NULL
+
+# upstream-sql: sql/aggregates.sql:90-90
+# upstream-expected: expected/aggregates.out:310-314
+query R rowsort
+select sum(null::numeric) from generate_series(1,3);
+----
+NULL
+
+# upstream-sql: sql/aggregates.sql:91-91
+# upstream-expected: expected/aggregates.out:316-320
+query R rowsort
+select sum(null::float8) from generate_series(1,3);
+----
+NULL
+
+# upstream-sql: sql/aggregates.sql:92-92
+# upstream-expected: expected/aggregates.out:322-326
+query R rowsort
+select avg(null::int4) from generate_series(1,3);
+----
+NULL
+
+# upstream-sql: sql/aggregates.sql:93-93
+# upstream-expected: expected/aggregates.out:328-332
+query R rowsort
+select avg(null::int8) from generate_series(1,3);
+----
+NULL
+
+# upstream-sql: sql/aggregates.sql:94-94
+# upstream-expected: expected/aggregates.out:334-338
+query R rowsort
+select avg(null::numeric) from generate_series(1,3);
+----
+NULL
+
+# upstream-sql: sql/aggregates.sql:95-95
+# upstream-expected: expected/aggregates.out:340-344
+query R rowsort
+select avg(null::float8) from generate_series(1,3);
+----
+NULL
+
+# upstream-sql: sql/aggregates.sql:124-125
+# upstream-expected: expected/aggregates.out:437-442
+query RR rowsort
+SELECT avg(x::float8), var_pop(x::float8)
+FROM (VALUES (7000000000005), (7000000000007)) v(x);
+----
+7000000000006 1
+
+# upstream-sql: sql/aggregates.sql:843-843
+# upstream-expected: expected/aggregates.out:2118-2122
+query T rowsort
+select string_agg(a,',') from (values('aaaa'),('bbbb'),('cccc')) g(a);
+----
+aaaa,bbbb,cccc
+
+# upstream-sql: sql/aggregates.sql:844-844
+# upstream-expected: expected/aggregates.out:2124-2128
+query T rowsort
+select string_agg(a,',') from (values('aaaa'),(null),('bbbb'),('cccc')) g(a);
+----
+aaaa,bbbb,cccc
+
+# upstream-sql: sql/aggregates.sql:845-845
+# upstream-expected: expected/aggregates.out:2130-2134
+query T rowsort
+select string_agg(a,'AB') from (values(null),(null),('bbbb'),('cccc')) g(a);
+----
+bbbbABcccc
+
+# upstream-sql: sql/aggregates.sql:846-846
+# upstream-expected: expected/aggregates.out:2136-2140
+query T rowsort
+select string_agg(a,',') from (values(null),(null)) g(a);
+----
+NULL

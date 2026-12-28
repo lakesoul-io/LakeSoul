@@ -109,12 +109,45 @@ sql_changes = "none"
 source = "sql/aggregates.sql"
 expected = "expected/aggregates.out"
 slt = "../../slt/pg/upstream/aggregates.slt"
-ranges = [[712, 719], [723, 728], [964, 964], [967, 975]]
-selected_query_records = 11
-gate_query_records = 9
-known_defect_query_records = 2
+ranges = [
+  [
+    27,
+    29,
+  ],
+  [
+    88,
+    95,
+  ],
+  [
+    122,
+    125,
+  ],
+  [
+    712,
+    719,
+  ],
+  [
+    723,
+    728,
+  ],
+  [
+    843,
+    846,
+  ],
+  [
+    964,
+    964,
+  ],
+  [
+    967,
+    975,
+  ],
+]
+selected_query_records = 28
+gate_query_records = 25
+known_defect_query_records = 3
 known_defects_slt = "../../known_defects/upstream/aggregates.slt"
-known_defect_source_lines = [970, 973]
+known_defect_source_lines = [28, 89, 122]
 statement_records = 0
 ordering = "rowsort"
 sql_changes = "none"

@@ -1,0 +1,889 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Aggregates of a scalar subquery that read columns of an enclosing query.
+//!
+//! In PostgreSQL an aggregate belongs to the innermost query whose columns its
+//! arguments, `ORDER BY` or `FILTER` read, wherever it is written:
+//!
+//! ```sql
+//! -- The outer query aggregates: one row, counting rows of `o`.
+//! SELECT (SELECT count(*) FILTER (WHERE o.c <> 0) FROM i) FROM o;
+//! -- The subquery aggregates: one row per row of `o`, counting rows of `i`.
+//! SELECT (SELECT count(i.x) FILTER (WHERE o.c <> 0) FROM i) FROM o;
+//! ```
+//!
+//! DataFusion always plans the aggregate where it is written, and has no
+//! physical plan for an aggregate with an outer reference. This rule works on
+//! the logical plan, where every column is already resolved, and rewrites both
+//! forms to plans DataFusion can execute:
+//!
+//! ```sql
+//! SELECT CASE WHEN (SELECT true FROM i) THEN count(*) FILTER (WHERE c <> 0) END
+//! FROM o;
+//! SELECT CASE WHEN c <> 0 THEN (SELECT count(x) FROM i)
+//!             ELSE (SELECT count(x) FROM <no rows>) END
+//! FROM o;
+//! ```
+//!
+//! `(SELECT true FROM i)` keeps what the subquery's own rows decide: NULL for no
+//! row and an error for more than one.
+//!
+//! Plans without such an aggregate are returned as they are, so no query that
+//! could run before is planned differently. A shape the rule does not cover is
+//! left alone as well and keeps DataFusion's error.
+
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchema, Result, Spans};
+use datafusion::logical_expr::expr::{
+    AggregateFunction, Case, Exists, InSubquery, SetComparison,
+};
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
+use datafusion::logical_expr::{
+    Aggregate, Distinct, EmptyRelation, Expr, ExprSchemable, Filter, Limit, LogicalPlan,
+    Operator, Projection, Subquery, lit,
+};
+use datafusion::optimizer::AnalyzerRule;
+
+/// See the module documentation. Runs after type coercion.
+#[derive(Debug, Default)]
+pub struct OuterReferenceAggregates;
+
+impl AnalyzerRule for OuterReferenceAggregates {
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        if !has_outer_reference_aggregate(&plan)? {
+            return Ok(plan);
+        }
+        // Bottom-up, so an aggregate moves out one query at a time until it
+        // reaches the query that owns it.
+        let mut left_behind = Vec::new();
+        plan.transform_up_with_subqueries(|node| rewrite_node(node, &mut left_behind))
+            .map(|rewritten| rewritten.data)
+    }
+
+    fn name(&self) -> &str {
+        "outer_reference_aggregates"
+    }
+}
+
+fn has_outer_reference_aggregate(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        found =
+            matches!(node, LogicalPlan::Aggregate(aggregate) if reads_outer(aggregate));
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
+fn reads_outer(aggregate: &Aggregate) -> bool {
+    aggregate.aggr_expr.iter().any(Expr::contains_outer)
+}
+
+/// Replace the scalar subqueries in the expressions of one plan node. The node
+/// is returned unchanged when the result would not be valid at its place.
+///
+/// `left_behind` collects the rewritten SELECT values that still refer to a
+/// query further out. Only those may be lifted from a subquery that has no such
+/// aggregate itself; other subqueries of the statement are none of our business.
+fn rewrite_node(
+    plan: LogicalPlan,
+    left_behind: &mut Vec<Expr>,
+) -> Result<Transformed<LogicalPlan>> {
+    let input = match &plan {
+        LogicalPlan::Projection(projection) => &projection.input,
+        LogicalPlan::Filter(filter) => &filter.input,
+        LogicalPlan::Aggregate(aggregate) => &aggregate.input,
+        _ => return Ok(Transformed::no(plan)),
+    };
+    let mut query = EnclosingQuery {
+        from: from_schema(input),
+        aggregates: Vec::new(),
+        left_behind,
+    };
+    let names = NamePreserver::new(&plan);
+    let mut changed = false;
+    let mut exprs = Vec::new();
+    let mut values_with_outer = Vec::new();
+    for expr in plan.expressions() {
+        let name = names.save(&expr);
+        let rewritten = expr.transform_down(|expr| query.replace_subquery(expr))?;
+        if rewritten.transformed && rewritten.data.contains_outer() {
+            values_with_outer.push(rewritten.data.clone().unalias());
+        }
+        changed |= rewritten.transformed;
+        exprs.push(name.restore(rewritten.data));
+    }
+    if !changed {
+        return Ok(Transformed::no(plan));
+    }
+    let new_input = if query.aggregates.is_empty() {
+        input.as_ref().clone()
+    } else {
+        // Elsewhere, such as in WHERE, PostgreSQL refuses the aggregate too.
+        let LogicalPlan::Projection(_) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let Some(input) = add_aggregates(input, &query.aggregates)? else {
+            return Ok(Transformed::no(plan));
+        };
+        input
+    };
+    if !columns_are_available(&exprs, query.from, new_input.schema())? {
+        return Ok(Transformed::no(plan));
+    }
+    left_behind.append(&mut values_with_outer);
+    plan.with_new_exprs(exprs, vec![new_input])
+        .map(Transformed::yes)
+}
+
+/// The aggregation a SELECT list or HAVING clause reads, if any.
+fn aggregation(input: &LogicalPlan) -> Option<&Aggregate> {
+    match input {
+        LogicalPlan::Aggregate(aggregate) => Some(aggregate),
+        LogicalPlan::Filter(filter) => aggregation(&filter.input),
+        LogicalPlan::Window(window) => aggregation(&window.input),
+        _ => None,
+    }
+}
+
+/// The columns of a query's FROM clause, which its subqueries can refer to.
+fn from_schema(input: &LogicalPlan) -> &DFSchema {
+    match aggregation(input) {
+        Some(aggregate) => aggregate.input.schema(),
+        None => input.schema(),
+    }
+}
+
+/// Whether `schema` has this very column. Outer references carry the qualifier
+/// of the field they were resolved to, so a missing one is significant.
+fn has_field(schema: &DFSchema, column: &Column) -> bool {
+    schema.iter().any(|(qualifier, field)| {
+        qualifier == column.relation.as_ref() && field.name() == &column.name
+    })
+}
+
+/// Compute `aggregates` in the query whose SELECT list reads `input`.
+///
+/// `None` for window functions and set-returning functions: they run on the
+/// aggregated rows, so the aggregation cannot be added on top of them.
+fn add_aggregates(
+    input: &LogicalPlan,
+    aggregates: &[Expr],
+) -> Result<Option<LogicalPlan>> {
+    let (from, group_expr, mut aggr_expr) = match input {
+        LogicalPlan::Window(_) | LogicalPlan::Unnest(_) => return Ok(None),
+        // HAVING; a WHERE filter has no aggregation below it.
+        LogicalPlan::Filter(having) if aggregation(input).is_some() => {
+            let Some(aggregated) = add_aggregates(&having.input, aggregates)? else {
+                return Ok(None);
+            };
+            return Filter::try_new(having.predicate.clone(), Arc::new(aggregated))
+                .map(|having| Some(LogicalPlan::Filter(having)));
+        }
+        LogicalPlan::Aggregate(aggregate) => (
+            Arc::clone(&aggregate.input),
+            aggregate.group_expr.clone(),
+            aggregate.aggr_expr.clone(),
+        ),
+        from => (Arc::new(from.clone()), vec![], vec![]),
+    };
+    for aggregate in aggregates {
+        if !aggr_expr.contains(aggregate) {
+            aggr_expr.push(aggregate.clone());
+        }
+    }
+    Aggregate::try_new(from, group_expr, aggr_expr)
+        .map(|aggregate| Some(LogicalPlan::Aggregate(aggregate)))
+}
+
+/// Whether `exprs` only read columns their new input still has. An aggregated
+/// query hides the ungrouped columns of its FROM clause, also from subqueries.
+fn columns_are_available(
+    exprs: &[Expr],
+    from: &DFSchema,
+    input: &DFSchema,
+) -> Result<bool> {
+    for expr in exprs {
+        if !expr
+            .column_refs()
+            .into_iter()
+            .all(|column| input.is_column_from_schema(column))
+        {
+            return Ok(false);
+        }
+        let hidden = subquery_outer_columns(expr)?
+            .iter()
+            .any(|column| has_field(from, column) && !has_field(input, column));
+        if hidden {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn subquery_of(expr: &Expr) -> Option<&Subquery> {
+    match expr {
+        Expr::ScalarSubquery(subquery)
+        | Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::SetComparison(SetComparison { subquery, .. }) => Some(subquery),
+        _ => None,
+    }
+}
+
+fn contains_subquery(expr: &Expr) -> Result<bool> {
+    expr.exists(|expr| Ok(subquery_of(expr).is_some()))
+}
+
+/// The columns that subqueries in `expr`, at any depth, read from outside.
+fn subquery_outer_columns(expr: &Expr) -> Result<Vec<Column>> {
+    let mut columns = Vec::new();
+    expr.apply(|expr| {
+        if let Some(subquery) = subquery_of(expr) {
+            subquery.subquery.apply_with_subqueries(|node| {
+                node.apply_expressions(|expr| {
+                    expr.apply(|expr| {
+                        if let Expr::OuterReferenceColumn(_, column) = expr {
+                            columns.push(column.clone());
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                })
+            })?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(columns)
+}
+
+/// What a scalar subquery returns, in terms of the query around it.
+struct Lifted {
+    value: Expr,
+    /// One `true` column with the subquery's rows; `None` if always one row.
+    rows: Option<LogicalPlan>,
+}
+
+/// The query whose expressions are being rewritten.
+struct EnclosingQuery<'a> {
+    from: &'a DFSchema,
+    /// Aggregates taken over from its subqueries.
+    aggregates: Vec<Expr>,
+    /// See [`rewrite_node`].
+    left_behind: &'a [Expr],
+}
+
+impl EnclosingQuery<'_> {
+    fn replace_subquery(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        if let Expr::ScalarSubquery(subquery) = &expr {
+            let owned = self.aggregates.len();
+            if let Some(lifted) = self.lift(&subquery.subquery)? {
+                return Ok(Transformed::new(
+                    self.lifted_value(lifted)?,
+                    true,
+                    TreeNodeRecursion::Jump,
+                ));
+            }
+            self.aggregates.truncate(owned);
+        }
+        Ok(refresh_outer_references(expr))
+    }
+
+    fn lifted_value(&self, lifted: Lifted) -> Result<Expr> {
+        let value = self.resolve(lifted.value)?;
+        Ok(match lifted.rows {
+            Some(rows) => case_when(scalar_subquery(rows), value, None),
+            None => value,
+        })
+    }
+
+    /// Turn outer references to this query into its own columns. References to
+    /// queries further out stay outer references.
+    fn resolve(&self, expr: Expr) -> Result<Expr> {
+        expr.transform(|expr| {
+            Ok(match expr {
+                Expr::OuterReferenceColumn(_, column)
+                    if has_field(self.from, &column) =>
+                {
+                    Transformed::yes(Expr::Column(column))
+                }
+                expr => Transformed::no(expr),
+            })
+        })
+        .map(|resolved| resolved.data)
+    }
+
+    /// `None` if the subquery must stay as it is.
+    fn lift(&mut self, subquery: &LogicalPlan) -> Result<Option<Lifted>> {
+        match subquery {
+            LogicalPlan::Limit(limit) => {
+                let Some(Lifted { value, rows }) = self.lift(&limit.input)? else {
+                    return Ok(None);
+                };
+                let input = Arc::new(rows.map_or_else(one_row, Ok)?);
+                let rows = Some(LogicalPlan::Limit(Limit {
+                    skip: limit.skip.clone(),
+                    fetch: limit.fetch.clone(),
+                    input,
+                }));
+                Ok(Some(Lifted { value, rows }))
+            }
+            // Every row has the same value, so the distinct `true`s count alike.
+            LogicalPlan::Distinct(Distinct::All(input)) => {
+                Ok(self.lift(input)?.map(|Lifted { value, rows }| Lifted {
+                    value,
+                    rows: rows
+                        .map(|rows| LogicalPlan::Distinct(Distinct::All(Arc::new(rows)))),
+                }))
+            }
+            LogicalPlan::Projection(projection) => self.lift_select(projection),
+            _ => Ok(None),
+        }
+    }
+
+    fn lift_select(&mut self, select: &Projection) -> Result<Option<Lifted>> {
+        let [value] = select.expr.as_slice() else {
+            return Ok(None);
+        };
+        let value = value.clone().unalias();
+        // One evaluation cannot stand for one per row.
+        if value.is_volatile() {
+            return Ok(None);
+        }
+        let from = from_schema(&select.input);
+        if subquery_outer_columns(&value)?
+            .iter()
+            .any(|column| has_field(from, column))
+        {
+            return Ok(None);
+        }
+        if let LogicalPlan::Aggregate(aggregate) = select.input.as_ref()
+            && reads_outer(aggregate)
+        {
+            return self.lift_aggregates(value, aggregate);
+        }
+        if !self.left_behind.contains(&value) || value.any_column_refs() {
+            return Ok(None);
+        }
+        Ok(Some(Lifted {
+            value,
+            rows: Some(rows_of(Arc::clone(&select.input))?),
+        }))
+    }
+
+    /// Lift `value`, computed from `aggregate`, where at least one aggregate
+    /// has an outer reference.
+    fn lift_aggregates(
+        &mut self,
+        value: Expr,
+        aggregate: &Aggregate,
+    ) -> Result<Option<Lifted>> {
+        let Some(functions) = aggregate
+            .aggr_expr
+            .iter()
+            .map(classify)
+            .collect::<Result<Option<Vec<_>>>>()?
+        else {
+            return Ok(None);
+        };
+        let all_outer = functions.iter().all(|(_, owner)| *owner == Owner::Outer);
+        if !all_outer && !aggregate.group_expr.is_empty() {
+            return Ok(None);
+        }
+
+        let columns = aggregate.schema.columns();
+        let first = columns.len() - functions.len();
+        let mut inner_reads = 0;
+        let mut supported = true;
+        let value = value
+            .transform(|expr| {
+                let Expr::Column(column) = &expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                let function = columns[first..]
+                    .iter()
+                    .position(|candidate| candidate == column)
+                    .map(|index| &functions[index]);
+                let replacement = match function {
+                    Some((function, Owner::Outer)) => Some(self.take_over(function)?),
+                    Some((function, Owner::Subquery)) => {
+                        inner_reads += 1;
+                        inner_aggregate(function, &aggregate.input)?
+                    }
+                    // A GROUP BY column of the subquery.
+                    None => None,
+                };
+                Ok(match replacement {
+                    Some(replacement) => Transformed::yes(replacement),
+                    None => {
+                        supported = false;
+                        Transformed::no(expr)
+                    }
+                })
+            })?
+            .data;
+        // Each inner aggregate reads the FROM clause again.
+        if !supported || (inner_reads > 1 && !is_repeatable(&aggregate.input)?) {
+            return Ok(None);
+        }
+        let rows = if !all_outer {
+            None
+        } else if aggregate.group_expr.is_empty() {
+            // Without an aggregate of its own the subquery does not aggregate.
+            Some(rows_of(Arc::clone(&aggregate.input))?)
+        } else {
+            let groups = Aggregate::try_new(
+                Arc::clone(&aggregate.input),
+                aggregate.group_expr.clone(),
+                vec![],
+            )?;
+            Some(rows_of(Arc::new(LogicalPlan::Aggregate(groups)))?)
+        };
+        Ok(Some(Lifted { value, rows }))
+    }
+
+    /// Compute `function` in this query and return its result column. If its
+    /// owner is further out, the next step up finds only outer references in it
+    /// and moves it on.
+    fn take_over(&mut self, function: &AggregateFunction) -> Result<Expr> {
+        let aggregate = self.resolve(Expr::AggregateFunction(function.clone()))?;
+        let column = Expr::Column(result_column(&aggregate));
+        if !self.aggregates.contains(&aggregate) {
+            self.aggregates.push(aggregate);
+        }
+        Ok(column)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    /// The query the aggregate is written in.
+    Subquery,
+    /// An enclosing query: the aggregate reads outer columns only.
+    Outer,
+}
+
+/// The query level an aggregate belongs to. Like PostgreSQL, one that reads no
+/// column at all belongs where it is written. `None` if it is not supported:
+/// subqueries in an aggregate, and ordered-set aggregates over outer columns,
+/// whose direct arguments do not count for the level.
+fn classify(aggregate: &Expr) -> Result<Option<(AggregateFunction, Owner)>> {
+    let aggregate = aggregate.clone().unalias();
+    if contains_subquery(&aggregate)? {
+        return Ok(None);
+    }
+    let outer = aggregate.contains_outer() && !aggregate.any_column_refs();
+    let Expr::AggregateFunction(function) = aggregate else {
+        return Ok(None);
+    };
+    if !outer {
+        return Ok(Some((function, Owner::Subquery)));
+    }
+    if function.func.supports_within_group_clause() {
+        return Ok(None);
+    }
+    Ok(Some((function, Owner::Outer)))
+}
+
+/// `function` over `input` as an expression of the enclosing query.
+///
+/// The conditions of an AND in its FILTER are placed by what they read:
+/// - only outer columns: the same for every row of `input`, so they select
+///   between the aggregate over `input` and over no rows;
+/// - only `input`: they stay in the FILTER;
+/// - both: they become a WHERE condition, which leaves the same rows for this
+///   one aggregate and which DataFusion can decorrelate if it is an equality.
+///
+/// DataFusion computes the resulting subquery even for a condition that is never
+/// true, and a moved condition for more rows than before. `None` if that could
+/// raise an error which PostgreSQL does not, as in `sum(1 / x) FILTER (WHERE c)`.
+fn inner_aggregate(
+    function: &AggregateFunction,
+    input: &Arc<LogicalPlan>,
+) -> Result<Option<Expr>> {
+    let original = function;
+    let mut function = original.clone();
+    let (mut outer, mut local, mut mixed) = (vec![], vec![], vec![]);
+    if let Some(filter) = function.params.filter.take() {
+        for condition in split_conjunction_owned(*filter) {
+            if !condition.contains_outer() {
+                local.push(condition);
+            } else if condition.is_volatile() {
+                return Ok(None);
+            } else if condition.any_column_refs() {
+                mixed.push(condition);
+            } else {
+                outer.push(condition);
+            }
+        }
+    }
+    let unfiltered = Expr::AggregateFunction(function.clone());
+    if unfiltered.contains_outer() {
+        return Ok(None);
+    }
+    let is_guarded = !outer.is_empty() || !mixed.is_empty();
+    if is_guarded && !operands_cannot_fail(original, input.schema())? {
+        return Ok(None);
+    }
+    function.params.filter = conjunction(local).map(Box::new);
+    let mut from = Arc::clone(input);
+    if let Some(condition) = conjunction(mixed) {
+        from = Arc::new(LogicalPlan::Filter(Filter::try_new(condition, from)?));
+    }
+    let result = scalar_aggregate(Expr::AggregateFunction(function), from)?;
+    let Some(condition) = conjunction(outer) else {
+        return Ok(Some(result));
+    };
+    let no_rows = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::clone(input.schema()),
+    });
+    let empty_result = scalar_aggregate(unfiltered, Arc::new(no_rows))?;
+    Ok(Some(case_when(condition, result, Some(empty_result))))
+}
+
+/// Whether evaluating the arguments, ORDER BY and FILTER of `function` cannot
+/// raise an error for any row. Expressions not known to be safe count as unsafe.
+fn operands_cannot_fail(function: &AggregateFunction, schema: &DFSchema) -> Result<bool> {
+    let mut safe = true;
+    Expr::AggregateFunction(function.clone()).apply_children(|operand| {
+        operand.apply(|expr| {
+            safe &= match expr {
+                Expr::Column(_)
+                | Expr::OuterReferenceColumn(..)
+                | Expr::Literal(..)
+                | Expr::Alias(_)
+                | Expr::Not(_)
+                | Expr::IsNull(_)
+                | Expr::IsNotNull(_)
+                | Expr::IsTrue(_)
+                | Expr::IsNotTrue(_)
+                | Expr::IsFalse(_)
+                | Expr::IsNotFalse(_)
+                | Expr::IsUnknown(_)
+                | Expr::IsNotUnknown(_)
+                | Expr::Between(_)
+                | Expr::InList(_)
+                | Expr::Case(_) => true,
+                Expr::BinaryExpr(binary) => match binary.op {
+                    Operator::And | Operator::Or => true,
+                    // Wraps for integers; decimals and dates can overflow.
+                    Operator::Plus | Operator::Minus | Operator::Multiply => {
+                        let result = expr.get_type(schema)?;
+                        result.is_integer() || result.is_floating()
+                    }
+                    Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom => true,
+                    _ => false,
+                },
+                Expr::Cast(cast) => match cast.expr.as_ref() {
+                    Expr::Literal(value, _) => {
+                        value.cast_to(cast.field.data_type()).is_ok()
+                    }
+                    value => {
+                        is_widening(&value.get_type(schema)?, cast.field.data_type())
+                    }
+                },
+                _ => false,
+            };
+            Ok(if safe {
+                TreeNodeRecursion::Continue
+            } else {
+                TreeNodeRecursion::Stop
+            })
+        })
+    })?;
+    Ok(safe)
+}
+
+/// Whether every value of `from` has one in `to`, as for the casts that type
+/// coercion adds.
+fn is_widening(from: &DataType, to: &DataType) -> bool {
+    if from == to || from.is_null() || (from.is_string() && to.is_string()) {
+        return true;
+    }
+    if from.is_integer() && to.is_integer() {
+        let (from_width, to_width) = (from.primitive_width(), to.primitive_width());
+        return if from.is_signed_integer() == to.is_signed_integer() {
+            from_width <= to_width
+        } else {
+            to.is_signed_integer() && from_width < to_width
+        };
+    }
+    (from.is_integer() && to.is_floating())
+        || matches!((from, to), (DataType::Float32, DataType::Float64))
+}
+
+/// Whether reading `plan` twice gives the same rows twice.
+fn is_repeatable(plan: &LogicalPlan) -> Result<bool> {
+    let mut repeatable = true;
+    plan.apply_with_subqueries(|node| {
+        // Ties make the rows of these depend on the input order.
+        repeatable &= !matches!(
+            node,
+            LogicalPlan::Limit(_)
+                | LogicalPlan::Window(_)
+                | LogicalPlan::Distinct(Distinct::On(_))
+        );
+        node.apply_expressions(|expr| {
+            repeatable &= !expr.is_volatile();
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(if repeatable {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    })?;
+    Ok(repeatable)
+}
+
+fn result_column(aggregate: &Expr) -> Column {
+    Column::new_unqualified(aggregate.schema_name().to_string())
+}
+
+fn scalar_aggregate(aggregate: Expr, from: Arc<LogicalPlan>) -> Result<Expr> {
+    let column = Expr::Column(result_column(&aggregate));
+    let aggregated = Aggregate::try_new(from, vec![], vec![aggregate])?;
+    let select =
+        Projection::try_new(vec![column], Arc::new(LogicalPlan::Aggregate(aggregated)))?;
+    Ok(scalar_subquery(LogicalPlan::Projection(select)))
+}
+
+fn scalar_subquery(plan: LogicalPlan) -> Expr {
+    Expr::ScalarSubquery(Subquery {
+        outer_ref_columns: plan.all_out_ref_exprs(),
+        subquery: Arc::new(plan),
+        spans: Spans::new(),
+    })
+}
+
+fn case_when(condition: Expr, value: Expr, otherwise: Option<Expr>) -> Expr {
+    Expr::Case(Case::new(
+        None,
+        vec![(Box::new(condition), Box::new(value))],
+        otherwise.map(Box::new),
+    ))
+}
+
+/// `SELECT true FROM input`
+fn rows_of(input: Arc<LogicalPlan>) -> Result<LogicalPlan> {
+    Projection::try_new(vec![lit(true)], input).map(LogicalPlan::Projection)
+}
+
+/// `SELECT true`
+fn one_row() -> Result<LogicalPlan> {
+    rows_of(Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: true,
+        schema: Arc::new(DFSchema::empty()),
+    })))
+}
+
+/// Rewriting the plan of a subquery can remove its references to a query, which
+/// its expression lists separately.
+fn refresh_outer_references(mut expr: Expr) -> Transformed<Expr> {
+    let subquery = match &mut expr {
+        Expr::ScalarSubquery(subquery)
+        | Expr::Exists(Exists { subquery, .. })
+        | Expr::InSubquery(InSubquery { subquery, .. })
+        | Expr::SetComparison(SetComparison { subquery, .. }) => subquery,
+        _ => return Transformed::no(expr),
+    };
+    let outer_ref_columns = subquery.subquery.all_out_ref_exprs();
+    if subquery.outer_ref_columns == outer_ref_columns {
+        return Transformed::no(expr);
+    }
+    subquery.outer_ref_columns = outer_ref_columns;
+    Transformed::yes(expr)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+
+    /// Planning over VALUES never waits for I/O.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+    }
+
+    /// The plan the rule sees, and what it returns.
+    fn analyze(sql: &str) -> (LogicalPlan, LogicalPlan) {
+        let state = SessionContext::new().state();
+        let plan = block_on(state.create_logical_plan(sql)).expect(sql);
+        let analyzed = OuterReferenceAggregates
+            .analyze(plan.clone(), &ConfigOptions::default())
+            .expect(sql);
+        assert_eq!(
+            plan.schema().field_names(),
+            analyzed.schema().field_names(),
+            "{sql}"
+        );
+        (plan, analyzed)
+    }
+
+    const OUTER: &str = "(VALUES (1, 2), (2, 0)) o(k, c)";
+    const INNER: &str = "(VALUES (1, 10)) i(a, x)";
+
+    /// The analyzed plan, which must not be correlated any more. (Output names
+    /// keep the original expression.)
+    fn shape(select: &str) -> String {
+        let (_, analyzed) = analyze(&format!("SELECT {select} FROM {OUTER}"));
+        analyzed
+            .apply_with_subqueries(|node| {
+                assert!(
+                    node.expressions().iter().all(|expr| !expr.contains_outer()),
+                    "{node}"
+                );
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect(select);
+        analyzed.display_indent().to_string()
+    }
+
+    #[test]
+    fn aggregate_belongs_to_the_level_of_its_columns() {
+        // Only outer columns: the outer query aggregates its own rows.
+        let outer = shape(&format!(
+            "(SELECT count(*) FILTER (WHERE c <> 0) FROM {INNER})"
+        ));
+        assert!(
+            outer.contains("aggr=[[count(Int64(1)) FILTER (WHERE o.c != Int64(0))]]"),
+            "{outer}"
+        );
+
+        // An inner argument: the subquery aggregates, under an outer condition.
+        let inner = shape(&format!(
+            "(SELECT count(x) FILTER (WHERE c <> 0 AND a = 1) FROM {INNER})"
+        ));
+        assert!(
+            inner.contains("aggr=[[count(i.x) FILTER (WHERE i.a = Int64(1))]]"),
+            "{inner}"
+        );
+        assert!(inner.contains("CASE WHEN o.c != Int64(0) THEN"), "{inner}");
+
+        // Operands that cannot fail may be computed whatever the condition is.
+        shape(&format!(
+            "(SELECT sum(CASE WHEN x + 1 > 3 THEN CAST(x AS DOUBLE) ELSE -1 END) \
+             FILTER (WHERE c <> 0 AND a IN (1, 2)) FROM {INNER})"
+        ));
+    }
+
+    #[test]
+    fn aggregate_moves_out_to_the_nearest_owner() {
+        // `k` names a column of the middle and the outer query: the middle wins.
+        let nearest = shape(&format!(
+            "(SELECT (SELECT sum(o.k) FROM {INNER}) FROM (VALUES (5)) o(k))"
+        ));
+        assert_eq!(nearest.matches("aggr=[[sum(o.k)]]").count(), 1, "{nearest}");
+        assert!(nearest.starts_with("Projection: (<subquery>)"), "{nearest}");
+
+        // Two levels up.
+        let far = shape(&format!(
+            "(SELECT (SELECT sum(o.k) FROM {INNER}) FROM (VALUES (5)) m(b))"
+        ));
+        assert!(far.starts_with("Projection: CASE WHEN"), "{far}");
+    }
+
+    #[test]
+    fn plans_without_outer_reference_aggregates_are_unchanged() {
+        for select in [
+            format!("(SELECT count(*) FILTER (WHERE x > 1) FROM {INNER})"),
+            format!("(SELECT count(x) FROM {INNER} WHERE a = k)"),
+            format!("(SELECT DISTINCT c + random() FROM {INNER})"),
+            format!("k IN (SELECT a FROM {INNER} WHERE x > c)"),
+            "count(*) FILTER (WHERE c <> 0)".to_string(),
+        ] {
+            let (plan, analyzed) = analyze(&format!("SELECT {select} FROM {OUTER}"));
+            assert_eq!(plan, analyzed, "{select}");
+        }
+    }
+
+    /// An outer-reference aggregate elsewhere in the statement does not extend
+    /// the rewrite to subqueries without one.
+    #[test]
+    fn unrelated_subqueries_are_unchanged() {
+        for unrelated in [
+            format!("(SELECT DISTINCT c + random() FROM {INNER})"),
+            format!("(SELECT DISTINCT c FROM {INNER})"),
+            format!("(SELECT c FROM {INNER} LIMIT 1)"),
+            format!("(SELECT max(x) + c FROM {INNER} WHERE a = k)"),
+        ] {
+            let (plan, analyzed) = analyze(&format!(
+                "SELECT {unrelated}, (SELECT count(x) FILTER (WHERE c <> 0) FROM {INNER}) \
+                 FROM {OUTER}"
+            ));
+            let (before, after) = (plan.expressions(), analyzed.expressions());
+            assert_eq!(before[0], after[0], "{unrelated}");
+            assert_ne!(before[1], after[1], "{unrelated}");
+        }
+    }
+
+    /// PostgreSQL refuses the first three; the others are not supported. All
+    /// keep the plan that DataFusion reports as an error.
+    #[test]
+    fn invalid_and_unsupported_shapes_are_unchanged() {
+        let outer_count = format!("(SELECT count(*) FILTER (WHERE c <> 0) FROM {INNER})");
+        for sql in [
+            format!("SELECT k, {outer_count} FROM {OUTER}"),
+            format!("SELECT k FROM {OUTER} WHERE {outer_count} > 0"),
+            format!(
+                "SELECT k, (SELECT count(x) FILTER (WHERE c <> 0) FROM {INNER}) \
+                 FROM {OUTER} GROUP BY k"
+            ),
+            // Evaluated per inner row, so not one condition per outer row.
+            format!(
+                "SELECT (SELECT count(x) FILTER (WHERE random() < c) FROM {INNER}) \
+                 FROM {OUTER}"
+            ),
+            format!("SELECT (SELECT sum(x + c) FROM {INNER}) FROM {OUTER}"),
+            // The condition may guard a division by zero.
+            format!(
+                "SELECT (SELECT sum(10 / x) FILTER (WHERE c <> 0) FROM {INNER}) \
+                 FROM {OUTER}"
+            ),
+            format!(
+                "SELECT (SELECT sum(x) FILTER (WHERE a = k AND 10 / a > 1) FROM {INNER}) \
+                 FROM {OUTER}"
+            ),
+            format!(
+                "SELECT (SELECT count(x) FILTER (WHERE 10 / c > 1) FROM {INNER}) \
+                 FROM {OUTER}"
+            ),
+            // The two aggregates could read different rows.
+            format!(
+                "SELECT (SELECT count(x) FILTER (WHERE c <> 0) + count(a) \
+                 FROM (SELECT * FROM {INNER} LIMIT 1) i) FROM {OUTER}"
+            ),
+        ] {
+            let (plan, analyzed) = analyze(&sql);
+            assert_eq!(plan, analyzed, "{sql}");
+        }
+    }
+}

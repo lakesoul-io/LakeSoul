@@ -3,23 +3,27 @@
 # Portions Copyright (c) 1994, The Regents of the University of California
 # License: tests/upstream/postgresql/COPYRIGHT (the full upstream notice).
 # PostgreSQL REL_18_6 @ 724edf9bde9d356724ad384a2e196edc3c9f80f7
-# Original SQL and upstream answers; rowsort compares whole rows as a multiset.
+# Known incompatibilities: PostgreSQL's answers, run by the ignored
+# upstream_postgresql_known_defects test. See tests/upstream/postgresql/README.md.
 
-# upstream-sql: sql/aggregates.sql:970-972
-# upstream-expected: expected/aggregates.out:2405-2411
-query I rowsort
-select (select count(*) filter (where outer_c <> 0)
-        from (values (1)) t0(inner_c))
-from (values (2),(3)) t1(outer_c); -- outer query is aggregation query
+# upstream-sql: sql/aggregates.sql:28-28
+# upstream-expected: expected/aggregates.out:34-38
+query T rowsort
+SELECT any_value(v) FROM (VALUES (NULL)) AS v (v);
 ----
-2
+NULL
 
-# upstream-sql: sql/aggregates.sql:973-975
-# upstream-expected: expected/aggregates.out:2413-2420
-query I rowsort
-select (select count(inner_c) filter (where outer_c <> 0)
-        from (values (1)) t0(inner_c))
-from (values (2),(3)) t1(outer_c); -- inner query is aggregation query
+# upstream-sql: sql/aggregates.sql:89-89
+# upstream-expected: expected/aggregates.out:304-308
+query R rowsort
+select sum(null::int8) from generate_series(1,3);
 ----
-1
-1
+NULL
+
+# upstream-sql: sql/aggregates.sql:122-123
+# upstream-expected: expected/aggregates.out:430-435
+query RR rowsort
+SELECT avg(x::float8), var_pop(x::float8)
+FROM (VALUES (100000003), (100000004), (100000006), (100000007)) v(x);
+----
+100000005 2.5
