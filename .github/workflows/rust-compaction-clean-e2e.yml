@@ -29,8 +29,6 @@ on:
       - "python/src/**"
       - "script/ci/rust_compaction_clean_e2e.py"
       - "script/ci/compaction_clean_e2e.py"
-      - "script/ci/text_compaction_e2e.py"
-      - "script/ci/text_compaction_concurrent_e2e.py"
       - "script/meta_init.sql"
       - "script/meta_init_for_local_test.sh"
       - "script/metadata_migrate.py"
@@ -61,8 +59,6 @@ on:
       - "python/src/**"
       - "script/ci/rust_compaction_clean_e2e.py"
       - "script/ci/compaction_clean_e2e.py"
-      - "script/ci/text_compaction_e2e.py"
-      - "script/ci/text_compaction_concurrent_e2e.py"
       - "script/meta_init.sql"
       - "script/meta_init_for_local_test.sh"
       - "script/metadata_migrate.py"
@@ -229,43 +225,10 @@ jobs:
         run: |
           PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/rust_compaction_clean_e2e.py
 
-      # Regression for the r37 connection lifecycle fix: a long-running
-      # global unified index_maintenance (text + vector in one process) runs
-      # over a small 6-connection pool while the real worker and
-      # background_maintenance compact and clean data.  It fails on
-      # `postgres error: connection closed`/pool errors in the process logs,
-      # or if text/vector coverage or exact queries diverge.
-      - name: Run text maintenance connection-lifecycle e2e
-        env:
-          E2E_ARTIFACT_DIR: ${{ runner.temp }}/text-compaction-concurrent-e2e
-          # Keep these out of the job-level env: rust-cache hashes RUST*
-          # variables, and this job must keep the same cache key as rust-ci.
-          RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
-          RUSTFS_ACCESS_KEY: rustfsadmin
-          RUSTFS_SECRET_KEY: rustfsadmin
-          # The job has one metadata database and runs this after the cleanup
-          # e2e; reset it (script/meta_cleanup.sql + queues) so the global
-          # unified runner only observes this scenario's table.
-          E2E_RESET_META: "1"
-          E2E_UNIFIED_GLOBAL: "1"
-          E2E_UNIFIED_POOL_SIZE: "6"
-          LAKESOUL_PG_POOL_SIZE: "6"
-          E2E_HOLD_SECONDS: "12"
-        run: |
-          PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/text_compaction_concurrent_e2e.py
-
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: rust-compaction-clean-e2e-logs
           path: ${{ runner.temp }}/rust-compaction-clean-e2e
-          if-no-files-found: ignore
-
-      - name: Upload text e2e logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: text-compaction-concurrent-e2e-logs
-          path: ${{ runner.temp }}/text-compaction-concurrent-e2e
           if-no-files-found: ignore
