@@ -137,9 +137,6 @@ pub(crate) fn statement_hooks_with(
         // pgjdbc's primary-key metadata query uses an unimplemented
         // information_schema set-returning function; answer its equivalent.
         Arc::new(crate::pg_compat::JdbcPrimaryKeysHook) as Arc<dyn QueryHook>,
-        // Reflection queries expand the catalog's key vectors with `unnest`
-        // and `generate_subscripts`, which DataFusion lacks for these columns.
-        Arc::new(crate::pg_compat::CatalogVectorHook) as Arc<dyn QueryHook>,
         // psql \d and SQLAlchemy reflection use correlated scalar subqueries
         // in their column queries, which the pinned planner cannot execute.
         // Claim those catalog queries and answer their equivalent shape.
@@ -151,6 +148,9 @@ pub(crate) fn statement_hooks_with(
         // constraint/statistics queries use catalog columns LakeSoul keeps
         // differently. Answer those shapes from the table provider.
         Arc::new(crate::pg_compat::AdbcMetadataHook) as Arc<dyn QueryHook>,
+        // ADBC's constraints query mixes expression and CROSS JOIN UNNEST.
+        // Let its metadata hook claim it before expanding vector expressions.
+        Arc::new(crate::pg_compat::CatalogVectorHook) as Arc<dyn QueryHook>,
         // psql 18's publication probe has two unaliased NULL projections,
         // which DataFusion refuses; LakeSoul has no publications.
         Arc::new(crate::pg_compat::PgPublicationHook) as Arc<dyn QueryHook>,

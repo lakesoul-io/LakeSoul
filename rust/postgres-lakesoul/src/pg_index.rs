@@ -83,13 +83,16 @@ impl IndexEntry {
             IndexKind::Vector => "hnsw",
             IndexKind::Text => "gin",
         };
+        let mut column = quote_ident(&self.column);
+        if let Some(class) = self.operator_class.filter(|class| !class.is_default()) {
+            column.push(' ');
+            column.push_str(class.name());
+        }
         format!(
-            "CREATE INDEX {} ON {}.{} USING {} ({})",
+            "CREATE INDEX {} ON {}.{} USING {access_method} ({column})",
             quote_ident(&self.name),
             quote_ident(&self.schema),
             quote_ident(&self.table),
-            access_method,
-            quote_ident(&self.column)
         )
     }
 

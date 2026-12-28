@@ -405,7 +405,11 @@ impl IndexOperatorClass {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn is_default(self) -> bool {
+        matches!(self, Self::VectorL2 | Self::Text)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::VectorL2 => "vector_l2_ops",
             Self::VectorIp => "vector_ip_ops",
@@ -437,9 +441,7 @@ fn operator_class_column(
         "opcowner" => integers(classes, |_| Ok(10))?,
         "opcintype" => integers(classes, |class| Ok(class.input_type()))?,
         "opcdefault" => Some(Arc::new(BooleanArray::from_iter(
-            classes
-                .iter()
-                .map(|class| Some(*class != IndexOperatorClass::VectorIp)),
+            classes.iter().map(|class| Some(class.is_default())),
         ))),
         _ => None,
     })
