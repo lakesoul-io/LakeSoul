@@ -17,7 +17,6 @@ from contextlib import closing
 from datetime import datetime, time, timezone
 from decimal import Decimal
 
-import psycopg2
 from psycopg2.extras import register_uuid
 
 from conftest import assert_sqlstate, description, one
@@ -107,9 +106,8 @@ def test_large_numeric_round_trip(driver, connector, table_factory):
                 big,
             )
             if driver == "psycopg3":
-                # psycopg2 binds Decimal with an unspecified OID; in a
-                # standalone predicate the front end infers float8 and loses
-                # precision. INSERT into a typed column stays exact.
+                # psycopg2 sends a literal rather than a parameter; see
+                # test_driver_differences.py for that difference.
                 assert one(
                     cursor,
                     f"SELECT id FROM {table} WHERE n = %s::numeric(60,10)",

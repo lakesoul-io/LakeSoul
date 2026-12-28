@@ -113,6 +113,8 @@ pub enum WriteViolation {
     DivisionByZero { message: String },
     /// A numeric value did not fit its target type while executing.
     NumericOutOfRange { message: String },
+    /// A character value exceeded its column or array element limit.
+    StringDataRightTruncation { message: String },
 }
 
 impl WriteViolation {
@@ -126,6 +128,9 @@ impl WriteViolation {
             Self::InvalidText { .. } => "22P02",
             Self::DivisionByZero { .. } => "22012",
             Self::NumericOutOfRange { .. } => "22003",
+            Self::StringDataRightTruncation { .. } => {
+                crate::pg_assignment::STRING_DATA_RIGHT_TRUNCATION
+            }
         }
     }
 
@@ -210,6 +215,7 @@ impl fmt::Display for WriteViolation {
             Self::InvalidText { message } => f.write_str(message),
             Self::DivisionByZero { message } => f.write_str(message),
             Self::NumericOutOfRange { message } => f.write_str(message),
+            Self::StringDataRightTruncation { message } => f.write_str(message),
         }
     }
 }
@@ -244,6 +250,7 @@ impl EncodedViolation {
             "22P02" => Some("22P02"),
             "22012" => Some("22012"),
             "22003" => Some("22003"),
+            "22001" => Some("22001"),
             _ => None,
         }
     }

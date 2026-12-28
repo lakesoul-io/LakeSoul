@@ -381,6 +381,27 @@ fn index_failure_is_not_reported_as_a_commit_failure() {
     );
 }
 
+#[test]
+fn character_length_violation_survives_write_transport() {
+    use crate::write_mode::{EncodedViolation, WriteViolation};
+
+    let violation = WriteViolation::StringDataRightTruncation {
+        message: "value too long for type character varying(4)".to_string(),
+    };
+    let encoded = EncodedViolation::new(violation.clone());
+    assert_eq!(
+        EncodedViolation::sqlstate_of(&encoded.to_string()),
+        Some("22001")
+    );
+    let error = DataFusionError::External(Box::new(encoded));
+    let batch = violation_report(&error).unwrap().unwrap();
+    let error = collect_reports(&batch, &mut PartitionedFile::new()).unwrap_err();
+    let DataFusionError::External(source) = error else {
+        panic!("expected a typed violation, got {error}");
+    };
+    assert_eq!(source.downcast_ref::<WriteViolation>(), Some(&violation));
+}
+
 /// The report stream is the only channel between a worker's file writer and
 /// the coordinator's commit node. The size and column list the writer already
 /// has must survive it: without them the commit records a file of unknown size
