@@ -463,9 +463,10 @@ fn check_array_item(item: &Expr, element: &Field) -> Option<Result<(), Assignmen
 /// `char(n)` column, or array element, they are inserted into.
 ///
 /// [`analyse`] applies this rule to literals; a parameter has no value until
-/// the statement executes. Only cells of a `VALUES` source are checked: its
-/// rows are always proposed for insertion, while a `SELECT` source may filter
-/// out every row that carries the parameter.
+/// the statement executes. Only unrestricted `VALUES` rows are checked here.
+/// All `INSERT ... SELECT` sources (even `SELECT 1, $1`) are outside this
+/// check: in general a query can discard rows. `DO UPDATE SET` expressions
+/// are checked by the upsert executor only when the update actually runs.
 pub fn check_bound_values(
     insert: &Insert,
     schema: &Schema,
@@ -480,14 +481,9 @@ pub fn check_bound_values(
         return Ok(());
     };
     for (position, index) in resolve_targets(insert, schema)?.into_iter().enumerate() {
-        let column = schema.field(index);
-        let limited = match column.data_type() {
-            DataType::List(element) => element,
-            _ => column,
-        };
-        if !has_character_length(limited) {
+        let Some(limited) = character_length_target(schema.field(index)) else {
             continue;
-        }
+        };
         for expr in values
             .rows
             .iter()
@@ -499,13 +495,18 @@ pub fn check_bound_values(
     Ok(())
 }
 
-fn has_character_length(field: &Field) -> bool {
+pub(crate) fn character_length_target(column: &Field) -> Option<&Field> {
+    let field = match column.data_type() {
+        DataType::List(element) => element,
+        _ => column,
+    };
     let metadata = field.metadata();
-    metadata.contains_key("pg.typmod")
+    (metadata.contains_key("pg.typmod")
         && matches!(
             metadata.get("pg.type").map(String::as_str),
             Some("varchar" | "bpchar")
-        )
+        ))
+    .then_some(field)
 }
 
 /// Check every parameter `expr` stores as text limited by `target`.
@@ -516,13 +517,13 @@ fn check_bound_expr(
 ) -> Result<(), InsertAnalysisError> {
     match expr {
         Expr::Nested(inner) => check_bound_expr(inner, target, params),
-        // Drivers spell the type of a text parameter without a length. A cast
-        // to `varchar(n)` truncates in PostgreSQL and is not an assignment.
+        // Unlike PostgreSQL, Arrow's Utf8 cast does not truncate to the
+        // declared length. Enforce the destination limit through the cast.
         Expr::Cast {
             expr: inner,
             data_type,
             ..
-        } if is_unlimited_text(data_type) => check_bound_expr(inner, target, params),
+        } if is_text_cast(data_type) => check_bound_expr(inner, target, params),
         Expr::Array(array) => array
             .elem
             .iter()
@@ -543,21 +544,22 @@ fn check_bound_expr(
     }
 }
 
-/// Whether a cast to `data_type`, a string type or an array of one, keeps every
-/// character of its input.
-fn is_unlimited_text(data_type: &SqlDataType) -> bool {
+fn is_text_cast(data_type: &SqlDataType) -> bool {
     match data_type {
         SqlDataType::Text
-        | SqlDataType::Varchar(None)
-        | SqlDataType::CharacterVarying(None) => true,
+        | SqlDataType::Varchar(_)
+        | SqlDataType::CharacterVarying(_)
+        | SqlDataType::CharVarying(_)
+        | SqlDataType::Char(_)
+        | SqlDataType::Character(_) => true,
         SqlDataType::Array(ArrayElemTypeDef::SquareBracket(element, _)) => {
-            is_unlimited_text(element)
+            is_text_cast(element)
         }
         _ => false,
     }
 }
 
-fn check_character_length(
+pub(crate) fn check_character_length(
     value: &ScalarValue,
     target: &Field,
 ) -> Result<(), AssignmentError> {
@@ -565,8 +567,9 @@ fn check_character_length(
         pg_assignment::check_literal(pg_assignment::Literal::String(text), target)
     };
     match value {
-        ScalarValue::List(list) => {
-            let elements = list.values();
+        ScalarValue::List(list) if !value.is_null() => {
+            // A scalar from a batch may share its backing array with other rows.
+            let elements = list.value(0);
             if let Some(texts) = elements.as_string_opt::<i32>() {
                 texts.iter().flatten().try_for_each(check)
             } else if let Some(texts) = elements.as_string_view_opt() {
@@ -773,6 +776,9 @@ mod tests {
         for sql in [
             "INSERT INTO t (id, v) VALUES (1, 'ok'), (2, $1)",
             "INSERT INTO t (v, id) VALUES ($1::VARCHAR, 1)",
+            "INSERT INTO t (v) VALUES ($1::varchar(4))",
+            "INSERT INTO t (v) VALUES ($1::char(4))",
+            "INSERT INTO t (v) VALUES (CAST($1 AS CHARACTER VARYING(4)))",
             "INSERT INTO t VALUES (1, NULL, ARRAY['ok', $1])",
         ] {
             assert_eq!(check_bound(sql, text("éééé")), None, "{sql}");
@@ -793,6 +799,8 @@ mod tests {
             "$1::text[]",
             "$1::VARCHAR[]",
             "$1::character varying[]",
+            "$1::varchar(4)[]",
+            "$1::char(4)[]",
         ] {
             let sql = format!("INSERT INTO t (id, a) VALUES (1, {value})");
             assert_eq!(check_bound(&sql, array("éééé")), None, "{sql}");

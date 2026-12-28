@@ -28,7 +28,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use arrow::array::{Array, RecordBatch};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::{DFSchema, DFSchemaRef, Result as DFResult, ScalarValue};
 use datafusion::error::DataFusionError;
@@ -48,6 +48,7 @@ use datafusion::physical_plan::{
 };
 use futures::stream::StreamExt;
 
+use crate::pg_insert_analysis::{character_length_target, check_character_length};
 use crate::write_mode::{EncodedViolation, WriteViolation};
 
 /// How the node treats the matched target rows.
@@ -727,9 +728,11 @@ impl Machine {
                 {
                     let value = if let Some(one) = &one {
                         match &self.assignments[*column_index] {
-                            Some(expression) => {
-                                evaluate_scalar(expression.as_ref(), one)?
-                            }
+                            Some(expression) => evaluate_assignment(
+                                expression.as_ref(),
+                                one,
+                                self.output_schema.field(output_index),
+                            )?,
                             None => ScalarValue::try_from_array(
                                 batch.column(self.old_columns[*column_index]),
                                 row,
@@ -825,6 +828,27 @@ impl Machine {
         RecordBatch::try_new(self.output_schema.clone(), arrays)
             .map_err(DataFusionError::from)
     }
+}
+
+/// A SET expression is used only for a matched row that passes the conflict
+/// WHERE. Check its result here, not the bind of a possibly unused parameter.
+fn evaluate_assignment(
+    expression: &dyn PhysicalExpr,
+    batch: &RecordBatch,
+    field: &Field,
+) -> DFResult<ScalarValue> {
+    let value = evaluate_scalar(expression, batch)?;
+    if let Some(target) = character_length_target(field)
+        && let Err(error) = check_character_length(&value, target)
+    {
+        let violation = WriteViolation::StringDataRightTruncation {
+            message: error.message,
+        };
+        return Err(DataFusionError::External(Box::new(EncodedViolation::new(
+            violation,
+        ))));
+    }
+    Ok(value)
 }
 
 fn evaluate_scalar(

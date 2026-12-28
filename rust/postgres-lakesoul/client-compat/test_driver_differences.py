@@ -6,8 +6,8 @@
 
 `raw` binds through libpq with explicit parameter OIDs and formats, because a
 driver picks them itself: psycopg2 never sends a parameter at all, and psycopg3
-always declares a type for a Decimal. Every expectation is PostgreSQL's, except
-in `test_precise_decimal_differences`, which states both servers' results.
+always declares a type for a Decimal. The decimal and limited character cast
+cases state both servers' results where they differ.
 """
 
 from __future__ import annotations
@@ -200,6 +200,56 @@ def test_driver_bound_array_with_a_cast(connection, length_table, placeholder, c
     connection.execute(sql, (stored,))
     rows = connection.execute(f"SELECT va FROM {length_table}").fetchall()
     assert rows == [(stored,)]
+
+
+@pytest.mark.parametrize("cast", ["varchar(4)", "char(4)"])
+def test_bound_limited_character_cast(connection, length_table, cast):
+    sql = f"INSERT INTO {length_table} (id, v) VALUES (1, $1::{cast})"
+    if "LakeSoul" in connection.execute("SELECT version()").fetchone()[0]:
+        # Arrow's Utf8 cast does not truncate, so enforce the target limit.
+        with pytest.raises(psycopg.Error) as refused:
+            raw(connection, sql, b"abcde", UNSPECIFIED)
+        assert_sqlstate("22001", refused.value)
+        raw(connection, sql, b"abcd", UNSPECIFIED)
+    else:
+        raw(connection, sql, b"abcde", UNSPECIFIED)
+    assert connection.execute(f"SELECT v FROM {length_table}").fetchall() == [("abcd",)]
+
+
+@pytest.mark.parametrize("value_format", [TEXT_FORMAT, BINARY_FORMAT])
+def test_bound_length_in_conflict_assignment(connection, length_table, value_format):
+    sql = (
+        f"INSERT INTO {length_table} (id, v) VALUES (1, 'ok') "
+        "ON CONFLICT (id) DO UPDATE SET v = $1"
+    )
+    # PostgreSQL custom plans can fold the assignment cast at plan time.
+    # Compare execution-time checks with a generic plan, as in LakeSoul.
+    if "LakeSoul" not in connection.execute("SELECT version()").fetchone()[0]:
+        connection.execute("SET plan_cache_mode = force_generic_plan")
+    # The first execution inserts, and the second skips the update.
+    raw(connection, sql, b"abcde", TEXT, value_format)
+    raw(connection, sql + " WHERE false", b"abcde", TEXT, value_format)
+    with pytest.raises(psycopg.Error) as refused:
+        raw(connection, sql, b"abcde", TEXT, value_format)
+    assert_sqlstate("22001", refused.value)
+    select = f"SELECT v FROM {length_table}"
+    assert connection.execute(select).fetchall() == [("ok",)]
+    raw(connection, sql, ("\u00e9" * 4).encode(), TEXT, value_format)
+    assert connection.execute(select).fetchall() == [("\u00e9" * 4,)]
+
+
+def test_bound_array_in_conflict_assignment(connection, length_table):
+    connection.execute(f"INSERT INTO {length_table} (id) VALUES (1)")
+    sql = (
+        f"INSERT INTO {length_table} (id) VALUES (1) "
+        "ON CONFLICT (id) DO UPDATE SET va = $1::text[]"
+    )
+    with pytest.raises(psycopg.Error) as refused:
+        raw(connection, sql, text_array("ok", "abcde"), TEXT_ARRAY)
+    assert_sqlstate("22001", refused.value)
+    raw(connection, sql, text_array("ok", "abcd"), TEXT_ARRAY)
+    rows = connection.execute(f"SELECT va FROM {length_table}").fetchall()
+    assert rows == [(["ok", "abcd"],)]
 
 
 def test_bound_length_in_every_row_and_in_upserts(connection, length_table):

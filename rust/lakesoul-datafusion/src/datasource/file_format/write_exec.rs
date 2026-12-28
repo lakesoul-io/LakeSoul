@@ -210,6 +210,9 @@ fn report_payload(
         WriteViolation::NumericOutOfRange { message } => {
             ("numeric_out_of_range", message.clone())
         }
+        WriteViolation::StringDataRightTruncation { message } => {
+            ("string_data_right_truncation", message.clone())
+        }
     }
 }
 
@@ -327,6 +330,9 @@ pub(crate) fn collect_reports(
                 "division_by_zero" => WriteViolation::DivisionByZero { message: detail },
                 "numeric_out_of_range" => {
                     WriteViolation::NumericOutOfRange { message: detail }
+                }
+                "string_data_right_truncation" => {
+                    WriteViolation::StringDataRightTruncation { message: detail }
                 }
                 kind => {
                     return Err(DataFusionError::Internal(format!(
