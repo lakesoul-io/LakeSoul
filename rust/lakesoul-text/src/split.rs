@@ -284,10 +284,19 @@ pub fn text_cdc_incremental_ready(
         return false;
     }
     let mut covered = std::collections::HashSet::with_capacity(active_files.len());
+    let mut previous_birth = None;
     for (index, split) in splits.iter().enumerate() {
         if split.data_files.is_empty() {
             return false;
         }
+        // Mutation visibility compares each split's birth revision with the
+        // key's latest mutation revision.  Commit order must therefore be a
+        // strictly increasing revision order; equal or decreasing revisions
+        // could make an older physical document look live.
+        if previous_birth.is_some_and(|previous| split.birth_version <= previous) {
+            return false;
+        }
+        previous_birth = Some(split.birth_version);
         if index == 0 {
             if split.birth_version > commit_version {
                 return false;
@@ -411,7 +420,12 @@ pub fn text_mutation_incremental_ready(
         return false;
     }
     let mut covered = std::collections::HashSet::with_capacity(active_files.len());
+    let mut previous_birth = None;
     for split in splits {
+        if previous_birth.is_some_and(|previous| split.birth_version <= previous) {
+            return false;
+        }
+        previous_birth = Some(split.birth_version);
         for file in &split.data_files {
             if !active.contains(file.as_str()) || !covered.insert(file.as_str()) {
                 return false;
@@ -1315,6 +1329,21 @@ mod tests {
             ),
             "the delta birth revision cannot be in the future of the commit"
         );
+        let same_birth_delta = TextSplitEntry {
+            birth_version: base.birth_version,
+            ..delta.clone()
+        };
+        assert!(
+            !ready(
+                &[base.clone(), same_birth_delta],
+                &active,
+                Some("op"),
+                Some("mutation"),
+                1,
+                2
+            ),
+            "CDC mutation proofs require strictly increasing split birth versions"
+        );
         assert!(
             ready(
                 &[base.clone(), delta.clone()],
@@ -1697,6 +1726,16 @@ mod tests {
         assert!(
             ready(&[base.clone(), delta.clone()], &active, Some("m"), 1, 2),
             "clean base plus a mutation-backed delta is exact"
+        );
+        assert!(
+            !ready(
+                &[base.clone(), entry(&["c"], false, 1)],
+                &active,
+                Some("m"),
+                1,
+                2
+            ),
+            "mutation proofs require strictly increasing split birth versions"
         );
         assert!(!ready(&[base.clone(), delta.clone()], &active, None, 0, 2));
         assert!(!ready(

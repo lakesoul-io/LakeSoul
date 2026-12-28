@@ -3049,6 +3049,21 @@ class LakeSoulScan:
                     "set 'text_search_column' explicitly"
                 )
             reader_options["text_search_column"] = column
+        cfg = next((c for c in configs if c.get("column") == column), None)
+        if cfg is not None:
+            # Validate the resolved shard header against the table analyzer on
+            # every text scan, not only the ordered fast path; an index built
+            # with another tokenizer cannot be repaired by verification.
+            reader_options.setdefault(
+                "text_search_expected_tokenizer", str(cfg.get("tokenizer", "jieba"))
+            )
+            reader_options.setdefault(
+                "text_search_expected_positions",
+                str(bool(cfg.get("with_positions", True))).lower(),
+            )
+            reader_options.setdefault(
+                "text_search_expected_stored", str(bool(cfg.get("stored", False))).lower()
+            )
         limit = _text_order_limit_from_options(reader_options)
         if limit is None:
             reader_options.pop("text_search_order_by", None)
@@ -3062,21 +3077,11 @@ class LakeSoulScan:
         reader_options["text_search_scores"] = "true"
         reader_options["text_search_verify"] = "true"
         reader_options["text_search_top_k"] = str(max(10 * limit, 100))
-        cfg = next((c for c in configs if c.get("column") == column), None)
         if cfg is not None:
             # The native reader enables the exact-cover index-only fast
             # path only when the index header matches this analyzer and a
             # single split covers the bucket's only active data file.
             reader_options["text_search_index_only"] = "true"
-            reader_options["text_search_expected_tokenizer"] = str(
-                cfg.get("tokenizer", "jieba")
-            )
-            reader_options["text_search_expected_positions"] = str(
-                bool(cfg.get("with_positions", True))
-            ).lower()
-            reader_options["text_search_expected_stored"] = str(
-                bool(cfg.get("stored", False))
-            ).lower()
 
     def _scan_config(self) -> Any:
         from lakesoul.arrow import LakeSoulScanConfig

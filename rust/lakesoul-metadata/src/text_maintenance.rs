@@ -462,18 +462,22 @@ impl MetaDataClient {
         let rows = transaction
             .query(
                 "with candidates as (\
-                    select table_id, partition_desc, target \
-                    from public.text_maintenance_queue \
-                    where ((state in ('pending', 'backoff') \
-                            and next_run_at <= pg_catalog.clock_timestamp()) \
-                        or (state = 'running' and lease_until <= pg_catalog.clock_timestamp())) \
-                      and target like 'text:%' \
-                      and ($4::pg_catalog.text is null or table_id = $4) \
-                      and ($5::integer is null or (requested_actions & $5) <> 0) \
-                    order by priority desc, \
-                        case when state = 'running' then lease_until else next_run_at end, \
-                        updated_at, table_id, partition_desc, target \
-                    for update skip locked \
+                    select q.table_id, q.partition_desc, q.target \
+                    from public.text_maintenance_queue q \
+                    where ((q.state in ('pending', 'backoff') \
+                            and q.next_run_at <= pg_catalog.clock_timestamp()) \
+                        or (q.state = 'running' and q.lease_until <= pg_catalog.clock_timestamp())) \
+                      and q.target like 'text:%' \
+                      and ($4::pg_catalog.text is null or q.table_id = $4) \
+                      and ($5::integer is null or (q.requested_actions & $5) <> 0) \
+                      and exists ( \
+                          select 1 from public.table_info ti \
+                          where ti.table_id = q.table_id \
+                            and lower(coalesce(ti.properties ->> 'index_maintenance', 'deferred')) <> 'off') \
+                    order by q.priority desc, \
+                        case when q.state = 'running' then q.lease_until else q.next_run_at end, \
+                        q.updated_at, q.table_id, q.partition_desc, q.target \
+                    for update of q skip locked \
                     limit $1 \
                  ) \
                  update public.text_maintenance_queue as q \
@@ -527,6 +531,46 @@ impl MetaDataClient {
             .collect::<Result<Vec<_>>>()?;
         transaction.commit().await?;
         Ok(claims)
+    }
+
+    /// Validate a text claim inside a publication transaction.
+    ///
+    /// The row is locked before checking server time, matching the vector
+    /// publication fence: a heartbeat or expiry that races the commit either
+    /// wins and makes this fail, or waits until this commit has finished.
+    pub async fn validate_claim_in_transaction(
+        transaction: &Transaction<'_>,
+        claim: &TextMaintenanceClaim,
+    ) -> Result<bool> {
+        require_vector_metadata_writer(transaction, VectorMetadataRelation::TextQueue)
+            .await?;
+        let row = transaction
+            .query_opt(
+                "select 1 from public.text_maintenance_queue \
+                 where table_id = $1 and partition_desc = $2 and target = $3 \
+                   and state = 'running' and lease_owner = $4 and lease_token = $5 \
+                 for update",
+                &[
+                    &claim.table_id,
+                    &claim.partition_desc,
+                    &claim.target,
+                    &claim.owner,
+                    &claim.lease_token,
+                ],
+            )
+            .await?;
+        if row.is_none() {
+            return Ok(false);
+        }
+        let row = transaction
+            .query_one(
+                "select lease_until > pg_catalog.clock_timestamp() \
+                 from public.text_maintenance_queue \
+                 where table_id = $1 and partition_desc = $2 and target = $3",
+                &[&claim.table_id, &claim.partition_desc, &claim.target],
+            )
+            .await?;
+        Ok(row.get(0))
     }
 
     /// Extend a currently valid text claim; a stale or expired claim returns
@@ -611,6 +655,47 @@ impl MetaDataClient {
         Ok(updated == 1)
     }
 
+    /// Release a still-valid claim back to `pending` without advancing the
+    /// completed watermark.  Used when table-level maintenance is switched
+    /// off or otherwise suspended after the claim was acquired: the claimed
+    /// work must stay visible to the next reconciliation once the table is
+    /// eligible again.
+    pub async fn release_text_maintenance(
+        &self,
+        claim: &TextMaintenanceClaim,
+    ) -> Result<bool> {
+        let pool = self.pooled_client();
+        let guard = pool.lock().await.clone();
+        let mut connection = guard.get(QueryType::RW).await?;
+        let transaction = connection.transaction().await?;
+        require_vector_metadata_writer(&transaction, VectorMetadataRelation::TextQueue)
+            .await?;
+        let updated = transaction
+            .execute(
+                "update public.text_maintenance_queue \
+                 set state = 'pending', \
+                     lease_owner = null, \
+                     lease_until = null, \
+                     attempts = greatest(attempts - 1, 0), \
+                     next_run_at = pg_catalog.clock_timestamp(), \
+                     last_error = null, \
+                     updated_at = pg_catalog.clock_timestamp() \
+                 where table_id = $1 and partition_desc = $2 and target = $3 \
+                   and state = 'running' and lease_owner = $4 and lease_token = $5 \
+                   and lease_until > pg_catalog.clock_timestamp()",
+                &[
+                    &claim.table_id,
+                    &claim.partition_desc,
+                    &claim.target,
+                    &claim.owner,
+                    &claim.lease_token,
+                ],
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(updated == 1)
+    }
+
     /// Complete only this claim's captured target.  Newer desired versions,
     /// epochs, or actions keep the row pending; receipts stay intact.
     pub async fn complete_text_maintenance(
@@ -665,8 +750,7 @@ impl MetaDataClient {
             .await?;
         if row.is_some() {
             // Bound diagnostic receipts while keeping the newest configuration
-            // identities and build evidence.  Receipts without a timestamp
-            // (target/table removal markers) sort oldest and age out first.
+            // identities and build evidence.
             transaction
                 .execute(
                     r#"update public.text_maintenance_queue as q

@@ -2706,11 +2706,6 @@ impl LakeSoulTableProvider {
             .list_files_for_text_scan(session_state, partition_filters)
             .await
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
-        if partitioned_file_lists.is_empty() {
-            record_fallback("no_files");
-            return Ok(None);
-        }
-
         let mut groups = Vec::with_capacity(partitioned_file_lists.len());
         let mut partition_values = Vec::with_capacity(partitioned_file_lists.len());
         for files in &partitioned_file_lists {
@@ -2731,6 +2726,18 @@ impl LakeSoulTableProvider {
                 groups.push(bucket_files);
                 partition_values.push(values);
             }
+        }
+        if groups.is_empty() {
+            record_fallback("no_files");
+            // No active file can match.  Returning an explicit empty plan
+            // keeps an ordered text query valid for an empty table or an
+            // empty partition; falling back would hit the ordered-scan guard
+            // after the planner removed its Sort.  Grouping can be empty even
+            // when the listing returned an empty file set for a partition.
+            let projection_indices = self.scan_projection(projection)?;
+            let projected_schema =
+                project_schema(&self.scan_schema, projection_indices.as_ref())?;
+            return Ok(Some(Arc::new(EmptyExec::new(projected_schema))));
         }
 
         let bucket_group_count = groups.len();
@@ -3155,6 +3162,9 @@ impl LakeSoulTableProvider {
                     .unwrap_or_default()
             })
         });
+        let text_order_only_column = text_search
+            .as_ref()
+            .and_then(|request| request.order_by.then(|| request.column.clone()));
         // Vector search pushdown: when the optimizer annotated the scan
         // with the vector-search marker, read only the index candidates
         // through the native reader.  The `Sort` + `Limit` above the scan
@@ -3205,6 +3215,17 @@ impl LakeSoulTableProvider {
             record_scan_strategy("text_index");
             debug!(strategy = "text_index", "selected scan strategy");
             return Ok(exec);
+        }
+        // The optimizer removed the relevance Sort when it annotated this
+        // scan.  Falling back to a regular scan here would emit rows in file
+        // order with no relevance sort, so fail instead of silently returning
+        // an unordered answer.
+        if let Some(column) = &text_order_only_column {
+            return Err(DataFusionError::Execution(format!(
+                "text index is unavailable for column '{column}' on this table; \
+                 run text index maintenance first or use an exact query without \
+                 index ordering"
+            )));
         }
 
         let key_constraint_started = Instant::now();

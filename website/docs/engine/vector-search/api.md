@@ -123,14 +123,14 @@ table.vector_index_columns# declared vector columns
 ### 1.2 Writes
 
 ```python
-table.write_arrow(batch)        # commit data (the vector index is published by the worker/an explicit build)
-table.write_daft(daft_df)       # Daft write: text indexes are still maintained automatically, vectors are deferred
+table.write_arrow(batch)        # commit data only (automatic text and vector maintenance is deferred to the worker/an explicit build)
+table.write_daft(daft_df)       # Daft write: commits data only; text and vector indexes are not built inline
 ```
 
 - Data files and index files are both immutable; updates are done by appending + merge-on-read;
 - Vector index writes always commit data only (deferred single mode): the maintenance worker publishes the index after catch-up + same-generation consolidation (local fold or bounded encoded-run replacement) + ratio-based retraining; before publication, queries fall back to an exact scan and results are still correct;
 - `rebuild_mode=auto` / `max_delta_ratio` / `shard_max_delta_ratio` are maintenance policy thresholds: the worker uses the durable mutation-chain ratio to decide whole-shard retraining, while an explicit incremental build still decides by per-cluster `max_delta_ratio`;
-- Text indexes are still maintained automatically by the writer (unless `index_maintenance = 'deferred'`);
+- Text indexes are also not built inline by the writer: automatic text and vector maintenance is deferred to the unified worker unless `index_maintenance=off`; explicit `build_text_index()` runs in the caller's session;
 - Reusing an old query session after writes/rebuilds may read an old snapshot; for consistency verification, reopen the session or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`.
 
 ### 1.3 Build, rebuild and declaration
@@ -402,12 +402,12 @@ Parameters: `top_k`, `nprobe`, `column` (optional for a single column), `metric`
 
 ### 1.6 Maintenance worker, automatic compaction and query diagnostics
 
-**Automatic maintenance**: a table with a declared vector index (CDC or non-CDC) is maintained automatically by the unified worker unless `index_maintenance=off`. The worker performs:
+**Automatic maintenance**: a table with a declared vector or text index (CDC or non-CDC) is maintained automatically by the unified worker when `index_maintenance` is absent or `deferred`; `off` is the only opt-out. The worker performs:
 
 - same-generation consolidation: delta segments are folded or replaced inside the current generation so a query never reads an unbounded delta stack (built-in maintenance preset: bounded encoded-run replacement with per-claim budgets, one atomic same-cut publication per batch and a durable resume cursor — see [Upsert and compaction](upsert-compaction.md) 4.5);
 - drift retraining: when keys changed since the last retrain exceed `shard_max_delta_ratio` (default 0.1), the shard is retrained and atomically switched to a new generation;
 - GC: registry-backed automatic reclamation of the objects that proven publications retired;
-- deferred text catch-up when `index_maintenance=deferred`.
+- automatic text catch-up when `index_maintenance` is absent or `deferred`.
 
 Cluster split / merge / boundary reassignment and automatic generation repack are not part of the shipped maintenance path; a centroid-distribution change is handled by the retrain above (or `REINDEX TABLE`).
 

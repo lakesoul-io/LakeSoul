@@ -13,6 +13,7 @@ use lakesoul_common::misc::SecretMap;
 use lakesoul_io::index::mutation::text_mutation_key;
 use lakesoul_metadata::LakeSoulMetaDataError;
 use lakesoul_metadata::index_catalog::{CommitMode, IndexCatalog, IndexCommitView};
+use lakesoul_metadata::text_maintenance::TextMaintenanceClaim;
 use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_text::TextSplitEntry;
 use lakesoul_vector::IndexKey;
@@ -27,6 +28,7 @@ use rootcause::compat::boxed_error::IntoBoxedError;
 use rootcause::{bail, report};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Test-only, one-shot fault injection for the CDC delta CAS path.  The
@@ -48,8 +50,20 @@ pub(crate) mod test_faults {
     /// the results of the other shards built on sibling worker threads.
     static TEXT_SHARD_BUILD_PANICS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
 
+    /// Pending injected publication-claim losses as `(index prefix fragment,
+    /// remaining)`.  Used to prove that the commit fence's definite rollback
+    /// cleans up split and sidecar objects just like a lost CAS race.
+    static TEXT_DELTA_CLAIM_LOSSES: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
     pub(crate) fn fail_next_text_delta_commits(prefix_fragment: &str, count: usize) {
         TEXT_DELTA_COMMIT_CONFLICTS
+            .lock()
+            .unwrap()
+            .push((prefix_fragment.to_string(), count));
+    }
+
+    pub(crate) fn fail_next_text_delta_claims(prefix_fragment: &str, count: usize) {
+        TEXT_DELTA_CLAIM_LOSSES
             .lock()
             .unwrap()
             .push((prefix_fragment.to_string(), count));
@@ -82,6 +96,10 @@ pub(crate) mod test_faults {
 
     pub(crate) fn take_text_delta_commit_conflict(prefix: &str) -> bool {
         take_scoped_fault(&TEXT_DELTA_COMMIT_CONFLICTS, prefix)
+    }
+
+    pub(crate) fn take_text_delta_claim_lost(prefix: &str) -> bool {
+        take_scoped_fault(&TEXT_DELTA_CLAIM_LOSSES, prefix)
     }
 }
 use tracing::warn;
@@ -151,6 +169,19 @@ impl TextIndexTableConfig {
 /// Serialize configurations into the `text_index_columns` property value.
 pub fn text_index_columns_to_json(configs: &[TextIndexTableConfig]) -> String {
     index_columns_to_json(configs)
+}
+
+/// The column segment of a text shard prefix.
+///
+/// `_text_index` is below the table root for an unpartitioned table, below a
+/// partition directory for a partitioned table, and may additionally sit
+/// beneath a compaction output directory.  It therefore cannot be located at
+/// a fixed offset after the table path, but the first segment after
+/// `/_text_index/` is always the indexed column.
+pub(crate) fn text_index_column(prefix: &str) -> Option<&str> {
+    let (_, tail) = prefix.split_once("/_text_index/")?;
+    let column = tail.split('/').next()?;
+    (!column.is_empty()).then_some(column)
 }
 
 /// Parse a `text_index_columns` property value.
@@ -233,10 +264,8 @@ fn properties_with_text_configs(
 /// Re-declare text indexes after a drop or on an existing table.
 ///
 /// Writes the merged `text_index_columns` property with compare-and-swap,
-/// invalidates the provider cache and lets the caller build the index.  A
-/// text index has no drop tombstone or epoch, so unlike
-/// [`crate::vector_index::declare_vector_index`] this only updates the
-/// declaration.
+/// invalidates the provider cache and clears drop tombstones for the declared
+/// columns so the caller can build (or rebuild) their shards.
 pub async fn declare_text_index(
     client: &lakesoul_metadata::MetaDataClient,
     table_name: &str,
@@ -300,16 +329,10 @@ pub async fn declare_text_index_for_table(
         .iter()
         .map(|config| config.column.as_str())
         .collect();
-    let index_root = format!(
-        "{}/_text_index/",
-        lakesoul_metadata::index_catalog::normalize_index_prefix(&table_info.table_path)
-            .trim_end_matches('/')
-    );
     for prefix in catalog.list_dropped_under(&table_info.table_path).await? {
-        let Some(rest) = prefix.strip_prefix(index_root.as_str()) else {
+        let Some(column) = text_index_column(&prefix) else {
             continue;
         };
-        let column = rest.split('/').next().unwrap_or_default();
         if columns.contains(column) {
             catalog.clear_dropped(&prefix).await?;
         }
@@ -681,6 +704,10 @@ struct ShardBuildContext {
     auto_rebuild: bool,
     management: crate::index::config::IndexManagementConfig,
     shard_all_files: Option<Arc<HashMap<String, Vec<String>>>>,
+    /// Maintenance claim that must still be valid when a split is published.
+    claim: Option<TextMaintenanceClaim>,
+    /// Set by the claim heartbeat if the lease is lost during the build.
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 /// Build, commit, and optionally GC one text index shard.
@@ -881,6 +908,9 @@ async fn build_text_shard(
     if let Some(cdc) = ctx.cdc_column.as_deref() {
         builder = builder.with_cdc_column(cdc);
     }
+    if let Some(cancelled) = &ctx.cancelled {
+        builder = builder.with_cancellation(Arc::clone(cancelled));
+    }
     if let Some(view) = &plan.base {
         builder =
             builder.with_base(to_resolved_shard(&prefix, view).map_err(|error| {
@@ -911,6 +941,10 @@ async fn build_text_shard(
                 );
             if let Some(cdc) = ctx.cdc_column.as_deref() {
                 fallback_builder = fallback_builder.with_cdc_column(cdc);
+            }
+            if let Some(cancelled) = &ctx.cancelled {
+                fallback_builder =
+                    fallback_builder.with_cancellation(Arc::clone(cancelled));
             }
             match fallback_builder.build().await {
                 Ok(outcome) => outcome,
@@ -949,9 +983,10 @@ async fn build_text_shard(
     let mut cleanup_splits = false;
     // A CDC delta always publishes a mutation sidecar (including
     // delete-only/empty-text deltas).  A non-CDC overlapping delta does too:
-    // its raw keys hide superseded copies in earlier splits.  Non-CDC
-    // mutation keys without a split (an all-empty-text delta) are left as a
-    // pending tail instead of committing an uncovered mutation chain.
+    // its raw keys hide superseded copies in earlier splits.  An all-empty
+    // non-CDC delta now publishes an empty split carrying its file coverage,
+    // so the mutation chain and coverage commit together instead of leaving a
+    // permanently pending tail.
     let mutation_delta = ctx.cdc_mode
         || (!outcome.mutation_keys.is_empty() && !outcome.new_splits.is_empty());
     let delta_kind = if ctx.cdc_mode {
@@ -1004,7 +1039,16 @@ async fn build_text_shard(
                             };
                             #[cfg(not(test))]
                             let inject_conflict = false;
-                            let commit_outcome = if inject_conflict {
+                            #[cfg(test)]
+                            let inject_claim_lost = ctx.claim.is_some()
+                                && test_faults::take_text_delta_claim_lost(&prefix);
+                            #[cfg(not(test))]
+                            let inject_claim_lost = false;
+                            let commit_outcome = if inject_claim_lost {
+                                Err::<(), LakeSoulMetaDataError>(
+                                    LakeSoulMetaDataError::TextMaintenanceClaimLost,
+                                )
+                            } else if inject_conflict {
                                 Err::<(), LakeSoulMetaDataError>(
                                     LakeSoulMetaDataError::IndexVersionConflict {
                                         expected_generation: base.generation,
@@ -1013,6 +1057,20 @@ async fn build_text_shard(
                                         actual_version: base.version + 1,
                                     },
                                 )
+                            } else if let Some(claim) = ctx.claim.as_ref() {
+                                ctx.catalog
+                                    .commit_with_mutations_and_text_claim(
+                                        &prefix,
+                                        &outcome.header,
+                                        &outcome.new_splits,
+                                        CommitMode::Delta,
+                                        (base.generation, base.version),
+                                        mutation_head,
+                                        mutation_records,
+                                        claim,
+                                    )
+                                    .await
+                                    .map(|_| ())
                             } else {
                                 ctx.catalog
                                     .commit_with_mutations(
@@ -1045,6 +1103,7 @@ async fn build_text_shard(
                                     if matches!(
                                         error,
                                         LakeSoulMetaDataError::IndexVersionConflict { .. }
+                                            | LakeSoulMetaDataError::TextMaintenanceClaimLost
                                     ) {
                                         cleanup_splits = true;
                                     } else {
@@ -1059,6 +1118,39 @@ async fn build_text_shard(
                     }
                 }
             }
+        }
+    } else if let Some(claim) = ctx.claim.as_ref() {
+        if outcome.new_splits.is_empty() {
+            Ok(false)
+        } else {
+            #[cfg(test)]
+            let inject_claim_lost = test_faults::take_text_delta_claim_lost(&prefix);
+            #[cfg(not(test))]
+            let inject_claim_lost = false;
+            let commit_result = if inject_claim_lost {
+                Err(LakeSoulMetaDataError::TextMaintenanceClaimLost)
+            } else {
+                ctx.catalog
+                    .commit_with_text_claim(
+                        &prefix,
+                        &outcome.header,
+                        &outcome.new_splits,
+                        commit_mode,
+                        claim,
+                    )
+                    .await
+                    .map(|_| true)
+            };
+            commit_result.map_err(|error| {
+                if matches!(
+                    error,
+                    LakeSoulMetaDataError::IndexVersionConflict { .. }
+                        | LakeSoulMetaDataError::TextMaintenanceClaimLost
+                ) {
+                    cleanup_splits = true;
+                }
+                report!("failed to commit index at '{prefix}': {error}")
+            })
         }
     } else {
         commit_if_non_empty(
@@ -1355,6 +1447,36 @@ pub fn auto_build_text_index<'a>(
         all_active_files,
         cdc_column,
         catalog,
+        None,
+        None,
+    ));
+    future
+}
+
+/// Like [`auto_build_text_index`], additionally fencing publication with the
+/// maintenance claim and stopping a superseded build when its heartbeat is
+/// lost.
+pub fn auto_build_text_index_claimed<'a>(
+    configs: &'a [TextIndexTableConfig],
+    primary_keys: &'a [String],
+    object_store_options: &'a HashMap<String, String>,
+    partition_files: &'a HashMap<String, (Vec<String>, u64)>,
+    all_active_files: Option<&'a [String]>,
+    cdc_column: Option<&'a str>,
+    catalog: &'a IndexCatalog<TextSplitEntry>,
+    claim: TextMaintenanceClaim,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> LocalBoxFuture<'a, Result<usize>> {
+    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(auto_build_text_index_impl(
+        configs,
+        primary_keys,
+        object_store_options,
+        partition_files,
+        all_active_files,
+        cdc_column,
+        catalog,
+        Some(claim),
+        cancelled,
     ));
     future
 }
@@ -1367,6 +1489,8 @@ async fn auto_build_text_index_impl(
     all_active_files: Option<&[String]>,
     cdc_column: Option<&str>,
     catalog: &IndexCatalog<TextSplitEntry>,
+    claim: Option<TextMaintenanceClaim>,
+    cancelled: Option<Arc<AtomicBool>>,
 ) -> Result<usize> {
     if configs.is_empty() || partition_files.is_empty() {
         return Ok(0);
@@ -1411,6 +1535,8 @@ async fn auto_build_text_index_impl(
             auto_rebuild,
             management,
             shard_all_files,
+            claim: claim.clone(),
+            cancelled: cancelled.clone(),
         });
         let shards = group_shard_files(partition_files);
         let total_shards = shards.len();
@@ -1545,6 +1671,8 @@ pub fn rebuild_text_index_columns_for_table<'a>(
             columns.map(|columns| columns.into_iter().collect()),
             None,
             object_store_options,
+            None,
+            None,
         ));
     future
 }
@@ -1581,6 +1709,48 @@ pub fn rebuild_text_index_target_for_table<'a>(
             Some([column.to_string()].into_iter().collect()),
             Some(partition_desc.to_string()),
             io_config.object_store_options().clone(),
+            None,
+            None,
+        )
+        .await
+    });
+    future
+}
+
+/// Rebuild one text target while fencing publication with its maintenance
+/// claim.  The manual entry point above intentionally takes no claim.
+pub fn rebuild_text_index_target_for_table_with_claim<'a>(
+    client: &'a lakesoul_metadata::MetaDataClient,
+    table_info: &'a TableInfo,
+    column: &'a str,
+    partition_desc: &'a str,
+    object_store_options: SecretMap,
+    claim: TextMaintenanceClaim,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> LocalBoxFuture<'a, Result<usize>> {
+    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(async move {
+        let builder =
+            crate::lakesoul_table::helpers::create_io_config_builder_from_table_info(
+                std::sync::Arc::new(table_info.clone()),
+                Default::default(),
+                object_store_options,
+            )
+            .map_err(|report| {
+                datafusion::error::DataFusionError::External(report.into_boxed_error())
+            })?;
+        let io_config = builder.build();
+        let Some(pk_column) = io_config.primary_keys_slice().first().cloned() else {
+            bail!("a text index requires a table with a primary key");
+        };
+        rebuild_text_index_for_table_impl(
+            client,
+            table_info.table_id.clone(),
+            std::slice::from_ref(&pk_column),
+            Some([column.to_string()].into_iter().collect()),
+            Some(partition_desc.to_string()),
+            io_config.object_store_options().clone(),
+            Some(claim),
+            cancelled,
         )
         .await
     });
@@ -1594,6 +1764,8 @@ async fn rebuild_text_index_for_table_impl(
     columns: Option<BTreeSet<String>>,
     partition_desc: Option<String>,
     object_store_options: SecretMap,
+    claim: Option<TextMaintenanceClaim>,
+    cancelled: Option<Arc<AtomicBool>>,
 ) -> Result<usize> {
     let Some(table_info) = client.get_table_info_by_table_id(&table_id).await? else {
         bail!("table '{table_id}' not found");
@@ -1655,18 +1827,43 @@ async fn rebuild_text_index_for_table_impl(
             if let Some(cdc) = cdc_column.as_deref() {
                 builder = builder.with_cdc_column(cdc);
             }
+            if let Some(cancelled) = &cancelled {
+                builder = builder.with_cancellation(Arc::clone(cancelled));
+            }
             let result = builder.build().await;
             match result {
                 Ok(outcome) => {
-                    match commit_if_non_empty(
-                        &catalog,
-                        &prefix,
-                        &outcome.header,
-                        &outcome.new_splits,
-                        CommitMode::Rebuild,
-                    )
-                    .await
-                    {
+                    let commit = if let Some(claim) = claim.as_ref() {
+                        if outcome.new_splits.is_empty() {
+                            Ok(false)
+                        } else {
+                            catalog
+                                .commit_with_text_claim(
+                                    &prefix,
+                                    &outcome.header,
+                                    &outcome.new_splits,
+                                    CommitMode::Rebuild,
+                                    claim,
+                                )
+                                .await
+                                .map(|_| true)
+                                .map_err(|error| {
+                                    report!(
+                                        "failed to commit index at '{prefix}': {error}"
+                                    )
+                                })
+                        }
+                    } else {
+                        commit_if_non_empty(
+                            &catalog,
+                            &prefix,
+                            &outcome.header,
+                            &outcome.new_splits,
+                            CommitMode::Rebuild,
+                        )
+                        .await
+                    };
+                    match commit {
                         Ok(true) => rebuilt += 1,
                         Ok(false) => {}
                         Err(error) => failures.push(format!("{prefix}: {error}")),
@@ -1776,17 +1973,11 @@ pub async fn drop_text_index_for_table(
     };
 
     let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
-    let index_root = format!(
-        "{}/_text_index/",
-        lakesoul_metadata::index_catalog::normalize_index_prefix(&table_info.table_path)
-            .trim_end_matches('/')
-    );
     let mut shards = Vec::new();
     for prefix in catalog.list_shards_under(&table_info.table_path).await? {
-        let Some(rest) = prefix.strip_prefix(index_root.as_str()) else {
+        let Some(column) = text_index_column(&prefix) else {
             continue;
         };
-        let column = rest.split('/').next().unwrap_or_default();
         if column_set.contains(column) {
             shards.push(prefix);
         }
@@ -2059,6 +2250,26 @@ mod tests {
         assert_eq!(configs[0].params.tokenizer, "jieba");
         assert!(configs[0].params.with_positions);
         validate_text_index_configs(&configs, &schema(), &["id".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn text_index_column_follows_partition_and_compaction_layouts() {
+        assert_eq!(
+            text_index_column("/warehouse/t/_text_index/body/-5/0"),
+            Some("body")
+        );
+        assert_eq!(
+            text_index_column("/warehouse/t/dt=2026-01-01/_text_index/body/-5/0"),
+            Some("body")
+        );
+        assert_eq!(
+            text_index_column(
+                "/warehouse/t/a=1/b=2/compactdir0001/_text_index/body/-5/0"
+            ),
+            Some("body")
+        );
+        assert_eq!(text_index_column("/warehouse/t/body/-5/0"), None);
+        assert_eq!(text_index_column("/warehouse/t/_text_index/"), None);
     }
 
     #[test]

@@ -1385,15 +1385,18 @@ $text_queue_owner_only$
     END
 $text_queue_owner_only$;
 -- Index ledger tables are shared by vector and text indexes. Tenant roles
--- keep their table grants because a tenant owns and maintains the text index
--- of its own tables; the restrictive vector-ledger policies above keep
+-- keep their table grants because a tenant owns and explicitly builds the text
+-- index of its own tables; the restrictive vector-ledger policies above keep
 -- vector-kind ledger rows service-owned instead of revoking the shared table
--- privileges.  Never blanket-REVOKE DML here: that would break text-index
--- maintenance for base_admin_role/base_user_role in multi-tenant deployments.
+-- privileges.  Never blanket-REVOKE DML here: that would break explicit
+-- text-index maintenance for base_admin_role/base_user_role in multi-tenant
+-- deployments.  Automatic text catch-up uses the separate owner-only
+-- text_maintenance_queue above, not these tenant ledger grants.
 --
--- Text-index maintenance runs in the writer's tenant session, so tenants also
--- need the ledger ID sequences.  Sequence USAGE cannot bypass the restrictive
--- policies: tenant INSERTs that do target vector rows are still rejected.
+-- Explicit text-index maintenance runs in the caller's tenant session, so
+-- tenants also need the ledger ID sequences.  Sequence USAGE cannot bypass the
+-- restrictive policies: tenant INSERTs that do target vector rows are still
+-- rejected.
 GRANT USAGE, SELECT ON SEQUENCE index_shard_shard_id_seq, index_commit_commit_id_seq
     TO base_super_admin_role, base_admin_role, base_user_role;
 

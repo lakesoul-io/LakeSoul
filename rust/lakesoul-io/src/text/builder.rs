@@ -14,6 +14,7 @@ use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lakesoul_common::IndexKind;
 use lakesoul_text::{
@@ -89,6 +90,9 @@ pub struct TextShardIndexBuilder {
     /// build the raw events are read with tombstones preserved as mutation
     /// keys and the split records `cdc_delta = true`.
     cdc_column: Option<String>,
+    /// Set by a maintenance heartbeat when its claim is lost; the build checks
+    /// it between batches so a superseded worker stops instead of publishing.
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl TextShardIndexBuilder {
@@ -109,7 +113,27 @@ impl TextShardIndexBuilder {
             default_fs,
             base: None,
             cdc_column: None,
+            cancelled: None,
         }
+    }
+
+    /// Stop the build promptly when `cancelled` becomes true.
+    pub fn with_cancellation(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    fn ensure_not_cancelled(&self) -> Result<()> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+        {
+            return Err(report!(
+                "text index build cancelled: the maintenance claim lease was lost"
+            ));
+        }
+        Ok(())
     }
 
     /// Run an incremental build on top of the resolved base commit.
@@ -156,6 +180,7 @@ impl TextShardIndexBuilder {
     }
 
     async fn build_impl(self) -> Result<TextBuildOutcome> {
+        self.ensure_not_cancelled()?;
         if self.base.is_some() && self.cdc_column.is_some() {
             return self.build_cdc_delta().await;
         }
@@ -254,6 +279,7 @@ impl TextShardIndexBuilder {
             StreamingAttempt::NotSorted => {
                 // The general upsert build does not prove that earlier splits
                 // hold no overlapping keys.
+                self.ensure_not_cancelled()?;
                 clean_chain = false;
                 warn!(
                     index_prefix,
@@ -261,6 +287,7 @@ impl TextShardIndexBuilder {
                      falling back to the upsert build path"
                 );
                 let (documents, documents_keys) = self.read_documents().await?;
+                self.ensure_not_cancelled()?;
                 delta_keys = documents_keys;
                 if documents.is_empty() {
                     match self.build_empty_split(&index_prefix).await? {
@@ -337,6 +364,7 @@ impl TextShardIndexBuilder {
     /// delete filtering.  Delete-only or empty-text deltas still publish an
     /// empty split so the commit's file coverage stays exact.
     async fn build_cdc_delta(self) -> Result<TextBuildOutcome> {
+        self.ensure_not_cancelled()?;
         let index_prefix = self.index_prefix();
         let header = serde_json::to_vec(&self.config).map_err(|error| {
             report!("failed to serialize text index config: {}", error)
@@ -351,25 +379,29 @@ impl TextShardIndexBuilder {
             files = self.file_paths.len(),
             "building CDC delta text index split"
         );
-        let batches = read_shard_batches_with_cdc(
-            &self.file_paths,
-            std::slice::from_ref(&self.pk_column),
-            std::slice::from_ref(&self.config.column_name),
-            &self.object_store_options,
-            self.default_fs.as_deref(),
+        // Stream CDC batches instead of materialising the entire delta.  The
+        // mutation key set and documents still accumulate for the split, but
+        // the reader's merge-on-read batches no longer do.
+        let mut stream = Box::pin(stream_shard_batches_with_cdc(
+            self.file_paths.clone(),
+            vec![self.pk_column.clone()],
+            vec![self.config.column_name.clone()],
+            self.object_store_options.clone().into(),
+            self.default_fs.clone(),
             Some(cdc_column.clone()),
             false,
-        )
-        .await?;
+        ));
         let mut mutation_keys = std::collections::BTreeSet::new();
         let mut documents: Vec<(u64, String)> = Vec::new();
-        for batch in &batches {
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            self.ensure_not_cancelled()?;
             // Source keys come from every source row (delete tombstones
             // included) so they mask older indexed copies.
-            mutation_keys.extend(collect_pk_ids(batch, &self.pk_column).map_err(
+            mutation_keys.extend(collect_pk_ids(&batch, &self.pk_column).map_err(
                 |error| report!("failed to extract CDC delta primary keys: {error}"),
             )?);
-            let visible = filter_cdc_delete_rows(batch, &cdc_column)?;
+            let visible = filter_cdc_delete_rows(&batch, &cdc_column)?;
             documents.extend(collect_text_documents(
                 &visible,
                 &self.pk_column,
@@ -423,21 +455,23 @@ impl TextShardIndexBuilder {
         })
     }
 
-    /// Publish an empty split for a CDC build (full snapshot or delta) whose
-    /// visible rows have no indexable text.
+    /// Publish an empty split for a build whose visible rows have no
+    /// indexable text.
     ///
-    /// The split still records the complete active file set and the CDC proof
-    /// identity, so exact-cover checks stop treating the shard as pending and
-    /// the fast path can answer with an empty result.  A delta's raw keys are
+    /// The split still records the complete active file set, so exact-cover
+    /// checks stop treating the shard as pending and the fast path can answer
+    /// with an empty result.  This applies to CDC snapshots/deltas and to
+    /// non-CDC append-only deltas or full rebuilds: without a split, an
+    /// all-empty-text write would leave the target permanently pending even
+    /// though no documents can ever be indexed.  A CDC delta's raw keys are
     /// recorded in the mutation chain separately, so its empty split only has
-    /// to keep file coverage exact.  Non-CDC builds keep the historical "no
-    /// split for no documents" behaviour, which their delta/compaction
-    /// accounting operates on.
+    /// to keep file coverage exact.
     async fn build_empty_split(
         &self,
         index_prefix: &str,
     ) -> Result<Option<TextSplitEntry>> {
-        if self.cdc_column.is_none() || self.file_paths.is_empty() {
+        self.ensure_not_cancelled()?;
+        if self.file_paths.is_empty() {
             return Ok(None);
         }
         let writer = TextSplitWriter::new(
@@ -451,7 +485,7 @@ impl TextShardIndexBuilder {
             .await
             .map_err(|error| {
                 report!(
-                    "failed to finish empty CDC text index split at '{index_prefix}': {error}"
+                    "failed to finish empty text index split at '{index_prefix}': {error}"
                 )
             })?;
         Ok(Some(split))
@@ -473,6 +507,7 @@ impl TextShardIndexBuilder {
         clean_chain: &mut bool,
         mutation_keys: &mut Vec<u64>,
     ) -> Result<StreamingAttempt> {
+        self.ensure_not_cancelled()?;
         let trace_build = std::env::var_os("LAKESOUL_TEXT_BUILD_TRACE").is_some();
         let t_writer = std::time::Instant::now();
         let mut writer = TextSplitWriter::new(
@@ -505,6 +540,7 @@ impl TextShardIndexBuilder {
         // twice.  Rebuilds have no base and need no mutation keys.
         let collect_mutation_keys = self.cdc_column.is_none() && self.base.is_some();
         while let Some(batch) = stream.next().await {
+            self.ensure_not_cancelled()?;
             let batch = batch?;
             if first_batch {
                 first_batch_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
@@ -588,6 +624,7 @@ impl TextShardIndexBuilder {
             }
             return Ok(StreamingAttempt::Empty);
         }
+        self.ensure_not_cancelled()?;
         let t_finish = std::time::Instant::now();
         let split = writer
             .finish(&self.store, index_prefix)

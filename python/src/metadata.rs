@@ -151,6 +151,7 @@ fn metadata_error_to_py(error: LakeSoulMetaDataError, missing: MissingObject) ->
         | LakeSoulMetaDataError::Other(_)
         | LakeSoulMetaDataError::InsertConflict { .. }
         | LakeSoulMetaDataError::CommitConflict(_)
+        | LakeSoulMetaDataError::TextMaintenanceClaimLost
         | LakeSoulMetaDataError::DependentObjects(_)
         | LakeSoulMetaDataError::IndexVersionConflict { .. }
         | LakeSoulMetaDataError::IndexDropped { .. } => MetadataError::new_err(message),

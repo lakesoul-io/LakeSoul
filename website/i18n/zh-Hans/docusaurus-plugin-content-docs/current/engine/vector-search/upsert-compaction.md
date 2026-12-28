@@ -88,7 +88,7 @@ CREATE TABLE demo_vec (
 | 属性 | 自动值 | 作用 |
 |---|---|---|
 | `vector_index_available` | `false` | 告诉查询规划器：索引还没发布源覆盖证明，先别走 index-only 路径 |
-| `index_maintenance` | 缺省（文本默认 `inline`） | 设为 `off` 关闭该表自动维护；设为 `deferred` 则把文本补建也交给统一 worker |
+| `index_maintenance` | 缺省（等价于 `deferred`） | 未设置或设为 `deferred` 时，文本与向量索引都允许统一的自动维护；只有 `off` 会关闭自动维护 |
 
 旧的 `vector_index_maintenance`、`vector_maintenance_mode`、`vector_maintenance` 属性已移除，传入会被拒绝。
 
@@ -188,7 +188,7 @@ lakesoul index_maintenance --stats --table-id <table_id>
 | 触发 | 常驻循环，或一轮有界 `--once` |
 | 部署 | 作为 PostgreSQL 端点的子进程（`--index-maintenance-executor local`，默认），或独立 Deployment（`external`） |
 | 进度控制 | 持久化向量维护队列与 claim/lease；延迟文本补建使用 `maintenance.lease`；自动 GC 只回收 registry 准入的退役对象 |
-| 覆盖的表 | 所有声明了向量索引的 CDC 与非 CDC 表（除非 `index_maintenance=off`），以及设置 `index_maintenance=deferred` 且声明文本索引的表 |
+| 覆盖的表 | 所有声明了向量索引或文本索引的 CDC 与非 CDC 表，除非 `index_maintenance=off` |
 
 旧的 `index_runner` 与 `vector_maintenance` 两个角色及其 profile/参数已移除；maintenance 预设（20 ms 轮询、有界合并、占用水位准入、自动 GC）内置。
 
@@ -245,7 +245,7 @@ lakesoul index_maintenance --object-store-options /etc/lakesoul/object-store.jso
 
 ### 3.2 权限要求
 
-worker 必须以**能发布向量元数据**的角色连接：元数据表 owner，或 `BYPASSRLS` 服务角色。
+worker 必须以**能发布向量元数据**的角色连接：元数据表 owner，或 `BYPASSRLS` 服务角色。同一个统一 worker 也执行自动文本补建，而该队列仅限 owner，因此启用文本维护时须以元数据表 owner（或等价 owner 角色）运行。`BYPASSRLS` 服务角色可以维护向量元数据，但不能读写 `public.text_maintenance_queue`。
 
 - RBAC 部署中，租户 session 不能认领/完成维护队列任务，使用 owner/服务角色以外的身份运行 `--once` 会被拒绝或无法回收对象；
 - 租户可以写数据、写文本索引行、读向量元数据，但**不能**发布/回收向量元数据。
@@ -505,7 +505,7 @@ session.explain(table.to_sql(query, top_k=10))    # 计划里是否出现 LakeSo
 | 属性 / 参数 | 默认 | 说明 | 什么时候改 |
 |---|---|---|---|
 | `vector_index_columns` | 无 | 向量索引声明（JSON 数组） | 建表/加列时 |
-| `index_maintenance` | 缺省（文本默认 `inline`） | `deferred` 把文本补建交给统一 worker；`off` 关闭该表自动维护 | 仅用于显式关闭/切换文本维护 |
+| `index_maintenance` | 缺省（等价于 `deferred`） | 文本与向量自动维护延迟到统一 worker；只有 `off` 会关闭自动维护 | 仅用于显式关闭 |
 | `vector_index_available` | `false`（发布后置 `true`） | 查询规划开关，由系统维护 | 不要手改 |
 | `shard_max_delta_ratio` | 0.1 | 整 shard 重训阈值（比例，与数据量无关） | 召回下降时调小（更频繁重训，成本更高） |
 | `max_delta_ratio` | 1.0 | per-cluster 重建阈值（仅 `shard_max_delta_ratio=0`） | 仅在关闭 shard 阈值时有意义 |
@@ -614,7 +614,7 @@ RBAC 部署中自动 GC 与维护队列工作由服务角色 worker 持有；租
 - 向量维护只写 sidecar 对象与向量专属元数据：**不改数据文件、事务/CAS、MOR/CDC、快照/时间旅行、分区、catalog 语义**；
 - 索引发布失败不回滚数据，索引可随时重建；
 - 写入路径不等待索引；查询正确性不依赖索引；
-- 文本索引的写时维护不受影响，向量索引才是“先提交、后建索引”。
+- 写入路径不维护文本或向量索引：写入只提交数据，自动维护延迟到统一 worker，除非 `index_maintenance=off`。
 
 ## 9. 故障排查
 
@@ -627,7 +627,7 @@ RBAC 部署中自动 GC 与维护队列工作由服务角色 worker 持有；租
 | 召回下降 | `--stats` 的 `index_epoch` 是否增长；`shard_max_delta_ratio` | 长期不增长说明重训没触发：链/比例信号被关掉，或表未启用 worker 维护（`index_maintenance=off`） |
 | 索引目录持续增长 | 自动回收计数（`VECTOR_GC_AUTO` 日志）与 `lakesoul index_maintenance` 运行状态 | 自动回收 defer 是已知限制；历史预算与换代行为见第 7 节 |
 | 写入变慢 | 写路径是否还有显式 build；worker 负载；对象存储 IO | 写入不应包含任何索引构建；如仍有，检查调用方是否在写循环里调 `build_vector_index` |
-| worker 起不来/无权限 | 启动日志与 `--stats` | RBAC 下必须用元数据 owner 或 `BYPASSRLS` 服务角色 |
+| worker 起不来/无权限 | 启动日志与 `--stats` | 向量发布可用 `BYPASSRLS` 服务角色，但自动文本补建必须以元数据 owner 运行（文本队列仅限 owner） |
 
 ## 10. 术语速查
 

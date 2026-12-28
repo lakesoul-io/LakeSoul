@@ -29,7 +29,10 @@ on:
       - "python/src/**"
       - "script/ci/rust_compaction_clean_e2e.py"
       - "script/ci/compaction_clean_e2e.py"
+      - "script/ci/text_compaction_e2e.py"
+      - "script/ci/text_compaction_concurrent_e2e.py"
       - "script/meta_init.sql"
+      - "script/meta_cleanup.sql"
       - "script/meta_init_for_local_test.sh"
       - "script/metadata_migrate.py"
       - "script/metadata-migrations/**"
@@ -59,7 +62,10 @@ on:
       - "python/src/**"
       - "script/ci/rust_compaction_clean_e2e.py"
       - "script/ci/compaction_clean_e2e.py"
+      - "script/ci/text_compaction_e2e.py"
+      - "script/ci/text_compaction_concurrent_e2e.py"
       - "script/meta_init.sql"
+      - "script/meta_cleanup.sql"
       - "script/meta_init_for_local_test.sh"
       - "script/metadata_migrate.py"
       - "script/metadata-migrations/**"
@@ -225,10 +231,37 @@ jobs:
         run: |
           PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/rust_compaction_clean_e2e.py
 
+      - name: Run text maintenance e2e
+        env:
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/text-compaction-e2e
+          E2E_RESET_META: "1"
+          RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+        run: |
+          PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/text_compaction_e2e.py
+
+      - name: Run concurrent unified maintenance e2e
+        env:
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/text-compaction-concurrent-e2e
+          E2E_RESET_META: "1"
+          E2E_UNIFIED_GLOBAL: "1"
+          E2E_UNIFIED_POOL_SIZE: "6"
+          LAKESOUL_PG_POOL_SIZE: "6"
+          E2E_HOLD_SECONDS: "12"
+          RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+        run: |
+          PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/text_compaction_concurrent_e2e.py
+
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: rust-compaction-clean-e2e-logs
-          path: ${{ runner.temp }}/rust-compaction-clean-e2e
+          path: |
+            ${{ runner.temp }}/rust-compaction-clean-e2e
+            ${{ runner.temp }}/text-compaction-e2e
+            ${{ runner.temp }}/text-compaction-concurrent-e2e
           if-no-files-found: ignore

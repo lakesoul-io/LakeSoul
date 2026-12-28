@@ -324,7 +324,7 @@ pub(crate) async fn require_vector_metadata_writer(
                   and derived.relkind = 'r' and derived.relpersistence = 'p' \
                   and not exists (select 1 from pg_catalog.aclexplode(derived.relacl) acl \
                       where acl.grantee <> native.relowner \
-                        and acl.privilege_type in ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER', 'REFERENCES'))), ",
+                        and acl.privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER', 'REFERENCES'))), ",
             trusted_vector_writer!(),
             ", true"
         ),

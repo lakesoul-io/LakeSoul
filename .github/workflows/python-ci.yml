@@ -207,6 +207,10 @@ jobs:
         env:
           LAKESOUL_SOURCE_DIR: ${{ github.workspace }}
           LAKESOUL_S3_TEST: "1"
+          LAKESOUL_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          LAKESOUL_TEST_S3_BUCKET: lakesoul-test-bucket
+          LAKESOUL_TEST_S3_ACCESS_KEY: rustfsadmin
+          LAKESOUL_TEST_S3_SECRET_KEY: rustfsadmin
           PYTHONPATH: ${{ github.workspace }}/python/src
         run: |
           export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
@@ -226,6 +230,17 @@ jobs:
           export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
           cd python
           .venv/bin/python -m pytest tests/embodied/test_daft_ray.py -s
+      # Daft's execution runner is process-global; keep this in its own pytest
+      # process instead of running it after native-runner tests.
+      - name: pytest (Daft Ray text-index build)
+        env:
+          LAKESOUL_SOURCE_DIR: ${{ github.workspace }}
+          LAKESOUL_DAFT_RAY_TEST: "1"
+          PYTHONPATH: ${{ github.workspace }}/python/src
+        run: |
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          cd python
+          .venv/bin/python -m pytest tests/text/test_daft_index_build_ray.py -s
 
   publish:
     runs-on: ubuntu-24.04

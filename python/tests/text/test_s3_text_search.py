@@ -425,3 +425,58 @@ def test_s3_cdc_text_update_delete_and_queries(capfd, monkeypatch) -> None:
         )
     finally:
         _cleanup(cat, name, table_path)
+
+
+def test_s3_ordered_scan_infers_bucket_without_explicit_option() -> None:
+    """Bucket is part of the file URI, not a required reader option."""
+    cat = _catalog()
+    name = f"pytest_s3_text_no_bucket_{uuid4().hex[:8]}"
+    table_path = f"s3://{BUCKET}/{PREFIX_ROOT}/{name}"
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("body", pa.string()),
+        ]
+    )
+    try:
+        table = cat.create_table(
+            name,
+            path=table_path,
+            schema=schema,
+            namespace=NAMESPACE,
+            primary_keys=["id"],
+            hash_bucket_num=2,
+            properties={"file_format": "parquet"},
+            text_index=[{"column": "body", "tokenizer": "default"}],
+        )
+        table.write_arrow(
+            pa.table(
+                {
+                    "id": pa.array([1, 2, 3], type=pa.int64()),
+                    "body": pa.array(
+                        ["apple pie", "apple tart", "banana bread"],
+                        type=pa.string(),
+                    ),
+                },
+                schema=schema,
+            ),
+            format="parquet",
+        )
+        table.build_text_index()
+        expected = _sql_ids(table, "apple")
+
+        options = {
+            key: value
+            for key, value in _s3_options().items()
+            if key != "fs.s3a.bucket"
+        }
+        without_bucket = LakeSoulCatalog.from_env(
+            namespace=NAMESPACE,
+            object_store_options=options,
+            warehouse_prefix=f"s3://{BUCKET}",
+        )
+        scanned = without_bucket.table(name)
+        ids, _ = _ordered_scan_rows(scanned, "apple")
+        assert ids == expected
+    finally:
+        _cleanup(cat, name, table_path)

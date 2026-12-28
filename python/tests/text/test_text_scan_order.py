@@ -19,6 +19,7 @@ Requires a live PostgreSQL metadata store.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -31,6 +32,7 @@ import pytest
 
 from lakesoul import LakeSoulCatalog
 from lakesoul import index as _index
+from lakesoul.metadata.const import DaoType
 
 NAMESPACE = "default"
 
@@ -476,6 +478,49 @@ def test_ordered_scan_accepts_false_and_rejects_config_apis() -> None:
             ordered.to_scan_config()
         # The schema property still resolves the underlying scan schema.
         assert "__lakesoul_text_score" in ordered.schema.names
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_ordered_scan_rejects_uncovered_pending_files() -> None:
+    """A deferred write must fail, not return a partial index-only result."""
+    table, table_path = _create_table("text_scan_order_pending_tail")
+    try:
+        table.write_arrow(_rows_table([(8, "apple pending")]))
+        with pytest.raises(
+            RuntimeError, match="does not cover|maintenance|pending-tail"
+        ):
+            _ordered_scan(table, "apple", 3).to_arrow_table()
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_ordered_scan_rejects_analyzer_mismatch() -> None:
+    """An index built with another analyzer must not be silently searched."""
+    table, table_path = _create_table(
+        "text_scan_order_analyzer_mismatch", tokenizer="default"
+    )
+    try:
+        properties = dict(table.properties)
+        properties["text_index_columns"] = json.dumps(
+            [{"column": "body", "tokenizer": "jieba"}]
+        )
+        changed = table.catalog._client.exec_update(
+            DaoType.UpdateTableInfoPropertiesById,
+            [table.id, json.dumps(properties)],
+        )
+        assert changed == 1
+        reloaded = table.catalog.table(table.name)
+        with pytest.raises(RuntimeError, match="different analyzer"):
+            _ordered_scan(reloaded, "apple", 3).to_arrow_table()
+        # The analyzer guard applies to ordinary candidate scans too; they
+        # cannot repair an index built with another tokenizer by verification.
+        with pytest.raises(RuntimeError, match="different analyzer"):
+            reloaded.scan(columns=("id",)).options(
+                reader_options={"text_search_query": "apple"}
+            ).to_arrow_table()
     finally:
         table.drop()
         shutil.rmtree(table_path, ignore_errors=True)

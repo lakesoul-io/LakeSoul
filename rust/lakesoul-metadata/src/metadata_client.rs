@@ -1420,6 +1420,8 @@ impl MetaDataClient {
         // table_info / partition_info, so tenant DDL needs no registry
         // privileges.  Object files are left to the table-directory cleanup /
         // maintenance path (the same lifecycle as native data files).
+        // text_maintenance_queue has ON DELETE CASCADE from table_info, so the
+        // table_info delete below also removes queued text targets.
         let catalog = self.vector_index_catalog();
         for prefix in catalog.list_shards_under(&table_info.table_path).await? {
             let _ = catalog.delete_shard(&prefix).await?;

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use lakesoul_common::IndexKind;
 use lakesoul_metadata::QueryType;
 use lakesoul_metadata::text_maintenance::{
-    TEXT_INDEX_EPOCH, TextMaintenanceState, text_target,
+    TEXT_INDEX_EPOCH, TextMaintenanceRequest, TextMaintenanceState, text_target,
 };
 
 const TABLE: &str = "text_queue_worker";
@@ -373,6 +373,38 @@ async fn text_queue_worker_builds_targets_and_falls_back_on_old_schema() -> Resu
                 "the rebuild must replace the stale receipt with the current config: {rebuilt_receipt}"
             );
 
+            // The stale receipt keys remain in the progress map. A second
+            // reconcile pass must select the newest receipt only and must not
+            // enqueue another rebuild forever.
+            let second_pass = postgres_lakesoul::run_text_index_maintenance_once(
+                h.meta().clone(),
+                Default::default(),
+                "queue-worker".to_string(),
+                Some(table_id.clone()),
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            ensure!(
+                second_pass == 0,
+                "a completed configuration rebuild must not enqueue again: {second_pass}"
+            );
+            let stable = h
+                .meta()
+                .text_maintenance_status(
+                    &table_id,
+                    &after[0].partition_desc,
+                    &target,
+                )
+                .await?
+                .context("text target row after second reconcile")?;
+            ensure!(
+                stable.state == TextMaintenanceState::Idle
+                    && stable.attempts == 0
+                    && stable.completed_source_version == after[0].version
+                    && stable.last_error.is_none(),
+                "second reconcile must leave the rebuilt target idle: {stable:?}"
+            );
+
             h.lake.batch_execute("DROP TABLE text_queue_worker").await?;
             Ok(())
         })
@@ -565,6 +597,246 @@ async fn text_queue_worker_selects_default_and_deferred_but_not_off() -> Result<
                 "PASS case=text-worker-selection default=built deferred=built \
                  off=skipped auto-fallback=0"
             );
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// A target queued before the operator switches a table to `off` must not be
+/// claimed, built, or completed by the worker.  Disabling maintenance is the
+/// operator escape hatch even when work is already durably enqueued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_queue_worker_ignores_targets_enqueued_before_off() -> Result<()> {
+    support::run_exclusive_suite(|h| {
+        Box::pin(async move {
+            let table = "text_queue_off_after_enqueue";
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE text_queue_off_after_enqueue (\
+                       id BIGINT NOT NULL PRIMARY KEY, body TEXT)\
+                     WITH (text_index_columns = '[{\"column\":\"body\"}]',\
+                           index_maintenance = 'deferred')",
+                )
+                .await?;
+            h.lake
+                .batch_execute(
+                    "INSERT INTO text_queue_off_after_enqueue VALUES \
+                       (1, 'apple pie'), (2, 'banana bread')",
+                )
+                .await?;
+            let info = h
+                .meta()
+                .get_table_info_by_table_name(table, &h.lake_namespace)
+                .await?
+                .context("deferred table info")?;
+            let partitions = h.meta().get_all_partition_info(&info.table_id).await?;
+            ensure!(!partitions.is_empty(), "table should have partitions");
+            for partition in &partitions {
+                h.meta()
+                    .ensure_text_maintenance(
+                        &TextMaintenanceRequest::new(
+                            &info.table_id,
+                            &partition.partition_desc,
+                            "body",
+                            partition.version,
+                            TEXT_INDEX_EPOCH,
+                            0,
+                        )
+                        .map_err(|error| anyhow::anyhow!("{error}"))?,
+                    )
+                    .await
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+            }
+            let target = text_target("body")?;
+            let queued = scalar_i64(
+                h,
+                "select count(*) from public.text_maintenance_queue where table_id = $1",
+                &info.table_id,
+            )
+            .await?;
+            ensure!(
+                queued == partitions.len() as i64,
+                "the target rows must be queued before switching off: {queued}"
+            );
+
+            {
+                let pool = h.meta().pooled_client();
+                let guard = pool.lock().await;
+                let changed = guard
+                    .execute(
+                        "update public.table_info \
+                         set properties = properties::jsonb || '{\"index_maintenance\":\"off\"}'::jsonb \
+                         where table_id = $1",
+                        QueryType::RW,
+                        &[&info.table_id],
+                    )
+                    .await?;
+                ensure!(changed == 1, "the table must switch to off");
+            }
+
+            let built = h.run_text_index_worker(table).await?;
+            ensure!(
+                built == 0,
+                "an off table must not claim or build queued targets, built {built}"
+            );
+            ensure!(
+                scalar_i64(
+                    h,
+                    "select count(*) from public.text_maintenance_queue where table_id = $1",
+                    &info.table_id,
+                )
+                .await?
+                    == queued,
+                "switching off must leave the queued rows untouched"
+            );
+            for partition in &partitions {
+                let status = h
+                    .meta()
+                    .text_maintenance_status(
+                        &info.table_id,
+                        &partition.partition_desc,
+                        &target,
+                    )
+                    .await?
+                    .context("queued target after off")?;
+                ensure!(
+                    status.state == TextMaintenanceState::Pending
+                        && status.completed_source_version == -1,
+                    "queued targets must not run or complete while off: {status:?}"
+                );
+            }
+            let artifacts: Vec<_> = h
+                .table_file_bytes(table)
+                .await?
+                .into_keys()
+                .filter(|path| path.contains(IndexKind::Text.directory()))
+                .collect();
+            ensure!(
+                artifacts.is_empty(),
+                "an off table must not gain text artifacts from queued work: {artifacts:?}"
+            );
+
+            h.lake.batch_execute("DROP TABLE text_queue_off_after_enqueue").await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Early failures before a build starts must release the lease through the
+/// backoff path instead of leaving the claimed row `running` until TTL expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_queue_worker_records_early_claim_errors_as_backoff() -> Result<()> {
+    support::run_exclusive_suite(|h| {
+        Box::pin(async move {
+            let table = "text_queue_early_error";
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE text_queue_early_error (\
+                       id BIGINT NOT NULL PRIMARY KEY, body TEXT)\
+                     WITH (text_index_columns = '[{\"column\":\"body\"}]',\
+                           index_maintenance = 'deferred')",
+                )
+                .await?;
+            h.lake
+                .batch_execute(
+                    "INSERT INTO text_queue_early_error VALUES (1, 'apple pie')",
+                )
+                .await?;
+            let info = h
+                .meta()
+                .get_table_info_by_table_name(table, &h.lake_namespace)
+                .await?
+                .context("early-error table info")?;
+            let partitions = h.meta().get_all_partition_info(&info.table_id).await?;
+            let partition = partitions.first().context("table should have a partition")?;
+            h.meta()
+                .ensure_text_maintenance(
+                    &TextMaintenanceRequest::new(
+                        &info.table_id,
+                        &partition.partition_desc,
+                        "body",
+                        partition.version,
+                        TEXT_INDEX_EPOCH,
+                        0,
+                    )
+                    .map_err(|error| anyhow::anyhow!("{error}"))?,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+            // Replace the queued target with one that passes the table check
+            // constraint but fails `claim.column()` validation, and stop
+            // reconciliation from adding a valid replacement target for this
+            // table.  The queued invalid row is then the only claim.
+            let invalid_target = format!("text:{}", "x".repeat(5000));
+            {
+                let pool = h.meta().pooled_client();
+                let guard = pool.lock().await;
+                let changed = guard
+                    .execute(
+                        "update public.text_maintenance_queue \
+                         set target = $2 \
+                         where table_id = $1 and target = 'text:body'",
+                        QueryType::RW,
+                        &[&info.table_id, &invalid_target],
+                    )
+                    .await?;
+                ensure!(changed == 1, "the invalid target must be queued");
+                guard
+                    .execute(
+                        "update public.table_info \
+                         set properties = properties::jsonb - 'text_index_columns' \
+                         where table_id = $1",
+                        QueryType::RW,
+                        &[&info.table_id],
+                    )
+                    .await?;
+            }
+
+            let built = h.run_text_index_worker(table).await?;
+            ensure!(built == 0, "the invalid claim must build nothing: {built}");
+            let diagnostic = {
+                let pool = h.meta().pooled_client();
+                let guard = pool.lock().await;
+                let row = guard
+                    .query_opt(
+                        "select state, attempts, completed_source_version, \
+                                lease_owner, last_error \
+                         from public.text_maintenance_queue \
+                         where table_id = $1 and partition_desc = $2 and target = $3",
+                        QueryType::RO,
+                        &[
+                            &info.table_id,
+                            &partition.partition_desc,
+                            &invalid_target,
+                        ],
+                    )
+                    .await?
+                    .context("invalid target row must survive for diagnostics")?;
+                (
+                    row.get::<_, String>(0),
+                    row.get::<_, i32>(1),
+                    row.get::<_, i32>(2),
+                    row.get::<_, Option<String>>(3),
+                    row.get::<_, Option<String>>(4),
+                )
+            };
+            ensure!(
+                diagnostic.0 == "backoff"
+                    && diagnostic.1 == 1
+                    && diagnostic.2 == -1
+                    && diagnostic.3.is_none()
+                    && diagnostic
+                        .4
+                        .as_deref()
+                        .is_some_and(|error| error.contains("4096 bytes")),
+                "an early claim error must be recorded as backoff with diagnostics: {diagnostic:?}"
+            );
+            h.lake
+                .batch_execute("DROP TABLE text_queue_early_error")
+                .await?;
             Ok(())
         })
     })

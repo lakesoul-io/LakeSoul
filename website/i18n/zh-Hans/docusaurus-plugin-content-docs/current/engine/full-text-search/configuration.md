@@ -98,7 +98,7 @@ ALTER TABLE documents SET (
 - `lakesoul index_maintenance` 是文本、向量与文本/向量 GC 的唯一自动维护入口。长驻模式持续消费；`--once` 执行一轮有限认领后退出；`--table-id` 限定表；`--stats` 打印向量维护状态；`--object-store-options <FILE>` 指定对象存储配置。
 - 安装了 `public.text_maintenance_queue`（4.1 元数据迁移 `V4000001`）时，文本补建按 `(table, column)` 目标从持久化队列认领，带租约与退避；未安装该表时回退到旧的 deferred 扫描与 `maintenance.lease`。
 - **PG 端点**：`pg_endpoint --index-maintenance-executor local|external|off`（默认 `local`，监督一个 `lakesoul index_maintenance` 子进程；环境变量 `LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR` 可覆盖）。
-- **ES 兼容网关**：配置 `index_maintenance_executor = "local" | "external" | "off"`（默认 `local`）。`local` 由网关监督一个 `lakesoul index_maintenance` 子进程；`external` 由运维自行部署；`off` 关闭自动追平。`index_maintenance_bin`（或环境变量 `LAKESOUL_INDEX_MAINTENANCE_BIN`）定位 `lakesoul` 可执行文件，解析顺序为：`index_maintenance_bin` → `LAKESOUL_INDEX_MAINTENANCE_BIN` → 网关可执行文件同级或上级目录中的 `lakesoul` → `PATH`。`LAKESOUL_ES_INDEX_MAINTENANCE_EXECUTOR` 可覆盖配置的 executor（非法值告警并回退配置值）。子进程继承网关的 `LAKESOUL_PG_*` 元数据环境；`[lakesoul]` 的 warehouse/endpoint/S3 配置以 `LAKESOUL_WAREHOUSE` / `AWS_*` 转发（`AWS_S3_VIRTUAL_HOST_STYLE` 固定在转发值），其他对象存储环境变量继承。网关自身写路径仍从网关进程的 `AWS_*` 环境解析对象存储。退出时子进程先收到 SIGTERM，等待 5 秒后强杀；Linux 上设置父进程死亡信号；监督器退避从 1 秒指数增长到 60 秒，稳定运行 ≥60 秒后重置。旧 `index_build` 只接受 `deferred`，旧 `index_build_interval_secs` 为兼容保留但已忽略。
+- **ES 兼容网关**：配置 `index_maintenance_executor = "local" | "external" | "off"`（默认 `local`）。`local` 由网关监督一个 `lakesoul index_maintenance` 子进程；`external` 由运维自行部署；`off` 关闭自动追平。`index_maintenance_bin`（或环境变量 `LAKESOUL_INDEX_MAINTENANCE_BIN`）定位 `lakesoul` 可执行文件，解析顺序为：`index_maintenance_bin` → `LAKESOUL_INDEX_MAINTENANCE_BIN` → 网关可执行文件同级或上级目录中的 `lakesoul` → `PATH`。`LAKESOUL_ES_INDEX_MAINTENANCE_EXECUTOR` 可覆盖配置的 executor（非法值告警并回退配置值）。子进程继承网关的 `LAKESOUL_PG_*` 元数据环境；`[lakesoul]` 的 warehouse/endpoint/S3 配置以 `LAKESOUL_WAREHOUSE` / `AWS_*` 转发（`AWS_S3_VIRTUAL_HOST_STYLE` 固定在转发值），其他对象存储环境变量继承。网关自身写路径仍从网关进程的 `AWS_*` 环境解析对象存储。退出时子进程先收到 SIGTERM，等待 5 秒后强杀；Linux 上设置父进程死亡信号；监督器退避从 1 秒指数增长到 60 秒，稳定运行 ≥60 秒后重置。旧 `index_build` 接受 `deferred`，并将 `inline` 作为 `deferred` 的别名（二者均为 deferred-only）；旧 `index_build_interval_secs` 为兼容保留但已忽略。
 - 显式构建（`build_text_index()`、PG `CREATE INDEX`（非 deferred 表）、`REINDEX TABLE`、`lakesoul_rebuild_index`）是同步运维入口，不属于 upsert/compaction 写路径。只有显式 `index_maintenance='deferred'` 时，PG `CREATE INDEX` 才只声明不构建；默认未设置或 `off` 时会同步构建已有数据。SQL 入口详见 [PostgreSQL 索引 DDL](../postgres/index-ddl.md#后台索引维护) 与[索引管理](index-management.md)。
 
 ## 3. 构建 API 参数
@@ -209,7 +209,7 @@ rows = (
 - 只读查询可以通过 `LAKESOUL_VECTOR_SEARCH_PROFILE` 观察通用 index cache 命中/未命中日志；文本构建阶段诊断使用 `LAKESOUL_TEXT_PROFILE`。
 - `LAKESOUL_TEXT_MAINT_JOBS`/`LAKESOUL_TEXT_MAINT_TRACE` 仅供内部诊断，不是用户调参项；同列 shard 的并行度由代码按 shard 数自动选择（≤4 → 2 路，>4 → 3 路，且不超过 shard 数，单 shard 串行）。
 - 进程重启后，内存中的 `PreparedTextIndex`/searcher 会丢失；若 `SplitCache` 目录仍保留，则只重新 open，不需重新下载。
-- 表级文本 GC sweep 通过活动数据文件枚举 shard；没有任何活动数据文件的表（例如空表）无法被 sweep 发现，其旧索引对象可能需要对象存储生命周期或人工清理。
+- 表级文本 GC sweep 从元数据选表、从索引 catalog 枚举 shard；因此没有任何活动数据文件的表（例如删除或清空全部行后的空表）仍会回收旧索引对象。已删除表不再有 catalog 行，其遗留对象需要对象存储生命周期或人工清理。
 
 ## 6. 调参建议
 
@@ -239,7 +239,7 @@ rows = (
 | 刚更新后查询不到新内容 | 自动维护尚未追平；Python 有序 scan 的快路径要求覆盖证明 | 检查 `lakesoul index_maintenance`、`text_maintenance_queue` 租约/退避或网关子进程；等待追平，必要时显式 `build_text_index()`；SQL 有序查询支持 pending-tail，Python 有序 scan 应等追平或改用 SQL |
 | 首次查询慢 | split 尚未物化或 reader 未准备 | 预热查询；确认 `LAKESOUL_TEXT_SPLIT_CACHE_DIR` 可写且位于合适的磁盘；冷启动无快路径收益 |
 | 每次查询都慢 | 进程内 cache 被关闭或每次 commit 改变 | 检查是否设置 `LAKESOUL_CACHE=0`、是否频繁写入导致新 commit/重新加载 |
-| 磁盘占用高 | 本地 SplitCache 累积、旧 generation 未到 GC 宽限期/保留代数，或表无活动文件导致 sweep 跳过 | 检查 `LAKESOUL_TEXT_SPLIT_CACHE_DIR`、`gc_enabled`、`gc_grace_seconds`、`gc_keep_generations`；确认维护进程常驻（长驻 300s sweep，`--once` 每轮必扫）；无活动文件表需人工/生命周期回收 |
+| 磁盘占用高 | 本地 SplitCache 累积、旧 generation 未到 GC 宽限期/保留代数，或已删除表不再有 catalog 行 | 检查 `LAKESOUL_TEXT_SPLIT_CACHE_DIR`、`gc_enabled`、`gc_grace_seconds`、`gc_keep_generations`；确认维护进程常驻（长驻 300s sweep，`--once` 每轮必扫）；已删除表的遗留对象需人工/生命周期回收 |
 | 写入后索引维护失败 | 统一维护追平失败或索引配置非法；数据提交已经成功 | 查看维护进程/子进程日志与退避、队列/租约状态；修复配置后重试 `build_text_index()`；确认 `pg_endpoint`/ES 网关 executor 为 `local` 或 `external`；`off` 表需显式构建；期间 SQL 按 pending-tail/精确扫描返回正确结果，Python 有序 scan 与 Daft 需等维护恢复追平（或显式构建）才能看到未覆盖的新文件 |
 | CDC 删除后仍能命中旧结果，或快路径未生效 | 表使用旧 `cdc_change_column`，或索引由其他 CDC change column 构建，或增量证明失效 | 使用 `lakesoul_cdc_change_column`；修改属性后等待统一维护重建或执行 `build_text_index(rebuild=True)`；确认 CDC base 证明与 mutation 链完整；全删除后应看到覆盖空 split |
 | SQL 查询未走快路径 | 查询形状不在快路径范围（残余谓词、非 `text_score` 排序、仅过滤 pending bucket、深分页、分区表） | 移除残余谓词或改写为索引可证明的形状；服务端为 SQL/`pg_endpoint` 时再检查 pending-tail/宽投影条件 |

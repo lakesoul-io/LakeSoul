@@ -275,8 +275,15 @@ pub fn bm25_scores_with_terms(
             let Some(frequency) = frequencies.get(term.as_str()).copied() else {
                 continue;
             };
+            let doc_freq = stats.doc_freq.get(term).copied().unwrap_or(0);
+            // A term absent from the corpus statistics cannot contribute an
+            // IDF.  Skipping it matches Tantivy's `Bm25Weight` and keeps the
+            // exact fallback aligned with the index-compatible scorer.
+            if doc_freq == 0 || stats.num_docs < doc_freq {
+                continue;
+            }
             matched = true;
-            let doc_freq = stats.doc_freq.get(term).copied().unwrap_or(0) as f64;
+            let doc_freq = doc_freq as f64;
             let idf = (1.0 + (num_docs - doc_freq + 0.5) / (doc_freq + 0.5)).ln();
             let frequency = frequency as f64;
             let denominator =
@@ -308,6 +315,9 @@ pub fn bm25_scores_like_tantivy(
     query: &str,
     stats: &CorpusStats,
 ) -> Result<HashMap<u64, f32>> {
+    if !is_plain_query(query) {
+        return Ok(HashMap::new());
+    }
     let terms = query_terms(config, query)?;
     bm25_scores_with_terms_like_tantivy(config, rows, &terms, stats)
 }
@@ -589,6 +599,39 @@ mod tests {
             bm25_scores(&config(), &rows, "\"apple pie\"", &stats)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn tantivy_compatible_scores_skip_syntax_and_missing_terms() {
+        let stats = CorpusStats {
+            num_docs: 1,
+            total_tokens: 2,
+            doc_freq: HashMap::from([("apple".to_string(), 1)]),
+        };
+        let rows = vec![(1u64, Some("apple pie".to_string()))];
+        assert!(
+            bm25_scores_like_tantivy(&config(), &rows, "\"apple pie\"", &stats)
+                .unwrap()
+                .is_empty(),
+            "explicit syntax must keep Tantivy's parser, not global scoring"
+        );
+        let empty_stats = CorpusStats {
+            num_docs: 1,
+            total_tokens: 2,
+            doc_freq: HashMap::new(),
+        };
+        assert!(
+            bm25_scores(&config(), &rows, "apple", &empty_stats)
+                .unwrap()
+                .is_empty(),
+            "a term missing from the corpus statistics has no IDF"
+        );
+        assert!(
+            bm25_scores_like_tantivy(&config(), &rows, "apple", &empty_stats)
+                .unwrap()
+                .is_empty(),
+            "exact and index-compatible scoring must agree on missing terms"
         );
     }
 

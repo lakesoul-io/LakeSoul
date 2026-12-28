@@ -247,9 +247,12 @@ writers need more parallelism.  Other knobs:
   the gateway uses a sibling `lakesoul` next to its executable, then `PATH`.
   The local child inherits the gateway's `LAKESOUL_PG_*` metadata environment,
   and the `[lakesoul]` warehouse/endpoint/S3 settings are forwarded to it as
-  `LAKESOUL_WAREHOUSE` / `AWS_*`. The legacy `index_build_interval_secs` key is
-  accepted for configuration compatibility and ignored; scheduling is owned by
-  the unified runner.
+  `LAKESOUL_WAREHOUSE` / `AWS_*`. Under RBAC, the `local` child or the external
+  runner must connect as the metadata table owner so automatic text catch-up can
+  consume the owner-only `public.text_maintenance_queue`; a `BYPASSRLS` service
+  role can publish vector metadata but not consume that queue. The legacy
+  `index_build_interval_secs` key is accepted for configuration compatibility
+  and ignored; scheduling is owned by the unified runner.
 - **Per-phase timings** — start the gateway with
   `LAKESOUL_ES_GATEWAY_TIMING=1` and
   `RUST_LOG=lakesoul_es_gateway::timing=info` to log write

@@ -838,7 +838,7 @@ async fn text_index_compacts_drifted_shards() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_cdc_empty_text_update_stays_pending_and_catches_up() {
+async fn non_cdc_empty_text_update_publishes_coverage_split_and_catches_up() {
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
     let table_name = "text_search_non_cdc_empty_pending";
     let _ = client.drop_table(table_name, "default").await;
@@ -869,25 +869,46 @@ async fn non_cdc_empty_text_update_stays_pending_and_catches_up() {
     assert!(catch_up_text_index(&client, table_name).await > 0);
     assert_eq!(split_count(table_name), 1);
 
-    // Updating a row to empty text produces no document, so the delta cannot
-    // publish a split.  It stays a pending tail: no empty split is added to
-    // the index, and queries must still hide the base document for key 3.
+    // Updating a row to empty text produces no document, but the delta still
+    // records the complete file coverage in an empty split.  Without that
+    // split the target would stay pending forever and retry with backoff.
     table.execute_upsert(batch(&[(3, "")])).await.unwrap();
-    assert_eq!(
-        catch_up_text_index(&client, table_name).await,
-        0,
-        "an empty-text-only delta has no split to publish"
+    assert!(
+        catch_up_text_index(&client, table_name).await > 0,
+        "an empty-text-only delta must publish a coverage-only split"
     );
     assert_eq!(
         split_count(table_name),
-        1,
-        "the pending empty update must not grow the index"
+        2,
+        "the coverage-only split makes the empty delta complete"
     );
     let view = latest_text_commit(&client, table_name).await;
-    assert_eq!(view.segments.len(), 1);
+    assert_eq!(view.segments.len(), 2);
     assert!(
-        view.mutation_head.is_none() && view.mutation_records == 0,
-        "no mutation chain is published without a split"
+        view.mutation_head.is_some() && view.mutation_records > 0,
+        "the empty delta must still record its superseded key in the mutation chain"
+    );
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let partition = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition.partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.is_caught_up() && health.pending_shards == 0,
+        "a coverage-only empty split must satisfy the health gate: {health:?}"
     );
 
     let ctx =
@@ -908,7 +929,7 @@ async fn non_cdc_empty_text_update_stays_pending_and_catches_up() {
         assert_eq!(
             query_ids(&ctx, &match_ids(term)).await,
             query_ids(&ctx, &exact_match_ids(term)).await,
-            "pending empty-text tail must hide superseded rows for '{term}'"
+            "coverage-only empty split must still hide superseded rows for '{term}'"
         );
     }
     assert!(
@@ -926,9 +947,9 @@ async fn non_cdc_empty_text_update_stays_pending_and_catches_up() {
         .await
         .unwrap();
     assert!(catch_up_text_index(&client, table_name).await > 0);
-    assert_eq!(split_count(table_name), 2);
+    assert_eq!(split_count(table_name), 3);
     let view = latest_text_commit(&client, table_name).await;
-    assert_eq!(view.segments.len(), 2);
+    assert_eq!(view.segments.len(), 3);
     let active = client
         .get_data_files_by_table_name(table_name, "default")
         .await
@@ -978,7 +999,7 @@ async fn non_cdc_empty_text_update_stays_pending_and_catches_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
+async fn non_cdc_mutation_prefix_empty_text_delta_stays_query_ready() {
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
     let table_name = "text_search_non_cdc_mutation_empty_tail";
     let _ = client.drop_table(table_name, "default").await;
@@ -1023,37 +1044,39 @@ async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
     assert_eq!(view.segments.len(), 2);
     assert!(view.mutation_head.is_some() && view.mutation_records > 0);
 
-    // An empty-text-only update stays pending: no split is written, so the
-    // mutation-backed prefix must still be proven over its covered files for
-    // the pending-tail hybrid path.
+    // An empty-text-only update publishes a coverage-only empty split plus
+    // mutation keys, so the target catches up instead of leaving the active
+    // file pending forever.
     table.execute_upsert(batch(&[(3, "")])).await.unwrap();
-    assert_eq!(catch_up_text_index(&client, table_name).await, 0);
+    assert!(catch_up_text_index(&client, table_name).await > 0);
     assert_eq!(
         split_count(table_name),
-        2,
-        "the pending empty update must not grow the index"
+        3,
+        "the empty update must publish a coverage-only split"
     );
+    let updated = latest_text_commit(&client, table_name).await;
+    assert_eq!(updated.segments.len(), 3);
+    assert_eq!(updated.segments[2].num_docs, 0);
+    assert!(updated.mutation_records > view.mutation_records);
     let active = client
         .get_data_files_by_table_name(table_name, "default")
         .await
         .unwrap();
-    let pending = lakesoul_common::index::pending_shard_files(&active, &view.segments);
-    let covered: Vec<String> = active
-        .iter()
-        .filter(|file| !pending.contains(*file))
-        .cloned()
-        .collect();
-    assert_eq!(pending.len(), 1);
+    let pending = lakesoul_common::index::pending_shard_files(&active, &updated.segments);
+    assert!(
+        pending.is_empty(),
+        "the coverage-only empty split must cover every active file"
+    );
     assert!(
         lakesoul_text::text_mutation_incremental_ready(
-            &view.segments,
-            &covered,
+            &updated.segments,
+            &active,
             None,
-            view.mutation_head.as_deref(),
-            view.mutation_records,
-            view.version,
+            updated.mutation_head.as_deref(),
+            updated.mutation_records,
+            updated.version,
         ),
-        "the mutation-backed prefix must be proven over its covered files"
+        "the mutation-backed prefix must remain proven after the empty delta"
     );
 
     let ctx =
@@ -1074,7 +1097,7 @@ async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
         assert_eq!(
             query_ids(&ctx, &match_ids(term)).await,
             query_ids(&ctx, &exact_match_ids(term)).await,
-            "pending empty-text tail over a mutation prefix must hide stale rows for '{term}'"
+            "the empty-text delta over a mutation prefix must hide stale rows for '{term}'"
         );
     }
     assert_eq!(query_ids(&ctx, &match_ids("apple")).await, vec![1]);
@@ -1102,7 +1125,7 @@ async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
         assert_eq!(
             query_ids_in_order(&ctx, &ordered(term)).await,
             query_ids_in_order(&ctx, &exact_ordered(term)).await,
-            "pending mutation prefix ordering must match exact ranking for '{term}'"
+            "mutation prefix ordering must match exact ranking for '{term}'"
         );
     }
     // Wide projections materialise full rows from the mutation-backed prefix
@@ -1123,7 +1146,7 @@ async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
         assert_eq!(
             query_id_bodies(&ctx, &wide(term)).await,
             query_id_bodies(&ctx, &exact_wide(term)).await,
-            "pending mutation prefix wide results must match exact rows for '{term}'"
+            "mutation prefix wide results must match exact rows for '{term}'"
         );
     }
     assert_eq!(
@@ -1132,8 +1155,8 @@ async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
         "the stale base body must be replaced by the latest body"
     );
 
-    // A later non-empty write catches up the empty pending file together with
-    // the new row, and the chain covers every active file again.
+    // A later non-empty write appends another delta and the chain still covers
+    // every active file.
     table
         .execute_upsert(batch(&[(6, "newterm six")]))
         .await
@@ -1144,7 +1167,7 @@ async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
         .get_data_files_by_table_name(table_name, "default")
         .await
         .unwrap();
-    assert_eq!(view.segments.len(), 3);
+    assert_eq!(view.segments.len(), 4);
     assert!(
         lakesoul_text::text_mutation_incremental_ready(
             &view.segments,
@@ -1154,7 +1177,7 @@ async fn non_cdc_mutation_prefix_with_empty_pending_tail_stays_query_ready() {
             view.mutation_records,
             view.version,
         ),
-        "catch-up must cover the base, the mutation delta, and both pending files"
+        "catch-up must cover the base, mutation delta, empty coverage split, and new row"
     );
     assert_eq!(
         query_ids(&ctx, &match_ids("newterm")).await,
@@ -1998,8 +2021,11 @@ async fn text_target_health_tracks_coverage_and_analyzer_changes() {
     .await
     .unwrap();
     assert!(
-        unknown_partition.configured && !unknown_partition.partition_present,
-        "a removed partition is reported as absent: {unknown_partition:?}"
+        unknown_partition.configured
+            && unknown_partition.partition_expected
+            && !unknown_partition.partition_present
+            && !unknown_partition.is_caught_up(),
+        "a removed concrete partition must not be reported caught up: {unknown_partition:?}"
     );
 
     let _ = client.drop_table(table_name, "default").await;
@@ -4688,10 +4714,9 @@ async fn append_only_tail_hybrid_matches_exact_ranking_and_tail_updates_use_touc
 
     // Tail touched-set: updating indexed keys in the tail no longer rejects
     // the hybrid.  The prefix collector excludes every tail-touched PK before
-    // top-k truncation, the exact tail supplies the current versions, and both
-    // sides use inclusive global statistics.  The visible match *set* must
-    // equal the exact MOR scan; ordering may drift because the old prefix
-    // documents still count in inclusive statistics (design §5.3/§5.7.2).
+    // top-k truncation, the exact tail supplies the current versions, and the
+    // global statistics exclude those superseded prefix documents as well, so
+    // both order and scores must match the exact MOR scan.
     table
         .execute_upsert(batch(&[(1, "cherry"), (2, "apple banana apple apple")]))
         .await
@@ -4725,20 +4750,18 @@ async fn append_only_tail_hybrid_matches_exact_ranking_and_tail_updates_use_touc
             "touched-set hybrid match set must equal the exact visible rows for '{term}'"
         );
     }
-    // With inclusive statistics the old prefix documents still contribute to
-    // N/tokens/df, so the ranking of the two-term query differs from the live
-    // exact fallback: inclusive scores id6 (shorter document) first, while the
-    // live fallback keeps id2/id7 ahead of it.  Lock both sides of that
-    // documented boundary: the stale prefix version of id1/id2 must never
-    // appear, and the inclusive ranking is deterministic.
+    // The prefix must drop tail-touched keys from its live statistics, since
+    // the exact tail supplies them; otherwise the updated row's stale prefix
+    // document would be counted twice and id6 would rank too high.  With
+    // exclusion-aware statistics the hybrid and live exact fallback must agree.
     let hybrid_apple_banana =
         query_ids_in_order(&ctx, &hybrid_ordered("apple banana", 3)).await;
     let exact_apple_banana =
         query_ids_in_order(&ctx, &exact_ordered("apple banana", 3)).await;
     assert_eq!(
         hybrid_apple_banana,
-        vec![6, 2, 7],
-        "inclusive prefix+tail statistics rank the short updated document first"
+        vec![2, 7, 6],
+        "prefix+tail statistics count every live tail row exactly once"
     );
     assert_eq!(
         exact_apple_banana,
@@ -4859,7 +4882,7 @@ async fn append_only_tail_hybrid_matches_exact_ranking_and_tail_updates_use_touc
     assert_eq!(
         query_ids_in_order(&ctx, &hybrid_ordered("cherry", 10)).await,
         vec![1, 9],
-        "touched cherry rows keep their PK order under inclusive statistics"
+        "touched cherry rows keep their PK order under live statistics"
     );
 
     // Wide projection with the score exposed still ranks through the narrow
@@ -5488,8 +5511,8 @@ async fn multi_split_prefix_append_only_tail_hybrid_matches_exact_ranking() {
              order by id limit 30"
         )
     };
-    // The visible match sets cover every matching row, so they are independent
-    // of the inclusive-statistics ranking drift and must equal the exact scan.
+    // The visible match sets cover every matching row and the live statistics
+    // exclude tail-touched prefix copies, so they must equal the exact scan.
     for term in ["apple banana", "apple", "banana", "cherry"] {
         let hybrid = query_ids(&ctx, &full_set(term)).await;
         let exact = query_ids(&ctx, &exact_set(term)).await;
@@ -5626,9 +5649,9 @@ async fn multi_split_prefix_append_only_tail_hybrid_matches_exact_ranking() {
     // pending overlapping tail.  r22 extends the touched-set exclusions to
     // non-clean full-row prefixes as well: the prefix reader reads the active
     // files with the tail-touched PK excluded, and the exact tail scan supplies
-    // the current version.  Match sets (all matches, order by id) and current
-    // bodies must still equal the exact visible rows; inclusive statistics may
-    // only affect ordering as before.
+    // the current version.  Match sets (all matches, order by id), current
+    // bodies, and live-statistics ranking must still equal the exact visible
+    // rows.
     table.execute_upsert(batch(&[(1, "date")])).await.unwrap();
     assert_eq!(split_count(table_name), 3);
     let mut wide_apple = query_id_bodies(&ctx, &wide_sql("apple", 200)).await;
@@ -9556,14 +9579,13 @@ async fn cdc_incremental_live_stats_match_exact_ranking() {
             .collect::<Vec<_>>(),
     );
     table.execute_upsert(update_batch).await.unwrap();
-    // While the update is pending, the base prefix is still scored with its
-    // inclusive statistics (which include the superseded long rows) even
-    // though those rows are hidden from the candidate set.  The inflated
-    // average length currently favours the longer live row.
+    // While the update is pending, the prefix statistics exclude the keys
+    // touched by the tail, so the superseded long rows no longer inflate the
+    // average length and the live rows rank exactly as the exact fallback.
     assert_eq!(
         query_ids_in_order(&ctx, &ordered(2)).await,
-        vec![1, 2],
-        "pending base-prefix scoring uses inclusive statistics"
+        vec![2, 1],
+        "pending base-prefix scoring uses live, tail-excluded statistics"
     );
     assert!(catch_up_text_index(&client, table_name).await > 0);
     assert_eq!(split_count(table_name), 2);
@@ -10278,10 +10300,9 @@ async fn assert_cdc_hybrid_strict_ranking(
 /// tie drift; this test pins the total order and scores:
 /// - pure mutation window (caught-up 2-split and 3-split commits): exact
 ///   equality with the live exact fallback (same order and scores);
-/// - pending tail: inclusive statistics (prefix physical + tail visible) are
-///   pinned to the documented BM25 model, and the allowed drift from the live
-///   exact fallback is asserted explicitly, while current bodies and the exact
-///   live match set are required.
+/// - pending tail: prefix live statistics exclude the keys touched by the tail,
+///   so the pending hybrid has the same live order and scores as the exact
+///   fallback, while current bodies and the exact live match set are required.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cdc_incremental_pending_tail_hybrid_matches_exact_ranking_and_scores() {
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
@@ -10406,18 +10427,17 @@ async fn cdc_incremental_pending_tail_hybrid_matches_exact_ranking_and_scores() 
         "pending tail must not add splits"
     );
 
-    // Pending-tail contract: the prefix keeps its live physical documents
-    // (including old versions of keys updated/deleted by the pending tail) and
-    // the tail adds its visible current rows, so the shared BM25 statistics are
-    // inclusive.  Scores are therefore expected to differ from the live exact
-    // fallback; the match set, the current bodies and the inclusive ranking
-    // formula are still exact.
+    // Pending-tail contract: prefix live statistics exclude every key touched
+    // by the pending tail, and the tail contributes its current rows.  Scores
+    // and order therefore equal the live exact fallback while the match set and
+    // current bodies remain exact.
     for term in terms {
         assert_eq!(
             query_ids(&ctx, &ordered(term, 10)).await,
             query_ids(&ctx, &exact_ordered(term, 10)).await,
             "pending hybrid must return the exact current match set for '{term}'"
         );
+        assert_cdc_hybrid_strict_ranking(&ctx, &base, term).await;
     }
     assert!(
         query_ids(&ctx, &ordered("date", 10)).await.is_empty(),
@@ -10427,22 +10447,7 @@ async fn cdc_incremental_pending_tail_hybrid_matches_exact_ranking_and_scores() 
         query_ids(&ctx, &ordered("banana", 10)).await.is_empty(),
         "a base row updated to empty text must be suppressed by the pending hybrid"
     );
-    // Inclusive model for `apple` while the tail is pending: prefix live
-    // N=9/tokens=24, tail visible N=4/tokens=19, merged N=13/tokens=43,
-    // df(apple)=12 -> idf=ln(1.12); current rows have (tf, dl):
-    // 9:(7,7), 3:(6,6), 2:(5,5), 11:(3,3), 12:(2,3), 10:(1,1), 1:(1,2), 6:(1,4).
-    // Order and values are pinned so a stats change in the pending path cannot
-    // slip through as "set equality is still correct".
-    let pending_apple: [(u64, f32); 8] = [
-        (9, 0.1896065),
-        (3, 0.1885821),
-        (2, 0.1871664),
-        (11, 0.1817101),
-        (12, 0.1600133),
-        (10, 0.1585931),
-        (1, 0.1351941),
-        (6, 0.1043904),
-    ];
+    let pending_apple_order: [u64; 8] = [9, 3, 2, 11, 12, 10, 1, 6];
     let indexed_apple = query_id_scores(
         &ctx,
         &format!(
@@ -10453,17 +10458,9 @@ async fn cdc_incremental_pending_tail_hybrid_matches_exact_ranking_and_scores() 
     .await;
     assert_eq!(
         indexed_apple.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        pending_apple.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        "pending hybrid must follow the inclusive-statistics ranking for apple"
+        pending_apple_order,
+        "pending hybrid must follow the live BM25 ranking for apple"
     );
-    for ((id, got), (want_id, want)) in indexed_apple.iter().zip(pending_apple.iter()) {
-        assert_eq!(id, want_id);
-        assert!(
-            (got - want).abs() <= 2e-3,
-            "pending hybrid inclusive BM25 score for id {id} must match the \
-             documented model: got {got}, want {want}"
-        );
-    }
     let mut unique_ids: Vec<u64> = indexed_apple.iter().map(|(id, _)| *id).collect();
     unique_ids.sort_unstable();
     unique_ids.dedup();
@@ -10476,30 +10473,14 @@ async fn cdc_incremental_pending_tail_hybrid_matches_exact_ranking_and_scores() 
         indexed_apple.iter().all(|(id, _)| !matches!(id, 4 | 7 | 8)),
         "pending hybrid must never rank stale/deleted/suppressed keys: {indexed_apple:?}"
     );
-    // The exact live fallback scores the same physical state with live
-    // statistics (N=9/tokens=32), so id 9 is 0.2759 there versus 0.1896 in the
-    // pending hybrid.  Pin this documented inclusive drift explicitly.
-    let exact_apple = query_id_scores(
-        &ctx,
-        &format!(
-            "select id, text_score(body, 'apple') as score from {base} \
-             where text_match(body, 'apple') and id >= 1 order by score desc limit 10"
-        ),
-    )
-    .await;
-    let exact_id9 = exact_apple.iter().find(|(id, _)| *id == 9).unwrap().1;
     let pending_id9 = indexed_apple.iter().find(|(id, _)| *id == 9).unwrap().1;
     assert!(
-        (exact_id9 - 0.2758847).abs() <= 2e-3,
-        "exact live score for id 9 should be 0.2759, got {exact_id9}"
+        (pending_id9 - 0.2758847).abs() <= 2e-3,
+        "pending hybrid live score for id 9 must match the exact fallback: \
+         got {pending_id9}"
     );
-    assert!(
-        exact_id9 - pending_id9 > 0.05,
-        "pending inclusive score for id 9 should be clearly below live exact: \
-         pending {pending_id9}, exact {exact_id9}"
-    );
-    // Current tail bodies must surface for every pending return, in the
-    // pinned inclusive order.
+    // Current tail bodies must surface for every pending return, in the live
+    // BM25 order.
     let current_bodies: std::collections::BTreeMap<u64, &str> = [
         (1, "apricot apple"),
         (2, "apple apple apple apple apple"),
@@ -10514,16 +10495,16 @@ async fn cdc_incremental_pending_tail_hybrid_matches_exact_ranking_and_scores() 
     .collect();
     assert_eq!(
         query_rows_as_strings(&ctx, &wide_ordered("apple", 10)).await,
-        pending_apple
+        pending_apple_order
             .iter()
-            .map(|(id, _)| vec![id.to_string(), current_bodies[id].to_string()])
+            .map(|id| vec![id.to_string(), current_bodies[id].to_string()])
             .collect::<Vec<_>>(),
-        "pending hybrid must materialise current bodies in inclusive order"
+        "pending hybrid must materialise current bodies in live BM25 order"
     );
     assert_eq!(
         query_ids_in_order(&ctx, &ordered("orchard", 10)).await,
         vec![6, 12],
-        "pending hybrid must rank the current orchard rows by inclusive BM25"
+        "pending hybrid must rank the current orchard rows by live BM25"
     );
     for term in ["apple", "orchard", "apricot", "cherry"] {
         assert_eq!(
@@ -11939,6 +11920,169 @@ async fn cdc_delta_cas_conflict_cleans_orphan_mutation_sidecar_and_retries() {
     .unwrap();
     assert!(health.is_caught_up());
     assert_current(current.clone()).await;
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// A CDC delta whose publication fence rejects the commit because the text
+/// maintenance claim was lost must clean up the split and mutation sidecar
+/// written for that attempt.  The old commit stays queryable and the retry
+/// publishes normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_delta_lost_claim_cleans_orphan_mutation_sidecar_and_retries() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_io::index::prefix::shard_index_prefix;
+    use lakesoul_metadata::text_maintenance::{TEXT_INDEX_EPOCH, TextMaintenanceRequest};
+    use std::collections::HashMap;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_cdc_delta_lost_claim";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let configs = text_configs_with_management("auto", 1.0);
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &configs,
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple base", "insert"),
+            (2, "banana base", "insert"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(split_count(table_name), 1);
+    assert_eq!(mutation_sidecar_count(table_name), 0);
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    table
+        .execute_upsert(cdc_batch(&[
+            (1, "apple updated", "update"),
+            (3, "cherry new", "insert"),
+        ]))
+        .await
+        .unwrap();
+    let partition = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let all_files = client
+        .get_data_files_of_single_partition(&partition)
+        .await
+        .unwrap();
+    let prefix = shard_index_prefix(&all_files, IndexKind::Text, "body");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+
+    // The maintenance worker's path carries a claim into publication; this is
+    // the fence that returns TextMaintenanceClaimLost.
+    client
+        .ensure_text_maintenance(
+            &TextMaintenanceRequest::new(
+                &table_info.table_id,
+                &partition.partition_desc,
+                "body",
+                partition.version,
+                TEXT_INDEX_EPOCH,
+                0,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let claim = client
+        .claim_text_maintenance(
+            "text-claim-test",
+            Some(&table_info.table_id),
+            1,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("queued text target must be claimable");
+
+    let pending: HashMap<_, _> =
+        crate::index::build::group_files_by_shard(&all_files, IndexKind::Text, "body")
+            .into_iter()
+            .map(|(prefix, files)| (prefix, (files, 0)))
+            .collect();
+    let primary_keys = vec!["id".to_string()];
+    let object_store_options = HashMap::new();
+    crate::text_index::test_faults::fail_next_text_delta_claims(table_name, 1);
+    let error = crate::text_index::auto_build_text_index_claimed(
+        &configs,
+        &primary_keys,
+        &object_store_options,
+        &pending,
+        Some(&all_files),
+        Some("op"),
+        &catalog,
+        claim.clone(),
+        None,
+    )
+    .await
+    .expect_err("the injected claim loss must fail this maintenance round");
+    let message = error.to_string();
+    assert!(
+        message.contains("failed to commit CDC text delta"),
+        "unexpected claim-loss message: {message}"
+    );
+    assert!(
+        message.contains("text maintenance publication claim expired or was replaced"),
+        "unexpected claim-loss cause: {message}"
+    );
+
+    assert_eq!(
+        mutation_sidecar_count(table_name),
+        0,
+        "the sidecar written for the lost claim must be removed"
+    );
+    assert_eq!(split_count(table_name), 1);
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.version, 1);
+    assert_eq!(view.segments.len(), 1);
+    assert!(view.mutation_head.is_none() && view.mutation_records == 0);
+
+    let built = crate::text_index::auto_build_text_index_claimed(
+        &configs,
+        &primary_keys,
+        &object_store_options,
+        &pending,
+        Some(&all_files),
+        Some("op"),
+        &catalog,
+        claim,
+        None,
+    )
+    .await
+    .expect("retrying with the live claim must publish");
+    assert!(built > 0);
+    assert_eq!(split_count(table_name), 2);
+    assert_eq!(mutation_sidecar_count(table_name), 1);
+    let view = catalog.resolve(&prefix).await.unwrap().unwrap();
+    assert_eq!(view.version, 2);
+    assert_eq!(view.mutation_records, 1);
+    assert_eq!(view.segments.len(), 2);
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
@@ -13903,6 +14047,336 @@ async fn non_cdc_data_compaction_keeps_queries_exact_and_reindexes() {
             "score-ordered query must match exact after reindex for '{term}'"
         );
     }
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// The planner removes the relevance Sort once it sees the text-search shape.
+/// If the executor then refuses to build a text execution plan, the scan must
+/// not fall back to file order: ordered text queries need an explicit error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_text_search_without_declared_index_errors_instead_of_unordered() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_ordered_without_index";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    crate::tests::create_table(client.clone(), table_name, builder.build())
+        .await
+        .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let error = ctx
+        .sql(&format!(
+            "select id from {base} where text_match(body, 'apple') \
+             order by text_score(body, 'apple') desc limit 5"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .expect_err("ordered text search without an index must not run unordered");
+    assert!(
+        error.to_string().contains("text index is unavailable"),
+        "unexpected error: {error}"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// An ordered text query against an indexed table with no active files must
+/// return zero rows. The planner has already removed the relevance Sort, so
+/// this path must produce an empty plan rather than fall back and fail the
+/// ordered-scan guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_text_search_on_empty_table_returns_no_rows() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_ordered_empty";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
+    let base = format!("\"lakesoul\".default.{table_name}");
+    let batches = ctx
+        .sql(&format!(
+            "select id from {base} where text_match(body, 'apple') \
+             order by text_score(body, 'apple') desc limit 5"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .expect("an empty indexed table must return an empty result, not an error");
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        0
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// Text DDL must resolve shards through the partition-first layout.  A drop
+/// that only matched `{table}/_text_index/` would leave partitioned shards and
+/// their objects behind, and a re-declaration would never clear their
+/// tombstones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_and_redeclare_partitioned_text_index_tracks_partition_first_shards() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_text::TextSplitEntry;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_search_partitioned_drop_redeclare";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(cdc_text_partitioned_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_range_partitions(vec!["dt".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(cdc_partitioned_batch(&[
+            (1, "apple one", "insert", "2026-01-01"),
+            (2, "banana one", "insert", "2026-01-01"),
+            (3, "apple two", "insert", "2026-01-02"),
+            (4, "cherry two", "insert", "2026-01-02"),
+        ]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    let before = catalog
+        .list_shards_under(&table_info.table_path)
+        .await
+        .unwrap();
+    assert_eq!(
+        before.len(),
+        2,
+        "expected one shard per range partition: {before:?}"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|prefix| { prefix.contains("/dt=2026-01-01/_text_index/body/") }),
+        "the index must be partition-first: {before:?}"
+    );
+
+    let report = crate::text_index::drop_text_index_for_table(
+        &client,
+        &table_info,
+        &std::collections::HashMap::new(),
+        crate::text_index::DropTextIndexOptions {
+            columns: vec!["body".to_string()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.shards_dropped, before.len());
+    assert!(report.declaration_removed);
+    assert!(
+        catalog
+            .list_shards_under(&table_info.table_path)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let tombstones = catalog
+        .list_dropped_under(&table_info.table_path)
+        .await
+        .unwrap();
+    assert_eq!(tombstones.len(), before.len(), "{tombstones:?}");
+    let dropped_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::text_index::parse_text_index_from_table_properties(
+            &dropped_info.properties
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    crate::text_index::declare_text_index_for_table(
+        &client,
+        &dropped_info,
+        text_configs(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        catalog
+            .list_dropped_under(&table_info.table_path)
+            .await
+            .unwrap()
+            .is_empty(),
+        "re-declaration must clear the drop tombstones"
+    );
+    let redeclared_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        crate::text_index::parse_text_index_from_table_properties(
+            &redeclared_info.properties
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    assert_eq!(
+        catalog
+            .list_shards_under(&table_info.table_path)
+            .await
+            .unwrap()
+            .len(),
+        before.len()
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// A text commit that cannot be resolved must make its shard pending.  Before
+/// this regression test, `pending_for_text_column` skipped the shard, so the
+/// health gate reported the target caught up and maintenance never retried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreadable_text_commit_is_pending_not_caught_up() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_metadata::QueryType;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_target_health_unreadable_commit";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let prefix = catalog
+        .list_shards_under(&table_info.table_path)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("indexed text shard");
+    {
+        let pool = client.pooled_client().lock().await.clone();
+        let row = pool
+            .query_opt(
+                "select shard_id from index_shard \
+                 where kind = $1 and index_prefix = $2",
+                QueryType::RO,
+                &[&IndexKind::Text.as_str(), &prefix],
+            )
+            .await
+            .unwrap()
+            .expect("text shard row");
+        let shard_id: i64 = row.get(0);
+        pool.execute(
+            "update index_commit set segments = '{\"broken\": true}'::jsonb \
+             where shard_id = $1",
+            QueryType::RW,
+            &[&shard_id],
+        )
+        .await
+        .unwrap();
+    }
+
+    let partition = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition.partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.pending_shards > 0 && health.pending_files > 0,
+        "an unreadable commit must keep its files pending: {health:?}"
+    );
+    assert!(
+        !health.is_caught_up(),
+        "an unreadable commit must not satisfy the health gate: {health:?}"
+    );
 
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);

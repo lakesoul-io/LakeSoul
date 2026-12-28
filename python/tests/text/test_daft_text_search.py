@@ -350,6 +350,24 @@ def test_daft_write_is_deferred_and_explicit_maintenance_catches_up() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+def test_text_search_rejects_uncovered_pending_files() -> None:
+    """Python/Daft scans fail instead of returning a partial pending-tail view."""
+    from lakesoul.daft import text_search
+
+    table, table_path = _create_table("text_daft_pending_tail")
+    try:
+        _write(table, ROWS)
+        # Commit data only: active files now include a file that no text shard
+        # covers.  The SQL executor would scan that tail exactly; the native
+        # reader has no hybrid path, so it must fail rather than hide rows.
+        table.write_arrow(_rows_table([(6, "A new quick fox appears")]))
+        with pytest.raises(Exception, match="maintenance|pending-tail|does not cover"):
+            text_search(table, "fox", top_k=10).collect()
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
 def test_build_text_index_explicit() -> None:
     """The catalog build API publishes the index for an already committed write."""
     from lakesoul.daft import text_search

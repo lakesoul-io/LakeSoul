@@ -2242,13 +2242,16 @@ pub async fn execute_update(
             client.execute(&statement, &[&params[0]]).await
         }
         // Dropping all partitions removes the whole tree of index shards;
-        // the index data under the table path is gone with it.
+        // the index data under the table path is gone with it.  Text queue
+        // rows are removed by the owner-side partition-drop trigger, so a
+        // tenant dropping its own partition does not need owner-only queue
+        // privileges.
         DaoType::DeletePartitionInfoByTableId if params.len() == 1 => {
-            let result = client.execute(&statement, &[&params[0]]).await;
+            let count = client.execute(&statement, &[&params[0]]).await?;
             log_index_cleanup(
                 crate::index_catalog::clean_for_table_id(&client, &params[0]).await,
             );
-            result
+            Ok(count)
         }
         DaoType::DeleteDiscardCompressedFileByFilterCondition if params.len() == 3 => {
             client
@@ -2277,16 +2280,20 @@ pub async fn execute_update(
             transaction.commit().await?;
             Ok(count)
         }
-        // Dropping a partition removes its index shards.
+        // Dropping a partition removes its index shards.  The same
+        // owner-side partition-drop trigger removes its text queue row, so a
+        // tenant does not need privileges on the owner-only queue.
         DaoType::DeletePartitionInfoByTableIdAndPartitionDesc if params.len() == 2 => {
-            let result = client.execute(&statement, &[&params[0], &params[1]]).await;
+            let count = client
+                .execute(&statement, &[&params[0], &params[1]])
+                .await?;
             log_index_cleanup(
                 crate::index_catalog::clean_for_partition(
                     &client, &params[0], &params[1],
                 )
                 .await,
             );
-            result
+            Ok(count)
         }
         DaoType::UpdateTableInfoPropertiesById
         | DaoType::UpdateNamespacePropertiesByNamespace

@@ -1315,11 +1315,12 @@ begin
     end if;
 
     execute pg_catalog.format(
-        'lock table %I.index_source_snapshot, %I.maintenance_queue in access exclusive mode',
-        metadata_schema, metadata_schema);
+        'lock table %I.index_source_snapshot, %I.maintenance_queue, %I.text_maintenance_queue, %I.index_shard, %I.index_commit, %I.index_lease in access exclusive mode',
+        metadata_schema, metadata_schema, metadata_schema, metadata_schema, metadata_schema, metadata_schema);
 
     foreach object_name in array array[
-        'index_source_snapshot', 'maintenance_queue', 'maintenance_queue_lease_token_seq'
+        'index_source_snapshot', 'maintenance_queue', 'maintenance_queue_lease_token_seq',
+        'text_maintenance_queue', 'index_shard', 'index_commit', 'index_lease'
     ] loop
         expected_kind := case when object_name = 'maintenance_queue_lease_token_seq'
                               then 'S' else 'r' end;
@@ -2617,3 +2618,62 @@ create trigger vector_gc_partition_drop_retire
 revoke all on function public.vector_gc_drop_matches(text, text, text) from public;
 revoke all on function public.vector_gc_table_drop_guard() from public;
 revoke all on function public.vector_gc_partition_drop_guard() from public;
+
+-- Partition DDL runs in the caller's session, while the automatic text queue
+-- is owner-only.  This SECURITY DEFINER trigger removes the dropped
+-- partition's queue row in the same transaction, so a tenant can drop its own
+-- partition without queue privileges and a later partition with the same
+-- description cannot inherit a completed watermark.  A purge that removes
+-- only an old partition version keeps the row while another version is still
+-- live; only the final version clears the target.
+create or replace function public.text_maintenance_queue_partition_drop_guard()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog, public, pg_temp
+as $text_maintenance_queue_partition_drop_guard$
+begin
+    if pg_catalog.to_regclass('public.text_maintenance_queue') is not null then
+        delete from public.text_maintenance_queue
+         where table_id = old.table_id
+           and partition_desc = old.partition_desc
+           and not exists (
+               select 1
+                 from public.partition_info
+                where table_id = old.table_id
+                  and partition_desc = old.partition_desc
+           );
+    end if;
+    return old;
+end;
+$text_maintenance_queue_partition_drop_guard$;
+
+drop trigger if exists text_maintenance_queue_partition_drop on public.partition_info;
+create trigger text_maintenance_queue_partition_drop
+    after delete on public.partition_info
+    for each row execute function public.text_maintenance_queue_partition_drop_guard();
+
+revoke all on function public.text_maintenance_queue_partition_drop_guard() from public;
+
+-- The trigger deletes from the owner-only queue, so its definer must be the
+-- metadata owner even when a superuser installed the migration.
+do $text_maintenance_queue_partition_drop_owner$
+declare
+    metadata_schema name := pg_catalog.current_schema();
+    native_owner_name name;
+begin
+    select r.rolname into strict native_owner_name
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      join pg_catalog.pg_roles r on r.oid = c.relowner
+     where n.nspname = metadata_schema
+       and c.relname = 'table_info'
+       and c.relkind = 'r'
+       and c.relpersistence = 'p';
+    if current_user <> native_owner_name then
+        execute pg_catalog.format(
+            'alter function %I.text_maintenance_queue_partition_drop_guard() owner to %I',
+            metadata_schema, native_owner_name);
+    end if;
+end;
+$text_maintenance_queue_partition_drop_owner$;

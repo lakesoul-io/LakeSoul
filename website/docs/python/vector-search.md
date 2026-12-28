@@ -53,9 +53,11 @@ print(hits.to_pydict())
   128/256 for high-dimensional or recall-sensitive shards). Background maintenance is automatic: the
   write path commits only native LakeSoul data and a `lakesoul index_maintenance`
   worker publishes the index asynchronously (queries fall back to an exact scan
-  until the source proof is ready). In RBAC deployments the worker and explicit
-  rebuilds must connect as the metadata table owner or a `BYPASSRLS` service
-  role; see [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+  until the source proof is ready). In RBAC deployments explicit vector
+  rebuilds may run as the metadata table owner or a `BYPASSRLS` service role.
+  The unified worker also performs automatic text catch-up, which requires the
+  metadata table owner because `public.text_maintenance_queue` is owner-only;
+  see [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 - `table.search` returns an Arrow table ordered by distance. The default
   `rerank="index"` never reads the vector column; `rerank="exact"` re-ranks the
   candidates against the stored vectors. `table.search_batch` runs many queries

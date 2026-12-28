@@ -14,6 +14,8 @@ suffix="${suffix//[^a-zA-Z0-9_]/_}"
 migration_db="lakesoul_migration_${suffix}"
 fresh_db="lakesoul_fresh_${suffix}"
 rbac_first_db="lakesoul_rbac_first_${suffix}"
+migration_owner_db="lakesoul_migration_owner_${suffix}"
+migration_owner="lakesoul_migration_owner_role_${suffix}"
 work_dir="$(mktemp -d)"
 python_command="${PYTHON:-python3}"
 migration_runner=( "$python_command" script/metadata_migrate.py )
@@ -113,6 +115,35 @@ BEGIN
                'vector_gc_partition_drop_retire')
            AND NOT t.tgisinternal) <> 5 THEN
         RAISE EXCEPTION 'fresh meta_init.sql must install exactly the five expected vector GC triggers';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_proc p
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname = 'text_maintenance_queue_partition_drop_guard'
+           AND p.prokind = 'f'
+           AND p.pronargs = 0
+           AND p.prorettype = 'trigger'::pg_catalog.regtype
+           AND p.prosecdef
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql is missing the SECURITY DEFINER text queue partition-drop guard';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_trigger t
+          JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+         WHERE n.nspname = 'public'
+           AND c.relname = 'partition_info'
+           AND t.tgname = 'text_maintenance_queue_partition_drop'
+           AND p.proname = 'text_maintenance_queue_partition_drop_guard'
+           AND NOT t.tgisinternal
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql is missing text_maintenance_queue_partition_drop on partition_info';
     END IF;
 
     -- Table/partition drops retire registry rows through these SECURITY DEFINER
@@ -637,6 +668,9 @@ cleanup() {
   dropdb "${connection[@]}" --if-exists "$migration_db" >/dev/null 2>&1 || true
   dropdb "${connection[@]}" --if-exists "$fresh_db" >/dev/null 2>&1 || true
   dropdb "${connection[@]}" --if-exists "$rbac_first_db" >/dev/null 2>&1 || true
+  dropdb "${connection[@]}" --if-exists "$migration_owner_db" >/dev/null 2>&1 || true
+  psql "${connection[@]}" -d postgres -c \
+    "drop role if exists \"$migration_owner\"" >/dev/null 2>&1 || true
   rm -rf "$work_dir"
 }
 trap cleanup EXIT
@@ -649,12 +683,78 @@ fi
 git show "$baseline_tag:script/meta_init.sql" > "$work_dir/legacy.sql"
 createdb "${connection[@]}" "$migration_db"
 createdb "${connection[@]}" "$fresh_db"
+createdb "${connection[@]}" "$migration_owner_db"
 
 psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$migration_db" -f "$work_dir/legacy.sql" >/dev/null
 psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$migration_db" -c \
   "insert into namespace(namespace, properties, comment) values ('release_migration', '{\"source\":\"$baseline_tag\"}', 'preserve me');" >/dev/null
 "${migration_runner[@]}" migrate --database-url "$(database_url "$migration_db")"
 "${migration_runner[@]}" migrate --database-url "$(database_url "$migration_db")"
+
+# A superuser migration can run while table_info belongs to a different
+# application role.  Every vector/text metadata object created by the
+# migration must end up owned by that application role, including the
+# owner-only text queue.
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$migration_owner_db" \
+  -f "$work_dir/legacy.sql" >/dev/null
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d postgres \
+  -c "create role \"$migration_owner\" nologin nosuperuser nobypassrls" >/dev/null
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$migration_owner_db" \
+  -c "alter table public.table_info owner to \"$migration_owner\"" >/dev/null
+"${migration_runner[@]}" migrate \
+  --database-url "$(database_url "$migration_owner_db")"
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$migration_owner_db" >/dev/null <<'SQL'
+DO $migration_owner_transfer$
+DECLARE
+    native_owner oid;
+    wrong_owner text;
+BEGIN
+    SELECT c.relowner INTO native_owner
+      FROM pg_catalog.pg_class c
+     WHERE c.oid = 'public.table_info'::pg_catalog.regclass;
+    IF native_owner = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+        RAISE EXCEPTION 'test setup left table_info owned by the migration role';
+    END IF;
+
+    IF (SELECT count(*)
+          FROM pg_catalog.pg_class c
+         WHERE c.oid IN (
+             'public.index_source_snapshot'::pg_catalog.regclass,
+             'public.maintenance_queue'::pg_catalog.regclass,
+             'public.maintenance_queue_lease_token_seq'::pg_catalog.regclass,
+             'public.text_maintenance_queue'::pg_catalog.regclass,
+             'public.index_shard'::pg_catalog.regclass,
+             'public.index_commit'::pg_catalog.regclass,
+             'public.index_lease'::pg_catalog.regclass)) <> 7 THEN
+        RAISE EXCEPTION 'migration did not create all owner-scoped metadata objects';
+    END IF;
+
+    SELECT pg_catalog.pg_get_userbyid(c.relowner) INTO wrong_owner
+      FROM pg_catalog.pg_class c
+     WHERE c.oid IN (
+         'public.index_source_snapshot'::pg_catalog.regclass,
+         'public.maintenance_queue'::pg_catalog.regclass,
+         'public.maintenance_queue_lease_token_seq'::pg_catalog.regclass,
+         'public.text_maintenance_queue'::pg_catalog.regclass,
+         'public.index_shard'::pg_catalog.regclass,
+         'public.index_commit'::pg_catalog.regclass,
+         'public.index_lease'::pg_catalog.regclass)
+       AND c.relowner <> native_owner
+     LIMIT 1;
+    IF wrong_owner IS NOT NULL THEN
+        RAISE EXCEPTION 'migration left % owned by the migration role instead of table_info owner', wrong_owner;
+    END IF;
+
+    IF (SELECT c.relowner
+          FROM pg_catalog.pg_class c
+         WHERE c.oid = 'public.text_maintenance_queue'::pg_catalog.regclass)
+       <> native_owner THEN
+        RAISE EXCEPTION 'text_maintenance_queue was not transferred to the table_info owner';
+    END IF;
+END
+$migration_owner_transfer$;
+SQL
+
 psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$fresh_db" -f script/meta_init.sql >/dev/null
 # This is intentionally a meta_init.sql-only test: assert the schema objects
 # before the migration runner is ever pointed at this database.
@@ -1020,6 +1120,43 @@ BEGIN
     END IF;
 END
 $text_queue_acl$;
+SQL
+
+# A tenant that can drop its own partition must not need DELETE on the
+# owner-only text queue.  The partition-drop trigger removes the queue row in
+# the same transaction, and a recreated partition cannot inherit the old
+# watermark.
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$fresh_db" >/dev/null <<'SQL'
+BEGIN;
+INSERT INTO public.table_info (table_id, table_name, table_path, table_schema, properties, partitions, domain)
+VALUES ('text_queue_drop_rbac', 'text_queue_drop_rbac', '/tmp/text_queue_drop_rbac', '', '{}', '', 'public');
+INSERT INTO public.partition_info (table_id, partition_desc, version, commit_op, expression, domain)
+VALUES ('text_queue_drop_rbac', 'p1', 1, 'InsertCommit', '', 'public');
+INSERT INTO public.text_maintenance_queue (table_id, partition_desc, target)
+VALUES ('text_queue_drop_rbac', 'p1', 'text:body');
+
+SET LOCAL ROLE base_user_role;
+DELETE FROM public.partition_info
+ WHERE table_id = 'text_queue_drop_rbac' AND partition_desc = 'p1';
+RESET ROLE;
+
+DO $text_queue_drop_rbac$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM public.partition_info
+         WHERE table_id = 'text_queue_drop_rbac' AND partition_desc = 'p1'
+    ) THEN
+        RAISE EXCEPTION 'tenant did not drop the partition';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.text_maintenance_queue
+         WHERE table_id = 'text_queue_drop_rbac' AND partition_desc = 'p1'
+    ) THEN
+        RAISE EXCEPTION 'partition drop left the owner-only text queue row behind';
+    END IF;
+END
+$text_queue_drop_rbac$;
+ROLLBACK;
 SQL
 
 # RBAC-first ordering: meta_rbac_init.sql must tolerate the per-column text

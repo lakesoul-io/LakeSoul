@@ -175,10 +175,11 @@ where
 }
 
 async fn run_maintenance_async(args: MaintenanceArgs) -> Result<()> {
-    // Match `background_maintenance`: the long-running unified maintenance
-    // role must emit its startup/tick/warning logs so operators and e2e can
-    // observe it; `--once` keeps its stdout summary and logs to stderr.
+    // The long-running unified maintenance role must emit its startup/tick/
+    // warning logs so operators and e2e can observe it.  Keep those logs on
+    // stderr so `--once`'s stdout JSON report remains machine-readable.
     let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
@@ -1132,6 +1133,7 @@ async fn drain_text_claims(
 
 /// What the stored receipts say about the analyzer configuration that produced
 /// the target's existing index artifacts.
+#[derive(Debug, PartialEq, Eq)]
 enum PriorTextConfig {
     /// No previous catch-up receipt: this is the first build and there is no
     /// older index configuration to conflict with.
@@ -1147,28 +1149,82 @@ enum PriorTextConfig {
     Unknown,
 }
 
+/// A progress marker is also an ordering receipt.  Every marker the worker
+/// writes must carry the same timestamp field as a catch-up receipt so
+/// [`prior_text_config`] can tell which one is newest.
+fn text_progress_marker(phase: &str, column: &str, target: &str) -> Value {
+    serde_json::json!({
+        "phase": phase,
+        "column": column,
+        "target": target,
+        "built_at_unix_ms": unix_epoch_millis(),
+    })
+}
+
+fn unix_epoch_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
 fn prior_text_config(progress: &Value, current: &Value) -> PriorTextConfig {
     let Some(targets) = progress.get("targets").and_then(Value::as_object) else {
         return PriorTextConfig::FirstBuild;
     };
+    // A target's progress keeps up to eight historical receipts.  Only the
+    // newest receipt describes the configuration of the currently published
+    // index: older receipts are evidence of prior generations and must not
+    // force a rebuild forever after a legitimate configuration change.
     let mut saw_config = false;
     let mut saw_catchup = false;
-    for receipt in targets.values() {
+    let mut any_config_differs = false;
+    let mut newest: Option<(i64, &str, &serde_json::Map<String, Value>)> = None;
+    for (key, receipt) in targets {
         let Some(object) = receipt.as_object() else {
             continue;
         };
         if let Some(config) = object.get("text_config") {
             saw_config = true;
             if config != current {
-                return PriorTextConfig::Changed;
+                any_config_differs = true;
             }
         }
         if object.get("phase").and_then(Value::as_str) == Some("text_catchup") {
             saw_catchup = true;
         }
+        if let Some(timestamp) = object.get("built_at_unix_ms").and_then(Value::as_i64) {
+            let replace = newest.is_none_or(|(best_timestamp, best_key, _)| {
+                timestamp > best_timestamp
+                    || (timestamp == best_timestamp && key.as_str() > best_key)
+            });
+            if replace {
+                newest = Some((timestamp, key.as_str(), object));
+            }
+        }
     }
+    if let Some((_, _, newest)) = newest {
+        if newest.get("phase").and_then(Value::as_str) == Some("text_catchup") {
+            return match newest.get("text_config") {
+                Some(config) if config == current => PriorTextConfig::Matching,
+                Some(_) => PriorTextConfig::Changed,
+                None => PriorTextConfig::Unknown,
+            };
+        }
+        // The newest receipt is a removal marker, not a build receipt.  A
+        // re-created target starts from active files rather than inheriting an
+        // older generation's analyzer identity.
+        return PriorTextConfig::FirstBuild;
+    }
+    // Legacy receipts have no timestamp.  They cannot be ordered reliably, so
+    // compare all of them (the historical conservative behavior).  Once a
+    // timestamped receipt exists, only that receipt is authoritative above.
     if saw_config {
-        PriorTextConfig::Matching
+        if any_config_differs {
+            PriorTextConfig::Changed
+        } else {
+            PriorTextConfig::Matching
+        }
     } else if saw_catchup {
         PriorTextConfig::Unknown
     } else {
@@ -1215,8 +1271,25 @@ fn spawn_text_claim_heartbeat(
     )
 }
 
-/// Execute one claimed text target.  Returns the number of shards built.
+/// Execute one claimed text target.  Every failure path routes through
+/// `fail_text_maintenance`, including early errors before a build starts.
 async fn execute_text_claim(
+    meta: MetaDataClientRef,
+    object_store_options: SecretMap,
+    claim: TextMaintenanceClaim,
+) -> Result<usize> {
+    let result =
+        execute_text_claim_inner(Arc::clone(&meta), object_store_options, claim.clone())
+            .await;
+    if let Err(error) = &result {
+        let message = format!("{error}");
+        let _ = meta.fail_text_maintenance(&claim, &message).await;
+    }
+    result
+}
+
+/// Execute one claimed text target.  Returns the number of shards built.
+async fn execute_text_claim_inner(
     meta: MetaDataClientRef,
     object_store_options: SecretMap,
     claim: TextMaintenanceClaim,
@@ -1226,25 +1299,41 @@ async fn execute_text_claim(
         let _ = meta
             .record_text_maintenance_progress(
                 &claim,
-                &serde_json::json!({
-                    "phase": "table_removed",
-                    "column": column,
-                    "target": claim.target,
-                }),
+                &text_progress_marker("table_removed", &column, &claim.target),
             )
             .await;
         let _ = meta.complete_text_maintenance(&claim).await;
         return Ok(0);
     };
+    // `index_maintenance = off` is rechecked after the claim: a table can be
+    // switched off while a target is already running.  Release the claim
+    // without building or advancing the watermark, so re-enabling maintenance
+    // starts from a fresh reconciliation instead of publishing stale work.
+    if lakesoul_datafusion::index_maintenance::automatic_text_maintenance_disabled(
+        &table_info,
+    ) {
+        info!(
+            table_id = %claim.table_id,
+            partition = %claim.partition_desc,
+            target = %claim.target,
+            "automatic text maintenance was switched off; releasing the claim",
+        );
+        let _ = meta
+            .record_text_maintenance_progress(
+                &claim,
+                &text_progress_marker("maintenance_off", &column, &claim.target),
+            )
+            .await;
+        if !meta.release_text_maintenance(&claim).await? {
+            rootcause::bail!("text maintenance claim was lost before release");
+        }
+        return Ok(0);
+    }
     let Some(config) = text_target_config(&table_info, &column)? else {
         let _ = meta
             .record_text_maintenance_progress(
                 &claim,
-                &serde_json::json!({
-                    "phase": "target_removed",
-                    "column": column,
-                    "target": claim.target,
-                }),
+                &text_progress_marker("target_removed", &column, &claim.target),
             )
             .await;
         let _ = meta.complete_text_maintenance(&claim).await;
@@ -1281,6 +1370,8 @@ async fn execute_text_claim(
     let build_options = object_store_options;
     let build_column = column.clone();
     let build_partition = claim.partition_desc.clone();
+    let build_claim = claim.clone();
+    let build_cancelled = Some(Arc::clone(&lost));
     let build = tokio::task::spawn_blocking(move || -> Result<usize> {
         // Connections opened from the shared bb8 pool while this build runs
         // are driven by whichever runtime is current here. A per-build
@@ -1293,21 +1384,25 @@ async fn execute_text_claim(
         let built = lakesoul_io::session::GLOBAL_RUNTIME
             .block_on(async move {
                 if full_rebuild {
-                    lakesoul_datafusion::text_index::rebuild_text_index_target_for_table(
+                    lakesoul_datafusion::text_index::rebuild_text_index_target_for_table_with_claim(
                         build_meta.as_ref(),
                         &build_table,
                         &build_column,
                         &build_partition,
                         build_options,
+                        build_claim.clone(),
+                        build_cancelled.clone(),
                     )
                     .await
                 } else {
-                    lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                    lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_claim(
                         build_meta,
                         build_table,
                         build_options,
                         build_column,
                         build_partition,
+                        build_claim.clone(),
+                        build_cancelled.clone(),
                     )
                     .await
                     .map_err(|error| rootcause::report!("{error}"))
@@ -1321,17 +1416,11 @@ async fn execute_text_claim(
     heartbeat.abort();
     let built = match build {
         Ok(Ok(built)) => built,
-        Ok(Err(error)) | Err(error) => {
-            let message = format!("{error}");
-            let _ = meta.fail_text_maintenance(&claim, &message).await;
-            return Err(error);
-        }
+        Ok(Err(error)) | Err(error) => return Err(error),
     };
 
     if lost.load(Ordering::SeqCst) {
-        let message = "text maintenance claim lease expired during build";
-        let _ = meta.fail_text_maintenance(&claim, message).await;
-        rootcause::bail!("{message}");
+        rootcause::bail!("text maintenance claim lease expired during build");
     }
 
     let outcome: Result<usize> = async {
@@ -1378,10 +1467,7 @@ async fn execute_text_claim(
             "target": claim.target,
             "built_shards": built,
             "text_config": config,
-            "built_at_unix_ms": std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as i64)
-                .unwrap_or(0),
+            "built_at_unix_ms": unix_epoch_millis(),
         });
         if !meta
             .record_text_maintenance_progress(&claim, &receipt)
@@ -1422,5 +1508,85 @@ async fn execute_text_claim(
                 .await;
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod prior_text_config_tests {
+    use super::{PriorTextConfig, prior_text_config, text_progress_marker};
+    use serde_json::json;
+
+    #[test]
+    fn a_newer_matching_receipt_hides_older_configurations() {
+        let current = json!({"column": "body", "analyzers": [{"tokenizer": "jieba"}]});
+        let progress = json!({
+            "targets": {
+                "v1:e-1": {
+                    "phase": "text_catchup",
+                    "text_config": {"column": "body", "analyzers": [{"tokenizer": "default"}]},
+                    "built_at_unix_ms": 10
+                },
+                "v2:e-1": {
+                    "phase": "text_catchup",
+                    "text_config": current.clone(),
+                    "built_at_unix_ms": 20
+                }
+            }
+        });
+        assert_eq!(
+            prior_text_config(&progress, &current),
+            PriorTextConfig::Matching,
+            "older receipts must not force a rebuild after a config change"
+        );
+
+        let removed = json!({
+            "targets": {
+                "v2:e-1": {
+                    "phase": "text_catchup",
+                    "text_config": current.clone(),
+                    "built_at_unix_ms": 20
+                },
+                "v3:e-1": text_progress_marker(
+                    "target_removed", "body", "text:body"
+                )
+            }
+        });
+        assert_eq!(
+            prior_text_config(&removed, &current),
+            PriorTextConfig::FirstBuild,
+            "a newer removal marker starts a fresh generation"
+        );
+    }
+
+    #[test]
+    fn production_progress_markers_are_timestamped() {
+        for phase in ["table_removed", "maintenance_off", "target_removed"] {
+            let marker = text_progress_marker(phase, "body", "text:body");
+            assert_eq!(marker["phase"], phase);
+            assert!(
+                marker["built_at_unix_ms"]
+                    .as_i64()
+                    .is_some_and(|ms| ms > 20),
+                "the production marker builder must stamp {phase}: {marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_receipt_with_a_different_config_requires_a_rebuild() {
+        let current = json!({"column": "body", "analyzers": [{"tokenizer": "jieba"}]});
+        let progress = json!({
+            "targets": {
+                "v1:e-1": {
+                    "phase": "text_catchup",
+                    "text_config": {"column": "body", "analyzers": [{"tokenizer": "default"}]},
+                    "built_at_unix_ms": 20
+                }
+            }
+        });
+        assert_eq!(
+            prior_text_config(&progress, &current),
+            PriorTextConfig::Changed
+        );
     }
 }

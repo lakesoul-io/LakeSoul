@@ -126,7 +126,12 @@ when `rebuild=False`. See [PostgreSQL index DDL](../postgres/index-ddl.md) for
 - Text maintenance is claimed from `public.text_maintenance_queue`
   (`V4000001`, keyed by table, partition and text column) with leases and
   backoff; without the table, the worker falls back to the legacy deferred scan
-  and maintenance lease. Per-column shards build in parallel OS threads with a
+  and maintenance lease. In RBAC deployments the worker must connect as the
+  metadata table owner (or an equivalent owner role), because this queue is
+  owner-only; a `BYPASSRLS` service role can publish vector metadata but
+  cannot read or write the text queue. See
+  [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+  Per-column shards build in parallel OS threads with a
   bounded dynamic job count (two jobs for up to four shards, three for more;
   capped at the shard count; a single shard is serial). A shard's CAS conflict
   or panic is isolated and reported with the round's errors; other shards can
@@ -139,8 +144,12 @@ when `rebuild=False`. See [PostgreSQL index DDL](../postgres/index-ddl.md) for
   retrieval and corpus-wide rescoring. Explicit Tantivy syntax keeps per-shard
   local statistics.
 - Text GC sweeps run on every `--once` round and periodically in long-running
-  mode, skipping tables with `index_maintenance=off` or `gc_enabled=false` and
-  tables without active data files; a per-shard GC failure is logged and does
+  mode, skipping tables with `index_maintenance=off` or `gc_enabled=false`.
+  Candidate tables come from metadata and their shard prefixes from the index
+  catalog, so a table whose active data files were all removed (for example an
+  empty table after deleting or truncating all rows) is still swept. A dropped
+  table has no catalog rows left, so any remaining objects need object-store
+  lifecycle rules or manual cleanup. A per-shard GC failure is logged and does
   not stop the sweep.
 - A new index commit switches queries to the new split set; in-flight queries
   keep their resolved snapshot. The first open after a process restart pays

@@ -39,9 +39,11 @@ use lakesoul_io::index::IndexLease;
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::shard_index_prefix;
-use lakesoul_io::index::reader::read_shard_batches;
-use lakesoul_io::text::reader::collect_text_values;
-use lakesoul_io::text::search::{search_resolved_shard_with, shard_live_stats};
+use lakesoul_io::index::reader::{read_shard_batches, read_shard_batches_with_cdc};
+use lakesoul_io::text::reader::{collect_pk_ids, collect_text_values};
+use lakesoul_io::text::search::{
+    search_resolved_shard_with_excluded, shard_live_stats, shard_live_stats_excluding,
+};
 use lakesoul_io::vector::reader::extract_vector_batch;
 use lakesoul_io::vector::search::search_resolved_shard as search_vector_shard;
 use lakesoul_metadata::index_catalog::{IndexCommitView, VectorSegmentEntry};
@@ -2167,15 +2169,50 @@ async fn text_tail_candidates(
     config: &TextIndexConfig,
     query: &str,
     analyzer: Option<&str>,
-) -> Result<(Vec<Candidate>, CorpusStats), EsError> {
+    cdc_column: Option<&str>,
+) -> Result<(Vec<Candidate>, CorpusStats, HashSet<u64>), EsError> {
     let projection = vec![config.column_name.clone()];
     let pk_columns = [PK_COLUMN.to_string()];
-    let batches =
-        read_shard_batches(files, &pk_columns, &projection, &HashMap::new(), None)
-            .await
-            .map_err(crate::error::internal)?;
+    let mut tail_ids = HashSet::new();
+    if let Some(cdc_column) = cdc_column {
+        // Raw CDC events include delete tombstones.  Those tombstones produce
+        // no visible row but must still hide the corresponding prefix
+        // document, so collect their primary keys separately.
+        let raw = read_shard_batches_with_cdc(
+            files,
+            &pk_columns,
+            &projection,
+            &HashMap::new(),
+            None,
+            Some(cdc_column.to_string()),
+            false,
+        )
+        .await
+        .map_err(crate::error::internal)?;
+        for batch in &raw {
+            tail_ids.extend(collect_pk_ids(batch, PK_COLUMN).map_err(|error| {
+                EsError::internal(format!("text tail keys: {error}"))
+            })?);
+        }
+    }
+    let batches = read_shard_batches_with_cdc(
+        files,
+        &pk_columns,
+        &projection,
+        &HashMap::new(),
+        None,
+        cdc_column.map(str::to_string),
+        true,
+    )
+    .await
+    .map_err(crate::error::internal)?;
     let mut rows: Vec<(u64, Option<String>)> = Vec::new();
     for batch in &batches {
+        if cdc_column.is_none() {
+            tail_ids.extend(collect_pk_ids(batch, PK_COLUMN).map_err(|error| {
+                EsError::internal(format!("text tail keys: {error}"))
+            })?);
+        }
         let values = collect_text_values(batch, PK_COLUMN, &config.column_name)
             .map_err(|error| EsError::internal(format!("text tail read: {error}")))?;
         rows.extend(values.into_iter().flatten());
@@ -2192,6 +2229,7 @@ async fn text_tail_candidates(
             .map(|(id, score)| Candidate::scored(id, score))
             .collect(),
         stats,
+        tail_ids,
     ))
 }
 
@@ -2333,6 +2371,20 @@ async fn collect_candidates(
     let store = index_store(Arc::clone(&state), runtime.clone()).await?;
     let groups = shard_file_groups(&files, IndexKind::Text, &column);
     let files_ms = started.elapsed().as_secs_f64() * 1000.0;
+    // Gateway tables carry an internal CDC column.  Tail reads must apply the
+    // same delete-tombstone filtering as the index builder and discover raw
+    // tombstone keys so they can hide superseded prefix documents.
+    let cdc_column = match state
+        .client
+        .get_table_info_by_table_name(&runtime.table, &runtime.namespace)
+        .await
+        .map_err(crate::error::internal)?
+    {
+        Some(info) => lakesoul_datafusion::text_index::cdc_column_from_table_properties(
+            &info.properties,
+        ),
+        None => None,
+    };
 
     let catalog = state
         .client
@@ -2366,6 +2418,7 @@ async fn collect_candidates(
             let query = query.as_str();
             let fallback_config = fallback_config.clone();
             let terms = terms.clone();
+            let cdc_column = cdc_column.clone();
             async move {
                 let resolve_started = Instant::now();
                 let view = catalog
@@ -2379,11 +2432,36 @@ async fn collect_candidates(
                         serde_json::from_slice::<TextIndexConfig>(&view.header).ok()
                     })
                     .unwrap_or_else(|| fallback_config.clone());
+                // Files no segment covers: an untouched shard contributes
+                // all of them, a legacy commit (no coverage recorded) is
+                // skipped by the helper.
+                let pending = match &view {
+                    Some(view) => pending_shard_files(&shard_files, &view.segments),
+                    None => shard_files.clone(),
+                };
+                let tail_started = Instant::now();
+                let mut tail_hits = Vec::new();
+                let mut tail_ids = HashSet::new();
+                let mut stats = CorpusStats::default();
+                if !pending.is_empty() {
+                    let (tail, tail_stats, ids) = text_tail_candidates(
+                        &pending,
+                        &config,
+                        query,
+                        analyzer,
+                        cdc_column.as_deref(),
+                    )
+                    .await?;
+                    tail_hits = tail;
+                    tail_ids = ids;
+                    stats.merge(tail_stats);
+                }
+                let tail_ms = tail_started.elapsed().as_secs_f64() * 1000.0;
+                let excluded = (!tail_ids.is_empty()).then_some(tail_ids);
                 let lease_started = Instant::now();
                 let mut lease = None;
                 let mut hits = Vec::new();
                 let mut search_ms = 0.0;
-                let mut stats = CorpusStats::default();
                 if let Some(view) = &view {
                     if !lakesoul_io::index::cache::is_loaded(
                         IndexKind::Text,
@@ -2419,14 +2497,28 @@ async fn collect_candidates(
                         mutation_records: view.mutation_records,
                     };
                     let search_started = Instant::now();
-                    hits = search_resolved_shard_with(
-                        &store, &resolved, query, top_k, analyzer,
+                    hits = search_resolved_shard_with_excluded(
+                        &store,
+                        &resolved,
+                        query,
+                        top_k,
+                        analyzer,
+                        excluded.as_ref(),
                     )
                     .await
                     .map_err(crate::error::internal)?;
                     search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
                     if !terms.is_empty() {
-                        match shard_live_stats(&store, &resolved, &terms).await {
+                        let lookup = match excluded.as_ref() {
+                            Some(excluded) => {
+                                shard_live_stats_excluding(
+                                    &store, &resolved, &terms, excluded,
+                                )
+                                .await
+                            }
+                            None => shard_live_stats(&store, &resolved, &terms).await,
+                        };
+                        match lookup {
                             Ok(shard) => stats.merge(shard),
                             Err(error) => tracing::warn!(
                                 index = %prefix,
@@ -2436,23 +2528,6 @@ async fn collect_candidates(
                     }
                 }
                 let lease_ms = lease_started.elapsed().as_secs_f64() * 1000.0;
-
-                // Files no segment covers: an untouched shard contributes
-                // all of them, a legacy commit (no coverage recorded) is
-                // skipped by the helper.
-                let pending = match &view {
-                    Some(view) => pending_shard_files(&shard_files, &view.segments),
-                    None => shard_files.clone(),
-                };
-                let tail_started = Instant::now();
-                let mut tail_hits = Vec::new();
-                if !pending.is_empty() {
-                    let (tail, tail_stats) =
-                        text_tail_candidates(&pending, &config, query, analyzer).await?;
-                    tail_hits = tail;
-                    stats.merge(tail_stats);
-                }
-                let tail_ms = tail_started.elapsed().as_secs_f64() * 1000.0;
                 hits.extend(tail_hits);
 
                 Ok(TextShardOutcome {

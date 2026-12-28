@@ -129,22 +129,158 @@ async fn resolve_vector_shards(
     .await
 }
 
+/// Text columns selected by the reader options.  Mirrors
+/// `crate::index::vector_search_columns` so the text resolver runs only when
+/// a text query is actually requested.
+fn text_search_columns(options: &Option<Vec<(String, String)>>) -> Vec<String> {
+    let config = options
+        .iter()
+        .flatten()
+        .filter(|(key, _)| key.starts_with("text_search_"))
+        .fold(LakeSoulIOConfigBuilder::new(), |builder, (key, value)| {
+            builder.with_option(key, value)
+        })
+        .build();
+    lakesoul_io::index::options::requests_for_kind(&config, IndexKind::Text)
+        .into_iter()
+        .map(|request| request.column)
+        .collect()
+}
+
+/// Validate that every active file/analyzer identity a Python or Daft text
+/// scan will search is actually covered by its resolved text shards.
+///
+/// Unlike the SQL executor, the native reader has no prefix+tail hybrid and
+/// will not scan uncovered files.  Silently resolving only the covered shards
+/// would return partial results, so fail with an explicit maintenance hint
+/// instead.
+fn validate_resolved_text_shards(
+    file_urls: &[String],
+    options: &Option<Vec<(String, String)>>,
+    shards: &[ResolvedIndex],
+) -> Result<()> {
+    use crate::index::option_value;
+
+    let columns = text_search_columns(options);
+    if columns.is_empty() || file_urls.is_empty() {
+        return Ok(());
+    }
+    let table_prefix = crate::index::derive_prefix_from_url(&file_urls[0]);
+    let expected_tokenizer = option_value(options, "text_search_expected_tokenizer");
+    let expected_positions = option_value(options, "text_search_expected_positions");
+    let expected_stored = option_value(options, "text_search_expected_stored");
+
+    for column in columns {
+        let mut files_by_prefix: HashMap<String, Vec<String>> = HashMap::new();
+        for file in file_urls {
+            let prefixes = lakesoul_io::index::prefix::derive_index_prefixes(
+                std::slice::from_ref(file),
+                &table_prefix,
+                IndexKind::Text,
+                &column,
+            );
+            if prefixes.is_empty() {
+                return Err(rootcause::report!(
+                    "text index prefix cannot be derived for file '{file}'"
+                ));
+            }
+            for (prefix, _) in prefixes {
+                files_by_prefix
+                    .entry(prefix)
+                    .or_default()
+                    .push(file.clone());
+            }
+        }
+        if files_by_prefix.is_empty() {
+            return Err(rootcause::report!(
+                "text index for column '{column}' covers no scannable file"
+            ));
+        }
+        for (prefix, files) in files_by_prefix {
+            let Some(shard) = shards
+                .iter()
+                .find(|shard| shard.kind == IndexKind::Text && shard.index_prefix == prefix)
+            else {
+                return Err(rootcause::report!(
+                    "text index for column '{column}' at '{prefix}' is missing or failed to \
+                     resolve; Python/Daft text scans have no pending-tail exact fallback. \
+                     Run text index maintenance (lakesoul index_maintenance) and retry"
+                ));
+            };
+            if expected_tokenizer.is_some()
+                || expected_positions.is_some()
+                || expected_stored.is_some()
+            {
+                let config: TextIndexConfig =
+                    serde_json::from_slice(&shard.header).map_err(|error| {
+                        rootcause::report!(
+                            "text index for column '{column}' at '{prefix}' has an unreadable \
+                             analyzer header: {error}"
+                        )
+                    })?;
+                if expected_tokenizer.is_some_and(|value| value != config.tokenizer)
+                    || expected_positions.is_some_and(|value| {
+                        value.parse::<bool>().ok() != Some(config.with_positions)
+                    })
+                    || expected_stored
+                        .is_some_and(|value| value.parse::<bool>().ok() != Some(config.stored))
+                {
+                    return Err(rootcause::report!(
+                        "text index for column '{column}' at '{prefix}' was built with a \
+                         different analyzer than the table configuration; run text index \
+                         maintenance to rebuild it before scanning"
+                    ));
+                }
+            }
+            let segments: Vec<TextSplitEntry> = serde_json::from_value(shard.segments.clone())
+                .map_err(|error| {
+                    rootcause::report!(
+                        "text index for column '{column}' at '{prefix}' has unreadable \
+                         segments: {error}"
+                    )
+                })?;
+            if segments.is_empty() || segments.iter().any(|split| split.data_files.is_empty()) {
+                return Err(rootcause::report!(
+                    "text index for column '{column}' at '{prefix}' does not record exact \
+                     file coverage; Python/Daft text scans cannot prove completeness. \
+                     Run text index maintenance to rebuild it"
+                ));
+            }
+            let pending = lakesoul_common::index::pending_shard_files(&files, &segments);
+            if !pending.is_empty() {
+                return Err(rootcause::report!(
+                    "text index for column '{column}' at '{prefix}' does not cover {} active \
+                     file(s) (for example '{}'); Python/Daft text scans have no pending-tail \
+                     exact fallback. Run text index maintenance and retry",
+                    pending.len(),
+                    pending.first().map(String::as_str).unwrap_or_default(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolve and lease the text index commits of the shards behind `file_urls`.
 async fn resolve_text_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
-) -> (Vec<ResolvedIndex>, Vec<Arc<IndexLease>>) {
+) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
     let Some(catalogs) = index_catalogs().await else {
-        return (Vec::new(), Vec::new());
+        return Err(rootcause::report!(
+            "text index metadata is unavailable; run text index maintenance and retry"
+        ));
     };
-    crate::index::resolve_index_shards(
+    let (shards, leases) = crate::index::resolve_index_shards(
         IndexKind::Text,
         &catalogs.text,
         file_urls,
         options,
         |view| serde_json::to_value(&view.segments).ok(),
     )
-    .await
+    .await;
+    validate_resolved_text_shards(file_urls, options, &shards)?;
+    Ok((shards, leases))
 }
 
 /// Resolve both kinds for a reader with actual vector requests.
@@ -155,9 +291,11 @@ async fn resolve_all_shards(
 ) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
     let (mut shards, mut leases) =
         resolve_vector_shards(file_urls, vector_columns, options).await?;
-    let (text_shards, text_leases) = resolve_text_shards(file_urls, options).await;
-    shards.extend(text_shards);
-    leases.extend(text_leases);
+    if !text_search_columns(options).is_empty() {
+        let (text_shards, text_leases) = resolve_text_shards(file_urls, options).await?;
+        shards.extend(text_shards);
+        leases.extend(text_leases);
+    }
     Ok((shards, leases))
 }
 
@@ -193,19 +331,40 @@ struct ResolvedBucket {
 fn text_stats_store(
     first_file: &str,
     object_store_options: &[(String, String)],
-) -> Result<Arc<dyn ObjectStore>> {
+) -> Result<(Arc<dyn ObjectStore>, HashMap<String, String>)> {
+    let mut options: HashMap<String, String> = object_store_options.iter().cloned().collect();
     if first_file.starts_with("s3://") || first_file.starts_with("s3a://") {
-        let options: HashMap<String, String> = object_store_options.iter().cloned().collect();
+        // The reader option list is not guaranteed to carry the bucket: the
+        // bucket is part of the table URI.  Derive it from the first file so
+        // ordered Python/Daft scans can compute global BM25 statistics without
+        // requiring callers to duplicate `fs.s3a.bucket`.
+        if !options.contains_key("fs.s3a.bucket") {
+            let rest = first_file
+                .strip_prefix("s3://")
+                .or_else(|| first_file.strip_prefix("s3a://"))
+                .unwrap_or_default();
+            if let Some(bucket) = rest.split('/').next()
+                && !bucket.is_empty()
+            {
+                options.insert("fs.s3a.bucket".to_string(), bucket.to_string());
+            }
+        }
         let store =
             lakesoul_io::object_store::create_s3_store_from_options(&options).map_err(|error| {
                 rootcause::report!("failed to create object store for text statistics: {error}")
             })?;
-        Ok(Arc::new(MonitoredObjectStore::new(Arc::new(store), "s3")))
+        Ok((
+            Arc::new(MonitoredObjectStore::new(Arc::new(store), "s3")),
+            options,
+        ))
     } else {
-        Ok(Arc::new(MonitoredObjectStore::new(
-            Arc::new(LocalFileSystem::new()),
-            "local",
-        )))
+        Ok((
+            Arc::new(MonitoredObjectStore::new(
+                Arc::new(LocalFileSystem::new()),
+                "local",
+            )),
+            options,
+        ))
     }
 }
 
@@ -291,8 +450,7 @@ fn ordered_text_global_stats(
     let Some(first_file) = buckets.iter().flat_map(|bucket| bucket.files.iter()).next() else {
         return Ok(None);
     };
-    let store = text_stats_store(first_file, object_store_options)?;
-    let mut store_options: HashMap<String, String> = object_store_options.iter().cloned().collect();
+    let (store, mut store_options) = text_stats_store(first_file, object_store_options)?;
     store_options
         .entry("fs.s3a.path.style.access".to_string())
         .or_insert_with(|| "true".to_string());

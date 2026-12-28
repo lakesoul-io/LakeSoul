@@ -129,7 +129,7 @@ lakesoul index_maintenance --table-id <table-uuid> --once \
 
 worker 会对新文件做 catch-up、有界 encoded-run 同代合并，并在 `变更行数/存活行数 > shard_max_delta_ratio` 时做整 shard 重训，同时自动回收退役向量对象；发布成功后写入 `index_source_snapshot`（source proof），单条查询才能安全走证明门控的 index-only 快路径。CDC 表同样自动维护，证明带 `cdc_visibility_complete`。
 
-> **RBAC 部署**：worker 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接（例如持有 `base_super_admin_role` 的角色）；租户可以查询索引，但不能发布向量元数据。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+> **RBAC 部署**：worker 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接（例如持有 `base_super_admin_role` 的角色）；租户可以查询索引，但不能发布向量元数据。同一个统一 worker 也执行自动文本补建，而 `public.text_maintenance_queue` 仅限 owner，因此文本补建必须以元数据表 owner（或等价 owner 角色）运行；`BYPASSRLS` 服务角色不能消费该队列。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 ### 3.2 一次性显式构建/重建（测试/离线）
 
@@ -262,7 +262,7 @@ worker 收到 delta 后，在同一 generation 内合并“被触达的 cluster�
 4. 需要长跑 upsert 时保持 maintenance worker 运行，并设置合适的 `shard_max_delta_ratio`；
 5. 关注 segK、GC 回收与桶体积；自动 GC 在换代前无法回收同代替换对象，历史预算也会让长跑 defer，需保持统一 worker 常驻并定期重训/rebuild；
 6. SQL 排序方向匹配 metric：L2 升序、IP 降序；需要更高召回用 `rerank="exact"`；
-7. RBAC 部署中，worker 与显式 build 都要以元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户可查询但不能发布向量元数据。
+7. RBAC 部署中，显式向量 build 要以元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户可查询但不能发布向量元数据。自动文本补建必须以元数据 owner 运行，因为文本队列仅限 owner。
 
 ## 8. 删除与重建
 

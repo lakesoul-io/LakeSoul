@@ -812,24 +812,35 @@ impl LakeSoulTextSearchExec {
         // live, including rows that replace prefix keys; the collector filter
         // still hides stale prefix candidates before top-k.
         let mut stats = lakesoul_text::CorpusStats::default();
-        for shard in &shards {
-            let shard_stats =
-                match lakesoul_io::text::search::shard_live_stats_with_identity(
-                    &identity, &store, shard, &terms,
-                )
-                .await
-                {
-                    Ok(shard_stats) => shard_stats,
-                    Err(error) => {
-                        tracing::debug!(
-                            "prefix-tail global statistics failed; falling back to exact: {error}"
-                        );
-                        let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
-                        drop(pending_configs);
-                        drop(scored_configs);
-                        return Ok(None);
-                    }
-                };
+        for (index, shard) in shards.iter().enumerate() {
+            let lookup = match touched_exclusions[index].as_ref() {
+                Some(ids) => {
+                    let excluded: std::collections::HashSet<u64> =
+                        ids.iter().copied().collect();
+                    lakesoul_io::text::search::shard_live_stats_excluding_with_identity(
+                        &identity, &store, shard, &terms, &excluded,
+                    )
+                    .await
+                }
+                None => {
+                    lakesoul_io::text::search::shard_live_stats_with_identity(
+                        &identity, &store, shard, &terms,
+                    )
+                    .await
+                }
+            };
+            let shard_stats = match lookup {
+                Ok(shard_stats) => shard_stats,
+                Err(error) => {
+                    tracing::debug!(
+                        "prefix-tail global statistics failed; falling back to exact: {error}"
+                    );
+                    let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
+                    drop(pending_configs);
+                    drop(scored_configs);
+                    return Ok(None);
+                }
+            };
             stats.merge(shard_stats);
         }
         for rows in &tail_rows {

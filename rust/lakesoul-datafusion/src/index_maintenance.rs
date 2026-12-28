@@ -21,6 +21,7 @@ use lakesoul_common::index::pending_shard_files;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_metadata::MetaDataClientRef;
 use lakesoul_metadata::index_catalog::IndexCommitView;
+use lakesoul_metadata::text_maintenance::TextMaintenanceClaim;
 use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_text::TextSplitEntry;
 use lakesoul_vector::rabitq::mutation::{MutationState, load_state};
@@ -28,10 +29,12 @@ use lakesoul_vector::rabitq::segment::IndexStore;
 use object_store::ObjectStore;
 use rootcause::compat::boxed_error::IntoBoxedError;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::index::build::group_files_by_shard;
+use crate::text_index::text_index_column;
 
 /// Build every pending text index shard of `table_name` whose active data files
 /// are not yet covered by its current commit.  Returns the number of shards
@@ -128,7 +131,7 @@ pub fn build_pending_indices_for_table_with_options(
 /// `deferred` both take the deferred automatic path.  Explicit maintenance
 /// entry points (for example an explicit `CREATE INDEX` rebuild) do not call
 /// this check, so `off` only disables automatic catch-up.
-fn automatic_text_maintenance_disabled(table_info: &TableInfo) -> bool {
+pub fn automatic_text_maintenance_disabled(table_info: &TableInfo) -> bool {
     serde_json::from_str::<serde_json::Value>(&table_info.properties)
         .ok()
         .and_then(|properties| {
@@ -184,6 +187,41 @@ pub fn build_pending_text_indices_for_table_target_with_options(
             table_info,
             object_store_options,
             Some((column, partition_desc)),
+            None,
+            None,
+        )
+        .await
+    });
+    future
+}
+
+/// Like [`build_pending_text_indices_for_table_target_with_options`], but
+/// fences every publication with `claim` and stops the build when `cancelled`
+/// is set by a lost heartbeat.
+pub fn build_pending_text_indices_for_table_target_with_claim(
+    client: MetaDataClientRef,
+    table_info: TableInfo,
+    object_store_options: SecretMap,
+    column: String,
+    partition_desc: String,
+    claim: TextMaintenanceClaim,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> LocalBoxFuture<'static, Result<usize>> {
+    let future: LocalBoxFuture<'static, Result<usize>> = Box::pin(async move {
+        let Some(table_info) = client
+            .get_table_info_by_table_id(&table_info.table_id)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        else {
+            return Ok(0);
+        };
+        build_pending_indices_for_table_impl(
+            client,
+            table_info,
+            object_store_options,
+            Some((column, partition_desc)),
+            Some(claim),
+            cancelled,
         )
         .await
     });
@@ -208,6 +246,8 @@ fn build_pending_indices_for_table_selected(
             table_info,
             object_store_options,
             None,
+            None,
+            None,
         )
         .await
     });
@@ -221,8 +261,17 @@ async fn build_pending_indices_for_table_impl(
     table_info: TableInfo,
     object_store_options: SecretMap,
     target: Option<(String, String)>,
+    claim: Option<TextMaintenanceClaim>,
+    cancelled: Option<Arc<AtomicBool>>,
 ) -> Result<usize> {
     let table_name = table_info.table_name.clone();
+    if automatic_text_maintenance_disabled(&table_info) {
+        debug!(
+            table = %table_name,
+            "automatic text index maintenance is off for this table"
+        );
+        return Ok(0);
+    }
     let text_configs =
         crate::text_index::parse_text_index_from_table_properties(&table_info.properties)
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
@@ -316,17 +365,33 @@ async fn build_pending_indices_for_table_impl(
             files = pending.values().map(|(files, _)| files.len()).sum::<usize>(),
             "building pending text index shards"
         );
-        built += crate::text_index::auto_build_text_index(
-            std::slice::from_ref(config),
-            std::slice::from_ref(&pk_column),
-            &object_store_options,
-            &pending,
-            Some(&all_files),
-            cdc_column.as_deref(),
-            &catalog,
-        )
-        .await
-        .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+        let built_here = if let Some(claim) = claim.as_ref() {
+            crate::text_index::auto_build_text_index_claimed(
+                std::slice::from_ref(config),
+                std::slice::from_ref(&pk_column),
+                &object_store_options,
+                &pending,
+                Some(&all_files),
+                cdc_column.as_deref(),
+                &catalog,
+                claim.clone(),
+                cancelled.clone(),
+            )
+            .await
+        } else {
+            crate::text_index::auto_build_text_index(
+                std::slice::from_ref(config),
+                std::slice::from_ref(&pk_column),
+                &object_store_options,
+                &pending,
+                Some(&all_files),
+                cdc_column.as_deref(),
+                &catalog,
+            )
+            .await
+        };
+        built += built_here
+            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
     }
 
     Ok(built)
@@ -339,7 +404,9 @@ async fn build_pending_indices_for_table_impl(
 /// generations indefinitely when writes stop or another shard keeps winning
 /// the amortization counter.  The unified maintenance runner invokes this as a
 /// periodic/idle sweep; it respects each column's `gc_grace_seconds` and
-/// `gc_keep_generations` and never touches active data files.
+/// `gc_keep_generations` and never touches active data files.  Object prefixes
+/// left behind by dropped partitions are swept from their drop tombstones
+/// even though their shard rows are already gone.
 ///
 /// Returns the number of shard prefixes scanned.  A per-shard GC failure is
 /// logged and does not stop the sweep or fail maintenance.
@@ -361,20 +428,39 @@ pub async fn gc_text_index_table_with_options(
     let text_configs =
         crate::text_index::parse_text_index_from_table_properties(&table_info.properties)
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
-    if text_configs.is_empty()
-        || !text_configs
+    // Enumerate shards from the catalog rather than from active data files.
+    // A shard whose active files were all removed still has generations to
+    // reclaim, and a table with no active files at all must not skip GC.
+    // A dropped partition has no shard row anymore; its tombstone is the
+    // only remaining pointer to the object prefix that must be reclaimed.
+    let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
+    let mut prefixes_by_column: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let shard_prefixes = catalog
+        .list_shards_under(&table_info.table_path)
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    for prefix in shard_prefixes {
+        let Some(column) = text_index_column(&prefix) else {
+            continue;
+        };
+        if text_configs
             .iter()
-            .any(|config| config.management.gc_enabled)
-    {
+            .any(|config| config.management.gc_enabled && config.column == column)
+        {
+            prefixes_by_column
+                .entry(column.to_string())
+                .or_default()
+                .push(prefix);
+        }
+    }
+    let dropped_prefixes = catalog
+        .list_dropped_with_reason_under(&table_info.table_path, "drop_partition")
+        .await
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    if prefixes_by_column.is_empty() && dropped_prefixes.is_empty() {
         return Ok(0);
     }
-    let all_files = client
-        .get_data_files_by_table_id(&table_info.table_id)
-        .await
-        .map_err(|error| DataFusionError::External(error.into()))?;
-    let Some(first_file) = all_files.first() else {
-        return Ok(0);
-    };
     let builder =
         crate::lakesoul_table::helpers::create_io_config_builder_from_table_info(
             Arc::new(table_info.clone()),
@@ -383,17 +469,17 @@ pub async fn gc_text_index_table_with_options(
         )
         .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
     let io_config = builder.build();
-    let store =
-        crate::index::store_for_files(first_file, io_config.object_store_options())
-            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
-    let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
+    let store = crate::index::store_for_files(
+        &table_info.table_path,
+        io_config.object_store_options(),
+    )
+    .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
     let mut scanned = 0usize;
     for config in &text_configs {
         if !config.management.gc_enabled {
             continue;
         }
-        let prefixes = group_files_by_shard(&all_files, IndexKind::Text, &config.column);
-        for prefix in prefixes.keys() {
+        for prefix in prefixes_by_column.get(&config.column).into_iter().flatten() {
             match crate::text_index::gc_text_shard(
                 &store,
                 &catalog,
@@ -407,6 +493,33 @@ pub async fn gc_text_index_table_with_options(
                 Err(error) => {
                     warn!(index = %prefix, %error, "text index GC sweep failed");
                 }
+            }
+        }
+    }
+    for prefix in dropped_prefixes {
+        // The partition is already gone, so a query can no longer resolve
+        // this shard.  Wait for readers that still hold a lease, then release
+        // the prefix for a future partition with the same description.
+        lakesoul_io::index::cache::invalidate(IndexKind::Text, &prefix).await;
+        match crate::index::gc::delete_dropped_prefix_objects(&store, &catalog, &prefix)
+            .await
+        {
+            Ok(_) => match catalog.clear_dropped(&prefix).await {
+                Ok(_) => scanned += 1,
+                Err(error) => {
+                    warn!(
+                        index = %prefix,
+                        %error,
+                        "clearing dropped-partition text tombstone failed"
+                    );
+                }
+            },
+            Err(error) => {
+                warn!(
+                    index = %prefix,
+                    %error,
+                    "reclaiming dropped-partition text objects failed"
+                );
             }
         }
     }
@@ -427,6 +540,10 @@ pub struct TextTargetHealth {
     pub configured: bool,
     /// The requested partition still exists.
     pub partition_present: bool,
+    /// Whether the target names a concrete partition that must exist.  The
+    /// empty partition description of a table that has not committed yet is
+    /// virtual and is healthy while it has no active shards.
+    pub partition_expected: bool,
     /// Shards derived from the partition's current active files.
     pub active_shards: usize,
     /// Shards that still need a catch-up/rebuild build.
@@ -437,10 +554,14 @@ pub struct TextTargetHealth {
 
 impl TextTargetHealth {
     /// Whether the target's proven state matches the current active files and
-    /// analyzer configuration.  A removed target/partition is not "caught up"
-    /// and must be handled before any completion is recorded.
+    /// analyzer configuration.  An absent concrete partition is not "caught
+    /// up"; only the empty initial target (`partition_desc` with no partition,
+    /// represented by `partition_expected = false`) may be healthy without a
+    /// partition row.
     pub fn is_caught_up(&self) -> bool {
-        self.configured && (!self.partition_present || self.pending_shards == 0)
+        self.configured
+            && (self.partition_present || !self.partition_expected)
+            && self.pending_shards == 0
     }
 }
 
@@ -485,6 +606,7 @@ pub async fn text_target_health_with_options(
         return Ok(TextTargetHealth {
             configured: false,
             partition_present: false,
+            partition_expected: false,
             active_shards: 0,
             pending_shards: 0,
             pending_files: 0,
@@ -501,6 +623,7 @@ pub async fn text_target_health_with_options(
         return Ok(TextTargetHealth {
             configured: true,
             partition_present: false,
+            partition_expected: !partition_desc.is_empty(),
             active_shards: 0,
             pending_shards: 0,
             pending_files: 0,
@@ -516,6 +639,7 @@ pub async fn text_target_health_with_options(
         return Ok(TextTargetHealth {
             configured: true,
             partition_present: true,
+            partition_expected: true,
             active_shards: 0,
             pending_shards: 0,
             pending_files: 0,
@@ -536,6 +660,7 @@ pub async fn text_target_health_with_options(
     Ok(TextTargetHealth {
         configured: true,
         partition_present: true,
+        partition_expected: true,
         active_shards,
         pending_shards: pending.len(),
         pending_files,
@@ -649,8 +774,14 @@ async fn pending_for_text_column(
                 }
             }
             Err(error) => {
-                warn!(index = %prefix, "failed to resolve text index: {error}");
-                continue;
+                // An unreadable commit cannot prove coverage.  Treat the whole
+                // shard as pending so the builder rebuilds it from active
+                // files instead of silently reporting the target caught up.
+                warn!(
+                    index = %prefix,
+                    "failed to resolve text index; rebuilding the shard: {error}"
+                );
+                files.clone()
             }
         };
         if !missing.is_empty() {

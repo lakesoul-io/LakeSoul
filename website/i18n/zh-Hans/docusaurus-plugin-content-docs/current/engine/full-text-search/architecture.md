@@ -115,7 +115,7 @@ Split 内固定 schema：
 - **并行维护**：同一列各 shard 在独立 OS 线程（`text-maint-N`）上并行 resolve/build/commit/sidecar/GC；默认 shard 数 ≤4 → 2 路，>4 → 3 路，且不超过 shard 数；单 shard 走原串行路径。每 shard 独立 prefix/commit；单 shard CAS 冲突或 panic 被隔离为该 shard 错误并汇总，其他 shard 仍可提交，失败 shard 下一轮重试。并行度由代码按 shard 数决定，不是表参数；`LAKESOUL_TEXT_MAINT_JOBS`/`LAKESOUL_TEXT_MAINT_TRACE` 仅供内部诊断。
 - **严格递增快路径**：输入主键严格递增且唯一时跳过逐文档 `delete_term`；顺序不满足或出现重复主键时丢弃临时索引并回退通用 upsert 路径（同一输入中最后一条胜出）。
 - **流式处理与打包**：builder 按批读取 Arrow、流式写 Tantivy；LSTX 文件顺序读取并边读边算 CRC，通过 `object_store` multipart 分块上传，不在内存保留两份完整索引。
-- **失败处理**：构建/提交失败不删除已提交数据文件，旧索引继续可读；统一维护按退避重试并尝试剩余分区/列，最后聚合错误；失败 shard 保留旧 split，已覆盖数据仍按索引/校验路径查询；未覆盖的新文件不会被 Python 有序 scan/Daft 看到，SQL 有序普通查询可用 pending-tail，其他查询回退精确扫描。`--once` 或长驻都会做文本 GC sweep：跳过 `index_maintenance=off`、`gc_enabled=false` 与无活动文件表，单 shard GC 失败只记日志并继续。
+- **失败处理**：构建/提交失败不删除已提交数据文件，旧索引继续可读；统一维护按退避重试并尝试剩余分区/列，最后聚合错误；失败 shard 保留旧 split，已覆盖数据仍按索引/校验路径查询；未覆盖的新文件不会被 Python 有序 scan/Daft 看到，SQL 有序普通查询可用 pending-tail，其他查询回退精确扫描。`--once` 或长驻都会做文本 GC sweep：跳过 `index_maintenance=off` 与 `gc_enabled=false` 的表；候选表来自元数据、shard 从索引 catalog 枚举，因此所有活动数据文件都被删除或清空的表仍会被 sweep；单 shard GC 失败只记日志并继续。
 
 ## 4. 查询数据流
 
@@ -212,8 +212,8 @@ SQL / Python scan / Daft / ES gateway
 - 删除旧 generation 前，catalog GC 会检查读 lease 和 `gc_grace_seconds` 宽限期，避免删除正在被查询读取的对象；
 - 本地 `SplitCache` 目录可以保留旧 split 文件，但查询只依赖当前已解析的 catalog commit；`SplitCache` 当前没有硬上限/淘汰，需监控并清理本地目录；
 - 压缩（rebuild）产生新 generation 后，旧 split 不会立即删除；读者持有的 lease 过期且宽限期结束后才回收；
-- 除构建后按 `LAKESOUL_INDEX_GC_EVERY` 摊销的 shard GC 外，统一维护执行表级文本 GC sweep：长驻每 300 秒，`--once` 每轮必扫；跳过 `index_maintenance=off`、`gc_enabled=false` 与无活动数据文件的表；单 shard 失败只记录日志并继续；不触碰活动数据文件；
-- 没有任何活动数据文件的表无法被表级 sweep 发现，旧对象可能保留，需结合对象存储生命周期/人工回收。
+- 除构建后按 `LAKESOUL_INDEX_GC_EVERY` 摊销的 shard GC 外，统一维护执行表级文本 GC sweep：长驻每 300 秒，`--once` 每轮必扫；跳过 `index_maintenance=off`、`gc_enabled=false` 的表；候选表来自元数据、shard 从索引 catalog 枚举，因此没有活动数据文件的表仍会被 sweep；单 shard 失败只记录日志并继续；不触碰活动数据文件；
+- 已删除表不再有 catalog 行，其遗留对象可能保留，需结合对象存储生命周期/人工回收。
 
 ## 6. Upsert 与 compaction
 

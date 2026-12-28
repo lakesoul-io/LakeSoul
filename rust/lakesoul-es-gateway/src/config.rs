@@ -34,7 +34,11 @@ fn default_true() -> bool {
 #[serde(rename_all = "lowercase")]
 pub enum IndexBuildMode {
     /// Commit data only and run background index maintenance (default).
+    ///
+    /// The historical `"inline"` value is accepted as an alias: it no longer
+    /// builds synchronously, matching the deferred-only contract.
     #[default]
+    #[serde(alias = "inline")]
     Deferred,
 }
 
@@ -369,4 +373,30 @@ pub fn is_valid_index_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IndexBuildMode, IndexDefaults};
+
+    #[test]
+    fn legacy_inline_index_build_is_deferred() {
+        let inline: IndexDefaults = toml::from_str("index_build = \"inline\"")
+            .expect("legacy configs must still deserialize");
+        assert_eq!(inline.index_build, IndexBuildMode::Deferred);
+        let deferred: IndexDefaults = toml::from_str("index_build = \"deferred\"")
+            .expect("deferred config deserializes");
+        assert_eq!(deferred.index_build, IndexBuildMode::Deferred);
+        assert!(
+            toml::from_str::<IndexDefaults>("index_build = \"bogus\"").is_err(),
+            "unknown modes must remain rejected"
+        );
+    }
+
+    #[test]
+    fn legacy_index_build_interval_is_accepted_and_ignored() {
+        let defaults: IndexDefaults = toml::from_str("index_build_interval_secs = 90")
+            .expect("legacy interval must deserialize");
+        assert_eq!(defaults.index_build_interval_secs, 90);
+    }
 }

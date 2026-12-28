@@ -33,6 +33,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -48,6 +49,13 @@ check = base.check
 DIM = 8
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
 def vec_for(row_id: int, body: str) -> list[float]:
     """Deterministic normalized vector coupled to the current row body."""
     digest = hashlib.sha256(f"{row_id}:{body}".encode()).digest()
@@ -57,17 +65,16 @@ def vec_for(row_id: int, body: str) -> list[float]:
 
 
 def start_unified(table_id: str):
-    env = os.environ.copy()
-    env["LAKESOUL_WAREHOUSE"] = rc.WAREHOUSE
     # By default scope both index kinds to the table under test through the
     # same operator knob.  E2E_UNIFIED_GLOBAL=1 exercises the production
     # global long-running mode (no --table-id) on a clean metadata database.
     cmd = [rc.MAINTENANCE_BIN, "index_maintenance"]
     if os.environ.get("E2E_UNIFIED_GLOBAL") != "1":
         cmd.extend(["--table-id", table_id])
-    # Optional stress knob: force the unified pool small for this process only
-    # so text builds must open fresh connections (exercising runtime ownership)
-    # without changing worker/background_maintenance defaults.
+    # The child inherits the parent environment, so set the warehouse and the
+    # optional small pool only around the spawn.
+    previous_warehouse = os.environ.get("LAKESOUL_WAREHOUSE")
+    os.environ["LAKESOUL_WAREHOUSE"] = rc.WAREHOUSE
     pool_size = os.environ.get("E2E_UNIFIED_POOL_SIZE")
     previous_pool = os.environ.get("LAKESOUL_PG_POOL_SIZE")
     if pool_size:
@@ -75,6 +82,10 @@ def start_unified(table_id: str):
     try:
         proc, handle = rc.start_process(cmd, "unified")
     finally:
+        if previous_warehouse is None:
+            os.environ.pop("LAKESOUL_WAREHOUSE", None)
+        else:
+            os.environ["LAKESOUL_WAREHOUSE"] = previous_warehouse
         if pool_size:
             if previous_pool is None:
                 os.environ.pop("LAKESOUL_PG_POOL_SIZE", None)
@@ -84,10 +95,11 @@ def start_unified(table_id: str):
     while time.time() < deadline:
         if proc.poll() is not None:
             fail(
-                f"unified index_maintenance exited rc={proc.returncode}: {(RUNDIR / 'unified.log').read_text(errors='ignore')[-1500:]}"
+                f"unified index_maintenance exited rc={proc.returncode}: "
+                f"{strip_ansi((RUNDIR / 'unified.log').read_text(errors='ignore'))[-1500:]}"
             )
-        if "index maintenance runner started" in (RUNDIR / "unified.log").read_text(
-            errors="ignore"
+        if "index maintenance runner started" in strip_ansi(
+            (RUNDIR / "unified.log").read_text(errors="ignore")
         ):
             scope = (
                 "global"
@@ -548,7 +560,7 @@ def run(catalog):
         if unified.poll() is None:
             rc.stop_process(unified)
 
-    unified_log = (RUNDIR / "unified.log").read_text(errors="ignore")
+    unified_log = strip_ansi((RUNDIR / "unified.log").read_text(errors="ignore"))
     bad = [
         line
         for line in unified_log.splitlines()
@@ -564,7 +576,7 @@ def run(catalog):
         "unified process did not report vector catch-up for the table",
     )
     log("unified process performed both text and vector maintenance")
-    maint_log = (RUNDIR / "maintenance.log").read_text(errors="ignore")
+    maint_log = strip_ansi((RUNDIR / "maintenance.log").read_text(errors="ignore"))
     bad = [line for line in maint_log.splitlines() if "ERROR" in line]
     check(not bad, f"background_maintenance logged errors: {bad[:5]}")
     # Connection-lifecycle regression (r37): a per-build runtime used to close
@@ -590,7 +602,7 @@ def check_connection_errors() -> None:
         "connection reset",
     )
     for name in ("unified", "maintenance", "worker"):
-        text = (RUNDIR / f"{name}.log").read_text(errors="ignore")
+        text = strip_ansi((RUNDIR / f"{name}.log").read_text(errors="ignore"))
         hits = [
             line
             for line in text.splitlines()
@@ -607,6 +619,10 @@ def check_connection_errors() -> None:
 
 
 def main():
+    if len(sys.argv) != 1:
+        raise SystemExit(
+            "usage: text_compaction_concurrent_e2e.py (no positional arguments)"
+        )
     log(
         f"start concurrent run={base.RUN_ID} artifact={RUNDIR} warehouse={rc.WAREHOUSE}"
     )

@@ -107,9 +107,15 @@ on `PATH`.  `LAKESOUL_ES_INDEX_MAINTENANCE_EXECUTOR` overrides the configured
 executor (`local` / `external` / `off`).  Set
 `index_maintenance_executor = "external"` when a separate Deployment already
 runs `lakesoul index_maintenance`, or `"off"` to disable automatic catch-up.
+In RBAC deployments the `local` supervisor or the external runner must connect
+as the metadata table owner, because automatic text catch-up uses the
+owner-only `public.text_maintenance_queue`; a `BYPASSRLS` service role alone
+cannot read or write that queue.
 The legacy `index_build` /
 `index_build_interval_secs` keys are accepted for configuration
-compatibility and ignored.
+compatibility: `index_build` accepts `deferred` and `inline` as an alias for
+`deferred` (both are deferred-only), and `index_build_interval_secs` is
+accepted but ignored.
 
 ## Document model
 

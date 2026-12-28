@@ -624,6 +624,7 @@ impl<S: CatalogSegment> IndexCatalog<S> {
                 None,
                 None,
                 None,
+                None,
                 crate::index_source::SourceFrontier::Exact,
             )
             .await
@@ -681,6 +682,7 @@ impl<S: CatalogSegment> IndexCatalog<S> {
             None,
             None,
             None,
+            None,
             crate::index_source::SourceFrontier::Exact,
         )
         .await
@@ -699,6 +701,106 @@ impl<S: CatalogSegment> IndexCatalog<S> {
                     expected_version: expected.1,
                     actual_generation: actual.0,
                     actual_version: actual.1,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Publish a text-index commit while its maintenance claim is still
+    /// valid.  The claim is validated inside the publication transaction.
+    pub async fn commit_with_text_claim(
+        &self,
+        index_prefix: &str,
+        header: &[u8],
+        segments: &[S],
+        mode: CommitMode,
+        claim: &crate::text_maintenance::TextMaintenanceClaim,
+    ) -> Result<IndexCommitView<S>> {
+        self.core.ensure_tables().await?;
+        let kind = self.core.kind;
+        let mut last_error: Option<LakeSoulMetaDataError> = None;
+        for _ in 0..self.core.max_retry.max(1) {
+            let guard = self.core.client.lock().await.clone();
+            let shard_id = ensure_shard(&guard, kind, index_prefix).await?;
+            match try_commit::<S>(
+                &guard,
+                kind,
+                index_prefix,
+                shard_id,
+                header,
+                segments,
+                mode,
+                None,
+                None,
+                0,
+                None,
+                None,
+                None,
+                Some(claim),
+                crate::index_source::SourceFrontier::Exact,
+            )
+            .await
+            {
+                Ok(view) => return Ok(view),
+                Err(error) if is_unique_violation(&error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            LakeSoulMetaDataError::Internal(format!(
+                "{kind} index commit exceeded its retry budget"
+            ))
+        }))
+    }
+
+    /// Publish a mutation-chain text commit fenced by a text maintenance
+    /// claim.  Like [`commit_with_mutations`], stale bases are reported as
+    /// version conflicts rather than retried.
+    pub async fn commit_with_mutations_and_text_claim(
+        &self,
+        index_prefix: &str,
+        header: &[u8],
+        segments: &[S],
+        mode: CommitMode,
+        expected: (u64, u64),
+        mutation_head: Option<String>,
+        mutation_records: u32,
+        claim: &crate::text_maintenance::TextMaintenanceClaim,
+    ) -> Result<IndexCommitView<S>> {
+        self.core.ensure_tables().await?;
+        let kind = self.core.kind;
+        let guard = self.core.client.lock().await.clone();
+        let shard_id = ensure_shard(&guard, kind, index_prefix).await?;
+        match try_commit::<S>(
+            &guard,
+            kind,
+            index_prefix,
+            shard_id,
+            header,
+            segments,
+            mode,
+            Some(expected),
+            mutation_head,
+            mutation_records,
+            None,
+            None,
+            None,
+            Some(claim),
+            crate::index_source::SourceFrontier::Exact,
+        )
+        .await
+        {
+            Ok(view) => Ok(view),
+            Err(error) if is_unique_violation(&error) => {
+                Err(LakeSoulMetaDataError::IndexVersionConflict {
+                    expected_generation: expected.0,
+                    expected_version: expected.1,
+                    actual_generation: expected.0,
+                    actual_version: expected.1 + 1,
                 })
             }
             Err(error) => Err(error),
@@ -817,6 +919,7 @@ impl<S: CatalogSegment> IndexCatalog<S> {
             Some(publication.source),
             covered_files,
             claim,
+            None,
             frontier,
         )
         .await
@@ -1355,6 +1458,34 @@ impl<S: CatalogSegment> IndexCatalog<S> {
                  order by index_prefix",
                 QueryType::RO,
                 &[&kind.as_str(), &pattern],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+    }
+
+    /// List tombstones of one reason under `directory`.
+    pub async fn list_dropped_with_reason_under(
+        &self,
+        directory: &str,
+        reason: &str,
+    ) -> Result<Vec<String>> {
+        self.core.ensure_tables().await?;
+        let normalized = normalize_index_prefix(directory);
+        let normalized = normalized.trim_end_matches('/');
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        let kind = self.core.kind;
+        let pattern = format!("{normalized}/");
+        let guard = self.core.client.lock().await.clone();
+        let rows = guard
+            .query(
+                "select index_prefix from index_drop \
+                 where kind = $1 and left(index_prefix, length($2)) = $2 \
+                   and reason = $3 \
+                 order by index_prefix",
+                QueryType::RO,
+                &[&kind.as_str(), &pattern, &reason],
             )
             .await?;
         Ok(rows.into_iter().map(|row| row.get(0)).collect())
@@ -2226,6 +2357,7 @@ async fn try_commit<S: CatalogSegment>(
     source: Option<&crate::index_source::IndexSourceSnapshot>,
     covered_files: Option<&[CoveredDataFile]>,
     claim: Option<&crate::maintenance::MaintenanceClaim>,
+    text_claim: Option<&crate::text_maintenance::TextMaintenanceClaim>,
     frontier: crate::index_source::SourceFrontier,
 ) -> Result<IndexCommitView<S>> {
     let mut conn = client.get(QueryType::RW).await?;
@@ -2263,6 +2395,11 @@ async fn try_commit<S: CatalogSegment>(
         return Err(LakeSoulMetaDataError::CommitConflict(
             "maintenance publication claim expired or was replaced".into(),
         ));
+    }
+    if let Some(claim) = text_claim
+        && !MetaDataClient::validate_claim_in_transaction(&tx, claim).await?
+    {
+        return Err(LakeSoulMetaDataError::TextMaintenanceClaimLost);
     }
     // ensure_shard() preceded this transaction and may have raced a drop.
     // Recheck under the same lock as drop/acquire/physical GC.
@@ -2744,6 +2881,27 @@ async fn delete_dropped_kind_under_pattern<C: tokio_postgres::GenericClient + Sy
     Ok(())
 }
 
+/// Fence shards that are about to lose their catalog rows without
+/// overwriting a tombstone that a real index drop already owns.
+async fn mark_dropped_kind_under_pattern<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    kind: IndexKind,
+    pattern: &str,
+    reason: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "insert into index_drop (kind, index_prefix, reason) \
+             select kind, index_prefix, $3 \
+               from index_shard \
+              where kind = $1 and left(index_prefix, length($2)) = $2 \
+             on conflict (kind, index_prefix) do nothing",
+            &[&kind.as_str(), &pattern, &reason],
+        )
+        .await?;
+    Ok(())
+}
+
 /// Best-effort cleanup for a table path when `table_info` is already gone.
 ///
 /// Removing a table identity also removes its drop tombstones: they protect
@@ -2805,13 +2963,29 @@ pub(crate) async fn clean_for_partition(
     if base.is_empty() {
         return Ok(());
     }
-    let partition = partition_desc.trim_matches('/');
-    let pattern = if partition.is_empty() {
+    // Partitioned shards live below the partition directory.  Metadata
+    // encodes multi-column partitions as `a=1,b=2`, while the directory path
+    // is nested (`a=1/b=2`).  An unpartitioned table has the synthetic `-5`
+    // descriptor and keeps its shards directly under the table root.
+    let partition_path = partition_desc.trim_matches('/').replace(',', "/");
+    let pattern = if partition_path.is_empty() || partition_path == "-5" {
         format!("{base}/")
     } else {
-        format!("{base}/{partition}/")
+        format!("{base}/{partition_path}/")
     };
     for kind in IndexKind::ALL {
+        if kind == IndexKind::Text {
+            // The partition drop deleted the text shard rows.  Leave a
+            // tombstone behind so the background text GC can still find the
+            // object prefix after the catalog row is gone.
+            mark_dropped_kind_under_pattern::<tokio_postgres::Client>(
+                client,
+                kind,
+                &pattern,
+                "drop_partition",
+            )
+            .await?;
+        }
         delete_kind_under_pattern::<tokio_postgres::Client>(client, kind, &pattern)
             .await?;
     }

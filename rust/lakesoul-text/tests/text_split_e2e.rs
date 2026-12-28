@@ -184,6 +184,28 @@ async fn duplicate_primary_keys_keep_the_last_document() {
     assert!(search_index(&index, "cherry", 10).unwrap().is_empty());
     assert_eq!(search_index(&index, "date", 10).unwrap()[0].id, 1);
     assert_eq!(search_index(&index, "banana", 10).unwrap()[0].id, 2);
+
+    // Statistics must use the same alive bitset as search: the superseded
+    // "apple" and "cherry" documents are deleted terms inside the segment and
+    // must not contribute to num_docs, token totals, or document frequencies.
+    let prepared = PreparedTextIndex::open(&index).unwrap();
+    let stats = prepared
+        .collect_live_stats(
+            &[
+                "apple".to_string(),
+                "cherry".to_string(),
+                "date".to_string(),
+                "banana".to_string(),
+            ],
+            |_| true,
+        )
+        .unwrap();
+    assert_eq!(stats.num_docs, 2);
+    assert_eq!(stats.total_tokens, 4);
+    assert_eq!(stats.doc_freq.get("apple").copied().unwrap_or(0), 0);
+    assert_eq!(stats.doc_freq.get("cherry").copied().unwrap_or(0), 0);
+    assert_eq!(stats.doc_freq.get("date"), Some(&1));
+    assert_eq!(stats.doc_freq.get("banana"), Some(&1));
 }
 
 #[tokio::test]

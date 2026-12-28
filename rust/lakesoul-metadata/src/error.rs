@@ -74,6 +74,8 @@ pub enum LakeSoulMetaDataError {
     PermissionDenied(String),
     #[error("Metadata commit conflict: {0}")]
     CommitConflict(String),
+    #[error("text maintenance publication claim expired or was replaced")]
+    TextMaintenanceClaimLost,
     #[error(
         "index commit conflict: expected generation {expected_generation} version \
          {expected_version}, found generation {actual_generation} version \

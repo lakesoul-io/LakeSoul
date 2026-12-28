@@ -20,7 +20,7 @@ use lakesoul_io::config::{
     LakeSoulIOConfigBuilder, OPTION_KEY_CDC_COLUMN, OPTION_KEY_STABLE_SORT,
 };
 use lakesoul_io::index::prefix::shard_index_prefix;
-use lakesoul_metadata::MetaDataClient;
+use lakesoul_metadata::{DaoType, MetaDataClient, PARAM_DELIM, QueryType};
 use lakesoul_metadata_proto::entity::TableInfo;
 
 use crate::cli::CoreArgs;
@@ -48,6 +48,32 @@ fn cdc_batch(rows: &[(u64, String, String)]) -> RecordBatch {
             Arc::new(UInt64Array::from(ids)),
             Arc::new(StringArray::from(bodies)),
             Arc::new(StringArray::from(ops)),
+        ],
+    )
+    .unwrap()
+}
+
+fn partitioned_cdc_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("op", DataType::Utf8, true),
+        Field::new("dt", DataType::Utf8, false),
+    ]))
+}
+
+fn partitioned_cdc_batch(rows: &[(u64, &str, &str, &str)]) -> RecordBatch {
+    let ids: Vec<u64> = rows.iter().map(|(id, _, _, _)| *id).collect();
+    let bodies: Vec<&str> = rows.iter().map(|(_, body, _, _)| *body).collect();
+    let ops: Vec<&str> = rows.iter().map(|(_, _, op, _)| *op).collect();
+    let partitions: Vec<&str> = rows.iter().map(|(_, _, _, dt)| *dt).collect();
+    RecordBatch::try_new(
+        partitioned_cdc_schema(),
+        vec![
+            Arc::new(UInt64Array::from(ids)),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(ops)),
+            Arc::new(StringArray::from(partitions)),
         ],
     )
     .unwrap()
@@ -123,6 +149,25 @@ fn split_count(table_name: &str) -> usize {
             if path.is_dir() {
                 stack.push(path);
             } else if path.to_string_lossy().ends_with(".split") {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn file_count(root: &std::path::Path) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
                 count += 1;
             }
         }
@@ -630,6 +675,231 @@ async fn idle_gc_sweep_reclaims_all_shards_without_new_writes() {
         ids.len(),
         32,
         "all live rows must remain searchable after GC"
+    );
+
+    // Remove every active data file while leaving the index ledger rows in
+    // place (a TRUNCATE/whole-table delete removes commits before the periodic
+    // sweep).  The sweep must still visit those shards instead of returning 0
+    // because there are no active files to derive prefixes from.
+    crate::text_index::rebuild_text_index(
+        client.as_ref(),
+        table_name,
+        "default",
+        &pk,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let retained_without_files = split_count(table_name);
+    assert!(
+        retained_without_files > active_splits,
+        "rebuild must leave a superseded generation to sweep"
+    );
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    {
+        let pool = client.pooled_client().lock().await.clone();
+        pool.execute(
+            "delete from public.partition_info where table_id = $1",
+            QueryType::RW,
+            &[&table_info.table_id],
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let scanned_without_files =
+        crate::index_maintenance::gc_text_index_table_with_options(
+            Arc::clone(&client),
+            table_info,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        scanned_without_files > 0,
+        "GC must enumerate catalog shards even when no active files remain"
+    );
+    assert_eq!(
+        split_count(table_name),
+        active_splits,
+        "the sweep must still reclaim superseded generations with no active files"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
+/// Dropping a partition through the real metadata DAO does two things that
+/// the old direct-SQL GC test could not exercise: `clean_for_partition`
+/// removes the shard rows, and text objects have to remain discoverable long
+/// enough for the background sweep to reclaim them.  The sweep must find the
+/// tombstone, delete the objects and release the prefix for future use while
+/// leaving the other partition's index untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_partition_text_objects_are_reclaimed_through_real_cleanup() {
+    let table_name = "text_maint_drop_partition_gc";
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let mut configs = text_configs();
+    configs[0].management.gc_grace_seconds = 0;
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(partitioned_cdc_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_range_partitions(vec!["dt".to_string()])
+        .with_hash_bucket_num("1")
+        .with_option(OPTION_KEY_CDC_COLUMN, "op")
+        .with_option(OPTION_KEY_STABLE_SORT, "true");
+    create_cdc_table_with_text_index_mode(
+        Arc::clone(&client),
+        table_name,
+        builder.build(),
+        &configs,
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    let table = LakeSoulTable::for_name(table_name).await.unwrap();
+    table
+        .execute_upsert(partitioned_cdc_batch(&[
+            (1, "apple pie", "insert", "2026-01-01"),
+            (2, "banana bread", "insert", "2026-01-01"),
+            (3, "cherry cake", "insert", "2026-01-02"),
+            (4, "date tart", "insert", "2026-01-02"),
+        ]))
+        .await
+        .unwrap();
+    assert!(
+        catch_up_text_index(&client, table_name).await > 0,
+        "both partitions must publish text shards"
+    );
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("table info");
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let shards_before: HashSet<String> = catalog
+        .list_shards_under(&table_info.table_path)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap();
+    let dropped_desc = partitions
+        .iter()
+        .map(|partition| partition.partition_desc.clone())
+        .find(|desc| desc.contains("2026-01-01"))
+        .expect("partition to drop");
+    let remaining_desc = partitions
+        .iter()
+        .map(|partition| partition.partition_desc.clone())
+        .find(|desc| desc.contains("2026-01-02"))
+        .expect("partition to keep");
+    let dropped_prefixes: HashSet<String> = shards_before
+        .iter()
+        .filter(|prefix| prefix.contains(&format!("/{dropped_desc}/")))
+        .cloned()
+        .collect();
+    assert!(
+        !dropped_prefixes.is_empty(),
+        "expected text shards under {dropped_desc}: {shards_before:?}"
+    );
+    let table_root = std::env::current_dir()
+        .unwrap()
+        .join("default")
+        .join(table_name);
+    let dropped_index_dir = table_root.join(&dropped_desc).join("_text_index");
+    let dropped_files_before = file_count(&dropped_index_dir);
+    assert!(dropped_files_before > 0);
+
+    let dropped = client
+        .execute_update_raw(
+            DaoType::DeletePartitionInfoByTableIdAndPartitionDesc as i32,
+            [table_info.table_id.as_str(), dropped_desc.as_str()].join(PARAM_DELIM),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dropped, 1, "the partition row must be deleted");
+
+    let shards_after_drop: HashSet<String> = catalog
+        .list_shards_under(&table_info.table_path)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert!(
+        dropped_prefixes
+            .iter()
+            .all(|prefix| !shards_after_drop.contains(prefix)),
+        "clean_for_partition must remove the dropped shard rows"
+    );
+    let tombstones: HashSet<String> = catalog
+        .list_dropped_with_reason_under(&table_info.table_path, "drop_partition")
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    for prefix in &dropped_prefixes {
+        assert!(
+            tombstones.contains(prefix),
+            "clean_for_partition must register {prefix} for object GC: {tombstones:?}"
+        );
+    }
+    assert_eq!(
+        file_count(&dropped_index_dir),
+        dropped_files_before,
+        "the partition drop itself leaves object cleanup to GC"
+    );
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("fresh table info");
+    let table_path = table_info.table_path.clone();
+    let scanned = crate::index_maintenance::gc_text_index_table_with_options(
+        Arc::clone(&client),
+        table_info,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        scanned >= dropped_prefixes.len(),
+        "the GC sweep must visit every dropped prefix"
+    );
+    assert_eq!(
+        file_count(&dropped_index_dir),
+        0,
+        "all dropped-partition index objects must be reclaimed"
+    );
+    assert!(
+        catalog
+            .list_dropped_with_reason_under(&table_path, "drop_partition")
+            .await
+            .unwrap()
+            .is_empty(),
+        "after object cleanup the prefix must be released for a future partition"
+    );
+    assert!(
+        shards_after_drop
+            .iter()
+            .any(|prefix| !dropped_prefixes.contains(prefix)),
+        "the remaining partition's shards must stay in the catalog"
+    );
+    assert!(
+        file_count(&table_root.join(&remaining_desc).join("_text_index")) > 0,
+        "the remaining partition's index objects must stay on disk"
     );
 
     let _ = client.drop_table(table_name, "default").await;

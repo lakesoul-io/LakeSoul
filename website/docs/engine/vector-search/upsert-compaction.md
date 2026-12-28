@@ -89,7 +89,7 @@ Creation marks the index unavailable; background maintenance is automatic once
 | Property | Automatic value | Purpose |
 |---|---|---|
 | `vector_index_available` | `false` | Tells the planner to stay off the index until a verified source proof is published |
-| `index_maintenance` | absent (`inline` for text) | Set `off` to opt the table out of automatic maintenance; `deferred` leaves text catch-up to the unified worker as well |
+| `index_maintenance` | absent (equivalent to `deferred`) | Leaving it unset or setting `deferred` allows automatic unified maintenance for text and vector indexes; `off` is the only opt-out |
 
 The legacy `vector_index_maintenance`, `vector_maintenance_mode` and
 `vector_maintenance` properties were removed and are rejected.
@@ -190,7 +190,7 @@ One command owns all automatic index maintenance:
 | Trigger | Long-running loop, or one bounded `--once` pass |
 | Deployment | Child of the PostgreSQL endpoint (`--index-maintenance-executor local`, default), or a separate Deployment (`external`) |
 | Progress | Durable vector maintenance queue and lease; deferred text catch-up lease; automatic GC of retired vector objects |
-| Tables covered | Every CDC and non-CDC table with a declared vector index (unless `index_maintenance=off`), plus tables with `index_maintenance=deferred` and text indexes |
+| Tables covered | Every CDC and non-CDC table with a declared vector or text index, unless `index_maintenance=off` |
 
 The old separate `index_runner` and `vector_maintenance` roles and their
 profiles/flags were removed. The maintenance preset (20 ms poll, bounded
@@ -251,7 +251,7 @@ lakesoul index_maintenance --object-store-options /etc/lakesoul/object-store.jso
 
 ### 3.2 Permissions
 
-The worker must connect as a role **that can publish vector metadata**: the metadata table owner, or a `BYPASSRLS` service role.
+The worker must connect as a role **that can publish vector metadata**: the metadata table owner, or a `BYPASSRLS` service role. The same unified worker also performs automatic text catch-up, whose queue is owner-only, so run it as the metadata table owner (or an equivalent owner role) when text maintenance is enabled. A `BYPASSRLS`-only service role can maintain vector metadata but cannot read or write `public.text_maintenance_queue`.
 
 - In RBAC deployments, tenant sessions cannot claim/complete maintenance-queue work and a `--once` run outside the owner/service role is rejected or reclaims nothing;
 - Tenants write data, write text-index rows and read vector metadata, but **cannot** publish or reclaim vector metadata.
@@ -521,7 +521,7 @@ Readers have one more layer of protection: a query holds an `index_read_lease`, 
 | Property / flag | Default | Meaning | When to change |
 |---|---|---|---|
 | `vector_index_columns` | none | Vector index declarations (JSON array) | At table/column creation |
-| `index_maintenance` | absent (`inline` for text) | `deferred` leaves text catch-up to the unified worker; `off` disables automatic maintenance for the table | Only for explicit opt-out/opt-in |
+| `index_maintenance` | absent (equivalent to `deferred`) | Automatic text and vector maintenance is deferred to the unified worker; `off` is the only opt-out | Only for explicit opt-out |
 | `vector_index_available` | `false` (set to `true` on publish) | Planner gate, maintained by the system | Never edit by hand |
 | `shard_max_delta_ratio` | 0.1 | Full-shard retrain threshold (a ratio, size-independent) | Lower it when recall drifts (more retrains, more cost) |
 | `max_delta_ratio` | 1.0 | Per-cluster rebuild threshold (only when `shard_max_delta_ratio=0`) | Only meaningful with the shard threshold disabled |
@@ -632,7 +632,7 @@ In RBAC deployments automatic GC and maintenance-queue work run as the service-r
 - Vector maintenance writes sidecar objects and vector-specific metadata only: **it does not change data files, transactions/CAS, MOR/CDC, snapshots/time travel, partitioning or catalog semantics**;
 - A failed index publication never rolls back data; the index is rebuildable;
 - The write path does not wait for the index; query correctness does not depend on it;
-- Text-index write-time maintenance is unaffected — only vector indexes are "commit first, index later".
+- Neither text nor vector indexes are maintained on the write path: writes commit data only, and automatic maintenance is deferred to the unified worker unless `index_maintenance=off`.
 
 ## 9. Troubleshooting
 
@@ -645,7 +645,7 @@ In RBAC deployments automatic GC and maintenance-queue work run as the service-r
 | Recall drops | Does `index_epoch` in `--stats` grow; `shard_max_delta_ratio` | No growth means retraining never fired: the chain/ratio signal is off, or the table is not worker-maintained (`index_maintenance=off`) |
 | Index directory keeps growing | Automatic-reclaim counters (`VECTOR_GC_AUTO` logs) and `lakesoul index_maintenance` health | Deferring is a known limitation; see section 7 for the history budget and generation-switch behavior |
 | Writes became slow | Is an explicit build still called in the write loop; worker load; object-store IO | The write path must not build indexes; if it does, fix the caller |
-| Worker won't start / no permission | Start-up log and `--stats` | Under RBAC it must use the metadata owner or a `BYPASSRLS` service role |
+| Worker won't start / no permission | Start-up log and `--stats` | Vector publication accepts a `BYPASSRLS` service role, but automatic text catch-up requires the metadata owner (owner-only text queue) |
 
 ## 10. Glossary
 

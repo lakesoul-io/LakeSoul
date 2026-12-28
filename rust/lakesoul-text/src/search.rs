@@ -333,9 +333,11 @@ impl PreparedTextIndex {
                     "text index hit references missing segment {segment_ord}"
                 ))
             })?;
+            let alive = segment.alive_bitset();
             let mut visible = Vec::with_capacity(segment.max_doc() as usize);
             for doc in 0..segment.max_doc() {
-                let is_visible = pk_column.first(doc).is_some_and(filter);
+                let is_visible = alive.is_none_or(|bits| bits.is_alive(doc))
+                    && pk_column.first(doc).is_some_and(filter);
                 visible.push(is_visible);
                 if is_visible {
                     num_docs += 1;
@@ -393,8 +395,10 @@ impl PreparedTextIndex {
                 else {
                     continue;
                 };
+                let alive = segment.alive_bitset();
                 while postings.doc() != TERMINATED {
-                    if let Some(pk) = pk_column.first(postings.doc())
+                    if alive.is_none_or(|bits| bits.is_alive(postings.doc()))
+                        && let Some(pk) = pk_column.first(postings.doc())
                         && filter(pk)
                     {
                         *doc_freq.entry(term.clone()).or_insert(0) += 1;

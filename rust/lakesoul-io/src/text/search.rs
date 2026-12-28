@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use futures::{StreamExt, TryStreamExt};
 use lakesoul_common::IndexKind;
 use lakesoul_text::{
     CorpusStats, PreparedTextIndex, SplitCache, TextError, TextHit, TextSplitEntry,
@@ -193,6 +194,64 @@ impl CachedTextShard {
         cache.insert(key, stats.clone());
         Ok(stats)
     }
+
+    /// Live corpus statistics with additional `excluded` primary keys removed.
+    ///
+    /// The prefix+tail hybrid adds tail rows separately, so a tail key that
+    /// still has a live document in the prefix must not contribute to both
+    /// sides of the global statistics.  Excluded sets are query-specific and
+    /// intentionally not cached.
+    fn live_stats_for_terms_excluding(
+        &self,
+        terms: &[String],
+        excluded: &HashSet<u64>,
+    ) -> lakesoul_text::Result<Arc<CorpusStats>> {
+        if excluded.is_empty() {
+            return self.live_stats_for_terms(terms);
+        }
+        let mut key = terms.to_vec();
+        key.sort();
+        key.dedup();
+        let mut base = (0u64, 0u64);
+        for (split_index, prepared) in self.prepared.iter().enumerate() {
+            let birth_version =
+                self.birth_versions.get(split_index).copied().unwrap_or(0);
+            let mutation = Arc::clone(&self.mutation);
+            let has_mutation = !mutation.is_empty();
+            let filter = move |pk: u64| {
+                !excluded.contains(&pk)
+                    && (!has_mutation
+                        || mutation.is_valid(&text_mutation_key(pk), birth_version))
+            };
+            let (docs, tokens) = prepared.live_token_base(&filter)?;
+            base.0 += docs;
+            base.1 += tokens;
+        }
+        let mut doc_freq = HashMap::new();
+        for term in &key {
+            let mut frequency = 0u64;
+            for (split_index, prepared) in self.prepared.iter().enumerate() {
+                let birth_version =
+                    self.birth_versions.get(split_index).copied().unwrap_or(0);
+                let mutation = Arc::clone(&self.mutation);
+                let has_mutation = !mutation.is_empty();
+                let filter = move |pk: u64| {
+                    !excluded.contains(&pk)
+                        && (!has_mutation
+                            || mutation.is_valid(&text_mutation_key(pk), birth_version))
+                };
+                let split_df =
+                    prepared.live_doc_freqs(std::slice::from_ref(term), &filter)?;
+                frequency += split_df.get(term).copied().unwrap_or(0);
+            }
+            doc_freq.insert(term.clone(), frequency);
+        }
+        Ok(Arc::new(CorpusStats {
+            num_docs: base.0,
+            total_tokens: base.1,
+            doc_freq,
+        }))
+    }
 }
 
 impl IndexCacheEntry for CachedTextShard {
@@ -227,6 +286,32 @@ pub async fn search_resolved_shard_with(
     let identity = fallback_store_identity(store);
     search_resolved_shard_with_identity(
         &identity, store, resolved, query, top_k, analyzer,
+    )
+    .await
+}
+
+/// Like [`search_resolved_shard_with`], excluding `excluded` primary keys
+/// before each split truncates its top-k.  The ES gateway uses this for tail
+/// keys that supersede or delete a prefix document.
+pub async fn search_resolved_shard_with_excluded(
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    query: &str,
+    top_k: usize,
+    analyzer: Option<&str>,
+    excluded: Option<&HashSet<u64>>,
+) -> IoResult<Vec<Candidate>> {
+    let identity = fallback_store_identity(store);
+    let excluded = excluded.cloned().map(Arc::new);
+    search_resolved_shard_with_identity_stats_filtered(
+        &identity,
+        store,
+        resolved,
+        query,
+        top_k,
+        analyzer,
+        None,
+        excluded.as_ref(),
     )
     .await
 }
@@ -317,7 +402,9 @@ pub(crate) async fn search_resolved_shard_with_identity_stats_filtered(
         None
     } else if let Some(stats) = supplied_stats {
         Some(Arc::new(stats.clone()))
-    } else if entry.prepared.len() > 1 || !entry.mutation.is_empty() {
+    } else if !entry.prepared.is_empty()
+        && (entry.prepared.len() > 1 || !entry.mutation.is_empty())
+    {
         let terms = entry.prepared[0]
             .query_terms(query, analyzer)
             .map_err(|error| text_search_error(resolved, error))?;
@@ -458,6 +545,19 @@ pub async fn shard_live_stats(
     shard_live_stats_with_identity(&identity, store, resolved, terms).await
 }
 
+/// Like [`shard_live_stats`], additionally removing the given primary keys
+/// from the live corpus.  Used when a tail row replaces a prefix document.
+pub async fn shard_live_stats_excluding(
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    terms: &[String],
+    excluded: &HashSet<u64>,
+) -> IoResult<lakesoul_text::CorpusStats> {
+    let identity = fallback_store_identity(store);
+    shard_live_stats_excluding_with_identity(&identity, store, resolved, terms, excluded)
+        .await
+}
+
 /// Like [`shard_stats_with_identity`], but returns live (mutation-visible)
 /// statistics for a mutation-backed commit.  Mutation-free commits use their
 /// inclusive statistics, which already equal the live corpus.
@@ -481,6 +581,35 @@ pub async fn shard_live_stats_with_identity(
             error
         )
     })?;
+    Ok((*stats).clone())
+}
+
+/// Like [`shard_live_stats_with_identity`], additionally removing the given
+/// primary keys from the live corpus.  The prefix+tail hybrid uses this so a
+/// tail row that replaces a prefix row is counted exactly once.
+pub async fn shard_live_stats_excluding_with_identity(
+    identity: &str,
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    terms: &[String],
+    excluded: &HashSet<u64>,
+) -> IoResult<lakesoul_text::CorpusStats> {
+    if !resolved.is_kind(IndexKind::Text) {
+        return Err(rootcause::report!(
+            "resolved index '{}' is not a text index",
+            resolved.index_prefix
+        ));
+    }
+    let entry = open_cached_shard(identity, store, resolved).await?;
+    let stats = entry
+        .live_stats_for_terms_excluding(terms, excluded)
+        .map_err(|error| {
+            rootcause::report!(
+                "failed to collect live text index statistics at '{}': {}",
+                resolved.index_prefix,
+                error
+            )
+        })?;
     Ok((*stats).clone())
 }
 
@@ -615,28 +744,25 @@ pub(crate) async fn open_cached_shard(
                     birth_versions,
                 });
             }
-            let opens = splits.iter().cloned().map(|split| {
-                let store = store.clone();
-                let prefix = prefix.clone();
-                tokio::spawn(async move {
-                    let split_cache = SplitCache::from_env();
-                    let index = split_cache.open(&store, &prefix, &split).await?;
-                    let prepared = PreparedTextIndex::open(&index)?;
-                    Ok::<_, TextError>((prepared, split.file_size as usize))
-                })
-            });
-            let opened = futures::future::try_join_all(opens.into_iter().map(|handle| {
-                let prefix = prefix.clone();
-                async move {
-                    handle.await.map_err(|error| {
-                        TextError::Invalid(format!(
-                            "text split open task failed at '{prefix}': {error}"
-                        ))
-                    })?
-                }
-            }));
+            // Bounded concurrency instead of one detached `tokio::spawn` per
+            // split: cancelling this future drops the in-flight opens, and a
+            // failed open stops the stream instead of leaving tasks running.
+            let opens = futures::stream::iter(
+                splits
+                    .iter()
+                    .cloned()
+                    .map(|split| (store.clone(), prefix.clone(), split)),
+            )
+            .map(|(store, prefix, split)| async move {
+                let split_cache = SplitCache::from_env();
+                let index = split_cache.open(&store, &prefix, &split).await?;
+                let prepared = PreparedTextIndex::open(&index)?;
+                Ok::<_, TextError>((prepared, split.file_size as usize))
+            })
+            .buffered(8)
+            .try_collect::<Vec<_>>();
             let (mutation, opened) =
-                tokio::try_join!(mutation(store.clone(), prefix.clone()), opened)?;
+                tokio::try_join!(mutation(store.clone(), prefix.clone()), opens)?;
             let mut prepared = Vec::with_capacity(splits.len());
             let mut bytes = 0usize;
             for (split_prepared, split_bytes) in opened {

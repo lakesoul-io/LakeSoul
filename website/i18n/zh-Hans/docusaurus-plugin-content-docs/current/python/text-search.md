@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul 提供基于 **Tantivy** 的全文检索能力。索引与表数据存放在同一对象存储上，由后台维护 worker 异步构建与维护，可通过 scan API、Daft 或 DataFusion SQL 引擎进行检索。
 
-由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于单个 split 覆盖 bucket 全部活动文件、analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数。CDC 表在 split 由 CDC 可见行构建（merge-on-read 后过滤 delete 墓碑）时同样满足条件；CDC 维护会从完整活动快照重建为单个这样的 split。旧格式/增量多 split 索引、payload 投影与额外过滤仍走精确校验。
+由于行在写入索引之后可能被更新，索引中可能残留该行的旧版本。因此默认会在 merge-on-read 之后对**当前行**再做一次精确校验，返回的结果始终是真实命中的行。对于单个 split 覆盖 bucket 全部活动文件、analyzer 配置一致的有序 PK/score 查询，会启用精确覆盖快路径，直接由索引返回候选与分数。CDC 表在 split 由 CDC 可见行构建（merge-on-read 后过滤 delete 墓碑）时同样满足条件；自动 CDC 维护在 base proof 有效时追加增量 `cdc_delta` split 与 mutation 链，显式 CDC 构建以及 repair/compaction 重建会读取完整活动快照。旧格式/增量多 split 索引、payload 投影与额外过滤仍走精确校验。
 
 Python SDK 支持：
 
@@ -109,9 +109,9 @@ text_index=[
 
 ## 延迟索引维护
 
-Python 的所有写路径（`write_arrow`、`write_daft`、`write_ray`）都只提交数据，不构建也不压缩文本或向量索引 shard。自动维护由统一的 `lakesoul index_maintenance` 后台 worker 完成：它为新增文件构建索引、在 delta/base 超过 `max_delta_ratio` 时压缩 shard，并从全部活动文件重建 CDC 触达的 shard。新文件追加 **delta split**，因此重复追平是增量的。shard 尚未追平时，查询回退到精确扫描或 pending-tail 混合路径，追平前数据仍可被正确检索。
+Python 的所有写路径（`write_arrow`、`write_daft`、`write_ray`）都只提交数据，不构建也不压缩文本或向量索引 shard。自动维护延迟到统一的 `lakesoul index_maintenance` 后台 worker：它从 `public.text_maintenance_queue` 认领目标（若可用），追加 **delta** 或 **`cdc_delta`** split，在 delta/base 或 stale-key 比例触发时压缩 shard，在 analyzer/proof/chain 失败时重建，并清理旧 generation。重复追平是增量的；CDC 表在 base proof 有效时使用增量 `cdc_delta` 维护，而显式 CDC 构建与 repair/compaction 重建会读取完整活动快照。shard 尚未追平时，SQL 执行器查询可以回退到精确扫描或 pending-tail 混合路径；Python SDK 与 Daft 扫描有意不实现该回退，在无法证明索引覆盖或 analyzer 完整性时会带着维护提示 fail fast，而不会返回 partial pending-tail 结果。
 
-自动文本与向量维护在服务角色 worker 中运行：RBAC 账本策略允许租户写自己表的 text 类 `index_shard` / `index_commit` 行，而向量类行与 `text_maintenance_queue` 属于服务端。显式 `build_text_index()` 在调用者 session 中执行；向量发布始终要求元数据表 owner 或 `BYPASSRLS` 服务角色。见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+自动文本维护使用仅限 owner 的 `public.text_maintenance_queue`：该队列已从 `PUBLIC` 以及 `base_super_admin_role`、`base_admin_role`、`base_user_role` 回收权限，因此必须由元数据表 owner（或等价 owner 角色）运行统一 worker 来完成文本追赶。V4000001 迁移会把队列所有权转交给元数据表 owner。租户仍可写入 text 类 `index_shard` / `index_commit` 账本行，显式 `build_text_index()` 在调用者的租户 session 中执行并维护这些行；向量类行仍归服务端所有。向量维护要求元数据表 owner 或 `BYPASSRLS` 服务角色（例如 `base_super_admin_role`，它拥有 `BYPASSRLS` 但不能读写文本队列）。见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 ```python
 table.write_arrow(batch1)  # 只提交数据
@@ -216,7 +216,7 @@ print(result.column("id").to_pylist())  # 分数最高者在前
 
 `text_search` 接受表或已配置的 scan。传入 scan 时会保留其分区裁剪与运行时配置——例如只检索某个 range 分区。主键与文本列总会被读取。它返回全局 top-`top_k` 的真实命中行，按 BM25 分数从高到低：每个 Daft task 先在所属 bucket 的索引上取候选集（按 `top_k` 加 over-fetch，避免校验剔除后结果不足），原生 reader 对候选按当前行做精确校验，随后在 Daft 中按分数全局排序并截断到 `top_k`。未指定 `with_score=True` 时分数列会被移除。
 
-跨 bucket 排序使用的是各自 bucket 的 BM25 统计量，因此是近似排序——与 Elasticsearch 默认的跨 shard 检索是同一取舍。
+普通 Daft 查询在每个 bucket 只有一个文本 shard 时会合并查询范围的 live BM25 统计量（否则使用原生默认值），因此在 mutation-backed shard 上跨 bucket 排序与 SQL/Python 一致；多 split 候选合并仍可能相对压缩后排序产生细微差异。
 
 需要自行合并逻辑的调用方仍可使用带 `reader_options` 的 `scan.to_daft()`。
 
@@ -253,7 +253,7 @@ ORDER BY text_score(body, 'quick fox') DESC
 LIMIT 10;
 ```
 
-也可以直接 `ORDER BY score DESC`（引用投影别名）。与 Daft 一样，跨 shard 排序基于各自的 BM25 统计量，是近似排序；ES 兼容网关会对普通查询使用全语料统计量重新打分。
+也可以直接 `ORDER BY score DESC`（引用投影别名）。普通查询使用跨 shard 的查询范围 live BM25 统计量，ES 兼容网关使用同一份全语料 live 统计量重新打分；显式 Tantivy 语法保留各 shard 本地统计量。多 split 候选合并仍可能相对压缩后排序产生细微差异。
 
 `text_match` 也可以用于没有文本索引的表，同样是全表扫描的精确谓词。多个 `text_match` 通过 `AND` 组合时，只有第一个会被下推为索引检索；其余仍会被精确求值。
 
@@ -280,12 +280,13 @@ LIMIT 10;
 
 ## 限制
 
-- 相关性排序基于各 shard 的 BM25 统计量（split 按 `(partition, bucket)` 构建并打分），因此跨 shard 排序是近似排序——与 Elasticsearch 默认的跨 shard 检索是同一取舍。全局统计量属于后续工作。
+- 变更（mutation-backed）shard 上的普通（非显式 Tantivy 语法）查询使用 live BM25 统计量：SQL 与多 bucket Python/Daft 查询合并查询范围的 live 统计量，原生有序扫描默认使用 shard live 统计量，ES 网关在候选召回与全语料重新打分时都使用 live 统计量。显式 Tantivy 语法保留各 shard 本地统计量。即使 live 统计量一致，多 split 候选合并仍可能相对压缩后排序产生细微差异。
 - SQL 中的 `text_score` 需要与 `text_match` 过滤条件和有限的 `LIMIT` 搭配；其他情形请通过 `text_search_scores` 或 Daft 的 `with_score=True` 读取分数。
 - 存在多个文本列时必须显式指定 `text_search_column`/`column`。
 - 短语查询需要 `with_positions=true`（默认）；关闭位置后仅支持词项/布尔查询。
 - 所有写路径都不会构建或更新二级索引；请使用维护 worker 或 `build_text_index()`。
-- CDC 表每次维护追平都会从全部活动文件重建受影响 shard（Phase 1 为全量快照重建，未使用增量 delta/mutation 链）。旧格式/增量多 split CDC 索引、活动文件集合与当前 split 覆盖不一致的时间旅行快照、以及全删除后无 split 的 shard 会回退到精确校验。
+- 自动 CDC 维护在 base proof 有效时使用增量 `cdc_delta` split 加 mutation 链；显式 CDC 构建、proof/chain 失败与压缩会从全部活动文件重建 shard。旧格式/重叠 CDC 索引、活动文件集合与当前覆盖不一致的时间旅行快照，以及 pending 前缀会回退到精确校验；SQL 有序查询可以对未覆盖文件使用 pending-tail 混合路径。
+- pending-tail 回退与宽 top-k 物化是 SQL 执行器能力；Python SDK 与 Daft 扫描有意不实现 pending-tail 回退，在无法证明索引覆盖或 analyzer 完整性时会带着维护提示 fail fast，不会返回 partial pending-tail 结果。表存在未覆盖文件时，请等待维护追平（或使用 SQL 有序查询）。
 - 目前索引可从 Python SDK/Daft 与 DataFusion SQL 引擎访问；Spark/Flink 集成尚未暴露。
 
 ## 参见

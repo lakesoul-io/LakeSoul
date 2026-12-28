@@ -368,8 +368,6 @@ def start_worker_and_maintenance(
         worker_port = int(os.environ.get("E2E_WORKER_PORT", "50163"))
     if metrics_port is None:
         metrics_port = int(os.environ.get("E2E_WORKER_METRICS_PORT", "19193"))
-    env = os.environ.copy()
-    env["LAKESOUL_WAREHOUSE"] = rc.WAREHOUSE
     worker_cmd = [
         rc.WORKER_BIN,
         "worker",
@@ -920,7 +918,13 @@ def scenario_cdc(catalog: LakeSoulCatalog, mirrors: dict):
 
 
 def main() -> None:
+    if len(sys.argv) > 2:
+        raise SystemExit("usage: text_compaction_e2e.py [all|noncdc|cdc]")
     only = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if only not in ("all", "noncdc", "cdc"):
+        raise SystemExit(
+            f"invalid scenario {only!r}; expected all, noncdc, or cdc"
+        )
     log(f"start run={RUN_ID} artifact={RUNDIR} warehouse={rc.WAREHOUSE}")
     if os.environ.get("E2E_RESET_META") == "1":
         log("resetting metadata database (E2E_RESET_META=1)")

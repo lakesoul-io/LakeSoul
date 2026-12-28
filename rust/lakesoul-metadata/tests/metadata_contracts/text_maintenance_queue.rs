@@ -10,13 +10,18 @@
 
 use std::time::Duration;
 
+use lakesoul_common::{CatalogSegment, IndexKind};
 use lakesoul_metadata::error::Result;
+use lakesoul_metadata::index_catalog::CommitMode;
 use lakesoul_metadata::maintenance::{MaintenanceActions, MaintenanceState};
 use lakesoul_metadata::text_maintenance::{
     TEXT_CATCHUP, TEXT_INDEX_EPOCH, TextMaintenanceRequest, TextMaintenanceState,
     text_target,
 };
-use lakesoul_metadata::{MetaDataClient, QueryType};
+use lakesoul_metadata::{
+    DaoType, MetaDataClient, PARAM_DELIM, PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY,
+    QueryType, pg_config_from_env,
+};
 use lakesoul_metadata_proto::entity::TableInfo;
 
 const TTL: Duration = Duration::from_secs(30);
@@ -399,6 +404,50 @@ async fn completed_target_bounds_progress_receipts_and_keeps_the_latest() -> Res
 }
 
 #[tokio::test]
+async fn releasing_a_claim_keeps_the_completed_watermark_unchanged() -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    let client = MetaDataClient::from_env().await?;
+    let info = create_table(&client, "release", &["body"]).await?;
+    let target = text_target("body")?;
+    client
+        .ensure_text_maintenance(&request(&info, "", "body", 4))
+        .await?;
+    let claim = client
+        .claim_text_maintenance("release-owner", Some(&info.table_id), 1, TTL)
+        .await?
+        .pop()
+        .expect("claim");
+    assert!(
+        client
+            .record_text_maintenance_progress(
+                &claim,
+                &serde_json::json!({"phase": "maintenance_off"})
+            )
+            .await?
+    );
+    assert!(client.release_text_maintenance(&claim).await?);
+    let status = client
+        .text_maintenance_status(&info.table_id, "", &target)
+        .await?
+        .expect("released status");
+    assert_eq!(status.state, TextMaintenanceState::Pending);
+    assert_eq!(status.desired_source_version, 4);
+    assert_eq!(status.completed_source_version, -1);
+    assert!(status.lease_owner.is_none());
+    assert!(
+        client
+            .claim_text_maintenance("next-owner", Some(&info.table_id), 1, TTL)
+            .await?
+            .iter()
+            .any(|claim| claim.owner == "next-owner"),
+        "a released target must be claimable again"
+    );
+
+    cleanup_table(&client, &info).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn fenced_text_claims_cannot_heartbeat_record_progress_or_complete() -> Result<()> {
     let _serial = TEST_LOCK.lock().await;
     let client = MetaDataClient::from_env().await?;
@@ -539,6 +588,305 @@ async fn legacy_vector_queue_keeps_its_original_schema_contract() -> Result<()> 
     assert_eq!(status.state, MaintenanceState::Idle);
     assert_eq!(status.completed_source_version, 1);
     assert_eq!(legacy_vector_row_count(&client, &info.table_id).await?, 1);
+
+    cleanup_table(&client, &info).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bypassrls_service_role_cannot_claim_owner_only_text_targets() -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    let admin = MetaDataClient::from_env().await?;
+    let role_available: bool = {
+        let pool = admin.pooled_client();
+        let guard = pool.lock().await;
+        let connection = guard.get(QueryType::RW).await?;
+        connection
+            .query_one(
+                "select exists (select 1 from pg_catalog.pg_roles \
+                    where rolname = 'base_super_admin_role' and rolbypassrls) \
+                 and pg_catalog.pg_has_role(current_user, 'base_super_admin_role', 'USAGE')",
+                &[],
+            )
+            .await?
+            .get(0)
+    };
+    if !role_available {
+        eprintln!("skipping text queue RBAC test: base_super_admin_role is unavailable");
+        return Ok(());
+    }
+
+    let info = create_table(&admin, "bypassrls-claim", &["body"]).await?;
+    admin
+        .ensure_text_maintenance(&request(&info, "-5", "body", 3))
+        .await?;
+    let config = pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?;
+    let worker = MetaDataClient::from_config(
+        format!("{config} options='-c role=base_super_admin_role'"),
+        None,
+    )
+    .await?;
+    let error = worker
+        .claim_text_maintenance("bypassrls-worker", Some(&info.table_id), 1, TTL)
+        .await
+        .expect_err("a BYPASSRLS-only role must not claim the owner-only text queue");
+    let message = error.to_string();
+    assert!(
+        message.contains("permission denied") || message.contains("owner-only"),
+        "unexpected claim error for a BYPASSRLS-only role: {message}"
+    );
+
+    cleanup_table(&admin, &info).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_partition_removes_its_text_targets() -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    let client = MetaDataClient::from_env().await?;
+    let info = create_table(&client, "partition-drop", &["body"]).await?;
+    let target = text_target("body")?;
+    {
+        let pool = client.pooled_client();
+        let guard = pool.lock().await;
+        guard
+            .execute(
+                "insert into public.partition_info \
+                   (table_id, partition_desc, version, commit_op, snapshot, expression) \
+                 values ($1, $2, $3, 'AppendCommit', array[]::uuid[], '')",
+                QueryType::RW,
+                &[&info.table_id, &"-5", &7i32],
+            )
+            .await?;
+    }
+    client
+        .ensure_text_maintenance(&request(&info, "-5", "body", 7))
+        .await?;
+    assert!(
+        client
+            .text_maintenance_status(&info.table_id, "-5", &target)
+            .await?
+            .is_some(),
+        "the target must be queued before the partition is dropped"
+    );
+
+    let dropped = client
+        .execute_update_raw(
+            DaoType::DeletePartitionInfoByTableIdAndPartitionDesc as i32,
+            [info.table_id.as_str(), "-5"].join(PARAM_DELIM),
+        )
+        .await?;
+    assert_eq!(dropped, 1, "one partition row must be deleted");
+    assert!(
+        client
+            .text_maintenance_status(&info.table_id, "-5", &target)
+            .await?
+            .is_none(),
+        "a re-created partition must not inherit the old completion watermark"
+    );
+    assert!(
+        client
+            .get_all_partition_info(&info.table_id)
+            .await?
+            .is_empty(),
+        "the dropped partition must be gone"
+    );
+
+    // Re-creating the partition restarts its version sequence at a value far
+    // below the dropped lifetime's completed watermark.  The new target must
+    // start fresh rather than inheriting old completion.
+    {
+        let pool = client.pooled_client();
+        let guard = pool.lock().await;
+        guard
+            .execute(
+                "insert into public.partition_info \
+                   (table_id, partition_desc, version, commit_op, snapshot, expression) \
+                 values ($1, $2, $3, 'AppendCommit', array[]::uuid[], '')",
+                QueryType::RW,
+                &[&info.table_id, &"-5", &1i32],
+            )
+            .await?;
+    }
+    client
+        .ensure_text_maintenance(&request(&info, "-5", "body", 1))
+        .await?;
+    let recreated = client
+        .text_maintenance_status(&info.table_id, "-5", &target)
+        .await?
+        .expect("re-created target");
+    assert_eq!(
+        recreated.state,
+        TextMaintenanceState::Pending,
+        "the re-created target must be pending despite the old completed version"
+    );
+    assert_eq!(recreated.desired_source_version, 1);
+    assert_eq!(recreated.completed_source_version, -1);
+
+    cleanup_table(&client, &info).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn purging_an_old_partition_version_keeps_text_targets() -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    let client = MetaDataClient::from_env().await?;
+    let info = create_table(&client, "partition-version-purge", &["body"]).await?;
+    let target = text_target("body")?;
+    {
+        let pool = client.pooled_client();
+        let guard = pool.lock().await;
+        guard
+            .execute(
+                "insert into public.partition_info \
+                   (table_id, partition_desc, version, commit_op, snapshot, expression, timestamp) \
+                 values ($1, $2, $3, 'AppendCommit', array[]::uuid[], '', $4)",
+                QueryType::RW,
+                &[&info.table_id, &"-5", &1i32, &10i64],
+            )
+            .await?;
+        guard
+            .execute(
+                "insert into public.partition_info \
+                   (table_id, partition_desc, version, commit_op, snapshot, expression, timestamp) \
+                 values ($1, $2, $3, 'AppendCommit', array[]::uuid[], '', $4)",
+                QueryType::RW,
+                &[&info.table_id, &"-5", &2i32, &20i64],
+            )
+            .await?;
+    }
+    client
+        .ensure_text_maintenance(&request(&info, "-5", "body", 2))
+        .await?;
+
+    let purged_old = client
+        .execute_update_raw(
+            DaoType::DeletePreviousVersionPartition as i32,
+            [info.table_id.as_str(), "-5", "10"].join(PARAM_DELIM),
+        )
+        .await?;
+    assert_eq!(purged_old, 1, "only the old partition version is purged");
+    assert!(
+        client
+            .text_maintenance_status(&info.table_id, "-5", &target)
+            .await?
+            .is_some(),
+        "purging history must not clear a target while the partition version is live"
+    );
+
+    let purged_last = client
+        .execute_update_raw(
+            DaoType::DeletePreviousVersionPartition as i32,
+            [info.table_id.as_str(), "-5", "20"].join(PARAM_DELIM),
+        )
+        .await?;
+    assert_eq!(purged_last, 1, "the last partition version is purged");
+    assert!(
+        client
+            .text_maintenance_status(&info.table_id, "-5", &target)
+            .await?
+            .is_none(),
+        "the target is cleared once no partition version remains"
+    );
+
+    cleanup_table(&client, &info).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_a_table_cascades_its_text_targets() -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    let client = MetaDataClient::from_env().await?;
+    let info = create_table(&client, "table-drop", &["body"]).await?;
+    let target = text_target("body")?;
+    client
+        .ensure_text_maintenance(&request(&info, "-5", "body", 3))
+        .await?;
+    assert!(
+        client
+            .text_maintenance_status(&info.table_id, "-5", &target)
+            .await?
+            .is_some(),
+        "the target must be queued before the table is dropped"
+    );
+
+    client.delete_table_by_table_info_cascade(&info).await?;
+    assert!(
+        client
+            .text_maintenance_status(&info.table_id, "-5", &target)
+            .await?
+            .is_none(),
+        "the text queue row must cascade with its table"
+    );
+    Ok(())
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, Clone)]
+struct TestSegment {
+    filename: String,
+}
+
+impl CatalogSegment for TestSegment {
+    fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    fn sort_key(&self) -> (u64, u64) {
+        (0, 0)
+    }
+}
+
+#[tokio::test]
+async fn stale_text_claim_cannot_publish_an_index_commit() -> Result<()> {
+    let _serial = TEST_LOCK.lock().await;
+    let client = MetaDataClient::from_env().await?;
+    let info = create_table(&client, "publish-fence", &["body"]).await?;
+    client
+        .ensure_text_maintenance(&request(&info, "", "body", 2))
+        .await?;
+    let stale = client
+        .claim_text_maintenance("stale-owner", Some(&info.table_id), 1, TTL)
+        .await?
+        .pop()
+        .expect("first claim");
+    expire_lease(&client, &info, &stale).await?;
+    let fresh = client
+        .claim_text_maintenance("fresh-owner", Some(&info.table_id), 1, TTL)
+        .await?
+        .pop()
+        .expect("reclaimed claim");
+
+    let catalog = client.index_catalog::<TestSegment>(IndexKind::Text);
+    let prefix = format!(
+        "{}/_text_index/body/0/0",
+        info.table_path
+            .trim_end_matches('/')
+            .trim_start_matches("file://")
+    );
+    let segments = vec![TestSegment {
+        filename: "test.split".to_string(),
+    }];
+    let error = catalog
+        .commit_with_text_claim(&prefix, b"{}", &segments, CommitMode::Delta, &stale)
+        .await
+        .expect_err("an expired claim must not publish");
+    assert!(matches!(
+        error,
+        lakesoul_metadata::LakeSoulMetaDataError::TextMaintenanceClaimLost
+    ));
+    assert!(
+        format!("{error}").contains("claim expired or was replaced"),
+        "unexpected publication error: {error}"
+    );
+    assert!(
+        catalog.resolve(&prefix).await?.is_none(),
+        "the rejected transaction must not leave a shard commit"
+    );
+
+    let published = catalog
+        .commit_with_text_claim(&prefix, b"{}", &segments, CommitMode::Delta, &fresh)
+        .await?;
+    assert_eq!(published.version, 1);
 
     cleanup_table(&client, &info).await?;
     Ok(())
