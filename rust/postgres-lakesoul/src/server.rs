@@ -123,6 +123,24 @@ pub struct ConnectionSession {
     pub limits: crate::limits::Limits,
 }
 
+impl ConnectionSession {
+    fn portal_completed(&self, name: &str) -> bool {
+        self.transaction
+            .lock()
+            .as_ref()
+            .is_some_and(|block| block.completed_portals.contains(name))
+    }
+
+    /// A closed or replaced portal keeps neither a suspended execution nor
+    /// the completion marker of a command without rows.
+    pub(crate) fn forget_portal(&self, name: &str) {
+        self.cancellation.forget_portal(name);
+        if let Some(block) = self.transaction.lock().as_mut() {
+            block.completed_portals.remove(name);
+        }
+    }
+}
+
 /// The result format requested by the current extended-protocol `Bind`.
 ///
 /// pgwire sends `RowDescription` from the portal's `result_column_format` at
@@ -2058,7 +2076,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                     .0
                     .lock() = portal.result_column_format.clone();
             }
-            state.cancellation.forget_portal(&portal);
+            state.forget_portal(&portal);
         }
         result
     }
@@ -2093,14 +2111,17 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // Only an existing portal gets a statement: registering one for a name
         // that does not exist would leave an entry nothing ever cleans up,
         // because pgwire never had that portal to drop.
-        let stored =
-            client
-                .portal_store()
-                .get_portal(&portal)
-                .and_then(|entry| match entry {
-                    pgwire::api::store::Entry::Value(portal) => Some(portal),
-                    pgwire::api::store::Entry::Empty => None,
-                });
+        let stored = match client.portal_store().get_portal(&portal) {
+            Some(Entry::Value(portal)) => Some(portal),
+            Some(Entry::Empty) if state.portal_completed(&portal) => {
+                let name = message.name.as_deref().unwrap_or_default();
+                return Err(sqlstate_error(
+                    &SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("portal \"{name}\" cannot be run"),
+                ));
+            }
+            Some(Entry::Empty) | None => None,
+        };
         if let Some(portal) = stored.as_ref() {
             *client
                 .session_extensions()
@@ -2210,14 +2231,22 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                     if crate::transaction::is_unstarted(&portal)
             );
         if completed {
-            // pgwire leaves a portal without rows in its initial state, so
-            // another `Execute` would run the statement again. PostgreSQL
-            // never does. A running COPY keeps its execution until it ends.
-            client.portal_store().rm_portal(&portal);
+            // pgwire 0.43 leaves non-row commands in Initial, so another
+            // Execute would repeat the write (LakeSoul #1594). Keep a NoData
+            // entry for Describe, but not the plan, parameters or execution.
+            // The block distinguishes it from a real empty query. A standalone
+            // write is already committed and has no block to keep it alive.
             if copying {
+                client.portal_store().rm_portal(&portal);
                 state.cancellation.detach_portal(&portal);
             } else {
                 state.cancellation.forget_portal(&portal);
+                if let Some(block) = state.transaction.lock().as_mut() {
+                    client.portal_store().put_empty_portal(&portal);
+                    block.completed_portals.insert(portal);
+                } else {
+                    client.portal_store().rm_portal(&portal);
+                }
             }
         }
         result
@@ -2239,7 +2268,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         let state = connection_session(client)?;
         let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
         match message.target_type {
-            TARGET_TYPE_BYTE_PORTAL => state.cancellation.forget_portal(name),
+            TARGET_TYPE_BYTE_PORTAL => state.forget_portal(name),
             // A closed prepared statement: pgwire drops it, so the statement it
             // was charged for goes with it.
             _ => {
@@ -2268,7 +2297,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         C::Error: std::fmt::Debug + Into<PgWireError>,
     {
         let state = connection_session(client)?;
-        state.cancellation.forget_portal(DEFAULT_NAME);
+        state.forget_portal(DEFAULT_NAME);
         let mut writer = ControlWriter::new(client);
         let committed = crate::transaction::finish_implicit_block(&mut writer).await;
         report_changes(&mut writer).await?;

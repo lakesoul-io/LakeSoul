@@ -771,9 +771,8 @@ async fn suspended_portals_resume(h: &Harness) -> Result<()> {
     expect("across Sync", &transcript, "D(3) C(SELECT 1) Z(I)")
 }
 
-/// A second `Execute` of a completed portal must not repeat its write. The
-/// portal is gone at once; PostgreSQL drops it at `Sync` and reports a repeat
-/// before that as `55000`.
+/// A completed write can still be described, but cannot run again (`55000`).
+/// Only a closed portal or one whose transaction ended is missing (`34000`).
 async fn completed_portals_do_not_run_again(h: &Harness) -> Result<()> {
     const BUMP: &str = "UPDATE pk_items SET val = val + 1 WHERE id = $1";
     let mut wire = Wire::connect(h).await?;
@@ -786,14 +785,59 @@ async fn completed_portals_do_not_run_again(h: &Harness) -> Result<()> {
     let transcript = wire.execute("p", 0).finish().await?;
     expect("after Sync", &transcript, "E(34000) Z(I)")?;
 
-    wire.bind("p", "bump", &[7738]).execute("p", 0);
+    for portal in ["p", ""] {
+        wire.bind(portal, "bump", &[7738]).execute(portal, 0);
+        let transcript = wire
+            .describe_portal(portal)
+            .execute(portal, 0)
+            .finish()
+            .await?;
+        expect("in its group", &transcript, "2 C(UPDATE 1) n E(55000) Z(I)")?;
+        let transcript = wire.execute(portal, 0).finish().await?;
+        expect("after abort", &transcript, "E(34000) Z(I)")?;
+    }
+
+    // Sync does not end an explicit block. No execution slot is needed to
+    // remember that the portal is done.
+    wire.run("BEGIN").bind("p", "bump", &[7738]).execute("p", 0);
+    let transcript = wire.finish().await?;
+    expect("explicit", &transcript, "1 2 C(BEGIN) 2 C(UPDATE 1) Z(T)")?;
+    expect_held(h, "completed write", [0.0, 1.0, 1.0]).await?;
+    let transcript = wire.describe_portal("p").execute("p", 0).finish().await?;
+    expect("still done", &transcript, "n E(55000) Z(E)")?;
+    let transcript = wire.run("ROLLBACK").finish().await?;
+    expect("rollback", &transcript, "1 2 C(ROLLBACK) Z(I)")?;
+    expect(
+        "ended",
+        &wire.execute("p", 0).finish().await?,
+        "E(34000) Z(I)",
+    )?;
+
+    // Close first, then reuse the name for a new write in the same group.
+    wire.bind("p", "bump", &[7738])
+        .execute("p", 0)
+        .close(b'P', "p");
+    wire.bind("p", "bump", &[7738])
+        .execute("p", 0)
+        .close(b'P', "p");
     let transcript = wire.execute("p", 0).finish().await?;
-    expect("in its group", &transcript, "2 C(UPDATE 1) E(34000) Z(I)")?;
+    expect(
+        "closed",
+        &transcript,
+        "2 C(UPDATE 1) 3 2 C(UPDATE 1) 3 E(34000) Z(I)",
+    )?;
     let transcript = wire
         .run("SELECT val FROM pk_items WHERE id = 7738")
         .finish()
         .await?;
-    expect("one update", &transcript, "1 2 D(2) C(SELECT 1) Z(I)")
+    expect("one update", &transcript, "1 2 D(2) C(SELECT 1) Z(I)")?;
+
+    // A fresh unnamed binding to a genuinely empty statement must not inherit
+    // the completed command's marker. Empty queries allow repeated Execute.
+    wire.bind("", "bump", &[7738]).execute("", 0);
+    wire.parse("empty", "").bind("", "empty", &[]);
+    let transcript = wire.execute("", 0).execute("", 0).finish().await?;
+    expect("empty rebind", &transcript, "2 C(UPDATE 1) 1 2 I I Z(I)")
 }
 
 /// An error ends the transaction and its portals, also if nothing was written

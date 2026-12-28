@@ -32,6 +32,7 @@
 //!   block's `COMMIT` and `ROLLBACK TO SAVEPOINT` restore them, and `COMMIT`
 //!   ends every `SET LOCAL` override.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -271,6 +272,9 @@ pub(crate) struct TransactionState {
     /// transaction of a pipeline or of a multi-statement `Query`. `Sync`
     /// commits it and any error rolls it back.
     implicit: bool,
+    /// Non-row commands that have run and cannot be executed again. pgwire
+    /// holds only an empty portal for each; the names expire with the block.
+    pub completed_portals: HashSet<String>,
     /// When `BEGIN` opened the block.
     pub started: Instant,
     /// Writes waiting for `COMMIT`, in statement order.
@@ -333,6 +337,7 @@ impl TransactionState {
         Self {
             isolation,
             implicit: false,
+            completed_portals: HashSet::new(),
             started: Instant::now(),
             pending: Vec::new(),
             ddl: DdlChanges::default(),

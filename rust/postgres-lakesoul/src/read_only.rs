@@ -182,7 +182,7 @@ fn forget_closed_portal(statement: &Statement, client: &dyn HookClient) {
         return;
     };
     match cursor {
-        CloseCursor::Specific { name } => session.cancellation.forget_portal(&name.value),
+        CloseCursor::Specific { name } => session.forget_portal(&name.value),
         CloseCursor::All => session.cancellation.forget_all_portals(),
     }
 }
