@@ -1058,32 +1058,51 @@ fn sum_count_avg_expression(
 /// Whether the AVG of a SumCountView has to be recomputed from the source rows
 /// instead of being derived from the maintained `sum_v`.
 ///
-/// DataFusion averages integers as DOUBLE rows.  A BIGINT `sum_v` can overflow
-/// and skips the rounding of each row.  Narrower integers, floats and decimals
-/// stay incremental.
-fn avg_needs_source_rows(view: &SumCountView) -> Result<bool> {
-    if !view.average {
-        return Ok(false);
-    }
-    let value_type = match (&view.value_expr, &view.value_column) {
-        (Some(expression), _) => expression_type(&view.source.schema, expression)?.0,
-        (None, Some(column)) => field_type(&view.source.schema, column)?,
-        (None, None) => return Ok(false),
-    };
-    Ok(matches!(value_type, DataType::Int64 | DataType::UInt64))
+/// The view has to be validated: a value without a type counts as `false`.
+fn avg_needs_source_rows(view: &SumCountView) -> bool {
+    view.average
+        && averages_double_rows(
+            &view.source.schema,
+            view.value_expr.as_deref(),
+            view.value_column.as_deref(),
+        )
 }
 
-/// The AVG of a group aggregated from its source rows.  Integers are averaged
-/// as DOUBLE rows, like in a plain `SELECT`; other types divide `sum_expr`.
+/// Whether an AVG over this value averages DOUBLE rows, like a plain `SELECT`,
+/// instead of dividing a sum by a count.
+///
+/// Only 64-bit integers do: their sum can overflow and skips the rounding of
+/// each row.  Narrower integers, floats and decimals divide their sum in every
+/// path, because the incremental refresh does, and a rebuild has to give the
+/// same value.  `sum_v` cannot tell them apart: it is 64 bits wide for every
+/// integer.
+fn averages_double_rows(
+    source_schema: &Schema,
+    value_expr: Option<&str>,
+    value_column: Option<&str>,
+) -> bool {
+    let value_type = match (value_expr, value_column) {
+        (Some(expression), _) => {
+            expression_type(source_schema, expression).map(|(data_type, _)| data_type)
+        }
+        (None, Some(column)) => field_type(source_schema, column),
+        (None, None) => return false,
+    };
+    matches!(value_type, Ok(DataType::Int64 | DataType::UInt64))
+}
+
+/// The AVG of a group aggregated from its source rows.  `double_rows` is the
+/// answer of [`averages_double_rows`]; other values divide `sum_expr`.
 fn avg_from_rows_expression(
     mv_schema: &Schema,
     value: Option<&str>,
+    double_rows: bool,
     aggregate_filter: &str,
     sum_expr: &str,
     nonnull_expr: &str,
 ) -> String {
     match value {
-        Some(value) if integer_sum_column(mv_schema) => {
+        Some(value) if double_rows => {
             format!("avg(cast({value} as double)){aggregate_filter}")
         }
         _ => sum_count_avg_expression(mv_schema, sum_expr, nonnull_expr),
@@ -1091,8 +1110,8 @@ fn avg_from_rows_expression(
 }
 
 /// The dividend of an AVG over rows that still carry retraction markers.
-/// Integers are rounded to DOUBLE like in a plain `SELECT`, then added as
-/// decimals: a DOUBLE sum could lose small rows when a large one is deleted.
+/// 64-bit integers are rounded to DOUBLE like in a plain `SELECT`, then added
+/// as decimals: a DOUBLE sum could lose small rows when a large one is deleted.
 /// Other types divide `sum_expr`.
 fn signed_avg_dividend(
     view: &SumCountView,
@@ -1102,7 +1121,7 @@ fn signed_avg_dividend(
     sum_expr: &str,
 ) -> String {
     match value {
-        Some(value) if integer_sum_column(&view.mv.schema) => {
+        Some(value) if avg_needs_source_rows(view) => {
             let retract = source_retract_condition(alias, change_column(&view.source));
             // DataFusion ignores casts in column names, so the shape has to
             // differ from the signed `sum_v` expression.
@@ -1112,12 +1131,6 @@ fn signed_avg_dividend(
         }
         _ => sum_expr.to_string(),
     }
-}
-
-fn integer_sum_column(mv_schema: &Schema) -> bool {
-    mv_schema
-        .field_with_name(IVM_SUM_COLUMN)
-        .is_ok_and(|field| field.data_type().is_integer())
 }
 
 /// The SQL type name of a decimal accumulator.
@@ -1620,6 +1633,7 @@ fn sum_count_refresh_sql(
             avg_from_rows_expression(
                 &view.mv.schema,
                 value.as_deref(),
+                avg_needs_source_rows(view),
                 &aggregate_filter,
                 &group_sum,
                 &group_nonnull,
@@ -1956,6 +1970,7 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
             avg_from_rows_expression(
                 &view.mv.schema,
                 value.as_deref(),
+                avg_needs_source_rows(view),
                 &aggregate_filter,
                 &sum_expr,
                 &nonnull_expr,
@@ -2319,9 +2334,16 @@ fn grouping_sets_aggregates(view: &GroupingSetsView) -> (String, String, String)
         Some(value) => format!("count({value}){aggregate_filter}"),
         None => "count(1)".to_string(),
     };
+    let double_rows = view.average
+        && averages_double_rows(
+            &view.source.schema,
+            view.value_expr.as_deref(),
+            view.value_column.as_deref(),
+        );
     let avg_expr = avg_from_rows_expression(
         &view.mv.schema,
         value.as_deref(),
+        double_rows,
         &aggregate_filter,
         &sum_expr,
         &nonnull_expr,
@@ -2790,7 +2812,7 @@ impl IvmRuntime {
         if window.added_files.is_empty() {
             return Ok(None);
         }
-        let avg_from_rows = avg_needs_source_rows(view)?;
+        let avg_from_rows = avg_needs_source_rows(view);
         let having_state = if !avg_from_rows && sum_count_having_state_eligible(view) {
             let state = self.ensure_sum_count_state(view).await?;
             if state.current_files(&self.client).await?.is_empty()
@@ -3544,7 +3566,7 @@ impl IvmRuntime {
         self.metadata.delete_cursors(&view.view_id).await?;
         view.mv.truncate(&self.client).await?;
         let having_state =
-            if !avg_needs_source_rows(view)? && sum_count_having_state_eligible(view) {
+            if !avg_needs_source_rows(view) && sum_count_having_state_eligible(view) {
                 let state = self.ensure_sum_count_state(view).await?;
                 state.truncate(&self.client).await?;
                 Some(state)
@@ -4105,5 +4127,181 @@ impl IvmRuntime {
             .set_view_status(view.view_id, "active")
             .await?;
         Ok(epoch)
+    }
+}
+
+#[cfg(test)]
+mod avg_formula_tests {
+    use super::*;
+
+    const NARROW_INTEGERS: [DataType; 6] = [
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+    ];
+
+    fn table(name: &str, schema: SchemaRef, primary_keys: &[&str]) -> IvmTable {
+        IvmTable {
+            table_id: format!("table_{name}"),
+            table_name: name.to_string(),
+            namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
+            table_path: format!("file:///tmp/{name}"),
+            schema,
+            primary_keys: primary_keys.iter().map(|key| key.to_string()).collect(),
+            range_partition_columns: Vec::new(),
+            internal_columns: Vec::new(),
+            bucket_columns: Vec::new(),
+            hash_bucket_num: "1".to_string(),
+            cdc_column: None,
+            file_format: internal_file_format(),
+            allow_fallback: true,
+        }
+    }
+
+    fn source(value_type: &DataType) -> IvmTable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("g", DataType::Utf8, false),
+            Field::new("v", value_type.clone(), true),
+        ]));
+        table("src", schema, &["id"])
+    }
+
+    /// The SQL of every path that computes an AVG from source rows.
+    struct RowPaths {
+        rebuild: String,
+        recompute: String,
+        signed_rebuild: String,
+        signed_recompute: String,
+        grouping_sets: String,
+    }
+
+    /// `AVG(v)` grouped by `g`, or the average of `expression`.
+    fn view(value_type: &DataType, expression: Option<&str>) -> SumCountView {
+        let source = source(value_type);
+        let keys = vec!["g".to_string()];
+        let column = expression.is_none().then_some("v");
+        let schema = sum_count_groups_mv_schema_for(
+            &source.schema,
+            &keys,
+            &[],
+            column,
+            expression,
+            true,
+        )
+        .unwrap();
+        SumCountView {
+            view_id: "view".to_string(),
+            source,
+            mv: table("mv", schema, &["g"]),
+            group_keys: keys,
+            group_exprs: Vec::new(),
+            value_column: column.map(str::to_string),
+            value_expr: expression.map(str::to_string),
+            count_column: None,
+            aggregate_filter: None,
+            filter: None,
+            having: None,
+            average: true,
+        }
+    }
+
+    fn row_paths(view: &SumCountView) -> RowPaths {
+        let schema = grouping_sets_mv_schema_for(
+            &view.source.schema,
+            &view.group_keys,
+            &[],
+            view.value_column.as_deref(),
+            view.value_expr.as_deref(),
+            true,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut grouping_sets = GroupingSetsView::new(
+            "sets",
+            view.source.clone(),
+            table("sets_mv", schema, &[]),
+            view.group_keys.clone(),
+            vec![vec![0], vec![]],
+            view.value_column.clone(),
+        )
+        .with_average(true);
+        grouping_sets.value_expr = view.value_expr.clone();
+        RowPaths {
+            rebuild: sum_count_rebuild_sql(view, true, 1),
+            recompute: sum_count_refresh_sql(view, true, 1, false, false, true),
+            signed_rebuild: sum_count_rebuild_sql(view, false, 1),
+            signed_recompute: sum_count_refresh_sql(view, false, 1, false, false, true),
+            grouping_sets: grouping_sets_rebuild_sql(&grouping_sets, 1),
+        }
+    }
+
+    /// The incremental refresh divides `sum_v` by the count, so every path that
+    /// reads rows has to divide the same sum.
+    fn assert_divides_the_sum(view: &SumCountView, value: &str, case: &str) {
+        let refresh = sum_count_refresh_sql(view, true, 1, false, true, false);
+        assert!(
+            refresh.contains(
+                "cast(coalesce(sum_v + dsum, sum_v, dsum) as double) / cast(n_nonnull as double)"
+            ),
+            "{case}: {refresh}"
+        );
+        let paths = row_paths(view);
+        let division =
+            format!("cast(sum({value}) as double) / cast(count({value}) as double)");
+        for sql in [&paths.rebuild, &paths.recompute, &paths.grouping_sets] {
+            assert!(sql.contains(&division), "{case}: {sql}");
+            assert!(!sql.contains("avg("), "{case}: {sql}");
+        }
+        for sql in [&paths.signed_rebuild, &paths.signed_recompute] {
+            assert!(!sql.contains("as decimal(38,0)"), "{case}: {sql}");
+        }
+    }
+
+    fn assert_averages_double_rows(view: &SumCountView, value: &str, case: &str) {
+        let paths = row_paths(view);
+        let average = format!("avg(cast({value} as double))");
+        for sql in [&paths.rebuild, &paths.recompute, &paths.grouping_sets] {
+            assert!(sql.contains(&average), "{case}: {sql}");
+        }
+        let rounded = format!("cast(cast({value} as double) as decimal(38,0))");
+        for sql in [&paths.signed_rebuild, &paths.signed_recompute] {
+            assert!(sql.contains(&rounded), "{case}: {sql}");
+        }
+    }
+
+    #[test]
+    fn narrow_integer_avgs_use_the_refresh_formula_in_every_path() {
+        for value_type in NARROW_INTEGERS {
+            let case = value_type.to_string();
+            assert_divides_the_sum(&view(&value_type, None), "\"v\"", &case);
+        }
+        // The type of the expression counts, not the type of its column.
+        let expression = "CAST(v AS INT)";
+        assert_divides_the_sum(
+            &view(&DataType::Int64, Some(expression)),
+            expression,
+            expression,
+        );
+    }
+
+    #[test]
+    fn bigint_avgs_average_double_rows_in_every_path() {
+        for value_type in [DataType::Int64, DataType::UInt64] {
+            let case = value_type.to_string();
+            assert_averages_double_rows(&view(&value_type, None), "\"v\"", &case);
+        }
+        let expression = "CAST(v AS BIGINT)";
+        assert_averages_double_rows(
+            &view(&DataType::Int32, Some(expression)),
+            expression,
+            expression,
+        );
     }
 }
