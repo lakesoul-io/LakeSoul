@@ -147,7 +147,11 @@ ParameterDescription 会把该占位符报告为 `jsonb`，因此客户端绑定
 
 ## 大批量写入建议
 
-每条 `INSERT` 或 `COPY` 语句对应一次提交，客户端在元数据提交完成后才收到确认。
+在 autocommit 下，以 simple query 单独发送的、写入 LakeSoul 表的 `INSERT` 或 `COPY`
+对应一次提交，客户端在元数据提交完成后才收到确认。扩展协议语句组中的写入在 `Sync` 时
+一起发布，显式事务块中的写入在 `COMMIT` 时发布。在这两种情况下，语句可能在数据发布之前
+就得到确认。详见[事务](transactions-and-catalog.md)。
+
 通过 PG wire 高吞吐写入时：
 
 - **按批发送，不要逐行写**。把多行放进一个 `VALUES` 列表、按上面的方式绑定一个

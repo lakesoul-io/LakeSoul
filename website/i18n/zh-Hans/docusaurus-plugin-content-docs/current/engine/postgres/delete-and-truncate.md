@@ -26,13 +26,13 @@ DELETE FROM orders WHERE id = 42 RETURNING id, amount;
 | 表类型 | 删除表示 |
 | --- | --- |
 | 有主键的 CDC 表 | 写 tombstone 行：change column 置为 `'delete'` |
-| 非 CDC 表，谓词只涉及 range 分区列 | 对命中的分区发布空 snapshot |
-| 非 CDC 表，其他谓词 | 重写受影响分区，写入不含命中行的新文件 |
-| 无主键表 | 重写整表或受影响分区 |
+| 普通主键表，不带 `RETURNING` 且没有适用的行策略 | 重写受影响的分区，去掉命中的行 |
+| 其他非 CDC 删除，谓词只涉及 range 分区列 | 为命中的分区发布空 snapshot |
+| 其他非 CDC 删除，其他谓词 | 重写受影响的分区，去掉命中的行 |
 | `appendOnly` 表 | `0A000` 拒绝 |
 | 无主键的 CDC 表 | `0A000` 拒绝 |
 
-非 CDC 的重写会读取当前 merge-on-read 关系，把存活行写成新文件，并用一个 `UpdateCommit` 替换受影响分区。成本取决于分区大小，而不是删除行数；只涉及分区列的谓词（`day = ...`、`part IN (...)`）会走空 snapshot，完全不重写。
+非 CDC 的重写会读取当前 merge-on-read 关系，把存活行写成新文件，并用一个 `UpdateCommit` 替换受影响分区。成本取决于这些分区的大小，而不是删除行数。对于表中的“其他非 CDC 删除”，只涉及分区列的谓词（`day = ...`、`part IN (...)`）无需重写。
 
 CDC tombstone 是可 rebase 的 merge commit：兼容的并发写会并入新 snapshot，而不是返回 `40001`；若中间出现 update/delete 重写仍会冲突。CDC `UPDATE` 走同一路径：一次提交内为旧键写 tombstone、再写新行版本。
 
@@ -43,7 +43,8 @@ CDC tombstone 是可 rebase 的 merge commit：兼容的并发写会并入新 sn
 ### 边界
 
 - `DELETE ... USING`、`ORDER BY`、`LIMIT` 和多表 DELETE 在 Phase 1 以 `0A000` 拒绝。
-- 非 CDC 重写在显式事务块内暂不支持（其 `UpdateCommit` 发布还没有 staged 表示）。CDC tombstone 是普通 append，可以在事务块内执行，并支持 read-your-writes。
+- 在没有适用行策略的普通主键表上，不带 `RETURNING` 的 `DELETE` 可以在显式事务块内执行。块内后续语句能看到删除结果，其他连接在 `COMMIT` 之后才能看到。其他非 CDC 重写在块内仍会被拒绝。CDC tombstone 也可以在事务块内暂存。
+- 普通主键表的上述 `DELETE` 路径支持在谓词中使用 `IN`、非相关的 `NOT IN`、`EXISTS` 和 `NOT EXISTS` 子查询。`IN` 和 `NOT IN` 子查询必须是所在 `WHERE` 的顶层 `AND` 条件，嵌套在 `OR` 等表达式中时返回 `0A000`。相关的 `NOT IN` 也返回 `0A000`。不支持带子查询的量化比较：`> ALL (SELECT ...)` 返回 `0A000`，`= ANY (SELECT ...)` 在规划阶段以 `XX000` 失败，请改用 `IN`。
 - 多语句 simple-query 消息中的 `DELETE` 遵循显式事务块的规则，并随整条消息一起提交或回滚；`TRUNCATE` 在其中会被拒绝。
 - 目标不能是 foreign table、external-file table、订阅目标或 IVM 内部表。
 
@@ -65,7 +66,7 @@ TRUNCATE TABLE IF EXISTS staging;              -- 表不存在时成功
 - 开启 `--rbac` 时，`TRUNCATE` 需要表级写权限；只有列级 grant 不够。行策略
   不作用于 `TRUNCATE`，与 PostgreSQL 一致。
 
-Phase 1 中 `TRUNCATE` 在显式事务块内会被拒绝，原因与重写 DELETE 相同。
+`TRUNCATE` 在显式事务块内会被拒绝。
 
 ## Time travel、索引与 GC
 

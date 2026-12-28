@@ -398,8 +398,9 @@ explicit grants, `USAGE` likewise comes from explicit rows, with the
 namespace privilege as the cap).
 `has_database_privilege` maps `CONNECT` and `TEMP` to namespace read and
 `CREATE` to namespace write, reporting the explicit `GRANT`/`REVOKE ON
-DATABASE` namespace ACL or the implicit same-domain default. `psql \dn+` shows each schema's `nspacl`:
-the owner's implicit `UC` entry plus the explicit rows.
+DATABASE` namespace ACL or the implicit same-domain default. Use
+`has_schema_privilege(schema, 'USAGE'|'CREATE')` to check the current user's
+access to a schema.
 
 `psql \dp` reads `pg_class.relacl` and shows every explicit table grant; when
 no explicit row applies to the session user it falls back to the implicit

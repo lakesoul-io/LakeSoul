@@ -195,9 +195,9 @@ SELECT set_config('search_path', 'marts, public', false);
   accepts only lower-case schema names.
 - An extended-protocol prepared statement resolves its relation names at
   `Parse`. After changing the path, parse the statement again.
-- `pg_table_is_visible` still reports every relation it can see as visible, so
-  psql `\dt`/`\d` listings are not filtered by the path. Qualify the name when
-  several schemas contain it.
+- `pg_table_is_visible` follows the path, so psql `\dt`, `\di` and `\d` without a
+  schema show only the relations that an unqualified name finds. Use a qualified
+  pattern such as `\dt marts.*` to list another schema.
 
 ## Database DDL
 
@@ -292,7 +292,8 @@ DROP SCHEMA IF EXISTS marts;
     `CASCADE` revokes them.
   - `GRANT`/`REVOKE ON SCHEMA public` is refused; `public` keeps the namespace
     write rule. Grants require `--rbac` and, like table grants, run outside
-    transaction blocks. `psql \dn+` shows the resulting `nspacl`.
+    transaction blocks. `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports
+    the effective privileges.
 - Schema names are lower-case, may not contain `.`, may not start with `pg_`,
   and `public`, `pg_catalog` and `information_schema` are reserved.
 - A schema created by another connection becomes visible to this connection
@@ -348,8 +349,6 @@ including `public`, custom schemas and the virtual schemas.
 - `SET LOCAL SCHEMA` is not supported; use `SET LOCAL search_path`.
 - Prepared statements bind relation names at `Parse`; parse again after
   changing the path.
-- `pg_table_is_visible` always reports visible relations as visible, so psql
-  listings are not path-filtered.
 - Types, functions and operators are not resolved through `search_path` yet.
 - A schema or table created by a peer is visible after this connection's
   catalog snapshot refreshes, like other catalog metadata.

@@ -75,11 +75,14 @@ binary 导出使用相同的 `PGCOPY` 头和 trailer。每行一个 `CopyData`�
 
 ## 语义
 
-- 一条 `COPY ... FROM STDIN` 对应一次 LakeSoul commit。重复主键（`23505`）、NOT NULL 违反
-  （`23502`）或格式错误的行（`22P02`/`22P04`）不会发布**任何**行，包括失败行
-  之前的行。
-- 在 `BEGIN`/`COMMIT` 中，COPY 与 `INSERT` 一样先 staged，由 `COMMIT` 发布；
-  `ROLLBACK` 删除它。其他连接在提交前看不到数据。
+- 对于原生 LakeSoul 表，一条 `COPY ... FROM STDIN` 要么全部生效，要么全部不生效，其数据随
+  所在的扩展查询组或事务块一起发布。重复主键（`23505`）、NOT NULL 违反（`23502`）或格式错误的行
+  （`22P02`/`22P04`）不会发布**任何**行，包括失败行之前的行。
+- 在 `BEGIN`/`COMMIT` 中，写入 LakeSoul 表的 COPY 与 `INSERT` 一样先 staged，由 `COMMIT`
+  发布；`ROLLBACK` 删除它。其他连接在提交前看不到数据。
+- 扩展协议的 `COPY ... FROM STDIN` 即使单独发送，也要求目标是可以在事务块中 staged 的
+  LakeSoul 表。外部表和外部文件表会以 `0A000` 拒绝，与在显式事务块中相同。在 autocommit 下，
+  以 simple query 向它们执行 `COPY` 时，仍遵循[外部表](federation.md)写入自身的语义。
 - 不写列清单时，数据流必须按表顺序包含所有列。显式列清单可以省略列：省略的列
   写入 NULL（如果表声明了默认值，则写默认值）。
 - 空的 COPY 不写入任何内容，返回 `COPY 0`。
@@ -87,8 +90,13 @@ binary 导出使用相同的 `PGCOPY` 头和 trailer。每行一个 `CopyData`�
   以 `0A000` 拒绝。
 - 客户端可以用 CopyFail 中止；已 staged 的文件被清理，语句返回 `57014`，连接仍可
   继续使用。
-- 解码后的行会以有界 batch 流式送入写计划；语句仍然只对应一次 commit，commit 在
-  `CopyDone` 后发生。中止 COPY 会取消写并清理已 staged 的文件。
+- 解码后的行会以有界 batch 流式送入写计划。`CopyDone` 结束上传。对于 LakeSoul 表，
+  数据行何时发布取决于 `COPY` 的发送方式。中止 COPY 会取消写并清理已 staged 的文件。
+  - autocommit 下的 simple-query `COPY` 在服务端返回 `COPY <rows>` 之前提交。
+  - autocommit 下的扩展协议 `COPY` 属于一个隐式事务，由 `CopyDone` 之后的 `Sync` 提交。
+    同一组中 `CopyDone` 之后还可以有其他语句。`COPY <rows>` 可能在提交之前到达，组内
+    后续语句出错会丢弃这些行。
+  - 在显式事务块内，由 `COMMIT` 发布这些行。
 - 即使配置了分布式 worker，COPY 的写也只在 coordinator 执行：客户端数据流是进程
   本地的，无法发送到 worker。加载完成后的查询仍会正常使用 worker。
 - 超大导入仍建议拆成多条 `COPY`，以便重试并获得多个数据文件，但不再需要靠拆分

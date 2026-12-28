@@ -356,8 +356,8 @@ Policies:
 授权后，`USAGE` 同样来自显式行，并以 namespace 权限为上限）；
 `has_database_privilege` 的 `CONNECT` / `TEMP` 要求 namespace 可读，
 `CREATE` 要求 namespace 可写，反映显式 `GRANT`/`REVOKE ON DATABASE` 的
-namespace ACL 或同域默认权限。`psql \dn+` 显示每个 schema 的 `nspacl`：
-owner 的隐式 `UC` 条目加显式授权行。
+namespace ACL 或同域默认权限。可以使用
+`has_schema_privilege(schema, 'USAGE'|'CREATE')` 检查当前用户对 schema 的访问权限。
 
 `psql \dp` 读取 `pg_class.relacl`，显示所有显式表级授权；没有适用显式行时
 回退到当前用户的隐式条目。例如 `{bob=r/alice}`；grant option 会在权限字母后

@@ -84,12 +84,19 @@ date/time) instead of writing a different value.
 
 ## Semantics
 
-- One `COPY ... FROM STDIN` is one LakeSoul commit. A duplicate key (`23505`),
-  a NOT NULL violation (`23502`) or a malformed row (`22P02`/`22P04`)
-  publishes **none** of the rows, not even the rows before the failing one.
-- Inside `BEGIN`/`COMMIT`, a copy is staged like an `INSERT` and published by
-  `COMMIT`; `ROLLBACK` removes it. Other connections see nothing before the
-  commit.
+- For a native LakeSoul table, one `COPY ... FROM STDIN` is all-or-nothing, and
+  its rows are published with the extended-query group or transaction block that
+  contains it. A duplicate key (`23505`), a NOT NULL violation (`23502`) or a
+  malformed row (`22P02`/`22P04`) publishes **none** of the rows, not even the
+  rows before the failing one.
+- Inside `BEGIN`/`COMMIT`, a copy into a LakeSoul table is staged like an
+  `INSERT` and published by `COMMIT`; `ROLLBACK` removes it. Other connections
+  see nothing before the commit.
+- An extended-protocol `COPY ... FROM STDIN`, even when sent alone, requires a
+  LakeSoul table that a transaction block can stage. Foreign and external-file
+  tables are refused with `0A000`, as they are inside an explicit block. In
+  autocommit, a simple-query `COPY` into one keeps the semantics of
+  [foreign table](federation.md) writes.
 - Without a column list, the stream must carry every table column in table
   order. An explicit list may omit columns: they are written as NULL (or the
   column default, when the table declares one).
@@ -98,9 +105,17 @@ date/time) instead of writing a different value.
   refused with `0A000` before it runs.
 - The client can abort with CopyFail; staged files are cleaned up and the
   statement reports `57014`. The connection stays usable.
-- Decoded rows stream to the write plan in bounded batches; the statement is
-  still one commit, made after `CopyDone`. An aborted copy cancels the write and
-  cleans up its staged files.
+- Decoded rows stream to the write plan in bounded batches. `CopyDone` ends the
+  upload. For a LakeSoul table, the way the `COPY` was sent decides when its rows
+  are published. An aborted copy cancels the write and cleans up its staged
+  files.
+  - A simple-query `COPY` in autocommit is committed before the server answers
+    `COPY <rows>`.
+  - An extended-protocol `COPY` in autocommit belongs to an implicit transaction
+    that the `Sync` after `CopyDone` commits. More statements can follow
+    `CopyDone` in the same group. `COPY <rows>` can arrive before that commit,
+    and a later error in the group discards the rows.
+  - Inside an explicit block, `COMMIT` publishes the rows.
 - The COPY write executes on the coordinator even when distributed workers are
   configured: the client stream is process-local and cannot be shipped to a
   worker. Queries over the loaded table still use the workers normally.
