@@ -156,10 +156,41 @@ sql_changes = "none"
 source = "sql/window.sql"
 expected = "expected/window.out"
 slt = "../../slt/pg/upstream/window.slt"
-ranges = [[157, 158], [572, 588], [2020, 2027], [2041, 2043]]
-selected_query_records = 11
-gate_query_records = 11
-known_defect_query_records = 0
+ranges = [
+  [
+    157,
+    158,
+  ],
+  [
+    572,
+    588,
+  ],
+  [
+    1872,
+    1879,
+  ],
+  [
+    1920,
+    1927,
+  ],
+  [
+    1941,
+    1954,
+  ],
+  [
+    2020,
+    2027,
+  ],
+  [
+    2041,
+    2043,
+  ],
+]
+selected_query_records = 22
+gate_query_records = 15
+known_defect_query_records = 7
+known_defects_slt = "../../known_defects/upstream/window.slt"
+known_defect_source_lines = [1872, 1875, 1878, 1926, 1947, 1950, 1953]
 statement_records = 0
 ordering = "rowsort"
 sql_changes = "none"

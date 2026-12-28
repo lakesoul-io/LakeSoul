@@ -8,18 +8,42 @@ SHA-256, selected source ranges and the destinations of the derived SLT records.
 expected-output files are retained for review; only the selections below run.
 Tests use the checked-in SLT files and never fetch PostgreSQL at runtime.
 
-| Source | Selection | Normal gate | Strict known defects |
-| --- | --- | --- | --- |
-| `subselect.sql` | Parentheses, scalar/array subqueries, IN/NOT IN, nested and correlated IN | 21 queries + 9 setup statements | 1 query |
-| `join.sql` | Table/column aliases, cross/inner/outer/natural joins, USING/ON, three-table and derived-table joins | 41 queries + 32 setup statements | none |
-| `aggregates.sql` | `any_value`, aggregates over NULL and offset inputs, ordered and DISTINCT array aggregates, aggregate FILTER and outer references | 25 queries | 3 queries |
-| `window.sql` | ROWS boundaries and all-NULL frames, RANGE offsets, lag/lead, sliding boolean aggregates | 11 queries | none |
+| Source | Selection | Setup statements |
+| --- | --- | --- |
+| `subselect.sql` | Parentheses, scalar/array subqueries, parenthesized scalar UNION, IN/NOT IN, nested, correlated and row-valued IN | 9 |
+| `join.sql` | Table/column aliases, cross/inner/outer/natural joins, USING/ON, three-table and derived-table joins | 32 |
+| `aggregates.sql` | `any_value`, `sum`/`avg` of NULL inputs, large float offsets, ordered and DISTINCT array aggregates, `string_agg`, aggregate FILTER and outer references | none |
+| `window.sql` | ROWS boundaries and all-NULL frames, RANGE offsets, lag/lead, shrinking-frame `avg`/`sum`/`count`/`var_pop`, sliding boolean aggregates | none |
 
-Of the selected **102 queries and 41 setup statements**, 98 queries and all setup
-statements enter `tests/slt/pg/upstream/`; the remaining 4 queries keep
-PostgreSQL's correct answers in `tests/known_defects/upstream/`. No selected
-query is discarded or rewritten to avoid a failure. Fixture statements are copied
-into the defect files so they can run independently.
+`SOURCE.toml` lists the selected ranges. Passing queries run in the normal gate
+under `tests/slt/pg/upstream/`. Incompatible queries keep PostgreSQL's expected
+answers in `tests/known_defects/upstream/`.
+
+| Source | Selected | Passing | Incompatible | Unselected |
+| --- | ---: | ---: | ---: | ---: |
+| `subselect.sql` | 22 | 21 | 1 | 99 |
+| `join.sql` | 41 | 41 | 0 | 192 |
+| `aggregates.sql` | 28 | 25 | 3 | 261 |
+| `window.sql` | 22 | 15 | 7 | 287 |
+| Total | **113** | **102** | **11** | 839 |
+
+We count top-level SQL statements, excluding psql commands and inline `COPY`
+data. Each `BEGIN ATOMIC … END` function body belongs to its `CREATE FUNCTION`
+statement. A query starts with SELECT, WITH, VALUES, TABLE or a parenthesis.
+Of the other statements, 41 are selected as setup and 1,240 are not.
+
+We chose the candidate ranges before running LakeSoul. The first run of
+the third batch showed that the harness could not check two ranges. We excluded
+those 16 queries from the final selection rather than counting them as passing
+or incompatible:
+
+- `join.sql:326–360` (11 queries) fills temporary tables with INSERT, which
+  LakeSoul does not support, so none of its queries could be checked.
+- `aggregates.sql:100–109` (5 queries) returns infinite floats, which the
+  extended runner renders as `inf` for PostgreSQL as well.
+
+Fixture statements are copied into the defect files so they can run
+independently.
 
 These are selections, not ports of entire upstream regression tests.
 Other source sections include shared regression fixtures (such as `tenk1`),
@@ -63,16 +87,19 @@ wrong answers:
 | Source lines | Difference |
 | --- | --- |
 | `subselect.sql:75–78` | An `IN` subquery that projects `upper.f1 + f2` retains an outer reference and reaches physical planning as an unsupported `InSubquery`. |
-| `aggregates.sql:28` | `any_value` over an untyped NULL column returns NULL, but its type is `unknown` instead of `text`. |
-| `aggregates.sql:89` | `sum(int8)` returns `int8` instead of `numeric`; the value, NULL, is right. |
-| `aggregates.sql:122–123` | `var_pop(float8)` over inputs with a large offset returns 2.5000000055879354 instead of 2.5. |
+| `aggregates.sql:28` | `any_value` of an untyped NULL column has type `unknown` instead of `text`. |
+| `aggregates.sql:89`, `window.sql:1926–1927` | `sum(bigint)` has type `bigint` instead of `numeric`. |
+| `aggregates.sql:122–123` | `var_pop(float8)` of values with a large offset returns `2.5000000055879354`, not `2.5`. |
+| `window.sql:1872–1873`, `1875–1876`, `1878–1879` | `avg` of integers returns `float8` instead of `numeric`, displaying `1.5` instead of `1.5000000000000000`. |
+| `window.sql:1947–1948`, `1950–1951`, `1953–1954` | `var_pop` of integers returns `float8` instead of `numeric` and is inexact in a shrinking frame. |
 
-The named ignored Rust test validates **all 4** answers on reference PostgreSQL
-and reports LakeSoul query failures for each of the four protocol/execution
-pairs, with normal resource cleanup and worker proof. A simple run compares
-values only, so it should accept `aggregates.sql:28` and `89`, which differ
-only in type, and report 2 failures. An extended run also compares result
-types, so it should report all 4:
+The ignored Rust test validates **all 11** answers on reference PostgreSQL
+and reports LakeSoul failures in each of the four protocol/execution combinations,
+with normal resource cleanup and worker proof. Three queries return the expected
+values but the wrong result types: `aggregates.sql:28`, `aggregates.sql:89` and
+`window.sql:1926–1927`. The simple protocol checks values only, so each simple
+run should report 8 failures. The extended protocol also checks result types,
+so each extended run should report all 11.
 
 ```sh
 cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic upstream_postgresql_known_defects -- --exact --ignored --nocapture
