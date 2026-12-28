@@ -295,3 +295,80 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
             Ok(())
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_defaults_and_environment_names() {
+        let command = Args::command();
+        for (flag, env, default) in [
+            (
+                "soft-max-active-tasks",
+                "LAKESOUL_WORKER_SOFT_MAX_ACTIVE_TASKS",
+                "32",
+            ),
+            (
+                "hard-max-active-tasks",
+                "LAKESOUL_WORKER_HARD_MAX_ACTIVE_TASKS",
+                "64",
+            ),
+            (
+                "admission-queue-size",
+                "LAKESOUL_WORKER_ADMISSION_QUEUE_SIZE",
+                "256",
+            ),
+            (
+                "admission-wait-timeout-secs",
+                "LAKESOUL_WORKER_ADMISSION_WAIT_TIMEOUT_SECS",
+                "60",
+            ),
+        ] {
+            let arg = command
+                .get_arguments()
+                .find(|a| a.get_long() == Some(flag))
+                .unwrap();
+            assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(env)));
+            assert_eq!(arg.get_default_values(), &[std::ffi::OsStr::new(default)]);
+        }
+    }
+
+    #[test]
+    fn admission_accepts_zero_limits_and_positive_timeout() {
+        let args = Args::try_parse_from([
+            "worker",
+            "--soft-max-active-tasks",
+            "0",
+            "--hard-max-active-tasks",
+            "0",
+            "--admission-queue-size",
+            "0",
+            "--admission-wait-timeout-secs",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(args.soft_max_active_tasks, 0);
+        assert_eq!(args.hard_max_active_tasks, 0);
+        assert_eq!(args.admission_queue_size, 0);
+        assert_eq!(args.admission_wait_timeout_secs, 1);
+    }
+
+    #[test]
+    fn admission_rejects_invalid_numbers() {
+        for arg in [
+            "--soft-max-active-tasks=-1",
+            "--hard-max-active-tasks=-1",
+            "--admission-queue-size=-1",
+            "--admission-wait-timeout-secs=0",
+            "--admission-wait-timeout-secs=1.5",
+        ] {
+            let error = Args::try_parse_from(["worker", arg]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{arg}"
+            );
+        }
+    }
+}

@@ -1211,6 +1211,7 @@ async fn run_partition_proxy(
 /// version while the workers hold dispatched, blocked tasks.
 #[derive(Debug)]
 struct GatedStore {
+    table_gates: BTreeMap<String, TableReadGate>,
     inner: Arc<dyn object_store::ObjectStore>,
     gate: tokio::sync::watch::Receiver<bool>,
     /// Whether every read waits at the gate instead of only the first read
@@ -1255,13 +1256,24 @@ impl object_store::ObjectStore for GatedStore {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        // Only the first read per worker instance waits at the gate. The
-        // receiver is cloned because `borrow_and_update`/`changed` need
+        // Separate gates let admission tests identify which query is running.
+        // Use a whole path component so table_1 cannot match table_10.
+        let table_gate = location
+            .as_ref()
+            .split('/')
+            .find_map(|part| self.table_gates.get(part));
+        // The receiver is cloned because `borrow_and_update`/`changed` need
         // `&mut`; a fresh clone returns the current value from
         // `borrow_and_update`, so an already-open gate never blocks.
         if self.block_all_reads || !self.reached.swap(true, Ordering::SeqCst) {
             self.arrived.fetch_add(1, Ordering::SeqCst);
-            let mut gate = self.gate.clone();
+            let mut gate = match table_gate {
+                Some((gate, reads)) => {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    gate.clone()
+                }
+                None => self.gate.clone(),
+            };
             while !*gate.borrow_and_update() {
                 gate.changed()
                     .await
@@ -1333,7 +1345,7 @@ pub(crate) async fn spawn_gated_workers_with_admission(
     gate: tokio::sync::watch::Receiver<bool>,
     admission: WorkerAdmissionConfig,
 ) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
-    spawn_gated_workers_inner(workers, gate, admission, false).await
+    spawn_gated_workers_inner(workers, gate, admission, false, BTreeMap::new()).await
 }
 
 /// Like [`spawn_gated_workers_with_admission`], but every file read parks at
@@ -1343,14 +1355,17 @@ pub(crate) async fn spawn_all_reads_gated_workers_with_admission(
     gate: tokio::sync::watch::Receiver<bool>,
     admission: WorkerAdmissionConfig,
 ) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
-    spawn_gated_workers_inner(workers, gate, admission, true).await
+    spawn_gated_workers_inner(workers, gate, admission, true, BTreeMap::new()).await
 }
 
-async fn spawn_gated_workers_inner(
+pub(crate) type TableReadGate = (tokio::sync::watch::Receiver<bool>, Arc<AtomicUsize>);
+
+pub(crate) async fn spawn_gated_workers_inner(
     workers: usize,
     gate: tokio::sync::watch::Receiver<bool>,
     admission: WorkerAdmissionConfig,
     block_all_reads: bool,
+    table_gates: BTreeMap<String, TableReadGate>,
 ) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
     let mut urls = Vec::new();
     let mut arrived = Vec::new();
@@ -1373,6 +1388,7 @@ async fn spawn_gated_workers_inner(
         runtime.register_object_store(
             &url::Url::parse("file://").unwrap(),
             Arc::new(GatedStore {
+                table_gates: table_gates.clone(),
                 inner: Arc::new(object_store::local::LocalFileSystem::new()),
                 gate: gate.clone(),
                 block_all_reads,
@@ -2100,7 +2116,9 @@ fn reaches_split_leaf_within_stage(plan: &Arc<dyn ExecutionPlan>) -> bool {
 }
 
 /// The stages of a distributed plan below its head stage.
-fn worker_stages(plan: &Arc<dyn ExecutionPlan>) -> Vec<(usize, Arc<dyn ExecutionPlan>)> {
+pub(crate) fn worker_stages(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Vec<(usize, Arc<dyn ExecutionPlan>)> {
     let mut stages = vec![];
     plan.apply(|node| {
         if let Some(boundary) = node.as_network_boundary()
