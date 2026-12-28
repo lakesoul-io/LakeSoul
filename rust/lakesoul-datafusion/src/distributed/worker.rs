@@ -144,6 +144,18 @@ pub fn lakesoul_worker(options: &LakeSoulWorkerOptions) -> crate::Result<Worker>
         &options.core_args,
         Arc::clone(&options.memory_pool),
     )?;
+    // Reject invalid limits before replacing the process-wide IVM configuration.
+    let admission = if options.memory_monitor.is_some()
+        || options.admission.soft_max_active_tasks > 0
+        || options.admission.hard_max_active_tasks > 0
+    {
+        Some(WorkerAdmissionController::try_new(
+            options.memory_monitor.clone(),
+            options.admission.clone(),
+        )?)
+    } else {
+        None
+    };
     #[cfg(feature = "ivm")]
     install_ivm_worker_config(&options.core_args, &runtime);
     let builder = ConfiguredCompactionSessionBuilder {
@@ -160,14 +172,8 @@ pub fn lakesoul_worker(options: &LakeSoulWorkerOptions) -> crate::Result<Worker>
     if let Some(monitor) = &options.memory_monitor {
         worker = worker.with_memory_monitor(Arc::clone(monitor));
     }
-    if options.memory_monitor.is_some()
-        || options.admission.soft_max_active_tasks > 0
-        || options.admission.hard_max_active_tasks > 0
-    {
-        worker = worker.with_admission_controller(WorkerAdmissionController::try_new(
-            options.memory_monitor.clone(),
-            options.admission.clone(),
-        )?);
+    if let Some(controller) = admission {
+        worker = worker.with_admission_controller(controller);
     }
     Ok(worker)
 }
