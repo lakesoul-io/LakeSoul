@@ -779,9 +779,11 @@ async fn index_tombstone_does_not_block_table_recreate() -> Result<()> {
                        (2, 'banana cherry', '[0,1,0,0]')"
                 ))
                 .await?;
-            // Vector index maintenance is deferred-only after the upstream
-            // change; run the same verified maintenance pass a worker would.
+            // Vector and text index maintenance are deferred-only; run the
+            // same verified maintenance passes a worker would before checking
+            // that the recreated table's indexes can be rebuilt.
             h.catch_up_vector_index(table).await?;
+            h.catch_up_text_index(table).await?;
             let identity = h.table_identity(table).await?;
             let path = identity
                 .table_path
@@ -837,6 +839,7 @@ async fn index_tombstone_does_not_block_table_recreate() -> Result<()> {
                     )
                 })?;
             h.catch_up_vector_index(table).await?;
+            h.catch_up_text_index(table).await?;
             let rebuilt: Vec<(String, i64)> = h
                 .reference
                 .query(
