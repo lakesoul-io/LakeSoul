@@ -1315,12 +1315,11 @@ begin
     end if;
 
     execute pg_catalog.format(
-        'lock table %I.index_source_snapshot, %I.maintenance_queue, %I.text_maintenance_queue, %I.index_shard, %I.index_commit, %I.index_lease in access exclusive mode',
-        metadata_schema, metadata_schema, metadata_schema, metadata_schema, metadata_schema, metadata_schema);
+        'lock table %I.index_source_snapshot, %I.maintenance_queue in access exclusive mode',
+        metadata_schema, metadata_schema);
 
     foreach object_name in array array[
-        'index_source_snapshot', 'maintenance_queue', 'maintenance_queue_lease_token_seq',
-        'text_maintenance_queue', 'index_shard', 'index_commit', 'index_lease'
+        'index_source_snapshot', 'maintenance_queue', 'maintenance_queue_lease_token_seq'
     ] loop
         expected_kind := case when object_name = 'maintenance_queue_lease_token_seq'
                               then 'S' else 'r' end;
@@ -1567,6 +1566,68 @@ $vector_metadata_security$;
 -- permanent.
 --
 -- No automatic worker is implemented by this migration.
+
+-- The fences attach to the native index catalog relations and require them to
+-- be owned by table_info's owner. A migration may run as a superuser after
+-- table_info was transferred to an application role, so transfer relations
+-- that the installer still owns before the preflight below. Any other foreign
+-- owner is still rejected.
+do $index_catalog_ownership$
+declare
+    metadata_schema name := pg_catalog.current_schema();
+    native_owner oid;
+    native_owner_name name;
+    installer_superuser boolean;
+    object_name text;
+    object_owner oid;
+    object_owner_superuser boolean;
+begin
+    select c.relowner, r.rolname into strict native_owner, native_owner_name
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      join pg_catalog.pg_roles r on r.oid = c.relowner
+     where n.nspname = metadata_schema
+       and c.relname = 'table_info'
+       and c.relkind = 'r'
+       and c.relpersistence = 'p';
+
+    select r.rolsuper into strict installer_superuser
+      from pg_catalog.pg_roles r
+     where r.rolname = current_user;
+    if current_user <> native_owner_name and not installer_superuser then
+        raise exception using errcode = '42501',
+            message = 'index catalog relations must be installed by the table_info owner or a superuser';
+    end if;
+
+    execute pg_catalog.format(
+        'lock table %I.index_shard, %I.index_commit, %I.index_lease in access exclusive mode',
+        metadata_schema, metadata_schema, metadata_schema);
+
+    foreach object_name in array array['index_shard', 'index_commit', 'index_lease'] loop
+        select c.relowner, r.rolsuper into object_owner, object_owner_superuser
+          from pg_catalog.pg_class c
+          join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+          join pg_catalog.pg_roles r on r.oid = c.relowner
+         where n.nspname = metadata_schema
+           and c.relname = object_name
+           and c.relkind = 'r'
+           and c.relpersistence = 'p';
+        if not found then
+            raise exception 'missing or invalid index catalog relation %.%', metadata_schema, object_name;
+        end if;
+        if object_owner <> native_owner then
+            if not (installer_superuser and object_owner_superuser) then
+                raise exception using errcode = '42501',
+                    message = pg_catalog.format(
+                        'untrusted owner for index catalog relation %I.%I',
+                        metadata_schema, object_name);
+            end if;
+            execute pg_catalog.format('alter table %I.%I owner to %I',
+                                      metadata_schema, object_name, native_owner_name);
+        end if;
+    end loop;
+end;
+$index_catalog_ownership$;
 
 do $vector_gc_registry$
 declare
@@ -2655,14 +2716,18 @@ create trigger text_maintenance_queue_partition_drop
 
 revoke all on function public.text_maintenance_queue_partition_drop_guard() from public;
 
--- The trigger deletes from the owner-only queue, so its definer must be the
--- metadata owner even when a superuser installed the migration.
-do $text_maintenance_queue_partition_drop_owner$
+-- The queue and the SECURITY DEFINER trigger that deletes from it must both
+-- belong to the table_info owner even when a superuser installed the migration.
+do $text_maintenance_queue_owner$
 declare
     metadata_schema name := pg_catalog.current_schema();
+    native_owner oid;
     native_owner_name name;
+    installer_superuser boolean;
+    object_owner oid;
+    object_owner_superuser boolean;
 begin
-    select r.rolname into strict native_owner_name
+    select c.relowner, r.rolname into strict native_owner, native_owner_name
       from pg_catalog.pg_class c
       join pg_catalog.pg_namespace n on n.oid = c.relnamespace
       join pg_catalog.pg_roles r on r.oid = c.relowner
@@ -2670,10 +2735,43 @@ begin
        and c.relname = 'table_info'
        and c.relkind = 'r'
        and c.relpersistence = 'p';
+
+    select r.rolsuper into strict installer_superuser
+      from pg_catalog.pg_roles r
+     where r.rolname = current_user;
+    if current_user <> native_owner_name and not installer_superuser then
+        raise exception using errcode = '42501',
+            message = 'text maintenance queue must be installed by the table_info owner or a superuser';
+    end if;
+
+    execute pg_catalog.format(
+        'lock table %I.text_maintenance_queue in access exclusive mode',
+        metadata_schema);
+    select c.relowner, r.rolsuper into object_owner, object_owner_superuser
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      join pg_catalog.pg_roles r on r.oid = c.relowner
+     where n.nspname = metadata_schema
+       and c.relname = 'text_maintenance_queue'
+       and c.relkind = 'r'
+       and c.relpersistence = 'p';
+    if not found then
+        raise exception 'missing or invalid text maintenance queue %.%', metadata_schema, 'text_maintenance_queue';
+    end if;
+    if object_owner <> native_owner then
+        if not (installer_superuser and object_owner_superuser) then
+            raise exception using errcode = '42501',
+                message = pg_catalog.format(
+                    'untrusted owner for text maintenance queue %I.%I',
+                    metadata_schema, 'text_maintenance_queue');
+        end if;
+        execute pg_catalog.format('alter table %I.text_maintenance_queue owner to %I',
+                                  metadata_schema, native_owner_name);
+    end if;
     if current_user <> native_owner_name then
         execute pg_catalog.format(
             'alter function %I.text_maintenance_queue_partition_drop_guard() owner to %I',
             metadata_schema, native_owner_name);
     end if;
 end;
-$text_maintenance_queue_partition_drop_owner$;
+$text_maintenance_queue_owner$;
