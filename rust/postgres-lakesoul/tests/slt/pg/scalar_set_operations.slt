@@ -1,0 +1,76 @@
+# A set operation in an expression may start with a parenthesized query.
+statement ok
+CREATE TABLE sso_items (id INT, v INT)
+
+statement count 4
+INSERT INTO sso_items VALUES (1, 10), (2, 20), (3, NULL), (4, 10)
+
+query II
+SELECT ((SELECT v FROM sso_items WHERE id = 1) UNION SELECT v FROM sso_items WHERE id = 4),
+       ((SELECT max(v) FROM sso_items) INTERSECT SELECT 20) + 1 AS next
+----
+10 21
+
+# No row is NULL and a NULL row is NULL.
+query II
+SELECT ((SELECT v FROM sso_items) EXCEPT SELECT v FROM sso_items) AS no_row,
+       ((SELECT v FROM sso_items WHERE id = 3) UNION SELECT v FROM sso_items WHERE id = 3) AS null_row
+----
+NULL NULL
+
+statement error (21000)
+SELECT ((SELECT v FROM sso_items) UNION SELECT 5)
+
+statement error (21000)
+SELECT ((SELECT 1) UNION ALL SELECT 1)
+
+# ORDER BY and LIMIT belong to the set operation, not to its last operand.
+query I
+SELECT ((SELECT v FROM sso_items WHERE v IS NOT NULL) UNION SELECT 15 ORDER BY 1 DESC LIMIT 1)
+----
+20
+
+query I
+SELECT (((SELECT 1) UNION SELECT 2) INTERSECT ((SELECT 2) UNION SELECT 3))
+----
+2
+
+# Per row of the outer query, in several clauses, next to one that parses as is.
+query II
+SELECT id, coalesce(((SELECT 1) UNION SELECT 1), 0) + id AS n
+FROM ((SELECT id, v FROM sso_items) EXCEPT SELECT 2, 20) s
+WHERE id > ((SELECT 1) INTERSECT SELECT 1)
+ORDER BY id
+----
+3 4
+4 5
+
+# Extra parentheses do not turn a set of rows into a scalar.
+query ITT
+SELECT id,
+       v IN (((SELECT 10) UNION SELECT 30)),
+       v > ALL ((SELECT 5) UNION SELECT 10)
+FROM sso_items ORDER BY id
+----
+1 t f
+2 f t
+3 NULL NULL
+4 t f
+
+# Text that only looks like one, in a statement that has one.
+query T
+SELECT '((SELECT 1) UNION SELECT 2)' || ((SELECT ')') UNION /* ) */ SELECT ')') -- (
+----
+"((SELECT 1) UNION SELECT 2))"
+
+query TT
+SELECT 'x测试' AS x, ((SELECT 'é') UNION SELECT 'é') AS y
+----
+x测试 é
+
+# The offset of the set operation follows multi-byte text on several lines.
+query TIT
+SELECT 'xß😀', -- 测试
+       ((SELECT max(v) FROM sso_items WHERE '测' <> 'é') UNION SELECT 20) AS "é", '试'
+----
+xß😀 20 试
