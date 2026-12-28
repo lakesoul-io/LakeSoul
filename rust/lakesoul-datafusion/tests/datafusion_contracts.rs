@@ -40,6 +40,10 @@ mod vector_reader_reuse;
 #[path = "datafusion_contracts/vector_worker.rs"]
 mod vector_worker;
 
+#[cfg(feature = "ivm")]
+#[path = "datafusion_contracts/worker_admission.rs"]
+mod worker_admission;
+
 /// Run a single test with fresh process-wide configuration and caches.
 fn run_isolated_test(test: &str, command_env: impl FnOnce(&mut std::process::Command)) {
     let executable = std::env::current_exe().expect("current contract test executable");

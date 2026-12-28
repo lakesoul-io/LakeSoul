@@ -21,7 +21,8 @@ use lakesoul_common::misc::JiffTime;
 use lakesoul_datafusion::cli::{CoreArgs, IvmArgs};
 use lakesoul_datafusion::distributed::{
     DISTRIBUTED_PROTOCOL_VERSION, LakeSoulWorkerOptions, MemoryMonitorConfig,
-    MemoryStatusMonitor, set_ivm_worker_options, spawn_lakesoul_worker,
+    MemoryStatusMonitor, WorkerAdmissionConfig, set_ivm_worker_options,
+    spawn_lakesoul_worker,
 };
 use lakesoul_datafusion::session::{ExecutionMemoryArgs, parse_memory_limit};
 use lakesoul_observability::{
@@ -94,6 +95,65 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     status_heartbeat_ms: u64,
+
+    /// Active tasks soft threshold before younger queries wait and sampling defers.
+    /// Zero disables the soft limit. Must be <= hard limit.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_SOFT_MAX_ACTIVE_TASKS",
+        default_value_t = WorkerAdmissionConfig::default().soft_max_active_tasks
+    )]
+    soft_max_active_tasks: usize,
+
+    /// Maximum active tasks across all queries on this worker. Must be greater
+    /// than or equal to the soft limit. Set both to zero to disable task limits.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_HARD_MAX_ACTIVE_TASKS",
+        default_value_t = WorkerAdmissionConfig::default().hard_max_active_tasks
+    )]
+    hard_max_active_tasks: usize,
+
+    /// Number of distinct task keys allowed to wait. Zero rejects immediately.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_ADMISSION_QUEUE_SIZE",
+        default_value_t = WorkerAdmissionConfig::default().queue_size
+    )]
+    admission_queue_size: usize,
+
+    /// Maximum wait for one ExecuteTask request, in seconds.
+    #[arg(
+        long,
+        env = "LAKESOUL_WORKER_ADMISSION_WAIT_TIMEOUT_SECS",
+        default_value_t = WorkerAdmissionConfig::default()
+            .admission_wait_timeout
+            .as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    admission_wait_timeout_secs: u64,
+}
+
+impl Args {
+    fn admission_config(&self) -> std::io::Result<WorkerAdmissionConfig> {
+        let soft = self.soft_max_active_tasks;
+        let hard = self.hard_max_active_tasks;
+        if hard < soft {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "--hard-max-active-tasks ({hard}) must be at least \
+                     --soft-max-active-tasks ({soft}). Set both to 0 to disable task limits."
+                ),
+            ));
+        }
+        Ok(WorkerAdmissionConfig {
+            soft_max_active_tasks: soft,
+            hard_max_active_tasks: hard,
+            queue_size: self.admission_queue_size,
+            admission_wait_timeout: Duration::from_secs(self.admission_wait_timeout_secs),
+        })
+    }
 }
 
 /// Parse and run the standalone `lakesoul-worker` command line.
@@ -120,6 +180,7 @@ where
 }
 
 fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let admission = args.admission_config()?;
     let Args {
         bind,
         port,
@@ -132,6 +193,7 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
         memory_cooldown_secs,
         pod_memory_limit,
         status_heartbeat_ms,
+        ..
     } = args;
     if !(memory_threshold > 0.0 && memory_threshold <= 1.0) {
         return Err(std::io::Error::new(
@@ -239,6 +301,7 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
                 core_args: core,
                 memory_pool,
                 memory_monitor: Some(memory_monitor),
+                admission,
                 status_heartbeat_interval: Duration::from_millis(status_heartbeat_ms),
             };
             let addr: SocketAddr = format!("{bind}:{port}").parse()?;
@@ -246,4 +309,150 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
             spawn_lakesoul_worker(&options, listener).await?;
             Ok(())
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_config(argv: &[&str], soft: usize, hard: usize, queue: usize, secs: u64) {
+        let config = Args::try_parse_from(argv)
+            .unwrap()
+            .admission_config()
+            .unwrap();
+        assert_eq!(config.soft_max_active_tasks, soft);
+        assert_eq!(config.hard_max_active_tasks, hard);
+        assert_eq!(config.queue_size, queue);
+        assert_eq!(config.admission_wait_timeout, Duration::from_secs(secs));
+    }
+
+    #[test]
+    fn admission_maps_disabled_limits_and_one_second_timeout() {
+        assert_config(
+            &[
+                "worker",
+                "--soft-max-active-tasks",
+                "0",
+                "--hard-max-active-tasks",
+                "0",
+                "--admission-queue-size",
+                "0",
+                "--admission-wait-timeout-secs",
+                "1",
+            ],
+            0,
+            0,
+            0,
+            1,
+        );
+    }
+
+    #[test]
+    fn admission_rejects_inconsistent_limits_before_startup() {
+        for (flags, soft, hard) in [
+            (
+                vec!["--soft-max-active-tasks=2", "--hard-max-active-tasks=1"],
+                2,
+                1,
+            ),
+            (vec!["--hard-max-active-tasks=0"], 32, 0),
+        ] {
+            // Ignore any soft limit inherited from the test runner.
+            let matches = Args::command()
+                .mut_arg("soft_max_active_tasks", |arg| arg.env(None::<&str>))
+                .try_get_matches_from(std::iter::once("worker").chain(flags))
+                .unwrap();
+            let args = Args::from_arg_matches(&matches).unwrap();
+            let error = run_args(args)
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .expect("invalid task limits must fail before worker startup");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("--soft-max-active-tasks ({soft})")),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("--hard-max-active-tasks ({hard})")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_cli_overrides_environment_and_defaults() {
+        // Set real clap environment variables only in a child process so
+        // parallel tests never see temporary values or mutate shared state.
+        const CHILD: &str = "LAKESOUL_TEST_ADMISSION_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_config(&["worker"], 3, 7, 11, 13);
+            assert_config(
+                &[
+                    "worker",
+                    "--soft-max-active-tasks=4",
+                    "--hard-max-active-tasks=8",
+                    "--admission-queue-size=12",
+                    "--admission-wait-timeout-secs=14",
+                ],
+                4,
+                8,
+                12,
+                14,
+            );
+            println!("checked worker admission precedence");
+            return;
+        }
+
+        let defaults = Args::command()
+            .mut_args(|arg| arg.env(None::<&str>))
+            .try_get_matches_from(["worker"])
+            .unwrap();
+        let config = Args::from_arg_matches(&defaults)
+            .unwrap()
+            .admission_config()
+            .unwrap();
+        assert_eq!(config.soft_max_active_tasks, 32);
+        assert_eq!(config.hard_max_active_tasks, 64);
+        assert_eq!(config.queue_size, 256);
+        assert_eq!(config.admission_wait_timeout, Duration::from_secs(60));
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::admission_cli_overrides_environment_and_defaults",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("LAKESOUL_WORKER_SOFT_MAX_ACTIVE_TASKS", "3")
+            .env("LAKESOUL_WORKER_HARD_MAX_ACTIVE_TASKS", "7")
+            .env("LAKESOUL_WORKER_ADMISSION_QUEUE_SIZE", "11")
+            .env("LAKESOUL_WORKER_ADMISSION_WAIT_TIMEOUT_SECS", "13")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("checked worker admission precedence"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn admission_rejects_invalid_numbers() {
+        for arg in [
+            "--soft-max-active-tasks=-1",
+            "--hard-max-active-tasks=-1",
+            "--admission-queue-size=-1",
+            "--admission-wait-timeout-secs=0",
+            "--admission-wait-timeout-secs=1.5",
+        ] {
+            let error = Args::try_parse_from(["worker", arg]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{arg}"
+            );
+        }
+    }
 }

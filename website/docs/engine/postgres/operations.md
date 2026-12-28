@@ -124,6 +124,71 @@ because a stage with a single task is kept on the coordinator. Set
 execution threads; the default preserves one task per worker on deployments with
 several workers.
 
+### Configure worker task admission
+
+Set these options on each `lakesoul worker`. Start with the defaults below and
+test representative queries, including multi-stage joins, aggregates and
+shuffles. Keep the same object store settings as the coordinator.
+
+```bash
+lakesoul worker \
+  --soft-max-active-tasks 32 \
+  --hard-max-active-tasks 64 \
+  --admission-queue-size 256 \
+  --admission-wait-timeout-secs 60
+```
+
+| Flag | Environment variable | Default | Meaning |
+| --- | --- | ---: | --- |
+| `--soft-max-active-tasks` | `LAKESOUL_WORKER_SOFT_MAX_ACTIVE_TASKS` | 32 | At this many active tasks, new tasks from younger queries wait and sampling is deferred. Zero disables the soft limit. |
+| `--hard-max-active-tasks` | `LAKESOUL_WORKER_HARD_MAX_ACTIVE_TASKS` | 64 | Maximum active tasks across all queries on this worker. Must be at least the soft limit. |
+| `--admission-queue-size` | `LAKESOUL_WORKER_ADMISSION_QUEUE_SIZE` | 256 | Maximum distinct waiting tasks per worker. Zero immediately rejects any task that would have to wait. |
+| `--admission-wait-timeout-secs` | `LAKESOUL_WORKER_ADMISSION_WAIT_TIMEOUT_SECS` | 60 | Positive integer seconds that one `ExecuteTask` request may wait for admission. Execution time is excluded. Configure statement timeouts separately. |
+
+Flags override environment variables. The first three options take nonnegative
+integers. For a hard limit only, explicitly set the soft limit to zero or its
+default of 32 will still apply. Setting both limits to zero disables task
+count limits and leaves worker memory monitoring enabled.
+
+#### How tasks are counted
+
+Each worker counts independently. One query can run several stages with
+multiple tasks on the same worker. Partition streams for the same task
+(`TaskKey`) share a slot. The worker's `--worker-threads` controls runtime
+threads and the coordinator's `--distributed-max-tasks-per-stage` caps planned
+tasks per stage. Neither caps active tasks across concurrent statements.
+
+For example, with a soft limit of 2 and a hard limit of 4, suppose query A
+holds two slots. A younger query B waits. As the oldest query among those
+running or waiting on this worker, A can start two more tasks to feed its
+downstream stages. If A then asks for another task, the worker rejects it
+immediately to avoid waiting on slots A itself holds. B can still wait within
+the queue and timeout limits. The queue favors older queries. Once A finishes,
+B can become the oldest query.
+
+#### Tuning a deployment
+
+1. **Run a demanding query at low concurrency.** Check the plan, peak memory
+   and duration. Leave room between the soft and hard limits for overlapping
+   stages. Equal limits remove this headroom.
+2. **Increase concurrency gradually.** Track throughput, p95 latency, execution
+   pool usage and resident memory (RSS). Under memory pressure, lower the soft
+   limit or reduce tasks per stage. If requests frequently wait and memory
+   permits, raise the soft limit in small steps and retest. Tasks vary in
+   memory consumption, so keep a separate memory budget.
+3. **Size the queue for your latency target.** For interactive workloads that
+   can wait five seconds per admission, try `--admission-wait-timeout-secs 5`.
+   If the caller already rate limits and retries, `--admission-queue-size 0`
+   returns busy errors immediately. For batch jobs, start with the default
+   queue to absorb bursts. Reduce submission rate or add workers for sustained
+   overload.
+
+| Error | What to check |
+| --- | --- |
+| `worker admission hard limit exceeded` | The oldest query ran out of slots. Check overlapping stages and task distribution. Reduce per-stage parallelism or raise the hard limit if memory permits. A longer timeout cannot help. |
+| `worker admission queue full` | The queue was full or disabled. Reduce concurrent submissions. Increase capacity only for short bursts when extra latency is acceptable. |
+| `worker admission wait timed out` | A request waited too long for a slot. Check long queries and busy workers before extending the wait within the client's deadline. |
+
 ## Next
 
 - [Compaction and cleanup](compaction-and-cleanup.md)

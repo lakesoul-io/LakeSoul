@@ -100,6 +100,45 @@ coordinator 会跨 worker 计划；只有在设置 `--distributed-fallback-to-lo
 
 单 worker 部署会把默认的每 stage task 上限从 1 提升到 2，因为只有一个 task 的 stage 会留在 coordinator。要使用 worker 的更多执行线程，请显式设置 `--distributed-max-tasks-per-stage`；多 worker 部署仍保持每个 worker 一个 task 的默认值。
 
+### 配置 worker 任务准入
+
+在每个 `lakesoul worker` 进程上设置以下参数。建议先用默认值压测典型查询，尤其是包含多阶段 JOIN、聚合和 shuffle 的查询。下面的命令显式写出了默认值，部署时请沿用与 coordinator 一致的对象存储配置。
+
+```bash
+lakesoul worker \
+  --soft-max-active-tasks 32 \
+  --hard-max-active-tasks 64 \
+  --admission-queue-size 256 \
+  --admission-wait-timeout-secs 60
+```
+
+| 命令行参数 | 环境变量 | 默认值 | 含义 |
+| --- | --- | ---: | --- |
+| `--soft-max-active-tasks` | `LAKESOUL_WORKER_SOFT_MAX_ACTIVE_TASKS` | 32 | 活跃任务数达到软上限时，较新查询的新任务排队，采样任务推迟。设为 0 关闭软上限。 |
+| `--hard-max-active-tasks` | `LAKESOUL_WORKER_HARD_MAX_ACTIVE_TASKS` | 64 | 单个 worker 上所有查询共享的活跃任务上限。必须大于或等于软上限。 |
+| `--admission-queue-size` | `LAKESOUL_WORKER_ADMISSION_QUEUE_SIZE` | 256 | 每个 worker 最多允许多少个不同的任务等待。设为 0 时，凡是需要排队的任务都会立即被拒绝。 |
+| `--admission-wait-timeout-secs` | `LAKESOUL_WORKER_ADMISSION_WAIT_TIMEOUT_SECS` | 60 | 单次 `ExecuteTask` 请求等待准入的最长秒数，正整数。任务开始执行后不再计时，整条 SQL 的超时需另行配置。 |
+
+命令行参数优先于同名配置的环境变量。前三项均为非负整数。只设硬上限时，请显式把软上限设为 0，否则默认软上限 32 仍然生效。两个上限都设为 0 可关闭任务数限制，worker 仍然监控内存。
+
+#### 怎样计算并发量
+
+每个 worker 独立计数。一个查询可跨多个阶段，每个阶段都可能在同一 worker 上运行多个任务。同一任务（`TaskKey`）的多个分区流共用一个名额。调节 `--worker-threads` 会改变运行时线程数，调节 coordinator 的 `--distributed-max-tasks-per-stage` 会改变单阶段计划任务数。两者都不能直接限定多条 SQL 的总并发任务数。
+
+例如软上限为 2、硬上限为 4，查询 A 在该 worker 上已占用两个名额。较新的查询 B 需要等待。A 作为该 worker 活跃和等待查询中最早的查询，还可以启动两个任务，让依赖上游数据的阶段继续推进。如果此时 A 再请求一个新任务，worker 会立即拒绝，以免 A 等待自己占用的名额。B 仍可在队列容量和等待时间允许的范围内等待。队列优先处理较早的查询，A 完成后 B 可以成为最早的查询。
+
+#### 推荐调优步骤
+
+1. **先验证单条重查询。** 在低并发下运行最复杂的 SQL，检查执行计划、内存峰值和耗时。给软、硬上限之间留出余量，让多个阶段能同时推进。两者相等时没有这部分余量。
+2. **再逐步增加并发。** 同时观察吞吐量、P95 延迟、执行内存池和进程常驻内存（RSS）。内存紧张时先降低软上限或减少每阶段任务数。内存充足但排队频繁时，小幅提高软上限后复测。每个任务的内存用量不同，任务数限制不能替代内存预算。
+3. **按延迟目标设置队列。** 例如交互查询最多愿意为单次准入等待 5 秒，可先试 `--admission-wait-timeout-secs 5`。上游已有重试和限流时，可用 `--admission-queue-size 0` 快速返回繁忙错误。批处理允许短时积压时先保留默认队列，持续过载时应降低提交速率或扩容。
+
+| 报错 | 排查和处理 |
+| --- | --- |
+| `worker admission hard limit exceeded` | 最早查询也用完了名额。检查阶段重叠和任务分布，降低每阶段并行度，或在确认内存充足后提高硬上限。加长等待时间对此无效。 |
+| `worker admission queue full` | 需要等待时队列已满或被禁用。先减少同时提交的查询，仅在短时突发且允许增加延迟时扩大队列。 |
+| `worker admission wait timed out` | 请求在规定时间内未获得名额。检查长查询和繁忙 worker，确认客户端剩余等待时间后再考虑延长超时。 |
+
 ## 下一步
 
 - [压缩与清理](compaction-and-cleanup.md)

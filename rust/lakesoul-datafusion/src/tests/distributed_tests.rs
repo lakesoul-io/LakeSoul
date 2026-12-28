@@ -148,7 +148,8 @@ use vortex_datafusion::VortexSource;
 
 use crate::distributed::locality::LocalityOptions;
 use crate::distributed::{
-    DistributedOptions, LakeSoulWorkerOptions, StaticWorkerResolver, WorkerDiscovery,
+    DistributedOptions, LakeSoulWorkerOptions, StaticWorkerResolver,
+    WorkerAdmissionConfig, WorkerDiscovery,
 };
 use crate::federation::external_file::{
     ExternalFileSpec, ExternalFileStoreConfig, ExternalFileTableProvider,
@@ -213,6 +214,7 @@ pub(crate) async fn spawn_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: Default::default(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         join_set.spawn(async move {
@@ -222,6 +224,33 @@ pub(crate) async fn spawn_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
         });
     }
     (urls, join_set)
+}
+
+/// Spawns in-process LakeSoul workers with caller-supplied options and returns
+/// their URLs and `Worker` handles, so tests can configure admission and
+/// inspect admission stats.
+pub(crate) async fn spawn_workers_with_options(
+    options: Vec<LakeSoulWorkerOptions>,
+) -> (Vec<String>, Vec<Worker>, JoinSet<()>) {
+    let mut urls = Vec::with_capacity(options.len());
+    let mut handles = Vec::with_capacity(options.len());
+    let mut join_set = JoinSet::new();
+    for options in options {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        urls.push(format!("http://127.0.0.1:{port}"));
+        let worker = crate::distributed::lakesoul_worker(&options).unwrap();
+        handles.push(worker.clone());
+        join_set.spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(worker.into_worker_server())
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+    }
+    (urls, handles, join_set)
 }
 
 fn distributed_factory(
@@ -250,7 +279,7 @@ fn distributed_factory_with(
 
 /// Like [`distributed_factory_with`], with an explicit
 /// `bytes_per_partition` (`None` keeps the library default).
-pub(super) fn distributed_factory_sized(
+pub(crate) fn distributed_factory_sized(
     client: MetaDataClientRef,
     worker_urls: Vec<String>,
     target_partitions: usize,
@@ -299,7 +328,7 @@ fn batch(schema: SchemaRef, part: Vec<i32>, value: Vec<i32>) -> RecordBatch {
 /// Creates two append-only (no primary key) range-partitioned tables and
 /// writes one file per partition value; three partitions fan out to three
 /// workers with `bytes_per_partition = 1`. Returns the table names.
-async fn seed_tables(client: MetaDataClientRef) -> Result<(String, String)> {
+pub(crate) async fn seed_tables(client: MetaDataClientRef) -> Result<(String, String)> {
     let suffix = TABLE_SUFFIX.fetch_add(1, Ordering::SeqCst);
     let t1_name = format!("distributed_t1_{suffix}");
     let t2_name = format!("distributed_t2_{suffix}");
@@ -1182,11 +1211,15 @@ async fn run_partition_proxy(
 /// version while the workers hold dispatched, blocked tasks.
 #[derive(Debug)]
 struct GatedStore {
+    table_gates: BTreeMap<String, TableReadGate>,
     inner: Arc<dyn object_store::ObjectStore>,
     gate: tokio::sync::watch::Receiver<bool>,
+    /// Whether every read waits at the gate instead of only the first read
+    /// per worker instance.
+    block_all_reads: bool,
     /// Whether this worker instance already reached the gate.
     reached: std::sync::atomic::AtomicBool,
-    /// Reads that have parked at the gate, incremented when a first read
+    /// Reads that have parked at the gate, incremented when a gated read
     /// arrives (the waiting happens after this counter is bumped, so a test
     /// that waits for `arrived > 0` knows the read is blocked mid-flight,
     /// not merely dispatched).
@@ -1223,13 +1256,24 @@ impl object_store::ObjectStore for GatedStore {
         location: &object_store::path::Path,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        // Only the first read per worker instance waits at the gate. The
-        // receiver is cloned because `borrow_and_update`/`changed` need
+        // Separate gates let admission tests identify which query is running.
+        // Use a whole path component so table_1 cannot match table_10.
+        let table_gate = location
+            .as_ref()
+            .split('/')
+            .find_map(|part| self.table_gates.get(part));
+        // The receiver is cloned because `borrow_and_update`/`changed` need
         // `&mut`; a fresh clone returns the current value from
         // `borrow_and_update`, so an already-open gate never blocks.
-        if !self.reached.swap(true, Ordering::SeqCst) {
+        if self.block_all_reads || !self.reached.swap(true, Ordering::SeqCst) {
             self.arrived.fetch_add(1, Ordering::SeqCst);
-            let mut gate = self.gate.clone();
+            let mut gate = match table_gate {
+                Some((gate, reads)) => {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    gate.clone()
+                }
+                None => self.gate.clone(),
+            };
             while !*gate.borrow_and_update() {
                 gate.changed()
                     .await
@@ -1291,6 +1335,38 @@ pub(crate) async fn spawn_gated_workers(
     workers: usize,
     gate: tokio::sync::watch::Receiver<bool>,
 ) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
+    spawn_gated_workers_with_admission(workers, gate, WorkerAdmissionConfig::default())
+        .await
+}
+
+/// Like [`spawn_gated_workers`], with an explicit worker admission budget.
+pub(crate) async fn spawn_gated_workers_with_admission(
+    workers: usize,
+    gate: tokio::sync::watch::Receiver<bool>,
+    admission: WorkerAdmissionConfig,
+) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
+    spawn_gated_workers_inner(workers, gate, admission, false, BTreeMap::new()).await
+}
+
+/// Like [`spawn_gated_workers_with_admission`], but every file read parks at
+/// the gate until it opens, instead of only the first read per worker.
+pub(crate) async fn spawn_all_reads_gated_workers_with_admission(
+    workers: usize,
+    gate: tokio::sync::watch::Receiver<bool>,
+    admission: WorkerAdmissionConfig,
+) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
+    spawn_gated_workers_inner(workers, gate, admission, true, BTreeMap::new()).await
+}
+
+pub(crate) type TableReadGate = (tokio::sync::watch::Receiver<bool>, Arc<AtomicUsize>);
+
+pub(crate) async fn spawn_gated_workers_inner(
+    workers: usize,
+    gate: tokio::sync::watch::Receiver<bool>,
+    admission: WorkerAdmissionConfig,
+    block_all_reads: bool,
+    table_gates: BTreeMap<String, TableReadGate>,
+) -> (Vec<String>, Vec<Arc<AtomicUsize>>, Vec<Worker>, JoinSet<()>) {
     let mut urls = Vec::new();
     let mut arrived = Vec::new();
     let mut handles = Vec::new();
@@ -1312,8 +1388,10 @@ pub(crate) async fn spawn_gated_workers(
         runtime.register_object_store(
             &url::Url::parse("file://").unwrap(),
             Arc::new(GatedStore {
+                table_gates: table_gates.clone(),
                 inner: Arc::new(object_store::local::LocalFileSystem::new()),
                 gate: gate.clone(),
+                block_all_reads,
                 reached: std::sync::atomic::AtomicBool::new(false),
                 arrived: Arc::clone(&arrived_at_gate),
             }),
@@ -1322,6 +1400,7 @@ pub(crate) async fn spawn_gated_workers(
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: admission.clone(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker = crate::distributed::lakesoul_worker(&options)
@@ -2037,7 +2116,9 @@ fn reaches_split_leaf_within_stage(plan: &Arc<dyn ExecutionPlan>) -> bool {
 }
 
 /// The stages of a distributed plan below its head stage.
-fn worker_stages(plan: &Arc<dyn ExecutionPlan>) -> Vec<(usize, Arc<dyn ExecutionPlan>)> {
+pub(crate) fn worker_stages(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Vec<(usize, Arc<dyn ExecutionPlan>)> {
     let mut stages = vec![];
     plan.apply(|node| {
         if let Some(boundary) = node.as_network_boundary()
@@ -3222,7 +3303,7 @@ fn shape_matrix_cases(tables: &ShapeTables) -> Vec<ShapeCase> {
 ///
 /// Network boundaries expose the plan of their local stage as a child, so a
 /// single walk reaches the merge operators of distributed stages as well.
-fn count_merge_nodes(plan: &Arc<dyn ExecutionPlan>) -> usize {
+pub(super) fn count_merge_nodes(plan: &Arc<dyn ExecutionPlan>) -> usize {
     let mut count = 0;
     plan.apply(|node| {
         if node.is::<MergeParquetExec>()
@@ -3609,6 +3690,7 @@ async fn spawn_observable_workers(workers: usize) -> (Vec<String>, JoinSet<()>) 
             core_args: CoreArgs::default(),
             memory_pool: ExecutionMemoryArgs::default().create_pool(),
             memory_monitor: None,
+            admission: Default::default(),
             status_heartbeat_interval: std::time::Duration::from_secs(1),
         };
         let worker = crate::distributed::lakesoul_worker(&options).unwrap();
@@ -3968,6 +4050,7 @@ fn test_a_read_failing_after_progress_fails_distributed_query() {
                     core_args: CoreArgs::default(),
                     memory_pool: ExecutionMemoryArgs::default().create_pool(),
                     memory_monitor: None,
+                    admission: Default::default(),
                     status_heartbeat_interval: std::time::Duration::from_secs(1),
                 },
             )?
@@ -5480,6 +5563,7 @@ fn test_a_failing_read_cleans_up_tasks_and_recovers() {
                     core_args: CoreArgs::default(),
                     memory_pool: ExecutionMemoryArgs::default().create_pool(),
                     memory_monitor: None,
+                    admission: Default::default(),
                     status_heartbeat_interval: std::time::Duration::from_secs(1),
                 },
             )?

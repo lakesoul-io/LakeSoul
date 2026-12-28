@@ -2609,7 +2609,7 @@ dependencies = [
 [[package]]
 name = "datafusion-cost-model"
 version = "5.0.0"
-source = "git+https://github.com/lakesoul-io/datafusion-distributed.git?branch=lakesoul-ivm-range-shuffle-df56#84b1108bfc27782a8511d5f1929b712f8b68ad0d"
+source = "git+https://github.com/lakesoul-io/datafusion-distributed.git?branch=lakesoul-ivm-range-shuffle-df56#7bd60d7f6418f4bb3d65efad046b3e0e29ad8331"
 dependencies = [
  "datafusion",
  "itertools 0.14.0",
@@ -2762,7 +2762,7 @@ dependencies = [
 [[package]]
 name = "datafusion-distributed"
 version = "6.0.0"
-source = "git+https://github.com/lakesoul-io/datafusion-distributed.git?branch=lakesoul-ivm-range-shuffle-df56#84b1108bfc27782a8511d5f1929b712f8b68ad0d"
+source = "git+https://github.com/lakesoul-io/datafusion-distributed.git?branch=lakesoul-ivm-range-shuffle-df56#7bd60d7f6418f4bb3d65efad046b3e0e29ad8331"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",
