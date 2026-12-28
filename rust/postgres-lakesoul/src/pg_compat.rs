@@ -29,7 +29,7 @@
 //! engines and deliberately keeps a conservative PostgreSQL baseline; see the
 //! compatibility page for the version policy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -37,26 +37,26 @@ use std::sync::LazyLock;
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike};
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Int32Array, Int64Array,
+    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Int32Array,
     LargeStringArray, ListArray, ListBuilder, StringArray, StringBuilder,
     StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
-use datafusion::common::{TableReference, ToDFSchema};
+use datafusion::common::{DFSchema, TableReference, ToDFSchema};
 use datafusion::error::DataFusionError;
 use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::{
-    ColumnarValue, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ColumnarValue, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use datafusion::prelude::SessionContext;
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::{
-    DataType as SqlDataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, Statement, Value,
-    VisitMut, VisitorMut,
+    CastKind, DataType as SqlDataType, Expr, ExprWithAlias, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName,
+    Statement, Value, VisitMut, VisitorMut, visit_expressions,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::arrow_pg::encode_dataframe;
@@ -72,6 +72,7 @@ use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::types::format::FormatOptions;
 use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
 
+use crate::catalog_compat::reflection::expand_catalog_syntax;
 use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER};
 use crate::session_settings::canonical_time_travel;
 use crate::setting_values::{canonical_value, invalid_value_message};
@@ -2429,209 +2430,14 @@ impl QueryHook for JdbcPrimaryKeysHook {
     }
 }
 
-/// Answers SQLAlchemy's reflection constraint and index queries.
+/// Plans catalog queries that use reflection syntax DataFusion lacks.
 ///
-/// SQLAlchemy 2.0 builds two catalog queries that turn `pg_index.indkey` and
-/// `indclass` into rows with `unnest()` and `generate_subscripts()`. The
-/// catalog stores those columns as text (PostgreSQL's `int2vector`), which
-/// DataFusion's `unnest()` cannot consume, and `pg_index`/`pg_constraint`
-/// have no rows for LakeSoul user tables. The table provider still knows the
-/// primary-key columns, so this hook answers the two outer projections with
-/// PostgreSQL's shape. LakeSoul has no secondary indexes, foreign keys,
-/// unique constraints or check constraints, so those results are empty.
-pub struct SqlAlchemyCatalogHook;
+/// SQLAlchemy expands `pg_index.indkey`/`indclass` into rows with `unnest()`
+/// and `generate_subscripts()`. The rows themselves come from the catalog; see
+/// [`crate::catalog_compat::reflection`].
+pub struct CatalogVectorHook;
 
-#[derive(Debug, PartialEq, Eq)]
-enum SqlAlchemyCatalogQuery {
-    Constraint { contype: char, oids: Vec<u32> },
-    Index,
-}
-
-fn sqlalchemy_catalog_query(statement: &Statement) -> Option<SqlAlchemyCatalogQuery> {
-    if !matches!(statement, Statement::Query(_)) {
-        return None;
-    }
-    let sql = statement.to_string().to_ascii_lowercase();
-    if sql.contains("unnest(") && sql.contains("pg_index.indclass") {
-        return Some(SqlAlchemyCatalogQuery::Index);
-    }
-    if sql.contains("unnest(")
-        && sql.contains("pg_index.indkey")
-        && sql.contains("generate_subscripts")
-        && sql.contains("pg_constraint")
-    {
-        let contype = quoted_char_after(&sql, "contype = ")?;
-        let oids = oids_after(&sql, "conrelid in (")
-            .or_else(|| oids_after(&sql, "conrelid = "))?;
-        return Some(SqlAlchemyCatalogQuery::Constraint { contype, oids });
-    }
-    None
-}
-
-fn quoted_char_after(sql: &str, marker: &str) -> Option<char> {
-    let start = sql.find(marker)? + marker.len();
-    let rest = &sql[start..];
-    let quote = rest.find('\'')? + 1;
-    rest[quote..].chars().next()
-}
-
-fn oids_after(sql: &str, marker: &str) -> Option<Vec<u32>> {
-    let start = sql.find(marker)? + marker.len();
-    let rest = &sql[start..];
-    let list = if marker.ends_with('(') {
-        &rest[..rest.find(')')?]
-    } else {
-        let end = rest
-            .find(|ch: char| !ch.is_ascii_digit())
-            .unwrap_or(rest.len());
-        &rest[..end]
-    };
-    let oids = list
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| value.parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    (!oids.is_empty()).then_some(oids)
-}
-
-fn sqlalchemy_constraint_sql(
-    contype: char,
-    tables: &[(u32, String, Vec<String>)],
-) -> String {
-    if contype != 'p' {
-        return sqlalchemy_empty_constraint_sql();
-    }
-    let selects = tables
-        .iter()
-        .filter(|(_, _, primary_keys)| !primary_keys.is_empty())
-        .map(|(oid, table, primary_keys)| {
-            let values = primary_keys
-                .iter()
-                .enumerate()
-                .map(|(index, column)| {
-                    format!("('{}', {})", escape_sql_string(column), index + 1)
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "SELECT CAST({oid} AS INT) AS conrelid, \
-                 array_agg(v.column_name ORDER BY v.ord) AS cols, \
-                 '{}' AS conname, CAST(NULL AS TEXT) AS description, \
-                 CAST({} AS INT) AS indnkeyatts, false AS indnullsnotdistinct \
-                 FROM (VALUES {values}) AS v(column_name, ord)",
-                escape_sql_string(&format!("{table}_pkey")),
-                primary_keys.len()
-            )
-        })
-        .collect::<Vec<_>>();
-    if selects.is_empty() {
-        sqlalchemy_empty_constraint_sql()
-    } else {
-        selects.join(" UNION ALL ")
-    }
-}
-
-fn sqlalchemy_empty_constraint_sql() -> String {
-    "SELECT CAST(NULL AS INT) AS conrelid, CAST(NULL AS TEXT) AS cols, \
-     CAST(NULL AS TEXT) AS conname, CAST(NULL AS TEXT) AS description, \
-     CAST(NULL AS INT) AS indnkeyatts, CAST(NULL AS BOOLEAN) AS indnullsnotdistinct \
-     WHERE false"
-        .to_string()
-}
-
-fn sqlalchemy_index_sql() -> String {
-    "SELECT CAST(NULL AS INT) AS indrelid, CAST(NULL AS TEXT) AS relname, \
-     CAST(NULL AS BOOLEAN) AS indisunique, CAST(NULL AS BOOLEAN) AS has_constraint, \
-     CAST(NULL AS INT) AS indoption, CAST(NULL AS TEXT) AS reloptions, \
-     CAST(NULL AS TEXT) AS amname, CAST(NULL AS TEXT) AS filter_definition, \
-     CAST(NULL AS INT) AS indnkeyatts, \
-     CAST(NULL AS BOOLEAN) AS indnullsnotdistinct, \
-     CAST(NULL AS TEXT) AS elements, CAST(NULL AS TEXT) AS elements_is_expr, \
-     CAST(NULL AS TEXT) AS elements_opclass, \
-     CAST(NULL AS TEXT) AS elements_opdefault WHERE false"
-        .to_string()
-}
-
-fn escape_sql_string(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
-async fn sqlalchemy_constraint_tables(
-    oids: &[u32],
-    session_context: &SessionContext,
-) -> DFResult<Vec<(u32, String, Vec<String>)>> {
-    if oids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let oid_list = oids
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let batches = session_context
-        .sql(&format!(
-            "SELECT CAST(oid AS BIGINT) AS oid, relname \
-             FROM pg_catalog.pg_class WHERE oid IN ({oid_list})"
-        ))
-        .await?
-        .collect()
-        .await?;
-    let mut tables = Vec::new();
-    for batch in batches {
-        let oid_column = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .ok_or_else(|| {
-                DataFusionError::Internal("pg_class.oid is not BIGINT".to_string())
-            })?;
-        let name_column = batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| {
-                DataFusionError::Internal("pg_class.relname is not TEXT".to_string())
-            })?;
-        for row in 0..batch.num_rows() {
-            let oid = oid_column.value(row);
-            if oid <= 0 || oid > i64::from(u32::MAX) {
-                continue;
-            }
-            let oid = oid as u32;
-            let table = name_column.value(row).to_string();
-            let table_ref = TableReference::from(format!("public.{table}"));
-            let Ok(provider) = session_context.table_provider(table_ref).await else {
-                continue;
-            };
-            let provider_any: &dyn std::any::Any = provider.as_ref();
-            let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>()
-            else {
-                continue;
-            };
-            tables.push((oid, table, provider.primary_key_columns().to_vec()));
-        }
-    }
-    Ok(tables)
-}
-
-async fn sqlalchemy_catalog_sql(
-    query: &SqlAlchemyCatalogQuery,
-    session_context: &SessionContext,
-) -> DFResult<String> {
-    match query {
-        SqlAlchemyCatalogQuery::Constraint { contype, oids } => {
-            if *contype != 'p' {
-                return Ok(sqlalchemy_empty_constraint_sql());
-            }
-            let tables = sqlalchemy_constraint_tables(oids, session_context).await?;
-            Ok(sqlalchemy_constraint_sql(*contype, &tables))
-        }
-        SqlAlchemyCatalogQuery::Index => Ok(sqlalchemy_index_sql()),
-    }
-}
-
-impl QueryHook for SqlAlchemyCatalogHook {
+impl QueryHook for CatalogVectorHook {
     fn handle_simple_query<'a>(
         &'a self,
         statement: &'a Statement,
@@ -2639,14 +2445,12 @@ impl QueryHook for SqlAlchemyCatalogHook {
         client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move {
-            let query = sqlalchemy_catalog_query(statement)?;
+            let expanded = expand_catalog_syntax(statement)?;
             Some(
                 async move {
-                    let sql = sqlalchemy_catalog_sql(&query, session_context)
-                        .await
-                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let plan = catalog_plan(session_context, expanded).await?;
                     let dataframe = session_context
-                        .sql(&sql)
+                        .execute_logical_plan(plan)
                         .await
                         .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
                     let options =
@@ -2668,20 +2472,8 @@ impl QueryHook for SqlAlchemyCatalogHook {
         _client: &'a (dyn ClientInfo + Send + Sync),
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<LogicalPlan>>> {
         Box::pin(async move {
-            let query = sqlalchemy_catalog_query(statement)?;
-            Some(
-                async move {
-                    let sql = sqlalchemy_catalog_sql(&query, session_context)
-                        .await
-                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
-                    let dataframe = session_context
-                        .sql(&sql)
-                        .await
-                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
-                    Ok(dataframe.logical_plan().clone())
-                }
-                .await,
-            )
+            let expanded = expand_catalog_syntax(statement)?;
+            Some(catalog_plan(session_context, expanded).await)
         })
     }
 
@@ -2695,6 +2487,84 @@ impl QueryHook for SqlAlchemyCatalogHook {
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move { None })
     }
+}
+
+async fn catalog_plan(
+    session_context: &SessionContext,
+    statement: Statement,
+) -> PgWireResult<LogicalPlan> {
+    session_context
+        .state()
+        .statement_to_plan(DfStatement::Statement(Box::new(statement)))
+        .await
+        .map_err(|error| PgWireError::ApiError(Box::new(error)))
+}
+
+/// Keep the parameters of projections a catalog rewrite removed.
+///
+/// A driver binds every parameter it wrote, and the server decodes values by
+/// their position among the plan's placeholders. Dropping `$1` with its
+/// subquery would therefore shift the values of all later parameters. Each
+/// removed parameter stays in an always-true filter with the type the driver
+/// gave it.
+fn retain_parameters(
+    plan: LogicalPlan,
+    original: &Statement,
+    rewritten: &Statement,
+    session_context: &SessionContext,
+) -> DFResult<LogicalPlan> {
+    let kept = parameter_types(rewritten);
+    let mut predicate: Option<datafusion::logical_expr::Expr> = None;
+    for (id, data_type) in parameter_types(original) {
+        if kept.contains_key(&id) {
+            continue;
+        }
+        let parameter = Expr::Cast {
+            kind: CastKind::DoubleColon,
+            expr: Box::new(Expr::Value(Value::Placeholder(id).into())),
+            data_type: data_type.unwrap_or(SqlDataType::Text),
+            format: None,
+        };
+        let parameter = session_context.state().create_logical_expr_from_sql_expr(
+            ExprWithAlias {
+                expr: parameter,
+                alias: None,
+            },
+            &DFSchema::empty(),
+        )?;
+        let always = parameter.is_null().or(datafusion::logical_expr::lit(true));
+        predicate = Some(match predicate {
+            Some(predicate) => predicate.and(always),
+            None => always,
+        });
+    }
+    match predicate {
+        Some(predicate) => LogicalPlanBuilder::from(plan).filter(predicate)?.build(),
+        None => Ok(plan),
+    }
+}
+
+/// Every parameter of a statement, with the type of its cast if it has one.
+fn parameter_types(statement: &Statement) -> BTreeMap<String, Option<SqlDataType>> {
+    let mut types: BTreeMap<String, Option<SqlDataType>> = BTreeMap::new();
+    let _ = visit_expressions(statement, |expr| {
+        let (expr, data_type) = match expr {
+            Expr::Cast {
+                expr, data_type, ..
+            } => (expr.as_ref(), Some(data_type)),
+            expr => (expr, None),
+        };
+        if let Expr::Value(value) = expr
+            && let Value::Placeholder(id) = &value.value
+        {
+            let known = types.entry(id.clone()).or_default();
+            if known.is_none() {
+                *known = data_type.cloned();
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    types
 }
 
 /// Supplies NULL for unsupported correlated projections in catalog queries
@@ -2747,10 +2617,8 @@ impl QueryHook for CatalogProjectionHook {
                 postgres_pgcompat_visitors::rewrite_catalog_projection(statement);
             Some(
                 async move {
-                    session_context
-                        .state()
-                        .statement_to_plan(DfStatement::Statement(Box::new(rewritten)))
-                        .await
+                    let plan = catalog_plan(session_context, rewritten.clone()).await?;
+                    retain_parameters(plan, statement, &rewritten, session_context)
                         .map_err(|error| PgWireError::ApiError(Box::new(error)))
                 }
                 .await,
@@ -3141,100 +3009,53 @@ mod tests {
             .remove(0)
     }
 
-    #[test]
-    fn detects_sqlalchemy_constraint_query() {
-        let statement = parse_statement(
-            "SELECT attr.conrelid, array_agg(attr.attname ORDER BY attr.ord) AS cols \
-             FROM (SELECT con.conrelid AS conrelid, con.ord AS ord, \
-                          pg_catalog.pg_attribute.attname AS attname \
-                   FROM pg_catalog.pg_attribute JOIN ( \
-                       SELECT pg_catalog.pg_constraint.conrelid AS conrelid, \
-                              unnest(pg_catalog.pg_index.indkey) AS attnum, \
-                              generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord \
-                       FROM pg_catalog.pg_constraint \
-                       JOIN pg_catalog.pg_index \
-                         ON pg_catalog.pg_constraint.conindid = pg_catalog.pg_index.indexrelid \
-                       WHERE pg_catalog.pg_constraint.contype = 'p' \
-                         AND pg_catalog.pg_constraint.conrelid IN (16464)) AS con \
-                     ON pg_catalog.pg_attribute.attnum = con.attnum) AS attr \
-             GROUP BY attr.conrelid, attr.conname \
-             ORDER BY attr.conrelid, attr.conname",
-        );
-        assert_eq!(
-            sqlalchemy_catalog_query(&statement),
-            Some(SqlAlchemyCatalogQuery::Constraint {
-                contype: 'p',
-                oids: vec![16464],
-            })
-        );
-    }
+    #[tokio::test]
+    async fn removed_projections_keep_their_parameters() {
+        use datafusion::common::ParamValues;
+        use datafusion_postgres::DfSessionService;
+        use datafusion_postgres::pgwire::api::query::ExtendedQueryHandler;
+        use datafusion_postgres::pgwire::api::stmt::QueryParser;
 
-    #[test]
-    fn detects_sqlalchemy_index_query() {
-        let statement = parse_statement(
-            "SELECT pg_catalog.pg_index.indrelid, \
-                    unnest(pg_catalog.pg_index.indclass) AS att_opclass \
-             FROM pg_catalog.pg_index \
-             WHERE NOT pg_catalog.pg_index.indisprimary \
-               AND pg_catalog.pg_index.indrelid IN (16464)",
+        let original = parse_statement(
+            "SELECT (SELECT 1 WHERE $1::int = 7), $2::text, $3::smallint, \
+                    (SELECT 1 WHERE $4 = 'x')",
         );
-        assert_eq!(
-            sqlalchemy_catalog_query(&statement),
-            Some(SqlAlchemyCatalogQuery::Index)
-        );
-    }
+        let rewritten = parse_statement("SELECT NULL, $2::text, $3::smallint, NULL AS n");
+        let context = SessionContext::new();
+        let plan = catalog_plan(&context, rewritten.clone())
+            .await
+            .expect("plan rewritten query");
+        let plan = retain_parameters(plan, &original, &rewritten, &context)
+            .expect("retain parameters");
 
-    #[test]
-    fn builds_sqlalchemy_primary_key_rows() {
-        let sql = sqlalchemy_constraint_sql(
-            'p',
-            &[(
-                16464,
-                "refl_probe".to_string(),
-                vec!["tenant".to_string(), "id".to_string()],
-            )],
-        );
-        assert!(
-            sql.contains("array_agg(v.column_name ORDER BY v.ord) AS cols"),
-            "{sql}"
-        );
-        assert!(sql.contains("('tenant', 1), ('id', 2)"), "{sql}");
-        assert!(sql.contains("'refl_probe_pkey'"), "{sql}");
-        assert!(sql.contains("CAST(2 AS INT) AS indnkeyatts"), "{sql}");
-    }
+        // The types ParameterDescription reports.
+        let types = DfSessionService::new(Arc::new(context.clone()))
+            .query_parser()
+            .get_parameter_types(&(
+                original.to_string(),
+                Some((original.clone(), plan.clone())),
+            ))
+            .expect("parameter types");
+        assert_eq!(types, [Type::INT4, Type::TEXT, Type::INT2, Type::TEXT]);
 
-    #[test]
-    fn sqlalchemy_empty_results_keep_the_expected_columns() {
-        let constraint = sqlalchemy_empty_constraint_sql();
-        for column in [
-            "conrelid",
-            "cols",
-            "conname",
-            "description",
-            "indnkeyatts",
-            "indnullsnotdistinct",
-        ] {
-            assert!(constraint.contains(&format!("AS {column}")), "{constraint}");
-        }
-        let index = sqlalchemy_index_sql();
-        for column in [
-            "indrelid",
-            "relname",
-            "indisunique",
-            "has_constraint",
-            "indoption",
-            "reloptions",
-            "amname",
-            "filter_definition",
-            "indnkeyatts",
-            "indnullsnotdistinct",
-            "elements",
-            "elements_is_expr",
-            "elements_opclass",
-            "elements_opdefault",
-        ] {
-            assert!(index.contains(&format!("AS {column}")), "{index}");
-        }
+        // A removed parameter never filters a row, whatever its value.
+        let params = ParamValues::from(vec![
+            ScalarValue::Int32(None),
+            ScalarValue::Utf8(Some("kept".to_string())),
+            ScalarValue::Int16(Some(3)),
+            ScalarValue::Utf8(Some("y".to_string())),
+        ]);
+        let plan = plan.replace_params_with_values(&params).expect("bind");
+        let batches = context
+            .execute_logical_plan(plan)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute");
+        assert_eq!(batches[0].num_rows(), 1);
+        let kept = ScalarValue::try_from_array(batches[0].column(1), 0).expect("value");
+        assert_eq!(kept.try_as_str(), Some(Some("kept")));
     }
 }
 

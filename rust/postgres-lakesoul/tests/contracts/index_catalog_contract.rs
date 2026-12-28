@@ -211,6 +211,38 @@ async fn index_catalog_rows() -> Result<()> {
     .await
 }
 
+/// Replaying either catalog definition must not silently switch IP to L2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ip_index_definition() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            command(
+                h,
+                "CREATE TABLE idx_ip (id BIGINT NOT NULL PRIMARY KEY, embedding vector(4))",
+            )
+            .await?;
+            command(
+                h,
+                "CREATE INDEX idx_ip_embedding ON idx_ip USING hnsw (embedding vector_ip_ops)",
+            )
+            .await?;
+            let row = h
+                .lake
+                .query_one(
+                    "SELECT indexdef, pg_catalog.pg_get_indexdef('idx_ip_embedding'::regclass) \
+                     FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_ip_embedding'",
+                    &[],
+                )
+                .await?;
+            let definition: String = row.get(0);
+            ensure!(definition.ends_with(r#"USING hnsw ("embedding" vector_ip_ops)"#), "{definition}");
+            ensure!(row.get::<_, String>(1) == definition);
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// A declaration created by another engine has no name and is reported under
 /// PostgreSQL's default name; DROP INDEX can still resolve it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

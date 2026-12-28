@@ -1001,7 +1001,8 @@ def test_sqlalchemy_insert_returning(sqlalchemy_url, table_factory):
 
 def test_sqlalchemy_reflection(sqlalchemy_url, table_factory):
     """Reflection is a BI/tooling path that must see columns and the primary
-    key, and report that LakeSoul has no secondary indexes or foreign keys."""
+    key. This table declares no secondary index, foreign key, unique or check
+    constraint, so none may be reported."""
     pytest.importorskip("sqlalchemy")
     from sqlalchemy import MetaData, Table, create_engine, inspect
 
