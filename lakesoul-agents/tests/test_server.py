@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import pytest
+from fastmcp import Client
 from fastmcp.server.auth import AccessToken, AuthContext
+from fastmcp.skills import SkillsClientExtension
 
 from lakesoul_mcp.auth import require_min_role
 from lakesoul_mcp.server import create_server
@@ -52,3 +54,22 @@ async def test_server_registers_tools_and_hides_write_tools_without_privilege(se
     assert "lakesoul_execute" not in names
     assert "lakesoul_create_subscription" not in names
     assert len(tools) == 12
+
+
+@pytest.mark.asyncio
+async def test_server_serves_skills_over_mcp(settings):
+    server = create_server(settings, FakePgwireClient())
+    async with Client(server, extensions=[SkillsClientExtension()]) as client:
+        skills = await client.list_skills()
+        uris = {entry.uri for entry in skills}
+        assert uris == {
+            "skill://lakesoul/SKILL.md",
+            "skill://lakesoul-query/SKILL.md",
+            "skill://lakesoul-vector/SKILL.md",
+            "skill://lakesoul-incremental-sql/SKILL.md",
+            "skill://lakesoul-subscription/SKILL.md",
+            "skill://lakesoul-fdw/SKILL.md",
+        }
+        skill = await client.read_skill("skill://lakesoul/SKILL.md")
+        assert skill.name == "lakesoul"
+        assert "lakesoul_*" in skill.files["SKILL.md"].decode("utf-8")

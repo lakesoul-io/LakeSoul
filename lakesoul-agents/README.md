@@ -53,6 +53,8 @@ Environment variables:
 | `LAKESOUL_MCP_HOST` | `127.0.0.1` | MCP HTTP listen host |
 | `LAKESOUL_MCP_PORT` | `8000` | MCP HTTP listen port |
 | `LAKESOUL_MCP_PATH` | `/mcp` | MCP HTTP path |
+| `LAKESOUL_MCP_SKILLS_DIR` | package/repo `skills` directory | Skills directory served over MCP |
+| `LAKESOUL_MCP_SKILLS_RELOAD` | `false` | Rescan the skills directory on each request (development) |
 
 LakeSoul's JWT signing secret is derived from metadata credentials as:
 
@@ -148,9 +150,25 @@ The portable skills live in `lakesoul-agents/skills/`:
 - `lakesoul-fdw`
 
 Each is a directory with a `SKILL.md` using generic YAML frontmatter and
-Markdown. Copy or install the directories into the skills location supported by
-Codex, OpenCode, Claude Code or another Agent Skills client. The MCP URL and
-JWT are supplied by each client's MCP server configuration, not by the skills.
+Markdown. They are served in two ways:
+
+1. **Skills over MCP** (preferred): the server publishes the same skills through
+   the MCP Skills extension (FastMCP 4.2+). Clients that support the extension,
+   including current Claude Code, Codex and OpenCode clients, can discover them
+   with `skills/list`, read them from URIs such as
+   `skill://lakesoul/SKILL.md`, and fetch any supporting files without local
+   installation.
+2. **Local skill directories**: clients without skills-over-MCP support can
+   copy or install the directories from `lakesoul-agents/skills/` into their
+   skills location. The MCP URL and JWT are supplied by each client's MCP
+   server configuration, not by the skills.
+
+`LAKESOUL_MCP_SKILLS_DIR` can override the skills root; built wheels include the
+default skills. For a quick server-side check:
+
+```bash
+fastmcp list http://127.0.0.1:8000/mcp --skills --auth "$LAKESOUL_JWT"
+```
 
 ### Tests
 

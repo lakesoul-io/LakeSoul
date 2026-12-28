@@ -131,6 +131,8 @@ MCP 服务把它返回。
 | `LAKESOUL_MCP_HOST` | `127.0.0.1` | MCP HTTP 监听地址 |
 | `LAKESOUL_MCP_PORT` | `8000` | MCP HTTP 监听端口 |
 | `LAKESOUL_MCP_PATH` | `/mcp` | MCP HTTP 路径 |
+| `LAKESOUL_MCP_SKILLS_DIR` | 包内或仓库的 `skills` 目录 | 通过 MCP 提供的 skills 目录 |
+| `LAKESOUL_MCP_SKILLS_RELOAD` | `false` | 每次请求重新扫描 skills（开发用） |
 
 LakeSoul 的 JWT 签名密钥由元数据凭据派生：
 
@@ -236,7 +238,7 @@ LakeSoul 自己会把订阅定义和 FDW user mapping 持久化到元数据 Post
 
 ## Skills
 
-通用 Agent Skills 位于 `lakesoul-agents/skills/`：
+通用 Agent Skills 位于 `lakesoul-agents/skills/`，同时也会通过 MCP 直接提供：
 
 | Skill | 用途 |
 | --- | --- |
@@ -247,9 +249,28 @@ LakeSoul 自己会把订阅定义和 FDW user mapping 持久化到元数据 Post
 | `lakesoul-subscription` | 订阅创建、状态/lag 解读和生命周期 |
 | `lakesoul-fdw` | ADBC foreign server、mapping 和 foreign table |
 
-每个 skill 是带通用 `SKILL.md` 的目录。按照 Codex、OpenCode、Claude Code 或其他
-Agent Skills 客户端的 skill 发现机制安装这些目录。MCP URL 和 JWT 属于客户端的
-MCP 服务配置，不放在 skills 中。
+### Skills over MCP
+
+MCP 服务通过 MCP Skills extension（FastMCP 4.2+）发布同一套 skills。支持
+skills-over-MCP 的客户端（例如当前 MCP 集成已暴露该扩展的 Claude Code、Codex 和
+OpenCode）可以通过 `skills/list` 发现 skills，并从 `skill://lakesoul/SKILL.md`
+这样的 resource URI 读取内容。辅助文件只在 Agent 真正读取时下载，并由客户端按
+manifest 校验。
+
+这些客户端不需要在本地安装 skill，只需按上文配置 MCP 服务 URL 和 JWT。每个 skill
+仍然是 `lakesoul-agents/skills/` 下带通用 `SKILL.md` 的目录，暂时不支持
+skills-over-MCP 的客户端可以继续用各自的本地 skill 发现机制安装这些目录。MCP URL
+和 JWT 属于客户端的 MCP 服务配置，不放在 skills 中。
+
+服务默认从安装包或仓库中解析 skills 目录；`LAKESOUL_MCP_SKILLS_DIR` 可以指向其他
+目录，`LAKESOUL_MCP_SKILLS_RELOAD=true` 可在开发时每次请求重新扫描。构建出的 wheel
+会包含默认 skills。
+
+可以用下面的命令检查服务是否发布了 skills：
+
+```bash
+fastmcp list http://127.0.0.1:8000/mcp --skills --auth "$LAKESOUL_JWT"
+```
 
 ## 延伸阅读
 

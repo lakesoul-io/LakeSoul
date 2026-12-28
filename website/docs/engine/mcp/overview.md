@@ -145,6 +145,8 @@ chat prompt or expect the MCP server to print it back.
 | `LAKESOUL_MCP_HOST` | `127.0.0.1` | MCP HTTP listen address |
 | `LAKESOUL_MCP_PORT` | `8000` | MCP HTTP listen port |
 | `LAKESOUL_MCP_PATH` | `/mcp` | MCP HTTP path |
+| `LAKESOUL_MCP_SKILLS_DIR` | package/repo `skills` directory | Skills directory served over MCP |
+| `LAKESOUL_MCP_SKILLS_RELOAD` | `false` | Rescan skills on each request (development) |
 
 LakeSoul derives its JWT signing secret from the metadata credentials:
 
@@ -261,7 +263,8 @@ Tool arguments, results, JWTs and credentials are not logged.
 
 ## Skills
 
-Portable Agent Skills are in `lakesoul-agents/skills/`:
+Portable Agent Skills are in `lakesoul-agents/skills/` and are also served
+directly over MCP:
 
 | Skill | Use |
 | --- | --- |
@@ -272,10 +275,32 @@ Portable Agent Skills are in `lakesoul-agents/skills/`:
 | `lakesoul-subscription` | Subscription creation, status/lag interpretation and lifecycle |
 | `lakesoul-fdw` | ADBC foreign servers, mappings and foreign tables |
 
-Each skill is a directory with a generic `SKILL.md`. Install the directories
-using the skill discovery mechanism of Codex, OpenCode, Claude Code or another
-Agent Skills client. The MCP URL and JWT belong in the client's MCP server
-configuration, not in the skills.
+### Skills over MCP
+
+The server publishes the same skills through the MCP Skills extension
+(FastMCP 4.2+). Clients that support skills-over-MCP, including current Claude
+Code, Codex and OpenCode clients when their MCP integration exposes the
+extension, discover skills with `skills/list` and read files from resource URIs
+such as `skill://lakesoul/SKILL.md`. Supporting files are only fetched when the
+agent reads them, and clients verify them against the manifest.
+
+No local skill installation is needed for those clients; configure the MCP
+server URL and JWT as described above. Each skill is a directory with a generic
+`SKILL.md` in `lakesoul-agents/skills/`, which remains available for clients
+that do not yet support skills-over-MCP: copy or install those directories
+using the client's local skill discovery mechanism. The MCP URL and JWT belong
+in the client's MCP server configuration, not in the skills.
+
+The server resolves the skills directory from the package or repository by
+default. `LAKESOUL_MCP_SKILLS_DIR` can point it elsewhere and
+`LAKESOUL_MCP_SKILLS_RELOAD=true` rescans on each request during development.
+Built wheels include the default skills.
+
+To verify that a server publishes skills:
+
+```bash
+fastmcp list http://127.0.0.1:8000/mcp --skills --auth "$LAKESOUL_JWT"
+```
 
 ## Further reading
 

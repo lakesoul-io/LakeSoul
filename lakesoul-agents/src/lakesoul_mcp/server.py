@@ -7,11 +7,12 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.skills.provider import SkillsDirectoryProvider
 
 from . import __version__
 from .audit import AuditMiddleware
 from .auth import LakeSoulJWTVerifier, current_principal, require_min_role
-from .config import Settings
+from .config import Settings, resolve_skills_dir
 from .pgwire import PgwireClient, PsycopgPgwireClient
 from .service import LakeSoulMcpService
 
@@ -50,15 +51,18 @@ def create_server(
         settings,
         client or PsycopgPgwireClient(settings),
     )
+    skills_dir = resolve_skills_dir(settings)
     mcp = FastMCP(
         "lakesoul",
         version=__version__,
         instructions=(
             "MCP server for LakeSoul 4.0. Every request authenticates with the "
             "caller's LakeSoul JWT; workspace is selected by the token's group "
-            "claim and tool access is gated by its role claim."
+            "claim and tool access is gated by its role claim. LakeSoul skills "
+            "are available through the MCP Skills extension and as skill:// resources."
         ),
         auth=LakeSoulJWTVerifier(settings.jwt_secret),
+        providers=[SkillsDirectoryProvider(skills_dir, reload=settings.skills_reload)],
         middleware=[AuditMiddleware()],
         mask_error_details=False,
     )

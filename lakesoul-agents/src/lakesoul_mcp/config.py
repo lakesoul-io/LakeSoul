@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,9 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8000
     path: str = "/mcp"
+
+    skills_dir: str = ""
+    skills_reload: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -75,6 +79,9 @@ class Settings:
             host=os.environ.get("LAKESOUL_MCP_HOST", "127.0.0.1"),
             port=int(os.environ.get("LAKESOUL_MCP_PORT", "8000")),
             path=os.environ.get("LAKESOUL_MCP_PATH", "/mcp"),
+            skills_dir=os.environ.get("LAKESOUL_MCP_SKILLS_DIR", ""),
+            skills_reload=os.environ.get("LAKESOUL_MCP_SKILLS_RELOAD", "").lower()
+            in {"1", "true", "yes", "on"},
         )
 
     def confirm_secret_value(self) -> str:
@@ -83,3 +90,25 @@ class Settings:
         return hashlib.sha256(
             f"lakesoul-mcp-confirm:{self.jwt_secret}".encode()
         ).hexdigest()
+
+
+def resolve_skills_dir(settings: Settings) -> Path:
+    """Find the skills directory for both repo checkouts and installed wheels."""
+    candidates: list[Path] = []
+    if settings.skills_dir:
+        candidates.append(Path(settings.skills_dir).expanduser())
+    here = Path(__file__).resolve()
+    # Wheel installs include skills as package data at lakesoul_mcp/skills.
+    candidates.append(here.parent / "skills")
+    # Editable/repo layout: lakesoul-agents/src/lakesoul_mcp/config.py -> lakesoul-agents/skills.
+    candidates.append(here.parents[2] / "skills")
+    candidates.append(Path.cwd() / "skills")
+
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate.resolve()
+    searched = ", ".join(str(candidate) for candidate in candidates)
+    raise ValueError(
+        "skills directory not found; set LAKESOUL_MCP_SKILLS_DIR "
+        f"(searched: {searched})"
+    )
