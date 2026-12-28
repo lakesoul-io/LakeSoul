@@ -58,6 +58,11 @@ def test_read_lakesoul_creates_native_source(monkeypatch) -> None:
     expected_dataframe = object()
     scan_config = object()
     seen = {}
+    config_kwargs = {}
+
+    def fake_to_scan_config(**kwargs):
+        config_kwargs.update(kwargs)
+        return scan_config
 
     class FakeSource:
         def __init__(self, config, *, columns, partition_columns) -> None:
@@ -74,13 +79,14 @@ def test_read_lakesoul_creates_native_source(monkeypatch) -> None:
         SimpleNamespace(
             columns=("id",),
             table=SimpleNamespace(partition_by=("region",)),
-            to_scan_config=lambda: scan_config,
+            to_scan_config=fake_to_scan_config,
         ),
     )
 
     result = daft_module.read_lakesoul(scan)
 
     assert result is expected_dataframe
+    assert config_kwargs == {"include_text_global_stats": True}
     assert seen == {
         "config": scan_config,
         "columns": ("id",),
