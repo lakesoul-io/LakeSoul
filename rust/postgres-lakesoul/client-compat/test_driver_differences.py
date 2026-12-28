@@ -6,8 +6,8 @@
 
 `raw` binds through libpq with explicit parameter OIDs and formats, because a
 driver picks them itself: psycopg2 never sends a parameter at all, and psycopg3
-always declares a type for a Decimal. The decimal and limited character cast
-cases state both servers' results where they differ.
+always declares a type for a Decimal. The decimal cases state both servers'
+results where they differ.
 """
 
 from __future__ import annotations
@@ -202,18 +202,75 @@ def test_driver_bound_array_with_a_cast(connection, length_table, placeholder, c
     assert rows == [(stored,)]
 
 
-@pytest.mark.parametrize("cast", ["varchar(4)", "char(4)"])
-def test_bound_limited_character_cast(connection, length_table, cast):
-    sql = f"INSERT INTO {length_table} (id, v) VALUES (1, $1::{cast})"
-    if "LakeSoul" in connection.execute("SELECT version()").fetchone()[0]:
-        # Arrow's Utf8 cast does not truncate, so enforce the target limit.
-        with pytest.raises(psycopg.Error) as refused:
-            raw(connection, sql, b"abcde", UNSPECIFIED)
-        assert_sqlstate("22001", refused.value)
-        raw(connection, sql, b"abcd", UNSPECIFIED)
-    else:
-        raw(connection, sql, b"abcde", UNSPECIFIED)
-    assert connection.execute(f"SELECT v FROM {length_table}").fetchall() == [("abcd",)]
+@pytest.mark.parametrize("kind", ["varchar", "char"])
+@pytest.mark.parametrize(
+    "width, value, expected", [(2, "é中c", "é中"), (4, "é中cde", "é中cd")]
+)
+def test_bound_limited_character_cast(
+    connection, length_table, kind, width, value, expected
+):
+    sql = f"INSERT INTO {length_table} (id, v) VALUES (1, $1::{kind}({width})) RETURNING v"
+    assert raw(connection, sql, value.encode(), UNSPECIFIED)[1] == [(expected,)]
+    assert connection.execute(f"SELECT v FROM {length_table}").fetchall() == [
+        (expected,)
+    ]
+
+
+@pytest.mark.parametrize("kind", ["varchar", "char"])
+def test_bound_array_cast_truncates_each_element(connection, length_table, kind):
+    sql = f"INSERT INTO {length_table} (id, va) VALUES (1, $1::{kind}(2)[])"
+    raw(connection, sql, text_array("abcde", "NULL", "é中x"), TEXT_ARRAY)
+    select = f"SELECT va FROM {length_table}"
+    assert connection.execute(select).fetchall() == [(["ab", None, "é中"],)]
+    update = (
+        f"INSERT INTO {length_table} (id) VALUES (1) "
+        f"ON CONFLICT (id) DO UPDATE SET va = $1::{kind}(2)[]"
+    )
+    raw(connection, update, text_array("xyz"), TEXT_ARRAY)
+    assert connection.execute(select).fetchall() == [(["xy"],)]
+
+
+@pytest.mark.parametrize("width", [3, 6])
+def test_bound_character_cast_padding(connection, length_table, width):
+    sql = (
+        f"INSERT INTO {length_table} (id, v, c) "
+        f"VALUES (1, $1::char({width}), $1::char({width}))"
+    )
+    raw(connection, sql, b"a ", TEXT)
+    rows = connection.execute(f"SELECT v, c FROM {length_table}").fetchall()
+    assert rows == [("a", "a   ")]
+    update = (
+        f"INSERT INTO {length_table} (id) VALUES (1) "
+        "ON CONFLICT (id) DO UPDATE SET c = $1::char(6)"
+    )
+    with pytest.raises(psycopg.Error) as refused:
+        raw(connection, update, b"abcde", TEXT)
+    assert_sqlstate("22001", refused.value)
+
+
+@pytest.mark.parametrize("kind", ["varchar", "char"])
+def test_bound_cast_in_conflict_assignment(connection, length_table, kind):
+    sql = (
+        f"INSERT INTO {length_table} (id, v) VALUES (1, 'ok') "
+        f"ON CONFLICT (id) DO UPDATE SET v = $1::{kind}(2)"
+    )
+    select = f"SELECT v FROM {length_table}"
+    raw(connection, sql, b"abcde", TEXT, BINARY_FORMAT)
+    raw(connection, sql + " WHERE false", b"abcde", TEXT, BINARY_FORMAT)
+    assert connection.execute(select).fetchall() == [("ok",)]
+    rows = raw(connection, sql + " RETURNING v", b"abcde", TEXT, BINARY_FORMAT)[1]
+    assert rows == [("ab",)]
+    assert connection.execute(select).fetchall() == rows
+
+
+def test_cast_is_per_occurrence_and_precedes_assignment(connection, length_table):
+    sql = f"INSERT INTO {length_table} (id, v) VALUES (1, $1::varchar(2)), (2, $1::varchar(5))"
+    with pytest.raises(psycopg.Error) as refused:
+        raw(connection, sql, b"abcde", TEXT)
+    assert_sqlstate("22001", refused.value)
+    raw(connection, sql, b"abcd", TEXT)
+    rows = connection.execute(f"SELECT v FROM {length_table} ORDER BY id").fetchall()
+    assert rows == [("ab",), ("abcd",)]
 
 
 @pytest.mark.parametrize("value_format", [TEXT_FORMAT, BINARY_FORMAT])

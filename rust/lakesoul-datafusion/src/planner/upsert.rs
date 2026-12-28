@@ -1361,6 +1361,7 @@ fn validate_conflict_names(
         schema,
         target_qualifier,
         target_has_alias,
+        lambda_params: Vec::new(),
         error: None,
     };
     for assignment in &update.assignments {
@@ -1384,6 +1385,9 @@ struct NameVisitor<'a> {
     schema: &'a Schema,
     target_qualifier: &'a str,
     target_has_alias: bool,
+    // An array_transform parameter belongs to its lambda, not to either
+    // relation in the conflict join. Keep nested lambda scopes separate.
+    lambda_params: Vec<Vec<String>>,
     error: Option<UpsertPlanError>,
 }
 
@@ -1398,6 +1402,16 @@ impl VisitorMut for NameVisitor<'_> {
             return std::ops::ControlFlow::Break(());
         }
         match expr {
+            SqlExpr::Lambda(lambda) => {
+                self.lambda_params.push(
+                    lambda
+                        .params
+                        .iter()
+                        .filter_map(|param| normalize_column(&param.name).ok())
+                        .collect(),
+                );
+                std::ops::ControlFlow::Continue(())
+            }
             SqlExpr::Subquery(_)
             | SqlExpr::Exists { .. }
             | SqlExpr::InSubquery { .. } => {
@@ -1418,9 +1432,21 @@ impl VisitorMut for NameVisitor<'_> {
             return std::ops::ControlFlow::Break(());
         }
         let error = match expr {
+            SqlExpr::Lambda(_) => {
+                self.lambda_params.pop();
+                None
+            }
             SqlExpr::Identifier(ident) => {
                 let name = normalize_column(ident).ok();
                 match name {
+                    Some(name)
+                        if self
+                            .lambda_params
+                            .iter()
+                            .any(|params| params.contains(&name)) =>
+                    {
+                        None
+                    }
                     Some(name) if column_exists(self.schema, &name) => {
                         Some(UpsertPlanError::AmbiguousColumn(name))
                     }

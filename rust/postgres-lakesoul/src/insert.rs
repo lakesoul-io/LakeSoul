@@ -68,9 +68,12 @@ use datafusion::logical_expr::{
 use datafusion::prelude::{SessionContext, col};
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::{
-    Array, AssignmentTarget, ConflictTarget, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Insert, ObjectNamePart, OnConflictAction, OnInsert, SelectItem,
-    SetExpr, Statement, TableObject, UnaryOperator, Value,
+    Array, ArrayElemTypeDef, AssignmentTarget, ConflictTarget, DataType as SqlDataType,
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, Ident, Insert, LambdaFunction, LambdaFunctionParameter,
+    LambdaSyntax, ObjectName, ObjectNamePart, OnConflictAction, OnInsert,
+    OneOrManyWithParens, SelectItem, SetExpr, Statement, TableObject, UnaryOperator,
+    Value,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::arrow_pg::datatypes::arrow_schema_to_pg_fields;
@@ -956,7 +959,7 @@ pub(crate) fn rewrite_target_literals(
             for row in &mut values.rows {
                 for (position, expression) in row.content.iter_mut().enumerate() {
                     if let Some(&index) = targets.get(position) {
-                        rewrite_literal(expression, schema.field(index));
+                        rewrite_insert_value(expression, schema.field(index));
                     }
                 }
             }
@@ -1003,7 +1006,7 @@ fn rewrite_on_conflict_literals(insert: &mut Insert, schema: &Schema) {
         let Ok(index) = schema.index_of(&column) else {
             continue;
         };
-        rewrite_literal(&mut assignment.value, schema.field(index));
+        rewrite_insert_value(&mut assignment.value, schema.field(index));
     }
 }
 
@@ -1043,6 +1046,112 @@ fn rewrite_target_literals_in_body(
         }
         _ => {}
     }
+}
+
+fn text_function(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName::from(Ident::new(name)),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|e| FunctionArg::Unnamed(e.into()))
+                .collect(),
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    })
+}
+
+/// Arrow casts to Utf8 do not implement PostgreSQL typmods. Keep the cast for
+/// parameter inference, then truncate each occurrence before assignment.
+fn character_cast(value: Expr, width: u64, fixed: bool, pad: Option<u64>) -> Expr {
+    let number = |n: u64| Expr::value(Value::Number(n.to_string(), false));
+    let value = text_function("left", vec![value, number(width)]);
+    if let Some(limit) = pad {
+        // rpad also truncates. Preserve excess characters for the assignment
+        // check when the explicit cast is wider than the CHAR destination.
+        let length = if width <= limit {
+            number(limit)
+        } else {
+            let actual = text_function("character_length", vec![value.clone()]);
+            text_function("greatest", vec![actual, number(limit)])
+        };
+        return text_function("rpad", vec![value, length]);
+    } else if fixed {
+        // Converting bpchar to varchar/text strips trailing ASCII spaces.
+        return text_function(
+            "rtrim",
+            vec![value, Expr::value(Value::SingleQuotedString(" ".into()))],
+        );
+    }
+    value
+}
+
+fn rewrite_insert_value(expression: &mut Expr, target: &Field) {
+    rewrite_literal(expression, target);
+    let target = match target.data_type() {
+        DataType::List(element) => element.as_ref(),
+        _ => target,
+    };
+    let pad = crate::pg_types::pg_typmod(target)
+        .filter(|_| crate::pg_types::pg_type_name(target) == Some("bpchar"))
+        .and_then(|m| u64::try_from(m - 4).ok());
+    rewrite_character_casts(expression, pad);
+}
+
+/// Only duplicate repeatable inputs (binds and literals), never a function
+/// call. Nested casts truncate inside out; padding belongs to the final field.
+fn rewrite_character_casts(expression: &mut Expr, pad: Option<u64>) -> bool {
+    let (inner, data_type) = match expression {
+        Expr::Nested(inner) => return rewrite_character_casts(inner, pad),
+        Expr::Value(_) => return true,
+        Expr::Array(array) => {
+            let mut repeatable = true;
+            for item in &mut array.elem {
+                repeatable &= rewrite_character_casts(item, pad);
+            }
+            return repeatable;
+        }
+        Expr::Cast {
+            expr, data_type, ..
+        } => (expr, data_type),
+        _ => return false,
+    };
+    if !rewrite_character_casts(inner, None) {
+        return false;
+    }
+    if let Some(width) = pg_insert_analysis::character_cast_width(data_type) {
+        let (element, array) = match &*data_type {
+            SqlDataType::Array(ArrayElemTypeDef::SquareBracket(element, _)) => {
+                (element.as_ref(), true)
+            }
+            scalar => (scalar, false),
+        };
+        let fixed = matches!(element, SqlDataType::Char(_) | SqlDataType::Character(_));
+        let cast = std::mem::replace(expression, Expr::value(Value::Null));
+        *expression = if array {
+            let name = Ident::new("item");
+            let item = Expr::Identifier(name.clone());
+            let lambda = Expr::Lambda(LambdaFunction {
+                params: OneOrManyWithParens::One(LambdaFunctionParameter {
+                    name,
+                    data_type: None,
+                }),
+                body: Box::new(character_cast(item, width, fixed, pad)),
+                syntax: LambdaSyntax::Arrow,
+            });
+            text_function("array_transform", vec![cast, lambda])
+        } else {
+            character_cast(cast, width, fixed, pad)
+        };
+    }
+    true
 }
 
 pub(crate) fn rewrite_literal(expression: &mut Expr, target: &Field) {

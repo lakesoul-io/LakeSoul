@@ -35,8 +35,8 @@ use datafusion::logical_expr::ExprSchemable;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::{
-    ArrayElemTypeDef, DataType as SqlDataType, Expr, ExprWithAlias, Ident, Insert,
-    ObjectName, Query, SelectItem, SetExpr, Statement, Value, Values,
+    ArrayElemTypeDef, CharacterLength, DataType as SqlDataType, Expr, ExprWithAlias,
+    Ident, Insert, ObjectName, Query, SelectItem, SetExpr, Statement, Value, Values,
 };
 
 use crate::pg_assignment::{self, AssignmentError};
@@ -517,13 +517,25 @@ fn check_bound_expr(
 ) -> Result<(), InsertAnalysisError> {
     match expr {
         Expr::Nested(inner) => check_bound_expr(inner, target, params),
-        // Unlike PostgreSQL, Arrow's Utf8 cast does not truncate to the
-        // declared length. Enforce the destination limit through the cast.
+        // The write projection truncates explicit character casts first. A
+        // wider cast can still produce a value too long for the destination.
         Expr::Cast {
             expr: inner,
             data_type,
             ..
-        } if is_text_cast(data_type) => check_bound_expr(inner, target, params),
+        } if is_text_cast(data_type) => {
+            if let Some(width) = character_cast_width(data_type)
+                && let Some(limit) = target
+                    .metadata()
+                    .get("pg.typmod")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .and_then(|v| v.checked_sub(4))
+                && width <= limit
+            {
+                return Ok(());
+            }
+            check_bound_expr(inner, target, params)
+        }
         Expr::Array(array) => array
             .elem
             .iter()
@@ -541,6 +553,26 @@ fn check_bound_expr(
             check_character_length(&bound.value, target).map_err(Into::into)
         }
         _ => Ok(()),
+    }
+}
+
+/// Character count of an explicit PostgreSQL cast. Bare CHAR means CHAR(1),
+/// whereas bare VARCHAR has no limit.
+pub fn character_cast_width(data_type: &SqlDataType) -> Option<u64> {
+    match data_type {
+        SqlDataType::Array(ArrayElemTypeDef::SquareBracket(element, None)) => {
+            character_cast_width(element)
+        }
+        SqlDataType::Char(None) | SqlDataType::Character(None) => Some(1),
+        SqlDataType::Varchar(Some(length))
+        | SqlDataType::CharacterVarying(Some(length))
+        | SqlDataType::CharVarying(Some(length))
+        | SqlDataType::Char(Some(length))
+        | SqlDataType::Character(Some(length)) => match length {
+            CharacterLength::IntegerLength { length, .. } => Some(*length),
+            CharacterLength::Max => None,
+        },
+        _ => None,
     }
 }
 
@@ -776,9 +808,9 @@ mod tests {
         for sql in [
             "INSERT INTO t (id, v) VALUES (1, 'ok'), (2, $1)",
             "INSERT INTO t (v, id) VALUES ($1::VARCHAR, 1)",
-            "INSERT INTO t (v) VALUES ($1::varchar(4))",
-            "INSERT INTO t (v) VALUES ($1::char(4))",
-            "INSERT INTO t (v) VALUES (CAST($1 AS CHARACTER VARYING(4)))",
+            "INSERT INTO t (v) VALUES ($1::varchar(5))",
+            "INSERT INTO t (v) VALUES ($1::char(5))",
+            "INSERT INTO t (v) VALUES (CAST($1 AS CHARACTER VARYING(5)))",
             "INSERT INTO t VALUES (1, NULL, ARRAY['ok', $1])",
         ] {
             assert_eq!(check_bound(sql, text("éééé")), None, "{sql}");
@@ -799,8 +831,8 @@ mod tests {
             "$1::text[]",
             "$1::VARCHAR[]",
             "$1::character varying[]",
-            "$1::varchar(4)[]",
-            "$1::char(4)[]",
+            "$1::varchar(5)[]",
+            "$1::char(5)[]",
         ] {
             let sql = format!("INSERT INTO t (id, a) VALUES (1, {value})");
             assert_eq!(check_bound(&sql, array("éééé")), None, "{sql}");
@@ -809,6 +841,18 @@ mod tests {
                 Some(pg_assignment::STRING_DATA_RIGHT_TRUNCATION),
                 "{sql}"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_cast_can_shorten_a_bound_value_before_assignment() {
+        for expr in [
+            "$1::varchar(4)",
+            "$1::char(2)",
+            "($1::varchar(2))::varchar(8)",
+        ] {
+            let sql = format!("INSERT INTO t (v) VALUES ({expr})");
+            assert_eq!(check_bound(&sql, ScalarValue::from("abcde")), None, "{sql}");
         }
     }
 
