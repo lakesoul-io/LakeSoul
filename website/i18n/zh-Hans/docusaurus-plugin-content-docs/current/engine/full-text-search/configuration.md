@@ -96,7 +96,7 @@ ALTER TABLE documents SET (
 **统一维护入口**：
 
 - `lakesoul index_maintenance` 是文本、向量与文本/向量 GC 的唯一自动维护入口。长驻模式持续消费；`--once` 执行一轮有限认领后退出；`--table-id` 限定表；`--stats` 打印向量维护状态；`--object-store-options <FILE>` 指定对象存储配置。
-- 安装了 `public.text_maintenance_queue`（迁移 `V4000002`）时，文本补建按 `(table, column)` 目标从持久化队列认领，带租约与退避；未安装该表时回退到旧的 deferred 扫描与 `maintenance.lease`。
+- 安装了 `public.text_maintenance_queue`（4.1 元数据迁移 `V4000001`）时，文本补建按 `(table, column)` 目标从持久化队列认领，带租约与退避；未安装该表时回退到旧的 deferred 扫描与 `maintenance.lease`。
 - **PG 端点**：`pg_endpoint --index-maintenance-executor local|external|off`（默认 `local`，监督一个 `lakesoul index_maintenance` 子进程；环境变量 `LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR` 可覆盖）。
 - **ES 兼容网关**：配置 `index_maintenance_executor = "local" | "external" | "off"`（默认 `local`）。`local` 由网关监督一个 `lakesoul index_maintenance` 子进程；`external` 由运维自行部署；`off` 关闭自动追平。`index_maintenance_bin`（或环境变量 `LAKESOUL_INDEX_MAINTENANCE_BIN`）定位 `lakesoul` 可执行文件，解析顺序为：`index_maintenance_bin` → `LAKESOUL_INDEX_MAINTENANCE_BIN` → 网关可执行文件同级或上级目录中的 `lakesoul` → `PATH`。`LAKESOUL_ES_INDEX_MAINTENANCE_EXECUTOR` 可覆盖配置的 executor（非法值告警并回退配置值）。子进程继承网关的 `LAKESOUL_PG_*` 元数据环境；`[lakesoul]` 的 warehouse/endpoint/S3 配置以 `LAKESOUL_WAREHOUSE` / `AWS_*` 转发（`AWS_S3_VIRTUAL_HOST_STYLE` 固定在转发值），其他对象存储环境变量继承。网关自身写路径仍从网关进程的 `AWS_*` 环境解析对象存储。退出时子进程先收到 SIGTERM，等待 5 秒后强杀；Linux 上设置父进程死亡信号；监督器退避从 1 秒指数增长到 60 秒，稳定运行 ≥60 秒后重置。旧 `index_build` 只接受 `deferred`，旧 `index_build_interval_secs` 为兼容保留但已忽略。
 - 显式构建（`build_text_index()`、PG `CREATE INDEX`（非 deferred 表）、`REINDEX TABLE`、`lakesoul_rebuild_index`）是同步运维入口，不属于 upsert/compaction 写路径。只有显式 `index_maintenance='deferred'` 时，PG `CREATE INDEX` 才只声明不构建；默认未设置或 `off` 时会同步构建已有数据。SQL 入口详见 [PostgreSQL 索引 DDL](../postgres/index-ddl.md#后台索引维护) 与[索引管理](index-management.md)。

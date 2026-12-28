@@ -1107,11 +1107,11 @@ comment on column maintenance_queue.desired_source_version is
 
 -- Per-column text maintenance queue.
 --
--- public.maintenance_queue keeps the V4000001 schema for rolling compatibility:
--- existing vector workers insert, claim and coalesce rows with the original
--- (table_id, partition_desc) key. Per-column text maintenance work lives in a
--- separate internal queue keyed by (table_id, partition_desc, target), where
--- target is `text:<column>`. Text queue claims reuse the existing
+-- public.maintenance_queue keeps its original (table_id, partition_desc) schema
+-- for rolling compatibility: existing vector workers insert, claim and coalesce
+-- rows with that key. Per-column text maintenance work lives in a separate
+-- internal queue keyed by (table_id, partition_desc, target), where target is
+-- `text:<column>`. Text queue claims reuse the existing
 -- maintenance_queue_lease_token_seq fence; no new sequence is created.
 --
 -- Every statement is idempotent so the migration also runs after meta_init.sql

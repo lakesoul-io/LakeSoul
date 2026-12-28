@@ -13,7 +13,7 @@ suffix="${GITHUB_RUN_ID:-$$}_${GITHUB_RUN_ATTEMPT:-1}"
 suffix="${suffix//[^a-zA-Z0-9_]/_}"
 migration_db="lakesoul_migration_${suffix}"
 fresh_db="lakesoul_fresh_${suffix}"
-legacy_rbac_db="lakesoul_legacy_rbac_${suffix}"
+rbac_first_db="lakesoul_rbac_first_${suffix}"
 work_dir="$(mktemp -d)"
 python_command="${PYTHON:-python3}"
 migration_runner=( "$python_command" script/metadata_migrate.py )
@@ -636,7 +636,7 @@ connection=(-h "$host" -p "$port" -U "$user")
 cleanup() {
   dropdb "${connection[@]}" --if-exists "$migration_db" >/dev/null 2>&1 || true
   dropdb "${connection[@]}" --if-exists "$fresh_db" >/dev/null 2>&1 || true
-  dropdb "${connection[@]}" --if-exists "$legacy_rbac_db" >/dev/null 2>&1 || true
+  dropdb "${connection[@]}" --if-exists "$rbac_first_db" >/dev/null 2>&1 || true
   rm -rf "$work_dir"
 }
 trap cleanup EXIT
@@ -660,13 +660,14 @@ psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$fresh_db" -f script/meta_init.sq
 # before the migration runner is ever pointed at this database.
 assert_fresh_vector_gc_schema "$fresh_db"
 
-# V4000002 must be idempotent when it runs after meta_init.sql on a fresh
-# database. Apply it twice inside a rolled-back transaction so this database
-# remains meta_init-only for the schema diff against the migration path.
+# V4000001 must be idempotent when it runs after meta_init.sql on a fresh
+# database, including the consolidated text maintenance queue. Apply it twice
+# inside a rolled-back transaction so this database remains meta_init-only for
+# the schema diff against the migration path.
 psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$fresh_db" >/dev/null <<'SQL'
 BEGIN;
-\i script/metadata-migrations/V4000002__text_maintenance_queue.sql
-\i script/metadata-migrations/V4000002__text_maintenance_queue.sql
+\i script/metadata-migrations/V4000001__release_4_1_0.sql
+\i script/metadata-migrations/V4000001__release_4_1_0.sql
 ROLLBACK;
 SQL
 
@@ -1021,35 +1022,32 @@ END
 $text_queue_acl$;
 SQL
 
-# Rolling upgrade path: an old database without text_maintenance_queue must be
-# able to run meta_rbac_init.sql (the conditional owner-only revoke is a no-op
-# while the table is absent), and V4000002 must then create the table
-# owner-only because the blanket ALL TABLES grants already ran.
-mkdir -p "$work_dir/pre-text-migrations"
-cp script/metadata-migrations/V4000000__core_4_0_0.sql \
-   script/metadata-migrations/V4000001__release_4_1_0.sql \
-   "$work_dir/pre-text-migrations/"
-createdb "${connection[@]}" "$legacy_rbac_db"
-psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$legacy_rbac_db" -f "$work_dir/legacy.sql" >/dev/null
-"${migration_runner[@]}" migrate \
-  --database-url "$(database_url "$legacy_rbac_db")" \
-  --migrations-dir "$work_dir/pre-text-migrations"
-pre_text_table="$(psql "${connection[@]}" -At -d "$legacy_rbac_db" -c \
+# RBAC-first ordering: meta_rbac_init.sql must tolerate the per-column text
+# maintenance queue being absent (the conditional owner-only revoke is a no-op),
+# and the 4.1 migration must then create the table owner-only because the
+# blanket ALL TABLES grants already ran. Dropping the queue from a fresh 4.1
+# schema reproduces that ordering without keeping a pre-release migration file.
+createdb "${connection[@]}" "$rbac_first_db"
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$rbac_first_db" -f script/meta_init.sql >/dev/null
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$rbac_first_db" -c \
+  "drop table public.text_maintenance_queue cascade;" >/dev/null
+text_queue_absent="$(psql "${connection[@]}" -At -d "$rbac_first_db" -c \
   "select pg_catalog.to_regclass('public.text_maintenance_queue') is null;")"
-test "$pre_text_table" = "t"
-psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$legacy_rbac_db" -f script/meta_rbac_init.sql >/dev/null
-pre_text_table="$(psql "${connection[@]}" -At -d "$legacy_rbac_db" -c \
+test "$text_queue_absent" = "t"
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$rbac_first_db" -f script/meta_rbac_init.sql >/dev/null
+text_queue_absent="$(psql "${connection[@]}" -At -d "$rbac_first_db" -c \
   "select pg_catalog.to_regclass('public.text_maintenance_queue') is null;")"
-test "$pre_text_table" = "t"
-"${migration_runner[@]}" migrate --database-url "$(database_url "$legacy_rbac_db")"
-psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$legacy_rbac_db" >/dev/null <<'SQL'
-DO $legacy_rbac_text_queue$
+test "$text_queue_absent" = "t"
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$rbac_first_db" \
+  -f script/metadata-migrations/V4000001__release_4_1_0.sql >/dev/null
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$rbac_first_db" >/dev/null <<'SQL'
+DO $rbac_first_text_queue$
 BEGIN
     IF pg_catalog.to_regclass('public.text_maintenance_queue') IS NULL THEN
-        RAISE EXCEPTION 'V4000002 did not create text_maintenance_queue after pre-upgrade RBAC';
+        RAISE EXCEPTION 'V4000001 did not create text_maintenance_queue after RBAC-first setup';
     END IF;
     -- The table was created after meta_rbac_init's blanket grants, so no
-    -- non-owner grant may exist on the rolling-upgrade path either.
+    -- non-owner grant may exist on the RBAC-first path either.
     IF EXISTS (
         SELECT 1
           FROM pg_catalog.pg_class c
@@ -1060,7 +1058,7 @@ BEGIN
         RAISE EXCEPTION 'text_maintenance_queue created after RBAC must remain owner-only';
     END IF;
 END
-$legacy_rbac_text_queue$;
+$rbac_first_text_queue$;
 SQL
 
 migrated_row="$(psql "${connection[@]}" -At -d "$migration_db" -c \
@@ -1072,9 +1070,10 @@ test "$new_columns" = "2"
 replica_identity="$(psql "${connection[@]}" -At -d "$migration_db" -c \
   "select relreplident from pg_class where relname = 'data_commit_info';")"
 test "$replica_identity" = "f"
+# While 4.1 is unreleased, V4000001 is the only post-4.0 migration file.
 migration_records="$(psql "${connection[@]}" -At -d "$migration_db" -c \
-  "select count(*) from lakesoul_schema_migrations where version in (4000000, 4000001, 4000002);")"
-test "$migration_records" = "3"
+  "select count(*) from lakesoul_schema_migrations;")"
+test "$migration_records" = "2"
 
 cp -R script/metadata-migrations "$work_dir/changed-migrations"
 printf '\n-- checksum regression\n' >> "$work_dir/changed-migrations/V4000000__core_4_0_0.sql"
@@ -1106,7 +1105,7 @@ restored_row="$(psql "${connection[@]}" -At -d "$migration_db" -c \
 test "$restored_row" = "$baseline_tag|preserve me"
 "${migration_runner[@]}" check --database-url "$(database_url "$migration_db")"
 restored_migration_records="$(psql "${connection[@]}" -At -d "$migration_db" -c \
-  "select count(*) from lakesoul_schema_migrations where version in (4000000, 4000001, 4000002);")"
-test "$restored_migration_records" = "3"
+  "select count(*) from lakesoul_schema_migrations;")"
+test "$restored_migration_records" = "2"
 
 printf 'Metadata migration from %s and PostgreSQL backup recovery passed.\n' "$baseline_tag"

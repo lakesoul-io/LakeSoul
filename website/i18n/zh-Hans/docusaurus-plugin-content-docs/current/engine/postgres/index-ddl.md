@@ -133,7 +133,7 @@ SELECT lakesoul_rebuild_index('docs', 'all');  -- all | vector | text
   `indexMaintenance.mode=runner` 会运行 `lakesoul index_maintenance`，`coordinator`
   使用本地子进程，`off` 关闭后台索引维护。
 - 向量任务通过持久化 `maintenance_queue` 协调；文本补建使用持久的按列队列表
-  `public.text_maintenance_queue`（由 `V4000002` 创建）。数据库尚未安装该表时，新二进制
+  `public.text_maintenance_queue`（由 4.1 元数据迁移 `V4000001` 创建）。数据库尚未安装该表时，新二进制
   回退到旧版 deferred scan；表存在时，文本 runner 每轮仍持有共享的 `maintenance.lease`，
   因此多个 coordinator/runner 以及旧版本 runner 不会重复工作。
 

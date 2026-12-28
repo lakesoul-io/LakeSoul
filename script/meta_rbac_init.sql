@@ -1364,11 +1364,12 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_user
 REVOKE ALL PRIVILEGES ON TABLE public.vector_gc_object_registry
     FROM PUBLIC, base_super_admin_role, base_admin_role, base_user_role;
 -- public.text_maintenance_queue is the internal per-column text maintenance
--- queue added by V4000002. It is not a tenant-facing catalog: only the
--- metadata-table owner (or a service role with equivalent ownership) may read
--- or mutate it. An RBAC-first rolling upgrade runs this script while the table
--- does not exist yet; in that order V4000002 later creates the table after the
--- blanket ALL TABLES grants, so it starts owner-only. Only revoke when present.
+-- queue in the 4.1 metadata schema (V4000001). It is not a tenant-facing
+-- catalog: only the metadata-table owner (or a service role with equivalent
+-- ownership) may read or mutate it. An RBAC-first rollout runs this script
+-- while the table does not exist yet; the 4.1 migration later creates the
+-- table after the blanket ALL TABLES grants, so it starts owner-only. Only
+-- revoke when present.
 DO
 $text_queue_owner_only$
     BEGIN

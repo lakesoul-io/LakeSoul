@@ -152,10 +152,11 @@ points; they are not part of the upsert/compaction write path.
   disables background index maintenance.
 - Vector work is coordinated through the durable `maintenance_queue`; text
   catch-up uses the durable per-column `public.text_maintenance_queue` (added by
-  `V4000002`). On a database where that table is not yet installed, the new
-  binary falls back to the legacy deferred scan; while the table exists, each
-  text runner pass also holds the shared `maintenance.lease`, so several
-  coordinators/runners and any old-version runner do not duplicate work.
+  the 4.1 metadata migration, `V4000001`). On a database where that table is not
+  yet installed, the new binary falls back to the legacy deferred scan; while
+  the table exists, each text runner pass also holds the shared
+  `maintenance.lease`, so several coordinators/runners and any old-version
+  runner do not duplicate work.
 
 To run the unified worker yourself, start one or more
 `lakesoul index_maintenance` processes with the same metadata and object-store

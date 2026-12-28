@@ -124,7 +124,7 @@ when `rebuild=False`. See [PostgreSQL index DDL](../postgres/index-ddl.md) for
   uncovered files are not visible to Python ordered scans or Daft, while SQL
   uses pending-tail or exact scan.
 - Text maintenance is claimed from `public.text_maintenance_queue`
-  (`V4000002`, keyed by table, partition and text column) with leases and
+  (`V4000001`, keyed by table, partition and text column) with leases and
   backoff; without the table, the worker falls back to the legacy deferred scan
   and maintenance lease. Per-column shards build in parallel OS threads with a
   bounded dynamic job count (two jobs for up to four shards, three for more;
