@@ -212,8 +212,10 @@ rows = df.collect().to_arrow()
   over-fetches `max(top_k × 3, 16)` candidates to compensate for stale entries
   dropped by verification.
 - Daft sorts candidates globally by BM25 score and truncates to `top_k`.
-  Scores use per-bucket statistics, so the global order is approximate (the
-  same trade-off as a default cross-shard Elasticsearch search).
+  Ordinary queries merge query-wide live BM25 statistics when each bucket has a
+  single text shard (otherwise native defaults apply); multi-split candidate
+  merging can still produce minor ordering differences versus post-compaction
+  ordering.
 - Primary key and searched text column are always returned; the score column is
   removed unless `with_score=True`.
 - Empty queries, a missing text index, an undeclared column, or multiple
@@ -243,9 +245,10 @@ predicates, fallback without an index) are in the
   may use the index candidate path.
 - `text_score` is projectable and can drive `ORDER BY ... DESC`; the index top-k
   path requires a finite `LIMIT`.
-- With `ORDER BY text_score(...) DESC`, the index returns an approximate global
-  top-k merged from per-bucket BM25 scores; exact verification / the residual
-  `text_match` predicate removes stale candidates.
+- With `ORDER BY text_score(...) DESC`, SQL returns a global top-k. Ordinary
+  queries use query-wide live BM25 statistics across shards; fast paths can
+  return candidates directly from coverage proofs, while fallback paths verify
+  against current rows and drop stale candidates.
 - Plain query text is analyzed into OR terms; embedded `-`, `+`, parentheses
   and colons in natural language are ordinary punctuation. Only explicit syntax
   (quoted phrases, standalone `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`,
@@ -322,28 +325,36 @@ let hits = prepared.search("quick fox", 10)?;
   rows and return exact matches with scores. Plain OR queries reuse the analyzer
   for direct term matching; explicit Tantivy syntax or in-batch scores use a tiny
   in-memory Tantivy index.
-- The exact-cover index-only path (`text_search_index_only`) returns candidate
-  PKs and scores directly when one split's `data_files` cover every active file
-  of the bucket, the analyzer configuration matches, only PK/score is projected,
-  there are no pending mutations and no extra filter. CDC tables additionally
-  require a split built from CDC-visible rows (`cdc_visibility_complete=true`)
-  whose recorded `cdc_change_column` matches the current table/query change
-  column; both are produced by a full rebuild over all active files through the
-  CDC-aware reader. A covered empty split is still valid and returns no hits.
-  Legacy/delta/multi-split indexes, splits built with another change column,
-  and mismatched snapshots use row verification.
+- The index fast paths (`text_search_index_only`) return candidates and scores
+  without full row reads when a coverage proof holds: a single split covering
+  every active file, clean non-CDC multi-split chains whose union covers the
+  active files, or a valid mutation chain (CDC `base + cdc_delta` or non-CDC
+  overlapping upserts) that filters stale documents before top-k. CDC requires a
+  matching `cdc_change_column`; a single CDC split must be a
+  `cdc_visibility_complete` snapshot, while mutation-backed CDC spans are
+  validated by `text_cdc_incremental_ready`/`text_index_cdc_proof_ready`.
+  Pending-tail prefixes (SQL), wide projections and other executor-specific
+  paths are described in the [SQL reference](sql-reference.md) and
+  [Architecture](architecture.md). A covered empty split is valid and returns no
+  hits; legacy/overlapping indexes without a mutation chain, splits built with
+  another change column, and mismatched snapshots use row verification.
 
 ### 5.3 Contracts
 
 - Primary keys inside a split are `u64`; results are `TextHit { id: u64, score:
   f32 }`.
 - `TextSplitEntry` contains `split_id`, `filename`, `num_docs`, `file_size`,
-  `format_version`, `data_files`, `cdc_visibility_complete`, and the optional
-  `cdc_change_column` recorded for CDC builds.
-- CDC text builds are always full shard rebuilds: `TextShardIndexBuilder`
-  rejects combining `with_base` with `with_cdc_column` instead of publishing a
-  delta split marked CDC-visible. A CDC full rebuild with no indexable
-  documents publishes a covered empty split so the proof remains exact.
+  `format_version`, `data_files`, `cdc_visibility_complete`, `cdc_delta`, and
+  the optional `cdc_change_column` recorded for CDC builds; commits may also
+  carry mutation-chain metadata for incremental covers.
+- CDC full builds and incremental CDC delta builds share `TextShardIndexBuilder`:
+  without `with_base`, `with_cdc_column(column)` reads CDC-visible rows and
+  publishes a `cdc_visibility_complete` snapshot recording the change column;
+  with `with_base`, it publishes a `cdc_delta` split containing only newly touched
+  rows. `cdc_delta` and `cdc_visibility_complete` are mutually exclusive. A CDC
+  full rebuild with no indexable documents publishes a covered empty split so
+  the proof remains exact; an incremental CDC catch-up with no documents
+  publishes an empty `cdc_delta` split and records its mutation keys.
 - If `TextSplitWriter::finish` fails or the writer is dropped early, no catalog
   entry is published; the object must upload successfully before the upper layer
   commits `IndexCatalog`.
@@ -358,8 +369,12 @@ let hits = prepared.search("quick fox", 10)?;
 - With multiple text columns, pass `text_search_column`/`column` explicitly.
 - `text_search_top_k` is candidates **per shard**, not a global row cap; final
   rows depend on shard count and exact verification.
-- Per-shard BM25 statistics make cross-shard ranking approximate; use a path
-  with global statistics when an exact corpus-wide BM25 ranking is required.
+- BM25 statistics are corpus-wide for ordinary queries on mutation-backed
+  shards: SQL and multi-bucket Python/Daft queries merge query-wide live
+  statistics, native ordered scans and the ES gateway use live statistics, and
+  explicit Tantivy syntax keeps per-shard local statistics. Multi-split
+  candidate merging can still introduce minor ordering differences versus
+  post-compaction ordering.
 - No dedicated fast path is provided for `text_score` without `text_match` and a
   finite `LIMIT`; see [Text SQL reference](sql-reference.md).
 - `with_positions=false` disables phrase queries; `stored=false` means the index

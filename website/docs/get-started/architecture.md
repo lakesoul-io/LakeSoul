@@ -39,7 +39,7 @@ storage at the bottom.
 | **PostgreSQL front end** | Wire protocol, `pg_catalog`, DDL, DML, transactions, query sessions and limits |
 | **Federation and subscriptions** | ADBC foreign tables and S3 external files; PostgreSQL logical replication and MySQL binlog subscriptions |
 | **Incremental SQL** | Consumes the source commit log and writes only changed rows to the target |
-| **Vector and full-text indexes** | IVF + RaBitQ and Tantivy BM25, maintained on write and pushed into the scan |
+| **Vector and full-text indexes** | IVF + RaBitQ and Tantivy BM25, maintained asynchronously by the unified maintenance worker and pushed into the scan |
 | **Compaction** | Disaggregated, size-tiered merge of delta files |
 
 ## Two PostgreSQL roles

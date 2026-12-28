@@ -55,7 +55,8 @@ documents/_text_index/body/
 ```
 
 - Unpartitioned tables use `-5`; each partition of a partitioned table is a
-  separate shard and does not share statistics.
+  separate shard and does not share split-level statistics (ordinary queries
+  merge query-wide live statistics on mutation-backed shards).
 - `bucket_id` comes from the data-file name and is controlled by the table's
   `hash_bucket_num` (default 4 when created with a primary key through the
   Python SDK; lower layers fall back to 1 when absent).
@@ -113,29 +114,33 @@ Data commit (write_arrow / write_daft / SQL INSERT / CDC)
        └─ unified maintenance worker (lakesoul index_maintenance) or explicit build
             ├─ group pending/active files by (partition, bucket, column)
             ├─ decide delta vs full rebuild:
-            │    ├─ CDC table → rebuild touched shards from every active file
-            │    └─ delta/base drift exceeds max_delta_ratio → rebuild from every active file
+            │    ├─ analyzer/header change, invalid CDC proof, damaged/missing chain, or non-CDC legacy base → rebuild
+            │    ├─ auto and delta/base or stale-key/live ratio exceeds max_delta_ratio → rebuild
+            │    └─ otherwise append delta (non-CDC) or cdc_delta + mutation chain (CDC)
             ├─ TextShardIndexBuilder (lakesoul-io)
-            │    ├─ merge-on-read row stream (current versions; CDC deletes filtered when configured)
+            │    ├─ full/non-CDC: merge-on-read current rows; CDC full: CDC-aware reader filters tombstones
+            │    ├─ CDC delta: read raw delta events; tombstones produce no documents but all touched keys enter the mutation chain
             │    ├─ strictly increasing unique keys? → TextSplitWriter::StrictlyIncreasing
             │    │    otherwise fall back to TextSplitMode::Upsert (delete-before-add)
             │    ├─ local Tantivy build → force one segment (default)
             │    └─ streaming LSTX bundle → generic object_store multipart upload
-            ├─ IndexCatalog commit (Delta or Rebuild)
-            └─ best-effort GC after a successful commit, subject to config
+            ├─ IndexCatalog commit (Delta or Rebuild) + mutation chain when applicable
+            └─ GC sweep / best-effort GC after a successful commit, subject to config
 ```
 
 Key points:
 
-- **Build input is the merge-on-read output.** Multiple physical versions of a key
-  are merged to the current visible row before the builder sees them. CDC tables
-  use the CDC-aware reader (delete tombstones filtered) and force a full shard
-  rebuild from every active file, so the single resulting split records
-  `cdc_visibility_complete = true`, the exact `cdc_change_column` used for the
-  build, and one `data_files` list covering the whole active snapshot. When a
-  CDC rebuild has no indexable documents (for example all rows were deleted),
-  it still publishes an empty split carrying that proof so the shard is not
-  treated as permanently pending.
+- **Build input is merge-on-read output for full and non-CDC builds**, while CDC
+  incremental builds read the raw delta events: tombstones produce no documents
+  but every touched primary key (including empty text) enters the mutation
+  chain. A CDC full build uses the CDC-aware reader (delete tombstones filtered)
+  and records `cdc_visibility_complete = true`, the exact `cdc_change_column`,
+  and one `data_files` list covering the active snapshot; a CDC incremental build
+  (`base + cdc_delta`) records `cdc_delta = true` (mutually exclusive with
+  `cdc_visibility_complete`) and relies on the commit's mutation chain at query
+  time. Rebuilds with no indexable documents publish covered empty splits (full
+  snapshots carry the proof; empty `cdc_delta` splits keep coverage through the
+  chain and files).
 - **Strictly increasing fast path.** If keys are strictly increasing and unique,
   the new split cannot be superseded by an earlier row in the same input, so the
   builder skips per-document `delete_term`. If order or uniqueness cannot be
@@ -147,15 +152,19 @@ Key points:
 - **Streaming packaging.** LSTX files are read sequentially, CRC'd while
   streaming, and written via `object_store` multipart in fixed-size chunks; two
   full copies of the index never need to stay in memory.
-- **Rebuild scope.** `build_text_index(rebuild=True)` and worker auto triggers
-  read all active files of the shard; `rebuild_mode=none` only appends deltas
-  for non-CDC tables. CDC tables always rebuild each touched shard from its
-  complete active file set because delta splits cannot retract updates or delete
-  tombstones; worker CDC maintenance rebuilds only the touched `(partition,
-  bucket)` shards of the write (each from its full active files), while explicit
-  `build_text_index` rebuilds every shard. Legacy or incremental CDC indexes,
-  and CDC splits whose recorded change column differs from the table property,
-  therefore stop using the fast path until rebuilt.
+- **Rebuild scope.** Full rebuilds read all active files of the shard and occur
+  when a shard is new/unreadable, analyzer/header mismatches, the CDC base proof
+  is invalid or the mutation chain is damaged/missing, a non-CDC
+  overlapping/legacy base is repaired in `auto` mode, `auto` compaction triggers
+  (delta/base or stale-key/live ratio), or an explicit rebuild is requested.
+  `rebuild_mode=none` disables automatic compaction only; analyzer, chain and
+  CDC-proof failures still trigger repair rebuilds. Explicit CDC builds always
+  rebuild from all active files. Automatic maintenance touches only the affected
+  `(partition, bucket)` shards; parallel per-shard builds use a bounded dynamic
+  job count (two jobs for up to four shards, three for more; capped at the shard
+  count; a single shard is serial) and isolate per-shard CAS/panic failures,
+  reporting them together. Legacy/invalid CDC spans and splits with another
+  change column fall back to verified reads until rebuilt.
 - **Failure handling.** Index builds run in the maintenance worker (or an
   explicit build), never in the data write path; a build or index-commit failure
   does not delete committed data files and leaves the previous index readable,
@@ -175,7 +184,7 @@ SQL / scan / Daft
   ├─ per split: analyze query → TopDocs (BM25) → materialize primary keys
   ├─ merge candidates by primary key (keep highest score)
   ├─ inject a primary-key candidate filter
-  ├─ exact-cover fast path (one split covers all active files, CDC-visible build with matching change column for CDC tables, matching analyzer, PK/score only, no mutations) → return candidates and scores (possibly empty)
+  ├─ coverage fast path (clean cover, mutation-backed chain, or SQL pending-tail prefix; matching analyzer, query-wide live stats; PK/score-only or mappable SQL wide projections) → return/filter candidates and scores
   └─ otherwise read current rows (merge-on-read / CDC) → exact verification → return real matches
 ```
 
@@ -185,18 +194,28 @@ SQL / scan / Daft
   takes `text_search_top_k` candidates (roughly `top_k × shards` rows maximum),
   with no global order. With `text_search_order_by=true` + `text_search_limit=k`,
   the Python layer collects candidates with the `max(10 × k, 100)` per-bucket
-  budget and sorts/truncates by BM25 descending (ties by primary key ascending),
-  producing the same global top-k as DataFusion SQL `LIMIT k`; with
-  `text_search_scores=true` it also returns `__lakesoul_text_score`.
-- **Daft `text_search`**: over-fetches `max(top_k × 3, 16)` per bucket, sorts
-  globally by score in Daft, and truncates to `top_k`.
+  budget, uses query-wide live BM25 statistics when each participating bucket has
+  a single text shard (otherwise native defaults), and sorts/truncates by BM25
+  descending (ties by primary key ascending), matching DataFusion SQL `LIMIT k`;
+  with `text_search_scores=true` it also returns `__lakesoul_text_score`.
+  Index-only applies to PK/score narrow projections over resolved shards;
+  pending-tail and wide top-k materialization are SQL-only.
+- **Daft `text_search`**: over-fetches `max(top_k × 3, 16)` per bucket, verifies
+  candidates, sorts globally by score in Daft, and truncates to `top_k`. Ordinary
+  queries use query-wide live statistics when each bucket has a single text
+  shard (otherwise native defaults); Daft does not use SQL index-only/pending-tail
+  fast paths.
 - **SQL**: `text_match` + finite `LIMIT` pushes down to
   `LakeSoulTextSearchExec`; each bucket's default candidate budget is
-  `max(10 × LIMIT, 100)`, then the residual predicate/verification filters stale
-  rows. `ORDER BY text_score(...) DESC` orders by score; `text_score` is
-  projectable.
-- **ES-compatible gateway**: same underlying index and verification via an
-  Elasticsearch-style `_search`; see [gateway docs](../../connectors/elasticsearch-gateway.md).
+  `max(10 × LIMIT, 100)`. SQL can use index-only for narrow PK/score projections,
+  index ranking + top-k materialization for mappable wide projections, mutation
+  chains to filter stale candidates before top-k, and pending-tail hybrid
+  execution for uncovered files. `ORDER BY text_score(...) DESC` orders by score;
+  `text_score` is projectable. See [SQL reference](sql-reference.md).
+- **ES-compatible gateway**: reuses the text index and verification through an
+  Elasticsearch-style `_search`, uses live BM25 statistics for candidate
+  retrieval and corpus-wide rescoring, and scans uncovered tail files itself;
+  see [gateway docs](../../connectors/elasticsearch-gateway.md).
 
 ### 4.2 Exact verification
 
@@ -209,23 +228,33 @@ candidate primary keys → current rows (merge-on-read + CDC tombstone filtering
                        → drop non-matching/deleted rows, keep current BM25 scores
 ```
 
-For an **exact-cover** query (one split covering every active file of the bucket,
-matching analyzer/header, PK/score-only projection, no pending mutations and no
-extra filter), the reader returns candidate PKs and scores directly from the
-index, skipping the row read and verification above. In SQL, projecting
-`text_score(...)` keeps the text column in the scan projection, so
-score-projecting SQL queries use verification instead; Python ordered scans
-projecting only the PK and `__lakesoul_text_score` qualify. CDC tables
-additionally require `cdc_visibility_complete` and a `cdc_change_column` equal
-to the current table/query change column; both are produced only by a full
-rebuild over all active files through the CDC-aware reader. A covered empty
-split is still an exact-cover proof, so an all-delete shard uses the fast path
-and returns no hits. Legacy CDC indexes, splits built with another change
-column, multi-split/incremental indexes, snapshots whose active files differ
-from the split's coverage, or builds without the proof fall back automatically.
-SQL scans of partitioned tables materialise the range-partition columns and
-honour the projection, and currently stay on the verified path; Python ordered
-scans can still use the per-partition exact-cover fast path.
+For a **coverage-proof** query, the reader or SQL executor can skip full row reads:
+
+- **Clean cover:** one split covering every active file (a CDC single split must
+  be a `cdc_visibility_complete` snapshot for the current change column), or
+  non-CDC multi-split chains that are all clean and whose union covers the active
+  files.
+- **Mutation-backed cover:** the commit carries a valid mutation chain
+  (`mutation_head` + `mutation_records` + `text_mutation_incremental_ready`),
+  covering CDC `base + cdc_delta` or non-CDC overlapping upserts. Collectors
+  filter stale documents through the chain before top-k; CDC also requires
+  `text_index_cdc_proof_ready`, and a covered empty snapshot is valid.
+- **Pending-tail (SQL ordered plain queries):** when uncovered active files
+  exist, the covered prefix uses the index and the tail is scanned exactly;
+  tail-touched keys (including CDC tombstones) are excluded from the index prefix
+  before top-k, up to a limit; beyond that or without a valid proof, the query
+  falls back to exact scan.
+
+In SQL, narrow PK/score projections use index-only; wide projections that map to
+data columns (including `text_score(...)`) use index ranking plus top-k
+materialization. Python ordered scans use index-only only for PK/score narrow
+projections over resolved index shards; payload projections, Daft candidate
+paths, SQL partitioned scans, non-`text_score` ordering, residual predicates,
+`LIMIT+OFFSET > 10,000`, legacy overlapping chains without mutation proof,
+mismatched CDC/time-travel proofs, and filter-only pending buckets fall back to
+verified reads. A covered empty split is still a valid proof and returns no hits.
+Tie truncation in the SQL fast path is not guaranteed to match full exact
+sorting, while sets, tie-aware/recall metrics and nDCG are preserved.
 
 Consequences:
 
@@ -298,21 +327,40 @@ or reopens an existing local directory and must prepare its reader again.
 - After compaction (rebuild) creates a new generation, old splits remain until
   readers release their leases and the grace period expires.
 
-## 6. Upsert and compaction
+## 6. Upsert, compaction and live statistics
 
-- **Delta append**: each write appends a new split for new files; old versions in
-  older splits remain.
-- **Exact verification** prevents stale rows from being returned; stale entries
-  may still consume candidate budget.
-- **Auto compaction**: default `rebuild_mode=auto`, `max_delta_ratio=1.0`. When
-  `(total_docs - base_docs) / base_docs > max_delta_ratio` (the first split of
-  the generation is the base), the shard is rebuilt from all active files into a
-  new split and a new generation.
-- **Manual rebuild**: `build_text_index(rebuild=True)` /
-  `build_table_text_index(..., rebuild=True)` force a rebuild from active files;
-  required after changing the tokenizer.
-- **Physical deletion**: GC removes old splits after the grace period and leases
-  expire; `rebuild_mode=none` never auto-compacts.
+- **Incremental maintenance:** non-CDC catch-ups append delta splits; overlapping
+  upserts write mutation sidecars/chains when the base proof allows it. CDC
+  tables with a valid base proof append `cdc_delta` splits and a mutation chain;
+  explicit CDC builds, proof/chain failures and compaction rebuild from all
+  active files. `cdc_delta` and `cdc_visibility_complete` are mutually exclusive.
+- **Stale-row handling:** mutation-chain filtering drops stale documents before
+  top-k on mutation-backed covers; on fallback paths exact verification drops
+  stale rows, but stale entries may consume candidate budget.
+- **Auto compaction**: default `rebuild_mode=auto`, `max_delta_ratio=1.0`. Rebuild
+  from all active files when `(total_docs - base_docs) / base_docs >
+  max_delta_ratio` (the first split of the generation is the base), or when
+  stale mutation keys / live docs reach `max_delta_ratio` (`live_docs > 0`).
+  `rebuild_mode=none` disables automatic compaction only; analyzer,
+  mutation-chain and CDC-proof failures still trigger repair rebuilds.
+- **Explicit rebuild**: `build_text_index(rebuild=True)` /
+  `build_table_text_index(..., rebuild=True)` and PostgreSQL `REINDEX` /
+  `lakesoul_rebuild_index` rebuild from active files; explicit CDC builds are
+  always full even with `rebuild=False`; required after changing the tokenizer.
+- **Parallel maintenance and GC:** per-column shards build on parallel OS threads
+  with a bounded dynamic job count (two for up to four shards, three for more;
+  capped at the shard count; single shard serial); per-shard CAS/panic failures
+  are isolated. Text GC sweeps run on `--once` and periodically in long-running
+  mode; old splits are removed only after `gc_grace_seconds`, reader leases and
+  `gc_keep_generations`.
+- **Live BM25 statistics:** ordinary (non-explicit syntax) queries use live
+  statistics on mutation-backed shards. SQL and multi-bucket Python/Daft queries
+  merge query-wide live statistics; native ordered scans use shard-live
+  statistics by default (inclusive merge for clean multi-split, local for a
+  single clean split); the ES gateway uses live statistics for candidate
+  retrieval and rescoring. Explicit syntax keeps per-shard local statistics.
+  Multi-split candidate merging can still produce minor ordering differences
+  versus post-compaction ordering.
 - **Strict fast path vs upsert**: the fast path changes only how a new split is
   written (omitting unnecessary deletes), not cross-split visibility. Any input
   not proven strictly increasing and unique falls back to the delete-before-add
@@ -325,8 +373,11 @@ or reopens an existing local directory and must prepare its reader again.
 - **Concurrency**: different shards can build in parallel; concurrent commits to
   the same shard are coordinated by catalog generation/version; queries fix the
   split set from the commit they resolved.
-- **Cross-shard ranking**: BM25 statistics are per split/shard, so cross-shard
-  merging is approximately global BM25, not exact corpus-wide BM25.
+- **Cross-shard ranking**: ordinary (non-explicit syntax) queries merge
+  query-wide live BM25 statistics on mutation-backed shards, so cross-shard
+  ranking uses current corpus statistics; explicit Tantivy syntax keeps per-split
+  local statistics, and multi-split candidate merging can still produce minor
+  ordering differences versus post-compaction ordering.
 - **Format independence**: `.split` is self-contained and uses only the generic
   `object_store` interface; text indexes do not require Parquet or Vortex data or
   a particular object-store implementation such as MinIO.

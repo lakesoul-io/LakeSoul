@@ -6,7 +6,7 @@ sidebar_position: 8
 
 LakeSoul provides full-text search built on a **Tantivy** index. The index is stored on the same object store as the table data, is built and maintained asynchronously by the background maintenance worker, and is queried through the scan API, through Daft, or through the DataFusion SQL engine.
 
-Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score queries where one split covers every active file of the bucket and the analyzer configuration matches, the exact-cover fast path returns candidates and scores directly from the index. CDC tables qualify when the split was built from CDC-visible rows (delete tombstones filtered after merge-on-read); CDC maintenance rebuilds the shard from the complete active snapshot into one such split. Legacy/delta/multi-split indexes, payload projections and extra filters still use verification.
+Because a row may be updated after it was indexed, the index can contain stale versions of it. Searches therefore normally run an exact verification pass over the **current** rows after merge-on-read, so the rows returned are always true matches. For ordered PK/score scans, the index-only fast path can return candidates and scores directly when a coverage proof holds: one split covering every active file (a CDC split must be a `cdc_visibility_complete` snapshot for the current change column), or a valid clean/mutation-backed chain (CDC `base + cdc_delta` or non-CDC overlapping upserts), with a matching analyzer configuration. Automatic CDC maintenance appends incremental `cdc_delta` splits and a mutation chain when the base proof is valid; explicit CDC builds and repair/compaction rebuilds read the complete active snapshot. Legacy/overlapping indexes without a mutation chain, payload projections and extra filters still use verification.
 
 The Python SDK supports:
 
@@ -56,8 +56,8 @@ Each entry accepts the following fields:
 | `tokenizer` | Analyzer: `"jieba"`, `"default"`, `"en_stem"`, `"whitespace"`, or `"raw"` | `"jieba"` |
 | `with_positions` | Index term positions so phrase queries work; disabling shrinks the index but drops phrase support | `true` |
 | `stored` | Also store the original text in the index (needed for snippets/highlighting, not for search) | `false` |
-| `rebuild_mode` | Compaction policy: `"auto"` rebuilds a shard once its delta history outweighs its compacted base; `"none"` only appends delta splits | `"auto"` |
-| `max_delta_ratio` | Compaction trigger: `delta_documents / base_documents` of a shard | `1.0` |
+| `rebuild_mode` | Compaction policy: `"auto"` rebuilds a shard once delta/base or stale mutation-key/live-document ratios reach `max_delta_ratio`; `"none"` disables automatic compaction only | `"auto"` |
+| `max_delta_ratio` | Compaction trigger: delta/base document ratio or stale mutation-key/live-document ratio | `1.0` |
 
 `jieba` is Chinese word segmentation followed by lowercasing, so mixed Chinese/English text matches case-insensitively. The other analyzers are Tantivy's built-ins (`default` tokenizes on word boundaries and lowercases, `en_stem` additionally applies an English stemmer).
 
@@ -90,10 +90,10 @@ table = catalog.create_table(
 
 ### Compaction policy (folding delta splits)
 
-Every write appends one split per shard; superseded and deleted rows stay in the older splits until the shard is rebuilt. Two fields control how this is handled:
+Each maintenance catch-up appends delta splits for newly covered files; superseded and deleted rows stay in older splits until the shard is rebuilt. Two fields control how this is handled:
 
-- `rebuild_mode`: `"auto"` (default) or `"none"`. In `"auto"` mode, after a write's delta build the shard is rebuilt from **all** of its active data files into a single fresh split once `(total_documents - base_documents) / base_documents > max_delta_ratio`, where the base is the split published by the last rebuild. Set it to `"none"` to only append deltas.
-- `max_delta_ratio`: the threshold (default `1.0`, meaning "about as many delta documents as the base holds"). Compaction amortizes its own cost: writing roughly as much data as the base holds triggers the next rebuild.
+- `rebuild_mode`: `"auto"` (default) or `"none"`. In `"auto"` mode the maintenance worker rebuilds a shard from **all** of its active data files into a single fresh split once `(total_documents - base_documents) / base_documents > max_delta_ratio` (the base is the first split of the current generation), or once stale mutation keys / live documents reach `max_delta_ratio`. `"none"` disables automatic compaction only; analyzer/header changes, damaged or missing mutation chains and invalid CDC proofs still trigger repair rebuilds.
+- `max_delta_ratio`: the threshold (default `1.0`, meaning "about as many delta documents as the base holds") for both the delta/base document ratio and the stale mutation-key / live-document ratio. Compaction amortizes its own cost: writing roughly as much data as the base holds triggers the next rebuild.
 
 ```python
 text_index=[
@@ -105,11 +105,11 @@ text_index=[
 ]
 ```
 
-Stale splits are harmless for correctness — the exact verification pass drops their rows — and the rebuild removes them for good: splits are written with Tantivy `delete_term`, so only the newest version of each primary key survives in the new split.
+Stale splits are harmless for correctness — exact verification or mutation-chain filtering drops stale rows — and compaction removes them for good: rebuilt splits are written with Tantivy `delete_term`, so only the newest version of each primary key survives in the new split.
 
 ## Deferred index maintenance
 
-Every Python write path (`write_arrow`, `write_daft`, `write_ray`) commits data only; none of them builds or compacts text or vector index shards. Automatic maintenance is deferred to the unified background worker (`lakesoul index_maintenance`), which builds the index over the new files, compacts shards whose delta/base ratio exceeds `max_delta_ratio`, and rebuilds CDC-touched shards from their full active files. New files append a **delta split**, so repeated catch-ups are incremental. While a shard is pending, queries fall back to exact scan or the pending-tail hybrid, so data is searchable correctly before catch-up completes.
+Every Python write path (`write_arrow`, `write_daft`, `write_ray`) commits data only; none of them builds or compacts text or vector index shards. Automatic maintenance is deferred to the unified background worker (`lakesoul index_maintenance`), which claims targets from `public.text_maintenance_queue` when available, appends **delta** or **`cdc_delta`** splits, compacts shards when the delta/base or stale-key ratio triggers, rebuilds on analyzer/proof/chain failures, and sweeps old generations. Repeated catch-ups are incremental; CDC tables use incremental `cdc_delta` maintenance when the base proof is valid, while explicit CDC builds and repair/compaction rebuilds read the complete active snapshot. While a shard is pending, queries fall back to exact scan or the pending-tail hybrid, so data is searchable correctly before catch-up completes.
 
 Automatic text and vector maintenance runs in the service-role worker: the RBAC ledger policies keep text-kind `index_shard` / `index_commit` rows writable by the tenant that owns the table, while vector-kind rows and the `text_maintenance_queue` are service-owned. Explicit `build_text_index()` runs in the caller's session; vector publication always requires the metadata owner or a `BYPASSRLS` role. See [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
@@ -193,10 +193,10 @@ Supported `reader_options`:
 | `text_search_order_by` | `"true"` enables global BM25 ordering (ties by primary key ascending); requires `text_search_limit` | `false` |
 | `text_search_limit` | Global row limit, equivalent to SQL `LIMIT`; enables the `max(10 × limit, 100)` per-bucket candidate budget | - |
 | `text_search_top_k` | Candidate count per shard (bucket) | 10 |
-| `text_search_scores` | Expose the BM25 score of each verified row in the reserved `__lakesoul_text_score` column; requesting scores also enables the verification pass | `false` |
+| `text_search_scores` | Expose the BM25 score of each verified row in the reserved `__lakesoul_text_score` column; requesting scores enables the verification pass, while the PK/score index-only fast path can return index scores directly when coverage proofs hold | `false` |
 | `text_search_verify` | Run the exact verification pass over the current rows | `true` |
 
-Each per-bucket reader searches its own index and keeps its top-`top_k` candidates; the native reader then verifies every candidate against the current row text after merge-on-read, so updated or deleted rows never leak into the result. In low-level mode the result is the set of exact matches among the candidates, bounded by `top_k × number_of_shards`, and is not globally ordered. Ordered mode collects candidates with the SQL-equivalent budget and returns the global top-k; the documented ordering applies to `to_arrow_table()`, `to_batches()`, `to_reader()`, and `to_daft()`. Set `text_search_scores=true` to also read each row's BM25 score in the reserved `__lakesoul_text_score` column — `lakesoul.daft.text_search` uses it to rank results globally.
+Each per-bucket reader searches its own index and keeps its top-`top_k` candidates; the native reader then verifies candidates against the current row text after merge-on-read, or returns them directly when the coverage proof allows the PK/score index-only fast path, so updated or deleted rows never leak into the result. In low-level mode the result is the set of exact matches among the candidates, bounded by `top_k × number_of_shards`, and is not globally ordered. Ordered mode collects candidates with the SQL-equivalent budget and returns the global top-k; the documented ordering applies to `to_arrow_table()`, `to_batches()`, `to_reader()`, and `to_daft()`. Set `text_search_scores=true` to also read each row's BM25 score in the reserved `__lakesoul_text_score` column — `lakesoul.daft.text_search` uses it to rank results globally.
 
 The text column is read from the table properties, so for a single text column you only need to provide the query. When the table has multiple text columns, set `text_search_column` explicitly.
 
@@ -222,7 +222,7 @@ print(result.column("id").to_pylist())  # best-scoring first
 
 `text_search` accepts either a table or a configured scan. When a scan is passed, its partition pruning and runtime options are kept — for example, searching only one range partition. The primary key and the text column are always read. It returns the global top-`top_k` exact matches, best BM25 score first: each task searches its bucket's index for a candidate set (sized from `top_k` with over-fetch so verification cannot leave the result short), the native reader verifies the candidates against the current rows, and the candidates are ranked by score and truncated to `top_k`. The scores are dropped unless `with_score=True`.
 
-Ranking compares each bucket's BM25 statistics, so ordering across buckets is approximate — the same trade-off as a default Elasticsearch search across shards.
+Ordinary Daft queries merge query-wide live BM25 statistics when each bucket has a single text shard (otherwise native defaults apply), so cross-bucket ordering is consistent with SQL/Python on mutation-backed shards; multi-split candidate merging can still produce minor ordering differences versus post-compaction ordering.
 
 `scan.to_daft()` with `reader_options` remains available for callers that want to run their own merge logic.
 
@@ -259,7 +259,7 @@ ORDER BY text_score(body, 'quick fox') DESC
 LIMIT 10;
 ```
 
-`ORDER BY score DESC` over the projected alias works as well. As with Daft, ranking across shards uses per-shard BM25 statistics and is approximate; the ES-compatible gateway rescores plain queries against corpus-wide statistics.
+`ORDER BY score DESC` over the projected alias works as well. Ordinary queries use query-wide live BM25 statistics across shards, and the ES-compatible gateway rescores with the same corpus-wide live statistics; explicit Tantivy syntax keeps per-shard local statistics. Multi-split candidate merging can still produce minor ordering differences versus post-compaction ordering.
 
 `text_match` works on tables without a text index too, again as an exact full-scan predicate. When several `text_match` terms are combined with `AND`, only the first one is pushed down as an index search; all of them are still evaluated exactly.
 
@@ -280,18 +280,19 @@ Plain query text is analyzed into terms that are OR-combined (each term contribu
 - The shard identity is `(partition_desc, hash_bucket_id)`: files from different range partitions are never merged into one shard, so partitioned tables get a separate index per partition.
 - A split is one immutable Tantivy index bundled into a single object (`{split_id}.split`): the Tantivy files followed by a JSON footer with per-file offsets and CRCs. Readers materialize splits into a local cache and open them read-only.
 - A search collects the per-split BM25 top-k and merges them by primary key (keeping the best score); the reader injects the candidate ids as a `pk IN (...)` filter, and the verification pass re-checks each candidate's current text — after merge-on-read resolved row versions and dropped CDC delete tombstones — before the rows are returned.
-- The BM25 score of every candidate travels with it and is attached to the rows that pass verification, so `text_search_scores` and the Daft ranking compare the same scores that selected the candidates.
+- The BM25 score of every candidate travels with it and is attached to rows that pass verification or come directly from an index-only fast path, so `text_search_scores` and the Daft ranking compare the same scores that selected the candidates.
 - Index maintenance runs asynchronously after the data commit: it never blocks or fails the data write, and a failed worker build or compaction leaves the previous index (and correctness) intact while the worker retries with backoff.
 - The index directory follows the data lifecycle: automatic GC removes generations that have been superseded for longer than `gc_grace_seconds`, keeping `gc_keep_generations` generations.
 
 ## Limitations
 
-- Relevance ranking compares per-shard BM25 statistics (splits are built and scored per `(partition, bucket)`), so cross-shard ordering is approximate — the same trade-off as a default Elasticsearch search across shards. Global statistics are future work.
+- Ordinary (non-explicit Tantivy syntax) queries on mutation-backed shards use live BM25 statistics: SQL and multi-bucket Python/Daft queries merge query-wide live statistics, native ordered scans use shard-live statistics by default, and the ES gateway uses live statistics for candidate retrieval and corpus-wide rescoring. Explicit Tantivy syntax keeps per-shard local statistics. Multi-split candidate merging can still produce minor ordering differences versus post-compaction ordering even when live statistics match.
 - `text_score` in SQL requires a `text_match` filter and a finite `LIMIT`; outside that shape read scores through `text_search_scores` or Daft's `with_score=True`.
 - Multiple text columns require an explicit `text_search_column`/`column`.
 - Phrase queries require `with_positions=true` (the default); with positions disabled only term/boolean queries are available.
 - No write path builds or updates secondary indexes; use the maintenance worker or `build_text_index()`.
-- CDC tables rebuild each touched shard from all active files on every maintenance catch-up (Phase 1: full snapshot rebuild, no incremental delta/mutation chain). Legacy/delta/multi-split CDC indexes, time-travel snapshots whose active files differ from the current split coverage, and all-delete shards that produce no split fall back to verified row reads.
+- Automatic CDC maintenance uses incremental `cdc_delta` splits plus a mutation chain when the base proof is valid; explicit CDC builds, proof/chain failures and compaction rebuild the shard from all active files. Legacy/overlapping CDC indexes, time-travel snapshots whose active files differ from current coverage, and pending prefixes fall back to verified reads; SQL ordered queries can use the pending-tail hybrid for uncovered files.
+- Pending-tail and wide top-k materialization are SQL-executor capabilities; Python ordered scans and Daft read only resolved index shards and do not scan uncovered active files. Wait for maintenance catch-up (or use SQL ordered queries) when a table has uncovered files.
 - The index is currently reachable from the Python SDK/Daft and from the DataFusion SQL engine; Spark/Flink integration is not exposed yet.
 
 ## See also

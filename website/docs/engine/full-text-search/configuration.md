@@ -28,26 +28,32 @@ property. Each entry is a JSON object:
 | `tokenizer` | `jieba` | `jieba`, `default`, `en_stem`, `whitespace`, or `raw` |
 | `with_positions` | `true` | Index term positions for phrase queries; disabling shrinks the index but removes phrase support |
 | `stored` | `false` | Store original text in the index; not needed for search unless reading text directly from the index |
-| `rebuild_mode` | `auto` | `auto`: rebuild a shard from active files when delta exceeds the threshold; `none`: append deltas only. CDC tables always rebuild the touched `(partition, bucket)` shards from their active files regardless of this setting |
-| `max_delta_ratio` | `1.0` | Text compaction threshold: rebuild when `delta_docs / base_docs > max_delta_ratio`; must be > 0 |
+| `rebuild_mode` | `auto` | `auto`: compact a shard from active files when delta/base or stale-key/live ratios reach `max_delta_ratio`; `none`: disable automatic compaction only (repair rebuilds still run) |
+| `max_delta_ratio` | `1.0` | Text compaction threshold: rebuild when `delta_docs / base_docs > max_delta_ratio` or stale mutation keys / live docs `>= max_delta_ratio`; must be > 0 |
 | `shard_max_delta_ratio` | `0.1` | Shared index field; **the text auto-build path currently uses only `max_delta_ratio`** |
-| `gc_enabled` | `true` | Best-effort old-split GC after a successful write-path commit |
+| `gc_enabled` | `true` | Collect superseded generations after maintenance commits; table-wide sweeps run in the unified maintenance process |
 | `gc_grace_seconds` | `3600` | Grace period for superseded objects; also protected by read leases |
 | `gc_keep_generations` | `1` | Generations to retain (including the current one) |
 
-> In `rebuild_mode=auto`, the drift check runs **before** the incremental build,
-> using the committed catalog: `base` is the document count of the first split
-> in the current generation and `delta = total split documents - base`. Pure
-> appends therefore accumulate delta too, and a later write triggers a full
-> rebuild once the threshold is exceeded. `rebuild_mode=none` suits append-only
-> tables where compaction is run manually.
+> In `rebuild_mode=auto`, the maintenance worker checks drift **before** the
+> incremental build, using the committed catalog: `base` is the document count
+> of the first split in the current generation and `delta = total split
+> documents - base`. It rebuilds from all active files when `delta / base >
+> max_delta_ratio`, or when stale mutation keys / live docs reach
+> `max_delta_ratio`. Pure appends accumulate delta too, so a later catch-up
+> triggers compaction once the threshold is exceeded. `rebuild_mode=none` suits
+> append-only tables where compaction is run manually; it disables automatic
+> compaction only, not analyzer, mutation-chain or CDC-proof repair rebuilds.
 
 > **CDC text indexes** are enabled only by the canonical
 > `lakesoul_cdc_change_column` table property; the legacy `cdc_change_column`
-> read alias is not honoured for text. The built split records that column as
-> part of its CDC proof, so changing the property (or switching CDC on/off)
-> invalidates the old proof: queries fall back to verification and maintenance
-> rebuilds the shard. Run an explicit rebuild after changing the change column.
+> read alias is not honoured for text. When the base proof is valid, automatic
+> maintenance appends incremental `cdc_delta` splits plus a mutation chain; full
+> rebuilds record the complete snapshot (`cdc_visibility_complete`) and the
+> change column as the CDC proof. Changing the property (or switching CDC
+> on/off) invalidates the old proof: queries fall back to verification and
+> maintenance rebuilds the shard. Explicit CDC builds always rebuild from active
+> files; run one after changing the change column.
 
 ### 1.1 Tokenizers
 
@@ -102,7 +108,9 @@ About `hash_bucket_num`:
 
 - More buckets parallelize build and query work, but each bucket takes its own
   candidates and results are merged; query latency grows with shard count. BM25
-  statistics and index overhead are also per bucket.
+  statistics and index overhead are stored per bucket; ordinary queries merge
+  query-wide live statistics on mutation-backed shards, while explicit syntax
+  keeps local statistics.
 - Start with 1–4 buckets unless write parallelism requires more; set it
   explicitly for predictable layouts (see T5 in [Benchmarks](benchmarks.md)).
 - Changing bucket count affects shard placement of existing data; rebuild the
@@ -158,7 +166,7 @@ table.build_text_index(
 | `text_search_order_by` | `false` | When `true`, global BM25 descending sort with primary-key ascending tie-break; requires `text_search_limit` |
 | `text_search_limit` | - | Global row limit, same as SQL `LIMIT k`; ordering mode uses the `max(10 × k, 100)` per-bucket candidate budget |
 | `text_search_top_k` | `10` | Low-level candidate mode: candidates **per shard/bucket**, not a global row cap; overridden in ordering mode |
-| `text_search_scores` | `false` | Expose `__lakesoul_text_score` (BM25); requesting scores normally enables verification, while the exact-cover fast path can return index scores directly; ordering mode requests scores internally |
+| `text_search_scores` | `false` | Expose `__lakesoul_text_score` (BM25); requesting scores enables verification, while the PK/score index-only fast path can return index scores directly; ordering mode requests scores internally |
 | `text_search_verify` | `true` | Verify candidates against current rows; always enabled when scores or ordering are requested |
 
 SQL-equivalent ordered scan:
@@ -203,22 +211,19 @@ retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
 ### 4.3 SQL
 
 - Query syntax and limits: [Text SQL reference](sql-reference.md).
-- The index top-k path requires a finite `LIMIT`; exact-cover ordered PK/score
-  queries (one split covering every active file, matching analyzer, no pending
-  mutations, no extra filter; CDC tables need a CDC-visible full rebuild whose
-  recorded change column matches the table property) use the index-only fast
-  path, while other queries fall back to verification. In SQL, projecting
-  `text_score(...)` also puts the text column in the scan projection, so
-  score-projecting SQL queries stay on verification; the Python ordered scan
-  with a PK + `__lakesoul_text_score` projection uses the fast path. CDC writes
-  rebuild the touched shard from the complete active file set; an all-delete
-  rebuild publishes a covered empty split and the fast path returns an empty
-  result. Partitioned tables materialise partition columns and honour SQL
-  projection, but SQL partitioned text queries currently use the verified path
-  (Python ordered scans can still take the per-partition exact-cover fast
-  path). The SQL candidate budget per bucket is `max(10 × LIMIT, 100)`, and
-  the residual `text_match` predicate or I/O exact verification removes stale
-  candidates.
+- The index top-k path requires a finite `LIMIT`. SQL fast paths (unpartitioned,
+  single primary key, plain queries, `ORDER BY text_score DESC`) can skip full
+  row reads for clean covers, mutation-backed chains (CDC `base + cdc_delta` or
+  non-CDC overlapping upserts), narrow PK/score projections, mappable wide
+  projections, and pending-tail prefixes; other shapes fall back to verification.
+  Residual predicates are evaluated before `LIMIT`; see
+  [SQL reference](sql-reference.md) for the full fast-path and boundary list.
+  CDC tables are maintained incrementally, while explicit CDC builds always
+  rebuild from active files; an all-delete rebuild publishes a covered empty
+  split. Ordinary queries use query-wide live BM25 statistics across shards
+  (explicit Tantivy syntax keeps per-shard statistics); Python ordered scans can
+  still take the per-partition PK/score fast path. The SQL candidate budget per
+  bucket is `max(10 × LIMIT, 100)`.
 - `ORDER BY text_score(...) DESC` defines relevance ordering; `text_score` is
   projectable and alias ordering is supported.
 
@@ -229,7 +234,7 @@ retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
 | `LAKESOUL_TEXT_SPLIT_CACHE_DIR` | `lakesoul_text_split_cache` in the system temp dir | Local `SplitCache` materialization root for downloaded/verified `.split` files; must be writable with sufficient capacity |
 | `LAKESOUL_TEXT_PROFILE` | unset | When this environment variable is set, prints `docs/commit/merge/upload` stage timings to stderr at build completion |
 | `LAKESOUL_CACHE` | unset | `0`/`false`/`off` disables the in-process index cache (text queries must reload splits) and unified disk cache tiers; unset enables the in-process shard cache using the adaptive index cache budget (~40% of memory clamped to 1–32 GiB, ~90% of it for the index cache) |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | With a non-zero GC grace period, run write-path old-split GC once every N writes; with zero grace, run every write |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | With a non-zero GC grace period, run post-commit shard GC on every Nth text index shard commit; with zero grace, run on every commit. The unified maintenance worker also sweeps GC periodically |
 
 Notes:
 

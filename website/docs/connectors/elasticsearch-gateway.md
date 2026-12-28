@@ -8,7 +8,7 @@ LakeSoul ships `lakesoul-es-gateway`, a small HTTP service that exposes the Elas
 
 - keyword retrieval runs against the text index with BM25 scores;
 - vector retrieval runs against the vector index with cosine similarity;
-- document writes, delete-by-query and partial updates map onto LakeSoul upserts (merge-on-read plus CDC tombstones), and the indexes are maintained synchronously — a document is searchable when the write request returns.
+- document writes, delete-by-query and partial updates map onto LakeSoul upserts (merge-on-read plus CDC tombstones); writes commit data only and the unified maintenance worker catches up the indexes asynchronously, while searches scan pending data files exactly — a document is searchable when the write request returns.
 
 Indexes are declared in a TOML configuration; the gateway provisions the declared tables at startup. With `defaults.dynamic_indexes` (on by default) an index the client creates through `PUT /{index}` is provisioned on its first write, so a RAG client can manage its own indexes without editing the gateway configuration.
 
@@ -224,11 +224,12 @@ writers need more parallelism.  Other knobs:
 
 - **`nprobe`** (vector, default 64) — clusters probed per shard; lower it for
   latency, raise it for recall.
-- **Write-path index GC** — with the default `gc_grace_seconds = 3600` a
-  fresh write cannot make any index file collectible, so GC is amortized:
-  it runs on every 16th write and can be tuned with
-  `LAKESOUL_INDEX_GC_EVERY` (set `1` for the old per-write behavior; a grace
-  of `0` always runs it per write).
+- **Post-commit index GC** — with the default `gc_grace_seconds = 3600` a
+  fresh index commit cannot make any index file collectible, so shard-local GC
+  is amortized: it runs after every 16th text index shard commit and can be
+  tuned with `LAKESOUL_INDEX_GC_EVERY` (set `1` for every-commit behavior; a
+  grace of `0` always runs it per commit). The unified maintenance worker also
+  sweeps GC periodically.
 - **`index_build`** — always `deferred`: writes commit data only, and the
   unified `lakesoul index_maintenance` process catches up pending text and
   vector shards. While shards are pending, searches scan the not-yet-indexed

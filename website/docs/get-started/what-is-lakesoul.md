@@ -50,7 +50,8 @@ search and AI do not need a second copy.
   writes only the changed rows.
 - **Vector and full-text search.** pgvector-compatible SQL over IVF + RaBitQ
   indexes, and BM25 full-text search over Tantivy indexes, both living next to the
-  data and maintained on write.
+  data and maintained asynchronously by the unified maintenance worker (writes
+  commit data only).
 - **Python-native reads.** The Python SDK reads object storage directly through
   the Rust IO layer, so Daft, Ray and PyTorch can shard a scan without a SQL
   gateway.
