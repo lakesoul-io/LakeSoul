@@ -21,7 +21,7 @@ use std::{
     },
 };
 
-use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow::array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use arrow_schema::SortOptions;
@@ -646,8 +646,13 @@ impl BucketWindow {
         self.batches.is_empty()
     }
 
-    fn try_reserve(&self, bytes: u64) -> bool {
-        usize::try_from(bytes).is_ok_and(|bytes| self.reservation.try_grow(bytes).is_ok())
+    fn try_reserve(&self, bytes: u64) -> std::result::Result<(), DataFusionError> {
+        let bytes = usize::try_from(bytes).map_err(|_| {
+            DataFusionError::ResourcesExhausted(format!(
+                "partitioning writer chunk of {bytes} bytes exceeds addressable memory"
+            ))
+        })?;
+        self.reservation.try_grow(bytes)
     }
 
     fn push(&mut self, batch: RecordBatch, rows: usize, bytes: u64) {
@@ -662,6 +667,42 @@ impl BucketWindow {
         self.bytes = 0;
         std::mem::take(&mut self.batches)
     }
+}
+
+/// A zero-copy Arrow slice keeps the whole source buffer alive. Compact small
+/// slices whose backing buffers would pin substantially more memory than the
+/// pending window reserves for them.
+fn compact_batch_if_needed(batch: RecordBatch) -> Result<RecordBatch> {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return Ok(batch);
+    }
+    let logical = get_batch_memory_size(&batch)?;
+    let retained: usize = batch
+        .columns()
+        .iter()
+        .map(|array| array.get_buffer_memory_size())
+        .sum();
+    let threshold = logical
+        .saturating_mul(2)
+        .max(logical.saturating_add(64 * 1024));
+    if retained <= threshold {
+        return Ok(batch);
+    }
+    let Ok(rows) = u32::try_from(rows) else {
+        return Ok(batch);
+    };
+    let indices = arrow::array::UInt32Array::from_iter_values(0..rows);
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            arrow::compute::take(column.as_ref(), &indices, None)
+                .map_err(|error| report!("compact partitioning writer slice: {error}"))
+        })
+        .collect::<std::result::Result<Vec<_>, Report>>()?;
+    RecordBatch::try_new(batch.schema(), columns)
+        .map_err(|error| report!("compact partitioning writer slice: {error}"))
 }
 
 struct BucketState {
@@ -721,32 +762,40 @@ impl BucketState {
         io_session: &Arc<LakeSoulIOSession>,
     ) -> Result<()> {
         loop {
-            if self.window.try_reserve(bytes) {
-                return Ok(());
-            }
-            if !self.window.is_empty() {
-                self.flush(params, io_session).await?;
-                continue;
-            }
-            if let Some(limit) = params.pool_limit
-                && usize::try_from(bytes).is_ok_and(|bytes| bytes > limit)
-            {
-                bail!(
-                    "partitioning writer chunk of {bytes} bytes exceeds memory pool limit {limit}"
-                );
-            }
-            // Nothing is pending in this bucket; ask other buckets to release
-            // their windows and wait for a flush or external memory to free up.
-            params
-                .flush_requests
-                .send_modify(|generation| *generation = generation.wrapping_add(1));
-            tokio::select! {
-                changed = self.flush_completions.changed() => {
-                    if changed.is_err() {
-                        bail!("partitioning writer flush notifications closed");
+            match self.window.try_reserve(bytes) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if !self.window.is_empty() {
+                        self.flush(params, io_session).await?;
+                        continue;
+                    }
+                    if let Some(limit) = params.pool_limit
+                        && usize::try_from(bytes).is_ok_and(|bytes| bytes > limit)
+                    {
+                        bail!(
+                            "partitioning writer chunk of {bytes} bytes exceeds memory pool limit {limit}"
+                        );
+                    }
+                    if params.memory_pool.reserved() == 0 {
+                        return Err(report!(
+                            "partitioning writer failed to reserve {bytes} bytes of pending memory: {error}"
+                        ));
+                    }
+                    // Nothing is pending in this bucket; ask other buckets to
+                    // release their windows and wait for a flush or external
+                    // memory to free up.
+                    params.flush_requests.send_modify(|generation| {
+                        *generation = generation.wrapping_add(1)
+                    });
+                    tokio::select! {
+                        changed = self.flush_completions.changed() => {
+                            if changed.is_err() {
+                                bail!("partitioning writer flush notifications closed");
+                            }
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
                     }
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
             }
         }
     }
@@ -754,10 +803,11 @@ impl BucketState {
     async fn push(
         &mut self,
         batch: RecordBatch,
-        bytes: u64,
         params: &BucketWriterParams,
         io_session: &Arc<LakeSoulIOSession>,
     ) -> Result<()> {
+        let batch = compact_batch_if_needed(batch)?;
+        let bytes = get_batch_memory_size(&batch)? as u64;
         let rows = batch.num_rows();
         if !self.window.is_empty()
             && window_full(params, self.window.rows, self.window.bytes, rows, bytes)
@@ -806,15 +856,14 @@ async fn bucket_worker(
         let bytes = get_batch_memory_size(&batch)? as u64;
         let chunk_rows = bucket_chunk_rows(&params, &batch, bytes);
         if chunk_rows >= batch.num_rows() {
-            state.push(batch, bytes, &params, &io_session).await?;
+            state.push(batch, &params, &io_session).await?;
             continue;
         }
         let mut offset = 0;
         while offset < batch.num_rows() {
             let length = chunk_rows.min(batch.num_rows() - offset);
             let slice = batch.slice(offset, length);
-            let slice_bytes = get_batch_memory_size(&slice)? as u64;
-            state.push(slice, slice_bytes, &params, &io_session).await?;
+            state.push(slice, &params, &io_session).await?;
             offset += length;
         }
     }

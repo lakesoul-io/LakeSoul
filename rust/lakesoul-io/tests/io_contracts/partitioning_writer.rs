@@ -8,17 +8,21 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use bytes::Bytes;
 use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{
-    GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+    GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
-use lakesoul_io::helpers::{compute_scalar_hash, extract_hash_bucket_id};
+use lakesoul_io::helpers::{
+    compute_scalar_hash, extract_hash_bucket_id, get_batch_memory_size,
+};
 use lakesoul_io::session::LakeSoulIOSession;
 use lakesoul_io::writer::{create_writer, create_writer_with_io_config};
 use tempfile::tempdir;
@@ -101,12 +105,7 @@ async fn pending_windows_are_bounded_by_memory_pool_before_eof() {
         .with_file_rolling_rows(0)
         .with_file_rolling_bytes(0)
         .build();
-    let pool = Arc::new(TrackingPool {
-        inner: GreedyMemoryPool::new(limit),
-        limit,
-        consumers: Mutex::new(Vec::new()),
-        peak: AtomicUsize::new(0),
-    });
+    let pool = tracking_pool(limit, true);
     let session = LakeSoulIOSession::try_new_with_memory_pool(
         config,
         Some(pool.clone() as Arc<dyn MemoryPool>),
@@ -153,12 +152,7 @@ async fn pending_windows_respect_external_pool_without_pool_size_option() {
         .with_file_rolling_rows(0)
         .with_file_rolling_bytes(0)
         .build();
-    let pool = Arc::new(TrackingPool {
-        inner: GreedyMemoryPool::new(limit),
-        limit,
-        consumers: Mutex::new(Vec::new()),
-        peak: AtomicUsize::new(0),
-    });
+    let pool = tracking_pool(limit, true);
     let session = LakeSoulIOSession::try_new_with_memory_pool(
         config,
         Some(pool.clone() as Arc<dyn MemoryPool>),
@@ -194,12 +188,171 @@ async fn flush_resets_buffered_size() {
     writer.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_pending_chunk_errors_with_unknown_pool_limit() {
+    for report_limit in [true, false] {
+        let dir = tempdir().unwrap();
+        let limit = 1024 * 1024;
+        let pool = tracking_pool(limit, report_limit);
+        let config = pk_config(dir.path(), 1)
+            .with_file_rolling_rows(0)
+            .with_file_rolling_bytes(0)
+            .build();
+        let session = LakeSoulIOSession::try_new_with_memory_pool(
+            config,
+            Some(pool.clone() as Arc<dyn MemoryPool>),
+        )
+        .unwrap();
+        let mut writer = create_writer(Arc::new(session)).await.unwrap();
+        writer
+            .write_record_batch(batch(0, 1, 2 * limit))
+            .await
+            .unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(2), writer.flush())
+            .await
+            .expect("oversized pending chunk hung");
+        assert!(
+            outcome.is_err(),
+            "oversized pending chunk should fail (report_limit={report_limit})"
+        );
+        assert!(pool.accepted_pending.load(Ordering::SeqCst) == 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_reservation_waits_for_external_memory_release() {
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    let pool = tracking_pool(limit, true);
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let held = MemoryConsumer::new("other").register(&shared);
+    held.try_grow(limit).unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    writer.write_record_batch(batch(0, 1, 1024)).await.unwrap();
+    let mut flush = Box::pin(writer.flush());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut flush)
+            .await
+            .is_err()
+    );
+    held.free();
+    let outputs = tokio::time::timeout(Duration::from_secs(5), flush)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_incoming_slices_are_compacted() {
+    for buckets in [1, 8] {
+        let dir = tempdir().unwrap();
+        let limit = 16 * 1024 * 1024;
+        let pool = tracking_pool(limit, true);
+        let config = pk_config(dir.path(), buckets)
+            .with_file_rolling_rows(0)
+            .with_file_rolling_bytes(0)
+            .build();
+        let session = LakeSoulIOSession::try_new_with_memory_pool(
+            config,
+            Some(pool.clone() as Arc<dyn MemoryPool>),
+        )
+        .unwrap();
+        let mut writer = create_writer(Arc::new(session)).await.unwrap();
+        let mut markers = Vec::new();
+        for i in 0..8 {
+            let (source, marker) = watched_batch(i, 4096, 1024);
+            markers.push(marker);
+            writer.write_record_batch(source.slice(0, 1)).await.unwrap();
+        }
+        writer.write_record_batch(batch(99999, 1, 1)).await.unwrap();
+        wait_for_pending_reservations(&pool, 9).await;
+        let live_payload: usize = markers
+            .iter()
+            .filter(|marker| marker.strong_count() > 0)
+            .map(|_| 4096 * 1024)
+            .sum();
+        let reserved = pool.reserved();
+        let outputs = writer.flush_and_close().await.unwrap();
+        assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 9);
+        assert!(markers.iter().all(|marker| marker.strong_count() == 0));
+        assert_eq!(pool.reserved(), 0);
+        assert!(
+            live_payload <= reserved,
+            "pending slices retain more bytes than reserved"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_internal_tail_slice_is_compacted() {
+    let dir = tempdir().unwrap();
+    let pool = tracking_pool(16 * 1024 * 1024, true);
+    let config = pk_config(dir.path(), 1)
+        .with_option("pool_size", "4MB")
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let cap = config.pool_size().unwrap();
+    let limit = (cap - cap / 50) * 3 / 4;
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    let count = limit / 1024 + 1;
+    let (source, marker) = watched_batch(0, count, 1012);
+    let backing = count * 1012;
+    let total = get_batch_memory_size(&source).unwrap();
+    let first = limit * count / total;
+    writer.write_record_batch(source).await.unwrap();
+    writer.write_record_batch(batch(99999, 1, 1)).await.unwrap();
+    wait_for_pending_reservations(&pool, 3).await;
+    let refs = marker.strong_count();
+    let pending = pool.reserved();
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(
+        outputs.iter().map(|o| o.row_count).sum::<usize>(),
+        count + 1
+    );
+    assert_eq!(marker.strong_count(), 0);
+    assert_eq!(pool.reserved(), 0);
+    assert!(
+        refs == 0 || pending >= backing,
+        "pending tail pins more than its reservation (first={first})"
+    );
+}
+
 #[derive(Debug)]
 struct TrackingPool {
     inner: GreedyMemoryPool,
     limit: usize,
+    report_limit: bool,
     consumers: Mutex<Vec<String>>,
     peak: AtomicUsize,
+    accepted_pending: AtomicUsize,
+}
+
+fn tracking_pool(limit: usize, report_limit: bool) -> Arc<TrackingPool> {
+    Arc::new(TrackingPool {
+        inner: GreedyMemoryPool::new(limit),
+        limit,
+        report_limit,
+        consumers: Mutex::new(Vec::new()),
+        peak: AtomicUsize::new(0),
+        accepted_pending: AtomicUsize::new(0),
+    })
 }
 
 impl fmt::Display for TrackingPool {
@@ -235,17 +388,67 @@ impl MemoryPool for TrackingPool {
         reservation: &MemoryReservation,
         additional: usize,
     ) -> datafusion_common::Result<()> {
-        self.inner.try_grow(reservation, additional)?;
-        self.peak
-            .fetch_max(self.inner.reserved(), Ordering::Relaxed);
-        Ok(())
+        let result = self.inner.try_grow(reservation, additional);
+        if result.is_ok() {
+            if reservation
+                .consumer()
+                .name()
+                .starts_with("PartitioningWriterPending")
+            {
+                self.accepted_pending.fetch_add(1, Ordering::SeqCst);
+            }
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+        }
+        result
     }
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }
-    fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
-        datafusion_execution::memory_pool::MemoryLimit::Finite(self.limit)
+    fn memory_limit(&self) -> MemoryLimit {
+        if self.report_limit {
+            MemoryLimit::Finite(self.limit)
+        } else {
+            MemoryLimit::Unknown
+        }
     }
+}
+
+async fn wait_for_pending_reservations(pool: &TrackingPool, count: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pool.accepted_pending.load(Ordering::SeqCst) < count {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("bucket never accepted expected batches");
+}
+
+struct Payload(Vec<u8>, Arc<()>);
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn watched_batch(start: i64, rows: usize, width: usize) -> (RecordBatch, Weak<()>) {
+    let payload = Payload(vec![b'x'; rows * width], Arc::new(()));
+    let marker = Arc::downgrade(&payload.1);
+    let strings = StringArray::new(
+        OffsetBuffer::from_lengths(std::iter::repeat_n(width, rows)),
+        Bytes::from_owner(payload).into(),
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(start..start + rows as i64)),
+            Arc::new(strings),
+        ],
+    )
+    .unwrap();
+    (batch, marker)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -254,12 +457,7 @@ async fn sorts_use_caller_supplied_memory_pool() {
     let config = pk_config(dir.path(), 4)
         .with_option("pool_size", "64MB")
         .build();
-    let pool = Arc::new(TrackingPool {
-        inner: GreedyMemoryPool::new(1024 * 1024 * 1024),
-        limit: 1024 * 1024 * 1024,
-        consumers: Mutex::new(Vec::new()),
-        peak: AtomicUsize::new(0),
-    });
+    let pool = tracking_pool(1024 * 1024 * 1024, true);
     let session = LakeSoulIOSession::try_new_with_memory_pool(
         config,
         Some(pool.clone() as Arc<dyn MemoryPool>),
