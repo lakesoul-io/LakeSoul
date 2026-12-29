@@ -50,10 +50,11 @@ Then:
 helm install lakesoul helm/lakesoul \
   --namespace lakesoul --create-namespace \
   --set metadata.existingSecret=lakesoul-metadata \
-  --set warehouse.existingSecret=lakesoul-warehouse \
-  --set image.repository=<registry>/lakesoul-k8s \
-  --set image.tag=<tag>
+  --set warehouse.existingSecret=lakesoul-warehouse
 ```
+
+The chart defaults to image `ghcr.io/lakesoul-io/lakesoul:latest`; override
+`image.repository` / `image.tag` for another build.
 
 Connect:
 
@@ -70,9 +71,7 @@ warehouse PVC, one worker, and the subscription runner:
 ```bash
 helm install lakesoul helm/lakesoul \
   --namespace lakesoul --create-namespace \
-  -f helm/lakesoul/values-dev.yaml \
-  --set image.repository=<registry>/lakesoul-k8s \
-  --set image.tag=<tag>
+  -f helm/lakesoul/values-dev.yaml
 ```
 
 This profile is for evaluation only: the database has no HA or backup, and the

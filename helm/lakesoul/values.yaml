@@ -10,10 +10,10 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  # Use the image built by `nix build .#image`. The chart never changes the
-  # tag for you; use an immutable digest or a release tag in production.
-  repository: lakesoul-k8s
-  tag: dev
+  # Published by .github/workflows/lakesoul-image.yml. The chart never changes
+  # the tag for you; use an immutable digest or a release tag in production.
+  repository: ghcr.io/lakesoul-io/lakesoul
+  tag: latest
   pullPolicy: IfNotPresent
   pullSecrets: []
 
