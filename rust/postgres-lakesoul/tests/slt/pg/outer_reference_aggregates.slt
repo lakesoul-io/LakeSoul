@@ -169,6 +169,17 @@ FROM ora_outer ORDER BY k NULLS LAST
 4 3
 NULL 0
 
+# FILTER reads o.c and the nested EXISTS reads o.k. Both rows match the
+# aggregate filter; EXISTS decides whether count sees a row.
+query II
+SELECT k, (SELECT count(x) FILTER (WHERE a = c)
+           FROM (VALUES (1,10),(2,20)) i(a,x)
+           WHERE EXISTS (SELECT 1 FROM (VALUES (1)) j(z) WHERE z = o.k))
+FROM (VALUES (1,2),(2,2)) o(k,c) ORDER BY k
+----
+1 1
+2 0
+
 # The nearest query with that name owns it.
 query I
 SELECT (SELECT (SELECT count(*) FILTER (WHERE o.k > 1) FROM ora_one)

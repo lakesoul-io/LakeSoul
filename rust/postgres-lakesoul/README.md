@@ -109,9 +109,9 @@ LAKESOUL_SLT_FILTER=queries.slt cargo -q test --profile test-fast -p postgres-la
   there is no automatic answer-update mode. Both legacy/v2 CI compatibility
   commands explicitly include `--test sqllogic`.
 
-The standalone normal corpus has 17 files and 355 SQL records (227 queries, 128
+The standalone normal corpus has 17 files and 356 SQL records (228 queries, 128
 statements). Distributed mode runs those same files plus the 11-record remote-write
-script (18 files, 366 records total). Records include expected errors, not just
+script (18 files, 367 records total). Records include expected errors, not just
 successful commands; enabling worker discovery alone is not accepted as remote
 execution evidence. `pg/semantic_boundaries.slt` distinguishes `ROWS`, `RANGE`
 and `GROUPS` using tied and gapped sort keys, and checks aggregate `FILTER` on

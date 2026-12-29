@@ -37,7 +37,7 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, Result, Spans};
@@ -68,7 +68,7 @@ impl AnalyzerRule for OuterReferenceAggregates {
             .clone()
             .transform_up_with_subqueries(|node| rewrite_node(node, &mut left_behind))?
             .data;
-        Ok(if has_stranded_value(&rewritten, &left_behind)? {
+        Ok(if has_stranded_value(&rewritten)? {
             plan
         } else {
             rewritten
@@ -98,6 +98,16 @@ fn reads_outer(aggregate: &Aggregate) -> bool {
     aggregate.aggr_expr.iter().any(Expr::contains_outer)
 }
 
+/// Scope for scalar subqueries in the expressions the rule rewrites.
+fn query_input(plan: &LogicalPlan) -> Option<&Arc<LogicalPlan>> {
+    match plan {
+        LogicalPlan::Projection(projection) => Some(&projection.input),
+        LogicalPlan::Filter(filter) => Some(&filter.input),
+        LogicalPlan::Aggregate(aggregate) => Some(&aggregate.input),
+        _ => None,
+    }
+}
+
 /// Replace the scalar subqueries in the expressions of one plan node. The node
 /// is returned unchanged when the result would not be valid at its place.
 ///
@@ -109,11 +119,8 @@ fn rewrite_node(
     plan: LogicalPlan,
     left_behind: &mut Vec<Expr>,
 ) -> Result<Transformed<LogicalPlan>> {
-    let input = match &plan {
-        LogicalPlan::Projection(projection) => &projection.input,
-        LogicalPlan::Filter(filter) => &filter.input,
-        LogicalPlan::Aggregate(aggregate) => &aggregate.input,
-        _ => return Ok(Transformed::no(plan)),
+    let Some(input) = query_input(&plan) else {
+        return Ok(Transformed::no(plan));
     };
     let from = from_schema(input);
     let mut query = EnclosingQuery {
@@ -162,16 +169,21 @@ fn rewrite_node(
 fn skips_query(expr: &Expr, from: &DFSchema) -> Result<bool> {
     Ok(subquery_outer_columns(expr)?
         .iter()
-        .any(|column| !has_field(from, column)))
+        .any(|(_, column)| !has_field(from, column)))
 }
 
-/// Whether one of the `left_behind` expressions still skips a query, because the
-/// queries around it could not take it over.
-fn has_stranded_value(plan: &LogicalPlan, left_behind: &[Expr]) -> Result<bool> {
+/// Check every subquery boundary, including predicates in the original input
+/// of a generated scalar subquery. Listing a reference on the scalar subquery
+/// does not let DataFusion decorrelate it across an intervening query.
+fn has_stranded_value(plan: &LogicalPlan) -> Result<bool> {
     let mut stranded = false;
     // EXISTS does not evaluate its SELECT list.
     let mut unread = Vec::new();
     plan.apply_with_subqueries(|node| {
+        let Some(input) = query_input(node) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        let from = from_schema(input);
         let is_unread = matches!(node, LogicalPlan::Projection(_))
             && unread.contains(&std::ptr::from_ref(node));
         node.apply_expressions(|expr| {
@@ -179,14 +191,14 @@ fn has_stranded_value(plan: &LogicalPlan, left_behind: &[Expr]) -> Result<bool> 
                 if let Expr::Exists(exists) = expr {
                     unread.push(Arc::as_ptr(&exists.subquery.subquery));
                 }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            if !is_unread && left_behind.contains(&expr.clone().unalias()) {
-                for input in node.inputs() {
-                    stranded |= skips_query(expr, from_schema(input))?;
+                if !is_unread && let Some(subquery) = subquery_of(expr) {
+                    stranded |= subquery.outer_ref_columns.iter().any(|reference| {
+                        matches!(reference, Expr::OuterReferenceColumn(_, column)
+                            if !has_field(from, column))
+                    });
                 }
-            }
-            Ok(TreeNodeRecursion::Continue)
+                Ok(TreeNodeRecursion::Continue)
+            })
         })?;
         Ok(if stranded {
             TreeNodeRecursion::Stop
@@ -274,7 +286,7 @@ fn columns_are_available(
         }
         let hidden = subquery_outer_columns(expr)?
             .iter()
-            .any(|column| has_field(from, column) && !has_field(input, column));
+            .any(|(_, column)| has_field(from, column) && !has_field(input, column));
         if hidden {
             return Ok(false);
         }
@@ -299,7 +311,7 @@ fn contains_subquery(expr: &Expr) -> Result<bool> {
 /// The columns that the subqueries in `expr` read from outside themselves.
 /// `Expr::contains_outer` and `LogicalPlan::all_out_ref_exprs` do not look into
 /// nested subqueries.
-fn subquery_outer_columns(expr: &Expr) -> Result<Vec<Column>> {
+fn subquery_outer_columns(expr: &Expr) -> Result<Vec<(FieldRef, Column)>> {
     let mut columns = Vec::new();
     expr.apply(|expr| {
         if let Some(subquery) = subquery_of(expr) {
@@ -312,18 +324,18 @@ fn subquery_outer_columns(expr: &Expr) -> Result<Vec<Column>> {
 
 /// The columns that the query `plan` reads from outside, at any depth. What a
 /// nested subquery reads belongs to the nearest query that has the column.
-fn outer_columns(plan: &LogicalPlan) -> Result<Vec<Column>> {
+fn outer_columns(plan: &LogicalPlan) -> Result<Vec<(FieldRef, Column)>> {
     let mut columns = Vec::new();
     let inputs = plan.inputs();
     plan.apply_expressions(|expr| {
         expr.apply(|expr| {
-            if let Expr::OuterReferenceColumn(_, column) = expr {
-                columns.push(column.clone());
+            if let Expr::OuterReferenceColumn(field, column) = expr {
+                columns.push((Arc::clone(field), column.clone()));
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
         let mut nested = subquery_outer_columns(expr)?;
-        nested.retain(|column| {
+        nested.retain(|(_, column)| {
             !inputs
                 .iter()
                 .any(|input| has_field(from_schema(input), column))
@@ -336,7 +348,7 @@ fn outer_columns(plan: &LogicalPlan) -> Result<Vec<Column>> {
         if let LogicalPlan::Join(join) = plan
             && is_lateral(input)
         {
-            below.retain(|column| !has_field(join.left.schema(), column));
+            below.retain(|(_, column)| !has_field(join.left.schema(), column));
         }
         columns.append(&mut below);
     }
@@ -381,13 +393,13 @@ impl EnclosingQuery<'_> {
             }
             self.aggregates.truncate(owned);
         }
-        Ok(refresh_outer_references(expr))
+        refresh_outer_references(expr)
     }
 
     fn lifted_value(&self, lifted: Lifted) -> Result<Expr> {
         let value = self.resolve(lifted.value)?;
         Ok(match lifted.rows {
-            Some(rows) => case_when(scalar_subquery(rows), value, None),
+            Some(rows) => case_when(scalar_subquery(rows)?, value, None),
             None => value,
         })
     }
@@ -448,7 +460,7 @@ impl EnclosingQuery<'_> {
         let from = from_schema(&select.input);
         if subquery_outer_columns(&value)?
             .iter()
-            .any(|column| has_field(from, column))
+            .any(|(_, column)| has_field(from, column))
         {
             return Ok(None);
         }
@@ -616,12 +628,27 @@ fn inner_aggregate(
     if unfiltered.contains_outer() {
         return Ok(None);
     }
+    // An EXISTS independent of the input rows gates the whole aggregate. Move
+    // it next to the scalar subquery so that its correlation is one level deep.
+    let mut from = Arc::clone(input);
+    if let LogicalPlan::Filter(filter) = input.as_ref()
+        && let Expr::Exists(exists) = &filter.predicate
+    {
+        let refs = outer_columns(&exists.subquery.subquery)?;
+        if !refs.is_empty() && refs.iter().all(|(_, col)| !has_field(input.schema(), col))
+        {
+            if !is_repeatable(&exists.subquery.subquery)? {
+                return Ok(None);
+            }
+            outer.push(filter.predicate.clone());
+            from = Arc::clone(&filter.input);
+        }
+    }
     let is_guarded = !outer.is_empty() || !mixed.is_empty();
     if is_guarded && !operands_cannot_fail(original, input.schema())? {
         return Ok(None);
     }
     function.params.filter = conjunction(local).map(Box::new);
-    let mut from = Arc::clone(input);
     if let Some(condition) = conjunction(mixed) {
         from = Arc::new(LogicalPlan::Filter(Filter::try_new(condition, from)?));
     }
@@ -749,15 +776,28 @@ fn scalar_aggregate(aggregate: Expr, from: Arc<LogicalPlan>) -> Result<Expr> {
     let aggregated = Aggregate::try_new(from, vec![], vec![aggregate])?;
     let select =
         Projection::try_new(vec![column], Arc::new(LogicalPlan::Aggregate(aggregated)))?;
-    Ok(scalar_subquery(LogicalPlan::Projection(select)))
+    scalar_subquery(LogicalPlan::Projection(select))
 }
 
-fn scalar_subquery(plan: LogicalPlan) -> Expr {
-    Expr::ScalarSubquery(Subquery {
-        outer_ref_columns: plan.all_out_ref_exprs(),
+/// Keep the original field (including its type) and first occurrence order,
+/// just like `all_out_ref_exprs`, but include references in nested subqueries.
+fn outer_reference_exprs(plan: &LogicalPlan) -> Result<Vec<Expr>> {
+    let mut refs = Vec::new();
+    for (field, column) in outer_columns(plan)? {
+        let expr = Expr::OuterReferenceColumn(field, column);
+        if !refs.contains(&expr) {
+            refs.push(expr);
+        }
+    }
+    Ok(refs)
+}
+
+fn scalar_subquery(plan: LogicalPlan) -> Result<Expr> {
+    Ok(Expr::ScalarSubquery(Subquery {
+        outer_ref_columns: outer_reference_exprs(&plan)?,
         subquery: Arc::new(plan),
         spans: Spans::new(),
-    })
+    }))
 }
 
 fn case_when(condition: Expr, value: Expr, otherwise: Option<Expr>) -> Expr {
@@ -783,20 +823,20 @@ fn one_row() -> Result<LogicalPlan> {
 
 /// Rewriting the plan of a subquery can remove its references to a query, which
 /// its expression lists separately.
-fn refresh_outer_references(mut expr: Expr) -> Transformed<Expr> {
+fn refresh_outer_references(mut expr: Expr) -> Result<Transformed<Expr>> {
     let subquery = match &mut expr {
         Expr::ScalarSubquery(subquery)
         | Expr::Exists(Exists { subquery, .. })
         | Expr::InSubquery(InSubquery { subquery, .. })
         | Expr::SetComparison(SetComparison { subquery, .. }) => subquery,
-        _ => return Transformed::no(expr),
+        _ => return Ok(Transformed::no(expr)),
     };
-    let outer_ref_columns = subquery.subquery.all_out_ref_exprs();
+    let outer_ref_columns = outer_reference_exprs(&subquery.subquery)?;
     if subquery.outer_ref_columns == outer_ref_columns {
-        return Transformed::no(expr);
+        return Ok(Transformed::no(expr));
     }
     subquery.outer_ref_columns = outer_ref_columns;
-    Transformed::yes(expr)
+    Ok(Transformed::yes(expr))
 }
 
 #[cfg(test)]
@@ -968,6 +1008,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn generated_and_refreshed_subqueries_keep_typed_outer_references() {
+        let (plan, _) = analyze(&format!(
+            "SELECT (SELECT count(x) FROM {INNER} WHERE a = o.c AND EXISTS \
+             (SELECT 1 FROM (VALUES (1)) j(z) WHERE z = o.k AND i.a = o.c)) \
+             FROM {OUTER}"
+        ));
+        let original = plan.expressions().remove(0).unalias();
+        let input = subquery_of(&original).unwrap();
+        let generated = scalar_subquery(input.subquery.as_ref().clone()).unwrap();
+        let refreshed = refresh_outer_references(original).unwrap().data;
+        for expr in [generated, refreshed] {
+            let refs = &subquery_of(&expr).unwrap().outer_ref_columns;
+            assert_eq!(refs.len(), 2);
+            for (reference, name) in refs.iter().zip(["c", "k"]) {
+                let Expr::OuterReferenceColumn(field, column) = reference else {
+                    panic!("expected a typed outer reference, got {reference}");
+                };
+                assert_eq!(column, &Column::new(Some("o"), name));
+                assert_eq!(field.data_type(), &DataType::Int64);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_filter_with_nested_outer_reference() {
+        let sql = "SELECT (SELECT count(x) FILTER (WHERE a = c) \
+                   FROM (VALUES (1,10),(2,20)) i(a,x) \
+                   WHERE EXISTS (SELECT 1 FROM (VALUES (1)) j(z) WHERE z = o.k)) \
+                   FROM (VALUES (1,2),(2,0)) o(k,c)";
+        assert_eq!(execute(sql), [vec![Some(0)], vec![Some(1)]]);
+
+        // Both rows match the FILTER. Only the first passes EXISTS.
+        let sql = "SELECT k, (SELECT count(x) FILTER (WHERE a = c) \
+                   FROM (VALUES (1,10),(2,20)) i(a,x) \
+                   WHERE EXISTS (SELECT 1 FROM (VALUES (1)) j(z) WHERE z = o.k)) \
+                   FROM (VALUES (1,2),(2,2)) o(k,c)";
+        assert_eq!(
+            execute(sql),
+            [vec![Some(1), Some(1)], vec![Some(2), Some(0)]]
+        );
+        assert_eq!(
+            execute(&sql.replace("WHERE EXISTS", "WHERE NOT EXISTS")),
+            [vec![Some(1), Some(0)], vec![Some(2), Some(1)]]
+        );
+    }
+
     /// References that stay within the subquery do not count as outer ones.
     #[test]
     fn references_inside_a_subquery_keep_their_scope() {
@@ -1078,6 +1165,12 @@ mod tests {
             format!(
                 "SELECT (SELECT count(x) FILTER (WHERE a = k AND x * 2 > 1) \
                  FROM {INNER}) FROM {OUTER}"
+            ),
+            // The nested predicate needs both levels and cannot become an outer guard.
+            format!(
+                "SELECT (SELECT count(x) FILTER (WHERE a = c) FROM {INNER} \
+                 WHERE EXISTS (SELECT 1 FROM (VALUES (1)) j(z) WHERE z = o.k AND z = i.a)) \
+                 FROM {OUTER}"
             ),
             // The inner result depends on two queries, so neither can take it over.
             format!(
