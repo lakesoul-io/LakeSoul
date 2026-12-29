@@ -505,8 +505,7 @@ jobs:
         with:
           name: lakesoul-native-linux-x86-64
           path: rust/target/release
-      - name: Install PostgreSQL client
-        run: sudo apt-get update -q && sudo apt-get install -y postgresql-client
+      - uses: ./.github/actions/setup-postgres-client
       - name: Initialize metadata database
         run: ./script/meta_init_for_local_test.sh -j 2
       - name: Install protoc
@@ -660,14 +659,13 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - name: Install PostgreSQL client
-        run: sudo apt-get update -q && sudo apt-get install -y postgresql-client
-      - name: Test v3 migration and backup recovery
+      - uses: ./.github/actions/setup-postgres-client
+      - name: Test v4.0 migration and backup recovery
         env:
           PGHOST: 127.0.0.1
           PGPORT: "5432"
           PGUSER: lakesoul_test
-          LAKESOUL_MIGRATION_BASELINE: v3.0.0
+          LAKESOUL_MIGRATION_BASELINE: v4.0.0
         run: script/test_release_metadata.sh
 
   publish-maven-central:

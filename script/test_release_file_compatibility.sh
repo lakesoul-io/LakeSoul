@@ -10,7 +10,7 @@ set -euo pipefail
 : "${CURRENT_PYTHON:?Set CURRENT_PYTHON to the current LakeSoul Python environment}"
 
 legacy_spark_sha256="429a1856d47c5c912a5f793072aa7ecfa5631cfcb1d6bea24bbe698fcc267c60"
-baseline_tag="${LAKESOUL_MIGRATION_BASELINE:-v3.0.0}"
+baseline_tag="${LAKESOUL_MIGRATION_BASELINE:-v4.0.0}"
 host="${PGHOST:-127.0.0.1}"
 port="${PGPORT:-5432}"
 user="${PGUSER:-lakesoul_test}"
@@ -38,9 +38,9 @@ rm -rf "$storage_dir"
 mkdir -p "$storage_dir"
 dropdb "${connection[@]}" --if-exists "$database"
 createdb "${connection[@]}" "$database"
-git show "$baseline_tag:script/meta_init.sql" > "$output_dir/v3-meta-init.sql"
+git show "$baseline_tag:script/meta_init.sql" > "$output_dir/baseline-meta-init.sql"
 psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$database" \
-  -f "$output_dir/v3-meta-init.sql" >/dev/null
+  -f "$output_dir/baseline-meta-init.sql" >/dev/null
 
 legacy_java_options="-Djava.io.tmpdir=$output_dir/java-legacy"
 

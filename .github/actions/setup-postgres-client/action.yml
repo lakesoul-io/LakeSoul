@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: "Setup PostgreSQL client"
+description: "Install a PostgreSQL client matching the service container major version"
+inputs:
+  version:
+    description: "PostgreSQL client major version"
+    default: "18"
+runs:
+  using: "composite"
+  steps:
+    - name: Install PostgreSQL client
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        VERSION="${{ inputs.version }}"
+        if pg_dump --version 2>/dev/null | grep -qE "\s${VERSION}(\.[0-9]+)?(\s|$)"; then
+          echo "PostgreSQL ${VERSION} client is already installed"
+          exit 0
+        fi
+
+        sudo install -d /usr/share/postgresql-common/pgdg
+        sudo curl -fsSL --retry 5 --retry-delay 5 --retry-max-time 180 \
+          --retry-all-errors --connect-timeout 15 \
+          -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+          https://www.postgresql.org/media/keys/ACCC4CF8.asc
+
+        . /etc/os-release
+        echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+          | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+        sudo apt-get update -q
+        sudo apt-get install -y "postgresql-client-${VERSION}"
+        for binary in psql pg_dump pg_restore; do
+          if [ -x "/usr/lib/postgresql/${VERSION}/bin/${binary}" ]; then
+            sudo ln -sfn "/usr/lib/postgresql/${VERSION}/bin/${binary}" "/usr/local/bin/${binary}"
+          fi
+        done
+        pg_dump --version
+        pg_restore --version
+        psql --version
