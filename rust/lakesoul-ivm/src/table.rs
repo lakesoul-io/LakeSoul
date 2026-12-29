@@ -16,6 +16,7 @@
 //! the join key while merging on the full row identity.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
 
@@ -65,6 +66,11 @@ const LOOKUP_SOURCE_CACHE_CAPACITY: usize = 256;
 struct CachedLookupSource {
     template: Arc<lakesoul_io::pk_locator::LookupSourceTemplate>,
     config: LakeSoulIOConfig,
+    /// Index-cache files whose mmap handles the template retains.  The
+    /// template is invalidated when any of them leaves the shared index disk
+    /// cache, because the cache unlinks evicted files and the mapping would
+    /// otherwise keep their storage alive.
+    index_paths: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -103,10 +109,35 @@ impl LookupSourceCache {
         self.order.push_back(key.clone());
         self.entries.insert(key, value);
     }
+
+    /// Drop cached templates that retain an mmap handle to `path`.
+    fn invalidate_index_path(&mut self, path: &Path) {
+        let before = self.entries.len();
+        self.entries.retain(|_, cached| {
+            !cached
+                .index_paths
+                .iter()
+                .any(|cached_path| cached_path.as_path() == path)
+        });
+        if self.entries.len() == before {
+            return;
+        }
+        let entries = &self.entries;
+        self.order.retain(|key| entries.contains_key(key));
+    }
 }
 
-static LOOKUP_SOURCE_CACHE: LazyLock<Mutex<LookupSourceCache>> =
-    LazyLock::new(|| Mutex::new(LookupSourceCache::default()));
+fn on_index_evicted(path: &Path) {
+    lookup_source_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .invalidate_index_path(path);
+}
+
+static LOOKUP_SOURCE_CACHE: LazyLock<Mutex<LookupSourceCache>> = LazyLock::new(|| {
+    lakesoul_vector::index_disk::subscribe_eviction(on_index_evicted);
+    Mutex::new(LookupSourceCache::default())
+});
 
 fn lookup_source_cache() -> &'static Mutex<LookupSourceCache> {
     &LOOKUP_SOURCE_CACHE
@@ -1928,6 +1959,7 @@ impl IvmTable {
         };
         let config = session.io_config().clone();
         let template = Arc::new(source.into_template());
+        let index_paths = template.cached_index_paths();
         let result = (
             template.instantiate(Arc::clone(&memory_pool)),
             config.clone(),
@@ -1936,7 +1968,21 @@ impl IvmTable {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.reset_if_generation_changed(generation);
-        cache.insert(cache_key, CachedLookupSource { template, config });
+        // An eviction can race with template construction before this entry is
+        // visible to the eviction listener.  Only cache the template while all
+        // of its index files are still resident; the returned source keeps its
+        // own handles alive until the caller drops it.
+        let index_cache = lakesoul_vector::index_disk::global();
+        if index_paths.iter().all(|path| index_cache.is_resident(path)) {
+            cache.insert(
+                cache_key,
+                CachedLookupSource {
+                    template,
+                    config,
+                    index_paths,
+                },
+            );
+        }
         Ok(Some(result))
     }
 
@@ -3153,6 +3199,24 @@ mod lookup_source_cache_tests {
     use super::*;
     use datafusion::execution::memory_pool::UnboundedMemoryPool;
 
+    static CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn enable_cache_env() {
+        static CACHE_ENV: std::sync::Once = std::sync::Once::new();
+        CACHE_ENV.call_once(|| {
+            let cache_dir = std::env::temp_dir().join(format!(
+                "lakesoul-ivm-lookup-cache-test-{}",
+                std::process::id()
+            ));
+            // SAFETY: set once before the first locator/cache use in this
+            // test process.
+            unsafe {
+                std::env::set_var("LAKESOUL_CACHE", "1");
+                std::env::set_var("LAKESOUL_CACHE_PATH", cache_dir);
+            }
+        });
+    }
+
     fn test_table(dir: &std::path::Path) -> IvmTable {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -3187,19 +3251,8 @@ mod lookup_source_cache_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lookup_template_cache_invalidates_when_config_is_replaced() {
-        static CACHE_ENV: std::sync::Once = std::sync::Once::new();
-        CACHE_ENV.call_once(|| {
-            let cache_dir = std::env::temp_dir().join(format!(
-                "lakesoul-ivm-lookup-cache-test-{}",
-                std::process::id()
-            ));
-            // SAFETY: set once before the first locator/cache use in this
-            // test process.
-            unsafe {
-                std::env::set_var("LAKESOUL_CACHE", "1");
-                std::env::set_var("LAKESOUL_CACHE_PATH", cache_dir);
-            }
-        });
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        enable_cache_env();
         crate::config::install(config_with_endpoint("http://marker-a"));
         let dir = tempfile::tempdir().unwrap();
         let table = test_table(dir.path());
@@ -3249,6 +3302,103 @@ mod lookup_source_cache_tests {
             Some("http://marker-b"),
             "a replaced runtime configuration must not reuse old lookup templates"
         );
+        crate::config::install(crate::config::IvmRuntimeConfig::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lookup_template_cache_drops_templates_when_index_is_evicted() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        enable_cache_env();
+        crate::config::install(crate::config::IvmRuntimeConfig::default());
+        let dir = tempfile::tempdir().unwrap();
+        let table_a = test_table(dir.path());
+        let mut table_b = test_table(dir.path());
+        table_b.table_id = format!("lookup-cache-b-{}", uuid::Uuid::new_v4());
+        table_b.table_path =
+            format!("file://{}/lookup_cache_test_b", dir.path().display());
+        let batch = RecordBatch::try_new(
+            table_a.schema.clone(),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as _,
+                Arc::new(arrow::array::Int64Array::from(vec![10, 20, 30])) as _,
+            ],
+        )
+        .unwrap();
+        let files_a = table_a.write_batch(batch.clone()).await.unwrap();
+        let files_b = table_b.write_batch(batch).await.unwrap();
+        let group = |files: &[DataFileInfo]| PartitionFiles {
+            partition_desc: files[0].partition_desc.clone(),
+            files: vec![files[0].path.clone()],
+            total_bytes: 0,
+        };
+        let columns = vec!["id".to_string()];
+        let types = vec![DataType::Int64];
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let _ = table_a
+            .open_lookup_source(&group(&files_a), &columns, &types, Arc::clone(&pool))
+            .await
+            .unwrap()
+            .expect("lookup source a opens");
+        let _ = table_b
+            .open_lookup_source(&group(&files_b), &columns, &types, Arc::clone(&pool))
+            .await
+            .unwrap()
+            .expect("lookup source b opens");
+
+        let (key_a, key_b, path_a, path_b) = {
+            let cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut key_a = None;
+            let mut key_b = None;
+            let mut path_a = None;
+            let mut path_b = None;
+            for (key, cached) in &cache.entries {
+                if key.contains(&table_a.table_id) {
+                    assert_eq!(cached.index_paths.len(), 1);
+                    key_a = Some(key.clone());
+                    path_a = Some(cached.index_paths[0].clone());
+                } else if key.contains(&table_b.table_id) {
+                    assert_eq!(cached.index_paths.len(), 1);
+                    key_b = Some(key.clone());
+                    path_b = Some(cached.index_paths[0].clone());
+                }
+            }
+            (
+                key_a.expect("table a template is cached"),
+                key_b.expect("table b template is cached"),
+                path_a.unwrap(),
+                path_b.unwrap(),
+            )
+        };
+        assert_ne!(path_a, path_b);
+        assert!(
+            lakesoul_vector::index_disk::global().is_resident(&path_a),
+            "the template's index entry must be resident in the disk cache"
+        );
+
+        lakesoul_vector::index_disk::global().invalidate(&path_a);
+        {
+            let cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                !cache.entries.contains_key(&key_a),
+                "an evicted index entry must drop the cached template"
+            );
+            assert!(
+                cache.entries.contains_key(&key_b),
+                "an unrelated template must stay cached"
+            );
+        }
+        assert!(!lakesoul_vector::index_disk::global().is_resident(&path_a));
+        assert!(lakesoul_vector::index_disk::global().is_resident(&path_b));
+        // The dropped template can be reopened and rebuilds its index.
+        let _ = table_a
+            .open_lookup_source(&group(&files_a), &columns, &types, pool)
+            .await
+            .unwrap()
+            .expect("lookup source a reopens");
         crate::config::install(crate::config::IvmRuntimeConfig::default());
     }
 }
