@@ -79,6 +79,63 @@ This profile is for evaluation only: the database has no HA or backup, and the
 warehouse PVC is single-node (`ReadWriteOnce`). For more than one node use S3 or
 a ReadWriteMany storage class and set `worker.replicas` accordingly.
 
+## Worker size profiles
+
+Set `worker.profile` to switch resources, runtime threads, execution budgets,
+and task-admission limits together:
+
+```bash
+helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g
+```
+
+| Profile | CPU / Memory | `worker-threads` | `memory-limit` | `vortex-decode-budget` | `soft` | `hard` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `4c8g` | 4C / 8Gi | 4 | 4Gi | 1Gi | 16 | 32 |
+| `8c16g` | 8C / 16Gi | 8 | 8Gi | 2Gi | 32 | 64 |
+| `16c32g` | 16C / 32Gi | 16 | 16Gi | 4Gi | 64 | 128 |
+
+Worker Profiles provide default resource and admission settings based on CPU
+and memory size. The presets use Guaranteed resources (`requests == limits`) and
+derive the values as `worker_threads = CPU`, `memory_limit = Memory * 50%`,
+`vortex_decode_budget = Memory * 12.5%`, `soft = CPU * 4`, and
+`hard = CPU * 8`. Admission thresholds are empirical initial values; actual
+capacity depends on query complexity, data distribution, and storage
+performance, so adjust them from production monitoring. The `4c8g` preset is
+the initial reference; validate larger sizes on the target nodes.
+
+Queue policy is global under `worker.admission`, not part of each profile:
+`queueSize` and `waitTimeoutSecs` default to `128` and `60` when a profile is
+selected. When no profile is selected and those fields are left unset, the
+chart emits no admission CLI flags, preserving the worker defaults
+(`queueSize=256`, `waitTimeoutSecs=60`) and existing `extraEnv`/`extraArgs`:
+
+```bash
+helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g \
+  --set worker.admission.queueSize=256 \
+  --set worker.admission.waitTimeoutSecs=120
+```
+
+Use `worker.overrides` for partial overrides after profile selection; the
+override map is deep-merged over the selected profile and global admission
+settings (or over explicit `worker.*` fields when `worker.profile` is empty)
+and validated before rendering, including the soft/hard relation:
+
+```bash
+helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g \
+  --set worker.overrides.admission.softMaxActiveTasks=20
+```
+
+Precedence is `worker.overrides > workerProfiles[worker.profile] / global
+worker.admission > worker defaults`. Leave `worker.profile` empty to configure
+`worker.resources`, `worker.threads`, and `worker.execution` explicitly; set
+`worker.admission.queueSize` / `waitTimeoutSecs` only when overriding the
+worker's own defaults or environment configuration. Overriding resources can
+break the Guaranteed and profile sizing assumptions, so revalidate memory and
+admission limits after such changes.
+
 ## Subscription modes
 
 | `subscriptions.mode` | Behaviour |

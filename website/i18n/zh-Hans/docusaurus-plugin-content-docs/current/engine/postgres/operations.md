@@ -121,6 +121,53 @@ lakesoul worker \
 
 命令行参数优先于同名配置的环境变量。前三项均为非负整数。只设硬上限时，请显式把软上限设为 0，否则默认软上限 32 仍然生效。两个上限都设为 0 可关闭任务数限制，worker 仍然监控内存。
 
+#### Helm worker profile
+
+Helm chart 提供 `workerProfiles` 预设，通过 `worker.profile` 选择：
+
+```bash
+helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g
+```
+
+| Profile | 资源 | 线程 | 内存上限 | Vortex 预算 | Soft | Hard |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `4c8g` | 4C / 8Gi | 4 | 4Gi | 1Gi | 16 | 32 |
+| `8c16g` | 8C / 16Gi | 8 | 8Gi | 2Gi | 32 | 64 |
+| `16c32g` | 16C / 32Gi | 16 | 16Gi | 4Gi | 64 | 128 |
+
+Worker Profile 提供基于 CPU 和内存规格的默认资源配置。预设使用
+Guaranteed 资源（`requests == limits`），并按 `soft = CPU * 4`、
+`hard = CPU * 8`、`memory_limit = Memory * 50%`、
+`vortex_decode_budget = Memory * 12.5%` 计算。任务准入阈值为经验初始值，
+实际承载能力受查询复杂度、数据分布和存储性能影响，建议根据生产环境监控
+结果进行调整。`4c8g` 为初始参考预设；更大规格请在目标节点验证。
+排队策略由全局 `worker.admission` 管理：选择 profile 时，
+`queueSize` 和 `waitTimeoutSecs` 默认分别为 `128` 和 `60`。未选择 profile
+且这两个字段未设置时，不会下发 admission CLI 参数，保留 Worker 默认值
+（`256`/`60`）以及已有的 `extraEnv`/`extraArgs` 配置：
+
+```bash
+helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g \
+  --set worker.admission.queueSize=256 \
+  --set worker.admission.waitTimeoutSecs=120
+```
+
+选择 profile 后如需覆盖单项字段，使用 `worker.overrides`；它会在 profile
+和全局 admission 配置（或显式 `worker.*` 回落值）之上深合并，并在渲染前校验：
+
+```bash
+helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g \
+  --set worker.overrides.admission.softMaxActiveTasks=20
+```
+
+优先级为 `worker.overrides > workerProfiles[worker.profile] / 全局 worker.admission > Worker 默认值`。
+`worker.profile` 为空时，使用显式的 `worker.resources`、`worker.threads` 和
+`worker.execution` 配置。覆盖资源会破坏 Guaranteed 和 profile 规格假设，
+修改后需要重新验证内存和准入限制。
+
 #### 怎样计算并发量
 
 每个 worker 独立计数。一个查询可跨多个阶段，每个阶段都可能在同一 worker 上运行多个任务。同一任务（`TaskKey`）的多个分区流共用一个名额。调节 `--worker-threads` 会改变运行时线程数，调节 coordinator 的 `--distributed-max-tasks-per-stage` 会改变单阶段计划任务数。两者都不能直接限定多条 SQL 的总并发任务数。

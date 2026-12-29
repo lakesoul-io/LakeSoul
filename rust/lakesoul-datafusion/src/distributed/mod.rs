@@ -86,8 +86,8 @@ pub(crate) mod vector_batch_codec;
 pub mod worker;
 
 pub use datafusion_distributed::{
-    MemoryMonitorConfig, MemoryPressureState, MemorySnapshot, MemoryStatusMonitor,
-    WorkerAdmissionConfig, WorkerAdmissionController,
+    AdmissionStats, MemoryMonitorConfig, MemoryPressureState, MemorySnapshot,
+    MemoryStatusMonitor, Worker, WorkerAdmissionConfig, WorkerAdmissionController,
 };
 pub use planner::LakeSoulDistributedQueryPlanner;
 pub use resolver::{
@@ -138,7 +138,7 @@ pub const DISTRIBUTED_PROTOCOL_VERSION: &str = "lakesoul-distributed/2";
 pub use worker::set_ivm_worker_options;
 pub use worker::{
     LakeSoulWorkerOptions, LakeSoulWorkerSessionBuilder, lakesoul_worker,
-    spawn_lakesoul_worker,
+    serve_lakesoul_worker, spawn_lakesoul_worker,
 };
 
 #[derive(Debug, Clone)]

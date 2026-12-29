@@ -5962,6 +5962,8 @@ dependencies = [
  "lakesoul-common",
  "lakesoul-datafusion",
  "lakesoul-observability",
+ "metrics",
+ "metrics-exporter-prometheus",
  "tokio",
  "tracing",
  "tracing-subscriber",

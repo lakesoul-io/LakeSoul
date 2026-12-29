@@ -231,6 +231,17 @@ pub async fn spawn_lakesoul_worker(
     listener: tokio::net::TcpListener,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let worker = lakesoul_worker(options)?;
+    serve_lakesoul_worker(worker, listener).await
+}
+
+/// Serve an already-built LakeSoul worker gRPC server on `listener`.
+///
+/// The standalone worker uses this entry point to keep a handle for publishing
+/// admission metrics while the server is running.
+pub async fn serve_lakesoul_worker(
+    worker: Worker,
+    listener: tokio::net::TcpListener,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     tonic::transport::Server::builder()
         // Parents each task that arrives with a `traceparent` to the

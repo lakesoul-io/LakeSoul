@@ -150,6 +150,57 @@ integers. For a hard limit only, explicitly set the soft limit to zero or its
 default of 32 will still apply. Setting both limits to zero disables task
 count limits and leaves worker memory monitoring enabled.
 
+#### Helm worker profiles
+
+The Helm chart provides `workerProfiles` presets selected by `worker.profile`:
+
+```bash
+helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g
+```
+
+| Profile | Resources | Threads | Memory limit | Vortex budget | Soft | Hard |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `4c8g` | 4C / 8Gi | 4 | 4Gi | 1Gi | 16 | 32 |
+| `8c16g` | 8C / 16Gi | 8 | 8Gi | 2Gi | 32 | 64 |
+| `16c32g` | 16C / 32Gi | 16 | 16Gi | 4Gi | 64 | 128 |
+
+Worker Profiles provide default resource and admission settings based on CPU
+and memory size. The presets use Guaranteed resources (`requests == limits`) and
+follow `soft = CPU * 4`, `hard = CPU * 8`, `memory_limit = Memory * 50%`, and
+`vortex_decode_budget = Memory * 12.5%`. Admission thresholds are empirical
+initial values; actual capacity depends on query complexity, data distribution,
+and storage performance, so adjust them from production monitoring. The `4c8g`
+preset is the initial reference; validate larger sizes on the target nodes.
+Queue policy is global under `worker.admission`: `queueSize` and
+`waitTimeoutSecs` default to `128` and `60` when a profile is selected. When no
+profile is selected and those fields are unset, no admission CLI flags are
+emitted, preserving the worker defaults (`256`/`60`) and existing
+`extraEnv`/`extraArgs` configuration:
+
+```bash
+helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g \
+  --set worker.admission.queueSize=256 \
+  --set worker.admission.waitTimeoutSecs=120
+```
+
+Use `worker.overrides` for partial overrides after profile selection; the
+override map is deep-merged over the selected profile and global admission
+settings (or explicit `worker.*` fallback) and validated before rendering:
+
+```bash
+helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+  --set worker.profile=4c8g \
+  --set worker.overrides.admission.softMaxActiveTasks=20
+```
+
+Precedence is `worker.overrides > workerProfiles[worker.profile] / global
+worker.admission > worker defaults`. When `worker.profile` is empty, set the
+explicit `worker.resources`, `worker.threads`, and `worker.execution` values
+instead. Overriding resources can break the Guaranteed and profile sizing
+assumptions; revalidate after such changes.
+
 #### How tasks are counted
 
 Each worker counts independently. One query can run several stages with
