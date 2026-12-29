@@ -4,12 +4,10 @@
 
 name: All-in-One Image
 
-# Daily schedules and manual dispatches on non-release refs build development
-# images. Release branches and release tags build versioned images.
+# Daily schedules and manual dispatches build development images. Only release
+# tags build versioned images.
 on:
   push:
-    branches:
-      - "release/**"
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
   schedule:
@@ -65,19 +63,15 @@ jobs:
           SHORT_SHA="$(git rev-parse --short=7 HEAD)"
           RELEASE=false
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            RELEASE=true
-          elif [[ "${GITHUB_REF_TYPE}" == "branch" && "${GITHUB_REF_NAME}" == release/* ]]; then
-            RELEASE=true
-          fi
-          if [[ "${RELEASE}" == "true" ]]; then
             if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "Release builds require a final X.Y.Z version, got ${VERSION}" >&2
               exit 1
             fi
-            if [[ "${GITHUB_REF_TYPE}" == "tag" && "v${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            if [[ "v${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
               echo "Cargo.toml version ${VERSION} does not match release tag ${GITHUB_REF_NAME}" >&2
               exit 1
             fi
+            RELEASE=true
           fi
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lakesoul-all-in-one"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
