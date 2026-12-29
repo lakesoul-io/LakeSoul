@@ -2906,7 +2906,15 @@ impl IvmRuntime {
             // the current source and the MV is rewritten wholesale.
             let keyed = !view.source.primary_keys.is_empty();
             let context = refresh_session();
-            context.register_table("src", Arc::new(self.table_provider(&view.source)))?;
+            let src = if keyed {
+                self.current_table_frame(&context, &view.source)?
+            } else {
+                // Signed aggregation over an unkeyed CDC source needs the raw
+                // retraction markers; a logical read drops them.
+                let groups = view.source.current_groups(&self.client).await?;
+                self.groups_table_frame(&context, &view.source, groups)?
+            };
+            context.register_table("src", src.into_view())?;
             view.mv.truncate(&self.client).await?;
             let sql = sum_count_rebuild_sql(view, keyed, epoch);
             let frame = context.sql(&sql).await?;

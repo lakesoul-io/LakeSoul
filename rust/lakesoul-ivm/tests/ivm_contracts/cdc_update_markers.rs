@@ -459,6 +459,87 @@ async fn mv_average(runtime: &IvmRuntime, mv: &IvmTable) -> f64 {
         .value(0)
 }
 
+/// A global SUM/COUNT/AVG over an unkeyed append-only CDC source must read the
+/// raw retraction markers on refresh, not a merge-on-read view that hides them.
+#[test_log::test(tokio::test)]
+async fn global_sum_count_avg_honors_append_only_delete_markers() {
+    fn unkeyed_cdc_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Utf8, false),
+            Field::new("amount", DataType::Int64, false),
+            Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+        ]))
+    }
+
+    fn unkeyed_cdc_batch(rows: &[(&str, i64, &str)]) -> RecordBatch {
+        RecordBatch::try_new(
+            unkeyed_cdc_schema(),
+            vec![
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+            ],
+        )
+        .unwrap()
+    }
+
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let source = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_cdc_global_src_{suffix}"),
+                table_path(&dir, "src"),
+                unkeyed_cdc_schema(),
+            )
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv = runtime
+        .create_table(IvmTableOptions::new(
+            format!("ivm_cdc_global_mv_{suffix}"),
+            table_path(&dir, "mv"),
+            avg_mv_schema_for(&source.schema, &[], "amount").unwrap(),
+        ))
+        .await
+        .unwrap();
+    let view = SumCountView::new_with_group_keys(
+        format!("cdc_global_{suffix}"),
+        source.clone(),
+        mv.clone(),
+        Vec::new(),
+        Some("amount".to_string()),
+    )
+    .with_average();
+
+    source
+        .append_batch(
+            runtime.client(),
+            unkeyed_cdc_batch(&[("a", 10, "insert"), ("a", 2, "insert")]),
+        )
+        .await
+        .unwrap();
+    runtime.refresh_sum_count(&view).await.unwrap().unwrap();
+    assert_eq!(mv_average(&runtime, &mv).await, 6.0);
+
+    source
+        .append_batch(runtime.client(), unkeyed_cdc_batch(&[("a", 2, "delete")]))
+        .await
+        .unwrap();
+    runtime.refresh_sum_count(&view).await.unwrap().unwrap();
+    assert_eq!(
+        mv_average(&runtime, &mv).await,
+        10.0,
+        "the delete marker must retract the matching amount, not leave both inserts"
+    );
+
+    runtime.rebuild_sum_count(&view).await.unwrap();
+    assert_eq!(mv_average(&runtime, &mv).await, 10.0);
+}
+
 #[test_log::test(tokio::test)]
 async fn keyed_update_folds_and_delete_retracts() {
     let runtime = IvmRuntime::from_env().await.unwrap();
