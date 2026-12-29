@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-baseline_tag="${LAKESOUL_MIGRATION_BASELINE:-v3.0.0}"
+baseline_tag="${LAKESOUL_MIGRATION_BASELINE:-v4.0.0}"
 host="${PGHOST:-127.0.0.1}"
 port="${PGPORT:-5432}"
 user="${PGUSER:-lakesoul_test}"
