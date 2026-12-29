@@ -20,7 +20,7 @@ on compaction/cleanup not converging.  CI invokes it from
     E2E_HOLD_SECONDS=12 E2E_RESET_META=1 \
     E2E_ARTIFACT_DIR=<dir> E2E_S3_PREFIX=<prefix> \
     PYTHONPATH="$PWD/python/src" python/.venv/bin/python \
-        script/ci/text_compaction_concurrent_e2e.py
+        script/ci/unified_index_maintenance_concurrent_e2e.py
 
 Artifacts are ``unified.log``, ``worker.log`` and ``maintenance.log`` under
 ``E2E_ARTIFACT_DIR``; credentials and bucket come from ``RUSTFS_*`` /
@@ -281,7 +281,7 @@ def wait_fast_until(
 
 
 def run(catalog):
-    table = "text_compaction_concurrent_e2e"
+    table = "unified_index_maintenance_concurrent_e2e"
     schema = base.pa.schema(
         [
             base.pa.field("id", base.pa.int64(), nullable=False),
@@ -621,7 +621,8 @@ def check_connection_errors() -> None:
 def main():
     if len(sys.argv) != 1:
         raise SystemExit(
-            "usage: text_compaction_concurrent_e2e.py (no positional arguments)"
+            "usage: unified_index_maintenance_concurrent_e2e.py "
+            "(no positional arguments)"
         )
     log(
         f"start concurrent run={base.RUN_ID} artifact={RUNDIR} warehouse={rc.WAREHOUSE}"

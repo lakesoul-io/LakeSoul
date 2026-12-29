@@ -19,10 +19,10 @@ Two scenarios mirror :mod:`text_compaction_e2e` for vector-indexed tables:
 
 The generic process/PostgreSQL/S3 plumbing is shared with
 :mod:`text_compaction_e2e`; vector proof, generation, segment and exact-query
-assertions live here.  This script is a local process-level scenario (like the
-companion text scripts); it is not wired into `.github/workflows`.  Vector
-index maintenance/consolidation/GC behaviour is also covered by the Rust
-contract tests run by CI.
+assertions live here.  This script is wired into
+`.github/workflows/rust-compaction-clean-e2e.yml`; vector index
+maintenance/consolidation/GC behaviour is also covered by the Rust contract
+tests run by CI.
 
 Run either from the repository root with the Python package on ``PYTHONPATH``::
 

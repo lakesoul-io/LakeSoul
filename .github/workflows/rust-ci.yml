@@ -9,6 +9,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust-ci.yml"
+      - ".github/actions/**"
     branches:
       - "main"
   pull_request:
@@ -17,6 +18,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust-ci.yml"
+      - ".github/actions/**"
     branches:
       - "main"
       - "release/**"
@@ -141,7 +143,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> rust/target"
-          shared-key: "host-testfast-v2"
+          shared-key: "host-testfast-v4"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install requirement
         uses: ConorMacBride/install-package@v1
@@ -182,7 +184,10 @@ jobs:
           read -r -a test_args <<< "$TEST_ARGS"
           cargo test --profile test-fast "${test_args[@]}" --lib --bins \
             --test io_contracts --test datafusion_contracts --test metadata_contracts \
-            --test vector_contracts --jobs 4 -- --test-threads=4
+            --test vector_contracts --test text_split_e2e \
+            --test gateway_test --test search_test --test vector_test \
+            --test dynamic_index_test --test pagination_test \
+            --jobs 4 -- --test-threads=4
       # sqllogic runs both wire protocols locally and with two real Flight workers.
       - name: PostgreSQL SQL compatibility (legacy merge)
         if: matrix.suite == 'legacy'
@@ -206,7 +211,10 @@ jobs:
           read -r -a test_args <<< "$TEST_ARGS"
           cargo test --profile test-fast "${test_args[@]}" --lib --bins \
             --test io_contracts --test datafusion_contracts --test metadata_contracts \
-            --test vector_contracts --jobs 4 -- --test-threads=4
+            --test vector_contracts --test text_split_e2e \
+            --test gateway_test --test search_test --test vector_test \
+            --test dynamic_index_test --test pagination_test \
+            --jobs 4 -- --test-threads=4
       - name: PostgreSQL SQL compatibility (v2 merge)
         if: matrix.suite == 'v2'
         env:
