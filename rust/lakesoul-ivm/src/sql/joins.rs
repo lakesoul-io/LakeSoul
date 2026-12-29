@@ -402,7 +402,7 @@ pub(super) fn analyze_join(
                     .iter()
                     .all(|key| effective_right_keys.contains(key));
             let mut payloads = payloads;
-            let mut residual_pair_filters = Vec::new();
+            let mut cross_residuals = Vec::new();
             for residual in &residual_filters {
                 let (uses_left, uses_right) =
                     expression_sides(residual, left_alias, right_alias, left, right)?;
@@ -416,7 +416,7 @@ pub(super) fn analyze_join(
                     }
                     continue;
                 }
-                residual_pair_filters.push(render_residual_pair_filter(
+                materialize_residual_pair_columns(
                     residual,
                     left_alias,
                     right_alias,
@@ -426,7 +426,8 @@ pub(super) fn analyze_join(
                     effective_right_keys,
                     &key_exprs,
                     &mut payloads,
-                )?);
+                )?;
+                cross_residuals.push(residual.clone());
             }
             let synthetic = if payloads.left_count > 0
                 && payloads.right_count == 0
@@ -467,7 +468,7 @@ pub(super) fn analyze_join(
             // columns under their select names.  A non-equality condition over
             // a column the select list does not carry materializes that column
             // as a hidden payload too, so the pair filter can compare it.
-            let compact = residual_pair_filters.is_empty()
+            let compact = cross_residuals.is_empty()
                 && payloads.left_count == 1
                 && payloads.right_count == 1
                 && conditions.iter().all(|condition| {
@@ -554,7 +555,19 @@ pub(super) fn analyze_join(
                     )? {
                         pair_filters.push(conditions_filter);
                     }
-                    pair_filters.extend(residual_pair_filters);
+                    for residual in &cross_residuals {
+                        pair_filters.push(render_residual_pair_filter(
+                            residual,
+                            left_alias,
+                            right_alias,
+                            left,
+                            right,
+                            &join_keys,
+                            effective_right_keys,
+                            &key_exprs,
+                            &output_columns,
+                        )?);
+                    }
                     let pair_filter = if pair_filters.is_empty() {
                         None
                     } else {
@@ -2600,21 +2613,8 @@ fn expression_sides(
     Ok((uses_left, uses_right))
 }
 
-/// Render a general residual join predicate over the wide pair frame's
-/// `__left_*` / `__right_*` columns, materializing any columns the select
-/// list did not carry as hidden output columns.
-#[allow(clippy::too_many_arguments)]
-fn render_residual_pair_filter(
-    expr: &Expr,
-    left_alias: Option<&str>,
-    right_alias: Option<&str>,
-    left: &IvmTable,
-    right: &IvmTable,
-    join_keys: &[String],
-    right_keys: &[String],
-    key_exprs: &JoinKeyExprs,
-    payloads: &mut JoinPayloads,
-) -> Result<String> {
+/// The source columns a residual join predicate references.
+fn residual_pair_columns(expr: &Expr) -> Result<Vec<Column>> {
     let mut columns: Vec<Column> = Vec::new();
     expr.apply(|node| {
         if let Expr::Column(column) = node
@@ -2625,68 +2625,143 @@ fn render_residual_pair_filter(
         Ok(TreeNodeRecursion::Continue)
     })
     .map_err(|error| unsupported(format!("join filter {error}")))?;
-    let mut mappings: Vec<(Side, String, String)> = Vec::new();
-    for column in &columns {
+    Ok(columns)
+}
+
+/// The pair-frame alias of a plain join key referenced by a residual filter,
+/// or `None` when the column has to be read from a wide output column.
+fn residual_key_alias(
+    column: &Column,
+    side: Side,
+    join_keys: &[String],
+    right_keys: &[String],
+    key_exprs: &JoinKeyExprs,
+) -> Option<String> {
+    match side {
+        Side::Left => join_keys
+            .iter()
+            .position(|key| key == &column.name)
+            .filter(|index| {
+                key_exprs
+                    .left
+                    .get(*index)
+                    .is_none_or(|expr| expr.is_empty())
+            })
+            .map(|_| column.name.clone()),
+        Side::Right => right_keys
+            .iter()
+            .position(|key| key == &column.name)
+            .filter(|index| {
+                key_exprs
+                    .right
+                    .get(*index)
+                    .is_none_or(|expr| expr.is_empty())
+            })
+            .map(|index| format!("__right_{}", join_keys[index])),
+    }
+}
+
+fn join_side(side: Side) -> JoinSide {
+    match side {
+        Side::Left => JoinSide::Left,
+        Side::Right => JoinSide::Right,
+    }
+}
+
+/// Collect the source columns a cross-side residual predicate reads and
+/// materialize any the select list did not carry as hidden output columns.
+/// The predicate is rendered only after the wide output names are finalized,
+/// so duplicate payload names cannot leave it pointing at a stale alias.
+#[allow(clippy::too_many_arguments)]
+fn materialize_residual_pair_columns(
+    expr: &Expr,
+    left_alias: Option<&str>,
+    right_alias: Option<&str>,
+    left: &IvmTable,
+    right: &IvmTable,
+    join_keys: &[String],
+    right_keys: &[String],
+    key_exprs: &JoinKeyExprs,
+    payloads: &mut JoinPayloads,
+) -> Result<()> {
+    for column in residual_pair_columns(expr)? {
         let side =
-            side_of(column, left_alias, right_alias, left, right).ok_or_else(|| {
+            side_of(&column, left_alias, right_alias, left, right).ok_or_else(|| {
                 unsupported(format!(
                     "join filter column {} does not belong to either side",
                     column.name
                 ))
             })?;
-        let (join_side, key_alias) = match side {
-            Side::Left => {
-                let key = join_keys
-                    .iter()
-                    .position(|key| key == &column.name)
-                    .filter(|index| {
-                        key_exprs
-                            .left
-                            .get(*index)
-                            .is_none_or(|expr| expr.is_empty())
-                    })
-                    .map(|_| column.name.clone());
-                (JoinSide::Left, key)
-            }
-            Side::Right => {
-                let key = right_keys
-                    .iter()
-                    .position(|key| key == &column.name)
-                    .filter(|index| {
-                        key_exprs
-                            .right
-                            .get(*index)
-                            .is_none_or(|expr| expr.is_empty())
-                    })
-                    .map(|index| format!("__right_{}", join_keys[index]));
-                (JoinSide::Right, key)
-            }
-        };
+        if residual_key_alias(&column, side, join_keys, right_keys, key_exprs).is_some() {
+            continue;
+        }
+        let join_side = join_side(side);
+        if payloads
+            .output_columns
+            .iter()
+            .any(|output| output.side == join_side && output.column == column.name)
+        {
+            continue;
+        }
+        let base = join_condition_column_name(join_side, &column.name);
+        let mut name = base.clone();
+        let mut suffix = 1;
+        while payloads
+            .output_columns
+            .iter()
+            .any(|output| output.name == name)
+        {
+            name = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        payloads.push(side, column.name, name);
+    }
+    Ok(())
+}
+
+/// Render a general residual join predicate over the wide pair frame's
+/// `__left_*` / `__right_*` columns after the output names are finalized.
+#[allow(clippy::too_many_arguments)]
+fn render_residual_pair_filter(
+    expr: &Expr,
+    left_alias: Option<&str>,
+    right_alias: Option<&str>,
+    left: &IvmTable,
+    right: &IvmTable,
+    join_keys: &[String],
+    right_keys: &[String],
+    key_exprs: &JoinKeyExprs,
+    output_columns: &[JoinOutputColumn],
+) -> Result<String> {
+    let mut mappings: Vec<(Side, String, String)> = Vec::new();
+    for column in residual_pair_columns(expr)? {
+        let side =
+            side_of(&column, left_alias, right_alias, left, right).ok_or_else(|| {
+                unsupported(format!(
+                    "join filter column {} does not belong to either side",
+                    column.name
+                ))
+            })?;
         let pair_name =
-            match key_alias {
+            match residual_key_alias(&column, side, join_keys, right_keys, key_exprs) {
                 Some(alias) => alias,
-                None => match payloads.output_columns.iter().find(|output| {
-                    output.side == join_side && output.column == column.name
-                }) {
-                    Some(output) => join_side_alias(output.side, &output.name),
-                    None => {
-                        let base = join_condition_column_name(join_side, &column.name);
-                        let mut name = base.clone();
-                        let mut suffix = 1;
-                        while payloads
-                            .output_columns
-                            .iter()
-                            .any(|output| output.name == name)
-                        {
-                            name = format!("{base}_{suffix}");
-                            suffix += 1;
-                        }
-                        payloads.push(side, column.name.clone(), name.clone());
-                        join_side_alias(join_side, &name)
-                    }
-                },
+                None => {
+                    let join_side = join_side(side);
+                    let output = output_columns
+                        .iter()
+                        .find(|output| {
+                            output.side == join_side && output.column == column.name
+                        })
+                        .ok_or_else(|| {
+                            unsupported(format!(
+                                "join filter column {} was not materialized",
+                                column.name
+                            ))
+                        })?;
+                    join_side_alias(output.side, &output.name)
+                }
             };
-        mappings.push((side, column.name.clone(), pair_name));
+        mappings.push((side, column.name, pair_name));
     }
     let renamed = expr
         .clone()
@@ -4716,6 +4791,56 @@ mod tests {
                 .any(|column| column.name
                     == join_condition_column_name(JoinSide::Right, "g")),
             "{output_columns:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn renders_same_named_residual_payloads_with_final_names() {
+        let analyzed = analyze_multi(
+            "select a.k, a.v, b.v from a join b on a.k = b.k and a.v + b.v > 70",
+            vec![source_table("a"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::Join {
+            pair_filter,
+            output_columns,
+            ..
+        } = analyzed.spec
+        else {
+            panic!("expected an inner join spec");
+        };
+        let right_v = output_columns
+            .iter()
+            .find(|column| column.side == JoinSide::Right && column.column == "v")
+            .expect("right v payload");
+        assert_eq!(right_v.name, "__ivm_right_v");
+        let filter = normalized(pair_filter.as_deref()).unwrap_or_default();
+        assert!(
+            filter.contains("__left_v") && filter.contains("__right___ivm_right_v"),
+            "the residual must use final wide names, got {filter} for {output_columns:?}"
+        );
+
+        // Distinct aliases keep their select names and resolve through them.
+        let analyzed = analyze_multi(
+            "select a.k, a.v as lv, b.v as rv from a join b \
+             on a.k = b.k and a.v + b.v > 70",
+            vec![source_table("a"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::Join {
+            pair_filter,
+            output_columns,
+            ..
+        } = analyzed.spec
+        else {
+            panic!("expected an inner join spec");
+        };
+        let filter = normalized(pair_filter.as_deref()).unwrap_or_default();
+        assert!(
+            filter.contains("__left_lv") && filter.contains("__right_rv"),
+            "the residual must use aliased wide names, got {filter} for {output_columns:?}"
         );
     }
 
