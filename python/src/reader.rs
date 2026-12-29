@@ -167,6 +167,26 @@ fn file_may_contain_text_column(
     }
 }
 
+/// Whether every requested text search column has at least one file that may
+/// contain it.
+///
+/// Text search candidate sets are intersected, so a bucket without any
+/// text-bearing file for one requested column cannot contribute a row.  Such
+/// a bucket may have no text shard at all (for example after a sparse write);
+/// the native reader must be skipped rather than asked to search a shard that
+/// the bucket cannot have.
+fn text_columns_possible_in_files(
+    files: &[String],
+    columns: &[String],
+    file_exist_cols: Option<&FileExistColumns>,
+) -> bool {
+    columns.iter().all(|column| {
+        files
+            .iter()
+            .any(|file| file_may_contain_text_column(file, column, file_exist_cols))
+    })
+}
+
 /// Validate that every active file/analyzer identity a Python or Daft text
 /// scan will search is actually covered by its resolved text shards.
 ///
@@ -195,6 +215,14 @@ fn validate_resolved_text_shards(
     for column in columns {
         let mut files_by_prefix: HashMap<String, Vec<String>> = HashMap::new();
         for file in file_urls {
+            // A file whose authoritative schema omits the text column cannot
+            // contribute rows to this column.  Drop it before deriving shard
+            // prefixes: a sparse write may land in a hash bucket that has no
+            // text shard at all, which must not fail the whole column's
+            // coverage check.
+            if !file_may_contain_text_column(file, &column, file_exist_cols) {
+                continue;
+            }
             let prefixes = lakesoul_io::index::prefix::derive_index_prefixes(
                 std::slice::from_ref(file),
                 &table_prefix,
@@ -214,9 +242,9 @@ fn validate_resolved_text_shards(
             }
         }
         if files_by_prefix.is_empty() {
-            return Err(rootcause::report!(
-                "text index for column '{column}' covers no scannable file"
-            ));
+            // Every file for this column proves the column is physically
+            // absent, so there is no coverage to validate.
+            continue;
         }
         for (prefix, files) in files_by_prefix {
             let Some(shard) = shards
@@ -268,13 +296,7 @@ fn validate_resolved_text_shards(
                      Run text index maintenance to rebuild it"
                 ));
             }
-            let text_containing_files: Vec<String> = files
-                .iter()
-                .filter(|file| file_may_contain_text_column(file, &column, file_exist_cols))
-                .cloned()
-                .collect();
-            let pending =
-                lakesoul_common::index::pending_shard_files(&text_containing_files, &segments);
+            let pending = lakesoul_common::index::pending_shard_files(&files, &segments);
             if !pending.is_empty() {
                 return Err(rootcause::report!(
                     "text index for column '{column}' at '{prefix}' does not cover {} active \
@@ -584,6 +606,20 @@ fn _sync_reader(
 ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
     let schema = Arc::new(schema.0);
     let partition_schema = partition_schema.map(|s| Arc::new(s.0));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(thread_num)
+        .build()?;
+    let text_columns = text_search_columns(&options);
+    if !text_columns_possible_in_files(&file_urls, &text_columns, file_exist_cols.as_ref()) {
+        // No row in these files can satisfy a requested text search.  Return an
+        // empty reader instead of starting one with unresolved text options:
+        // the bucket may have no text shard at all and the native reader
+        // requires a resolved shard whenever a text request is active.
+        let empty = OneReader::try_new(schema, Vec::new(), runtime)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        return Ok(PyArrowType(Box::new(empty)));
+    }
     let builder = build_io_config_builder(
         batch_size,
         thread_num,
@@ -596,11 +632,6 @@ fn _sync_reader(
         filter,
         options.clone(),
     );
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .worker_threads(thread_num)
-        .build()?;
 
     let vector_columns = crate::index::vector_search_columns(&options);
     // Keep the process-wide runtime entered while leases are resolved, the
@@ -671,29 +702,32 @@ fn _one_reader(
         .build()?;
 
     let vector_columns = crate::index::vector_search_columns(&options);
+    let text_columns = text_search_columns(&options);
     // Enter the process-wide runtime for the whole multi-reader construction:
     // if a later reader fails, earlier readers (which may hold text or vector
     // index leases) drop in this error path and must be able to release them.
     let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
-    let buckets = file_urls
-        .into_iter()
-        .zip(primary_keys)
-        .zip(partition_info)
-        .map(|((files, pks), part_info)| {
-            let (shards, leases) =
-                resolve_reader_shards(&files, &options, &vector_columns, file_exist_cols.as_ref())
-                    .map_err(|error| {
-                        PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
-                    })?;
-            Ok(ResolvedBucket {
-                files,
-                primary_keys: pks,
-                partition_info: part_info,
-                shards,
-                leases,
-            })
-        })
-        .collect::<PyResult<Vec<_>>>()?;
+    let mut buckets = Vec::with_capacity(file_urls.len());
+    for ((files, pks), part_info) in file_urls.into_iter().zip(primary_keys).zip(partition_info) {
+        // A bucket with no file that may contain one requested text column
+        // cannot contribute a row to the intersected text result.  It may have
+        // no text shard at all; skip it instead of failing shard resolution.
+        if !text_columns_possible_in_files(&files, &text_columns, file_exist_cols.as_ref()) {
+            continue;
+        }
+        let (shards, leases) =
+            resolve_reader_shards(&files, &options, &vector_columns, file_exist_cols.as_ref())
+                .map_err(|error| {
+                    PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
+                })?;
+        buckets.push(ResolvedBucket {
+            files,
+            primary_keys: pks,
+            partition_info: part_info,
+            shards,
+            leases,
+        });
+    }
     // An ordered text scan over several buckets must score every bucket with
     // the same cross-bucket BM25 statistics, exactly like the SQL executor;
     // otherwise native/Python/Daft ordering drifts from SQL as soon as a

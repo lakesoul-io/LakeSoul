@@ -396,14 +396,19 @@ pub(crate) async fn search_resolved_shard_with_identity_stats_filtered(
     // caller supplied them: inclusive statistics count base documents the
     // mutation chain hides, so the default native/gateway path would score
     // CDC commits differently from the SQL executor's live-statistics path.
+    // When the caller excludes tail-superseded primary keys, the statistics
+    // must omit those prefix rows before candidate truncation too; otherwise
+    // the gateway's shard-local scoring diverges from its exclusion-aware
+    // rescore (the SQL executor already supplies exclusion-aware statistics).
     // A single mutation-free split already is its own corpus, so keep that
-    // path untouched unless the caller supplied cross-shard statistics.
+    // path untouched unless the caller supplied cross-shard statistics or
+    // excluded primary keys.
     let global_stats = if !is_plain_query(query) {
         None
     } else if let Some(stats) = supplied_stats {
         Some(Arc::new(stats.clone()))
     } else if !entry.prepared.is_empty()
-        && (entry.prepared.len() > 1 || !entry.mutation.is_empty())
+        && (entry.prepared.len() > 1 || !entry.mutation.is_empty() || excluded.is_some())
     {
         let terms = entry.prepared[0]
             .query_terms(query, analyzer)
@@ -411,7 +416,9 @@ pub(crate) async fn search_resolved_shard_with_identity_stats_filtered(
         if terms.is_empty() {
             None
         } else {
-            let stats = if entry.mutation.is_empty() {
+            let stats = if let Some(excluded) = excluded {
+                entry.live_stats_for_terms_excluding(&terms, excluded.as_ref())
+            } else if entry.mutation.is_empty() {
                 entry.stats_for_terms(&terms)
             } else {
                 entry.live_stats_for_terms(&terms)
@@ -1208,5 +1215,135 @@ mod tests {
                 "id {id}: default score {default} != live BM25 score {score}"
             );
         }
+    }
+
+    /// Excluded primary keys must also be removed from the default statistics
+    /// of a single mutation-free split.  The gateway's prefix+tail search
+    /// passes excluded tail keys without caller-supplied cross-shard stats;
+    /// scoring with inclusive statistics would diverge from its
+    /// exclusion-aware rescore.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn excluded_primary_keys_use_exclusion_aware_default_statistics() {
+        use lakesoul_text::{
+            DEFAULT_WRITER_MEMORY_BUDGET, TextIndexConfig, TextSplitMode, TextSplitWriter,
+        };
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let config = TextIndexConfig {
+            column_name: "body".to_string(),
+            tokenizer: "default".to_string(),
+            with_positions: true,
+            stored: false,
+        };
+        let prefix = format!(
+            "text_index/excluded-stats/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let mut writer = TextSplitWriter::new(
+            &config,
+            DEFAULT_WRITER_MEMORY_BUDGET,
+            TextSplitMode::Upsert,
+        )
+        .unwrap();
+        for (id, text) in [
+            (1, "apple apple"),
+            (2, "apple banana"),
+            (3, "banana bread"),
+            (4, "cherry cake"),
+        ] {
+            writer.add_document(id, text).unwrap();
+        }
+        let mut entry = writer.finish(&store, &prefix).await.unwrap();
+        entry.birth_version = 0;
+        entry.cdc_delta = false;
+        let resolved = ResolvedIndex {
+            kind: IndexKind::Text,
+            index_prefix: prefix,
+            commit_id: 1,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments: serde_json::to_value(vec![&entry]).unwrap(),
+            mutation_head: None,
+            mutation_records: 0,
+        };
+        let identity = format!("excluded-stats-{}", uuid::Uuid::new_v4().simple());
+        let query = "apple";
+        let shard = open_cached_shard(&identity, &store, &resolved)
+            .await
+            .unwrap();
+        let terms = shard.prepared[0].query_terms(query, None).unwrap();
+        let excluded = Arc::new(HashSet::from([1u64]));
+        let live_excluding = shard
+            .live_stats_for_terms_excluding(&terms, excluded.as_ref())
+            .unwrap();
+        let inclusive = shard.stats_for_terms(&terms).unwrap();
+
+        let default_hits = search_resolved_shard_with_identity_stats_filtered(
+            &identity,
+            &store,
+            &resolved,
+            query,
+            10,
+            None,
+            None,
+            Some(&excluded),
+        )
+        .await
+        .unwrap();
+        let live_hits = search_resolved_shard_with_identity_stats_filtered(
+            &identity,
+            &store,
+            &resolved,
+            query,
+            10,
+            None,
+            Some(live_excluding.as_ref()),
+            Some(&excluded),
+        )
+        .await
+        .unwrap();
+        let inclusive_hits = search_resolved_shard_with_identity_stats_filtered(
+            &identity,
+            &store,
+            &resolved,
+            query,
+            10,
+            None,
+            Some(inclusive.as_ref()),
+            Some(&excluded),
+        )
+        .await
+        .unwrap();
+
+        let by_id = |hits: &[Candidate]| {
+            hits.iter()
+                .map(|hit| (hit.id, hit.score.unwrap()))
+                .collect::<HashMap<_, _>>()
+        };
+        let default_scores = by_id(&default_hits);
+        let live_scores = by_id(&live_hits);
+        let inclusive_scores = by_id(&inclusive_hits);
+        assert_eq!(
+            default_scores.keys().copied().collect::<Vec<_>>(),
+            vec![2],
+            "only the live apple document may remain"
+        );
+        assert_eq!(default_scores.len(), live_scores.len());
+        for (id, score) in &live_scores {
+            let default = default_scores.get(id).copied().unwrap_or(f32::NAN);
+            assert!(
+                (default - score).abs() < 1e-6,
+                "id {id}: default score {default} != excluded live BM25 score {score}"
+            );
+        }
+        let live_score = live_scores.get(&2).copied().unwrap();
+        let inclusive_score = inclusive_scores.get(&2).copied().unwrap();
+        assert!(
+            (live_score - inclusive_score).abs() > 1e-6,
+            "exclusion-aware and inclusive statistics must score differently: \
+             {live_score} vs {inclusive_score}"
+        );
     }
 }

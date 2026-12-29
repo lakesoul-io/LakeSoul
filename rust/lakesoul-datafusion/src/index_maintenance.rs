@@ -120,8 +120,13 @@ pub fn build_pending_indices_for_table_with_options(
             );
             return Ok(0);
         }
-        build_pending_indices_for_table_selected(client, table_info, object_store_options)
-            .await
+        build_pending_indices_for_table_selected(
+            client,
+            table_info,
+            object_store_options,
+            true,
+        )
+        .await
     });
     future
 }
@@ -150,18 +155,47 @@ pub fn build_pending_text_indices_for_table(
     client: MetaDataClientRef,
     table_info: TableInfo,
 ) -> LocalBoxFuture<'static, Result<usize>> {
-    build_pending_indices_for_table_selected(client, table_info, SecretMap::default())
+    build_pending_indices_for_table_selected(
+        client,
+        table_info,
+        SecretMap::default(),
+        true,
+    )
 }
 
 /// Unified background maintenance: catch up only text indexes with the
 /// caller's object-store options. Vector indexes belong exclusively to the
-/// verified/CDC-aware vector executor.
+/// verified/CDC-aware vector executor. This automatic entry point honors
+/// `index_maintenance = off`.
 pub fn build_pending_text_indices_for_table_with_options(
     client: MetaDataClientRef,
     table_info: TableInfo,
     object_store_options: SecretMap,
 ) -> LocalBoxFuture<'static, Result<usize>> {
-    build_pending_indices_for_table_selected(client, table_info, object_store_options)
+    build_pending_indices_for_table_selected(
+        client,
+        table_info,
+        object_store_options,
+        true,
+    )
+}
+
+/// Explicit text-index build for `CREATE INDEX`.
+///
+/// `index_maintenance = off` opts out of automatic maintenance, not of an
+/// explicitly requested build, so this entry point deliberately skips the
+/// automatic opt-out check.
+pub fn build_pending_text_indices_for_table_explicit_with_options(
+    client: MetaDataClientRef,
+    table_info: TableInfo,
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'static, Result<usize>> {
+    build_pending_indices_for_table_selected(
+        client,
+        table_info,
+        object_store_options,
+        false,
+    )
 }
 
 /// Catch up one text target: one configured column restricted to one logical
@@ -189,6 +223,7 @@ pub fn build_pending_text_indices_for_table_target_with_options(
             Some((column, partition_desc)),
             None,
             None,
+            true,
         )
         .await
     });
@@ -222,6 +257,7 @@ pub fn build_pending_text_indices_for_table_target_with_claim(
             Some((column, partition_desc)),
             Some(claim),
             cancelled,
+            true,
         )
         .await
     });
@@ -232,6 +268,7 @@ fn build_pending_indices_for_table_selected(
     client: MetaDataClientRef,
     table_info: TableInfo,
     object_store_options: SecretMap,
+    honor_maintenance_off: bool,
 ) -> LocalBoxFuture<'static, Result<usize>> {
     let future: LocalBoxFuture<'static, Result<usize>> = Box::pin(async move {
         let Some(table_info) = client
@@ -248,6 +285,7 @@ fn build_pending_indices_for_table_selected(
             None,
             None,
             None,
+            honor_maintenance_off,
         )
         .await
     });
@@ -263,9 +301,10 @@ async fn build_pending_indices_for_table_impl(
     target: Option<(String, String)>,
     claim: Option<TextMaintenanceClaim>,
     cancelled: Option<Arc<AtomicBool>>,
+    honor_maintenance_off: bool,
 ) -> Result<usize> {
     let table_name = table_info.table_name.clone();
-    if automatic_text_maintenance_disabled(&table_info) {
+    if honor_maintenance_off && automatic_text_maintenance_disabled(&table_info) {
         debug!(
             table = %table_name,
             "automatic text index maintenance is off for this table"

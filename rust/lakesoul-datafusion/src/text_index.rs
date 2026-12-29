@@ -1847,26 +1847,58 @@ async fn rebuild_text_index_for_table_impl(
                                 )
                                 .await
                                 .map(|_| true)
-                                .map_err(|error| {
-                                    report!(
-                                        "failed to commit index at '{prefix}': {error}"
-                                    )
-                                })
                         }
+                    } else if outcome.new_splits.is_empty() {
+                        Ok(false)
                     } else {
-                        commit_if_non_empty(
-                            &catalog,
-                            &prefix,
-                            &outcome.header,
-                            &outcome.new_splits,
-                            CommitMode::Rebuild,
-                        )
-                        .await
+                        catalog
+                            .commit(
+                                &prefix,
+                                &outcome.header,
+                                &outcome.new_splits,
+                                CommitMode::Rebuild,
+                            )
+                            .await
+                            .map(|_| true)
                     };
                     match commit {
                         Ok(true) => rebuilt += 1,
                         Ok(false) => {}
-                        Err(error) => failures.push(format!("{prefix}: {error}")),
+                        Err(error) => {
+                            // A version conflict or a lost maintenance claim
+                            // proves the publication transaction rolled back,
+                            // so the freshly uploaded splits are unreferenced
+                            // and safe to remove.  Other commit errors may be
+                            // ambiguous (the commit could have landed before the
+                            // reply was lost); keep the splits then.
+                            let definite_failure = matches!(
+                                error,
+                                LakeSoulMetaDataError::IndexVersionConflict { .. }
+                                    | LakeSoulMetaDataError::TextMaintenanceClaimLost
+                            );
+                            let error =
+                                report!("failed to commit index at '{prefix}': {error}");
+                            if definite_failure {
+                                for split in &outcome.new_splits {
+                                    let object = object_store::path::Path::from(format!(
+                                        "{}/{}",
+                                        prefix.trim_end_matches('/'),
+                                        split.filename
+                                    ));
+                                    if let Err(cleanup_error) =
+                                        store.delete(&object).await
+                                    {
+                                        warn!(
+                                            index = %prefix,
+                                            split = %split.filename,
+                                            "failed to clean up unreferenced text split '{}': {cleanup_error}",
+                                            split.filename
+                                        );
+                                    }
+                                }
+                            }
+                            failures.push(format!("{prefix}: {error}"));
+                        }
                     }
                 }
                 Err(error) => failures.push(format!("{prefix}: {error}")),

@@ -14381,3 +14381,139 @@ async fn unreadable_text_commit_is_pending_not_caught_up() {
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
 }
+
+/// A rebuild that loses its maintenance claim must remove the split objects it
+/// uploaded before publication.  The claim fence rejects the commit, so the
+/// new splits are unreferenced; leaving them behind would accumulate orphans
+/// across worker retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rebuild_with_stale_claim_cleans_uploaded_splits() {
+    use lakesoul_metadata::QueryType;
+    use lakesoul_metadata::text_maintenance::{TEXT_INDEX_EPOCH, TextMaintenanceRequest};
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_rebuild_stale_claim_cleanup";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs(),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+    let before = split_count(table_name);
+    assert!(before > 0, "the initial build must publish a split");
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    let partition = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap()
+        .remove(0);
+    client
+        .ensure_text_maintenance(
+            &TextMaintenanceRequest::new(
+                &table_info.table_id,
+                &partition.partition_desc,
+                "body",
+                partition.version,
+                TEXT_INDEX_EPOCH,
+                0,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stale = client
+        .claim_text_maintenance(
+            "stale-rebuild-test",
+            Some(&table_info.table_id),
+            1,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("queued text target must be claimable");
+    {
+        let pool = client.pooled_client().lock().await.clone();
+        let changed = pool
+            .execute(
+                "update text_maintenance_queue \
+                 set lease_until = clock_timestamp() - interval '1 second' \
+                 where table_id = $1 and partition_desc = $2 and target = $3 \
+                   and lease_owner = $4 and lease_token = $5",
+                QueryType::RW,
+                &[
+                    &table_info.table_id,
+                    &stale.partition_desc,
+                    &stale.target,
+                    &stale.owner,
+                    &stale.lease_token,
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, 1, "the stale lease must be expired");
+    }
+    let fresh = client
+        .claim_text_maintenance(
+            "fresh-rebuild-test",
+            Some(&table_info.table_id),
+            1,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .expect("the expired target must be reclaimable");
+    assert_ne!(fresh.lease_token, stale.lease_token);
+
+    let error = crate::text_index::rebuild_text_index_target_for_table_with_claim(
+        &client,
+        &table_info,
+        "body",
+        &partition.partition_desc,
+        Default::default(),
+        stale,
+        None,
+    )
+    .await
+    .expect_err("a stale claim must not publish the rebuilt shard");
+    let message = error.to_string();
+    assert!(
+        message.contains("text index rebuild failed"),
+        "unexpected rebuild error: {message}"
+    );
+    assert!(
+        message.contains("maintenance publication claim expired or was replaced"),
+        "the stale claim must be rejected by the publication fence: {message}"
+    );
+    assert!(
+        split_count(table_name) == before,
+        "the rejected rebuild left orphan splits: before={before}, after={}",
+        split_count(table_name)
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}

@@ -368,6 +368,73 @@ def test_text_search_rejects_uncovered_pending_files() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+def test_sparse_write_into_bucket_without_text_shard() -> None:
+    """A sparse write can reach a bucket that has no text shard.
+
+    The initial write publishes a shard for its hash bucket.  The later sparse
+    batch omits the text column and spreads across both buckets, so the other
+    bucket has no shard at all.  Both the Arrow ordered scan and the Daft text
+    API must skip that bucket instead of failing shard resolution.
+    """
+    from lakesoul.daft import text_search
+
+    cat = _catalog()
+    name = "text_sparse_bucket_without_shard"
+    table_path = f"/tmp/lakesoul_test/{name}"
+    try:
+        cat.drop_table(name, if_exists=True)
+    except Exception:
+        pass
+    shutil.rmtree(table_path, ignore_errors=True)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("body", pa.string()),
+        ]
+    )
+    table = cat.create_table(
+        name,
+        path=f"file://{table_path}",
+        schema=schema,
+        primary_keys=["id"],
+        hash_bucket_num=2,
+        text_index=[{"column": "body"}],
+    )
+    try:
+        table.write_arrow(
+            pa.table(
+                {
+                    "id": pa.array([1], type=pa.uint64()),
+                    "body": pa.array(["apple pie"]),
+                }
+            )
+        )
+        table.build_text_index()
+        # No "body" column: the sparse batch lands in both hash buckets, but
+        # only the first bucket can have a text shard.
+        table.write_arrow(
+            pa.table({"id": pa.array(range(2, 1001), type=pa.uint64())})
+        )
+        scanned = (
+            table.scan(columns=("id",))
+            .options(
+                reader_options={
+                    "text_search_query": "apple",
+                    "text_search_order_by": "true",
+                    "text_search_limit": "10",
+                }
+            )
+            .to_arrow_table()
+        )
+        assert scanned.column("id").to_pylist() == [1]
+        matches = text_search(table, "apple").collect().to_arrow()
+        assert matches.column("id").to_pylist() == [1]
+        assert matches.column("body").to_pylist() == ["apple pie"]
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
 def test_build_text_index_explicit() -> None:
     """The catalog build API publishes the index for an already committed write."""
     from lakesoul.daft import text_search
