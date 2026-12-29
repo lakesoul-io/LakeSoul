@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use chrono::{DateTime, Utc};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 async fn test_catalog() -> (MetaDataClient, VectorCatalog, String) {
@@ -26,6 +27,70 @@ fn segment(name: &str) -> VectorSegmentEntry {
         data_files: vec!["data_00000.parquet".into()],
         birth_version: 0,
     }
+}
+
+// Heartbeat tests wait for the real renewal instead of racing a short TTL
+// against wall-clock scheduling under CI load. Keep the TTL generous so a
+// paused test task cannot miss a renewal before it observes one.
+const TEST_LEASE_TTL: Duration = Duration::from_secs(30);
+const TEST_LEASE_RENEW_INTERVAL: Duration = Duration::from_millis(50);
+
+fn lease_deadline(guard: &IndexReadLeaseGuard) -> Instant {
+    *guard
+        .state
+        .deadline
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+async fn lease_max_expiry(pool: &PooledClient, lease_id: Uuid) -> DateTime<Utc> {
+    pool.query_opt(
+        "select max(expires_at) from index_read_lease where lease_id = $1",
+        QueryType::RW,
+        &[&lease_id],
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .get(0)
+}
+
+/// Wait until the background heartbeat has renewed every lease row and moved
+/// the local deadline forward.
+async fn wait_for_lease_renewal(
+    pool: &PooledClient,
+    guard: &IndexReadLeaseGuard,
+    expected_rows: i64,
+) {
+    let previous_expiry = lease_max_expiry(pool, guard.lease_id).await;
+    let previous_deadline = lease_deadline(guard);
+    let renewed = async {
+        loop {
+            let row = pool
+                .query_opt(
+                    "select count(*), \
+                            count(*) filter (where expires_at > $2) \
+                     from index_read_lease where lease_id = $1",
+                    QueryType::RW,
+                    &[&guard.lease_id, &previous_expiry],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let rows: i64 = row.get(0);
+            let advanced: i64 = row.get(1);
+            if rows == expected_rows
+                && advanced == expected_rows
+                && lease_deadline(guard) > previous_deadline
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), renewed)
+        .await
+        .expect("index read lease was not renewed before the test timeout");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,20 +258,20 @@ async fn read_lease_renews_cancels_on_pin_loss_and_releases_on_drop() {
         .acquire_pinned_read_views_with_timing(
             &pins,
             "renew-test",
-            Duration::from_millis(400),
-            Duration::from_millis(50),
+            TEST_LEASE_TTL,
+            TEST_LEASE_RENEW_INTERVAL,
             None,
             None,
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    let client = catalog.core.client.lock().await.primary_only();
+    wait_for_lease_renewal(&client, &guard, 1).await;
     guard.ensure_valid().unwrap();
     assert!(
         catalog.has_live_read_leases(&prefix).await.unwrap(),
         "renewal must outlive the original TTL"
     );
-    let client = catalog.core.client.lock().await.primary_only();
     client
         .execute(
             "delete from index_read_lease where lease_id = $1",
@@ -215,7 +280,7 @@ async fn read_lease_renews_cancels_on_pin_loss_and_releases_on_drop() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_millis(250), guard.cancelled())
+    tokio::time::timeout(Duration::from_secs(10), guard.cancelled())
         .await
         .unwrap();
     assert!(
@@ -446,14 +511,14 @@ async fn read_lease_snapshot_anchor_and_retirement_fences() {
         .acquire_pinned_read_views_with_timing(
             &pins,
             "anchored",
-            Duration::from_millis(400),
-            Duration::from_millis(50),
+            TEST_LEASE_TTL,
+            TEST_LEASE_RENEW_INTERVAL,
             None,
             Some((&first, SnapshotFrontier::Exact)),
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(650)).await;
+    wait_for_lease_renewal(&pool, &parent, 2).await;
     parent.ensure_valid().unwrap();
     let row = pool
         .query_opt(
