@@ -185,12 +185,12 @@ jobs:
           sudo apt-get install -y lld
           command -v ld.lld >/dev/null || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
 
-      # rust-ci is the only writer of host-testfast-v3. This job restores the
+      # rust-ci is the only writer of host-testfast-v4. This job restores the
       # same superset; its Python extension is built separately below.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> rust/target"
-          shared-key: "host-testfast-v3"
+          shared-key: "host-testfast-v4"
           save-if: false
 
       - name: Init PG
@@ -200,7 +200,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v6
 
-      # Compile the same package/feature graph as rust-ci so a host-testfast-v3
+      # Compile the same package/feature graph as rust-ci so a host-testfast-v4
       # cache hit reuses every shared artifact. This also produces the `lakesoul`
       # binary the e2e runs.
       - uses: ./.github/actions/build-host-testfast-superset

@@ -22,7 +22,7 @@ runs:
           -p lakesoul-build-info -p lakesoul-metadata-proto -p lakesoul-metadata
           -p lakesoul-common -p lakesoul-io -p lakesoul-vector
           -p lakesoul-text -p lakesoul-datafusion -p lakesoul-console -p lakesoul-worker
-          -p postgres-lakesoul -p lakesoul-ivm -p lakesoul
+          -p lakesoul-es-gateway -p postgres-lakesoul -p lakesoul-ivm -p lakesoul
           --features lakesoul-ivm/distributed,lakesoul-datafusion/ivm
       run: |
         read -r -a test_args <<< "$TEST_ARGS"

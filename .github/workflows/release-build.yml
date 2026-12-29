@@ -160,7 +160,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> rust/target"
-          shared-key: "host-testfast-v3"
+          shared-key: "host-testfast-v4"
           # Restore-only: rust-ci owns this entry; the release gate has its own
           # cargo selection and must not overwrite the superset.
           save-if: false

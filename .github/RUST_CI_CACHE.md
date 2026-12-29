@@ -6,7 +6,7 @@ whole workspace's crates adds entries without helping these jobs, and entry
 sizes are comparable either way. Only `main` saves (`save-if`), PRs restore
 only. `shared-key` separates the streams that produce different artifacts:
 
-- `host-testfast-v3`: host `test-fast` builds (`rust-ci` legacy/v2/ivm,
+- `host-testfast-v4`: host `test-fast` builds (`rust-ci` legacy/v2/ivm,
   `pg-client-compat`, `tpch-compat`, `ivm-bench`, `release-build`,
   `rust-compaction-clean-e2e`). `rust-ci` suites and the compaction e2e call
   `.github/actions/build-host-testfast-superset`, which owns the one
@@ -24,7 +24,7 @@ only. `shared-key` separates the streams that produce different artifacts:
   `cargo build --profile test-fast -p lakesoul-python --features
   ci-unify,lakesoul-datafusion/ivm --lib`.
 - `host-clippy-testfast`: `rust-ci` clippy only. Clippy finishes first and must
-  not save into `host-testfast-v3`: actions/cache will not overwrite an
+  not save into `host-testfast-v4`: actions/cache will not overwrite an
   existing key, so its clippy-only target directory would leave the test
   suites with a cache that restores but still recompiles everything.
 - `gnu217-testfast`: `cargo zigbuild --profile test-fast --target
