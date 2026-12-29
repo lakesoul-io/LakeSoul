@@ -568,6 +568,7 @@ fn _text_global_stats(
 
 #[pyfunction]
 #[pyo3(signature = (batch_size,thread_num,schema,file_urls,primary_keys,partition_info,oss_conf,partition_schema=None,filter=None,options=None,file_exist_cols=None))]
+#[allow(clippy::too_many_arguments)]
 fn _sync_reader(
     batch_size: usize,
     thread_num: usize,
@@ -638,6 +639,7 @@ fn _sync_reader(
 
 #[pyfunction]
 #[pyo3(signature = (batch_size,thread_num,schema,file_urls,primary_keys,partition_info,oss_conf,partition_schema=None,filter=None,options=None,file_exist_cols=None))]
+#[allow(clippy::too_many_arguments)]
 fn _one_reader(
     batch_size: usize,
     thread_num: usize,
