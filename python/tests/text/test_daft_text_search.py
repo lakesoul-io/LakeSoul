@@ -412,9 +412,7 @@ def test_sparse_write_into_bucket_without_text_shard() -> None:
         table.build_text_index()
         # No "body" column: the sparse batch lands in both hash buckets, but
         # only the first bucket can have a text shard.
-        table.write_arrow(
-            pa.table({"id": pa.array(range(2, 1001), type=pa.uint64())})
-        )
+        table.write_arrow(pa.table({"id": pa.array(range(2, 1001), type=pa.uint64())}))
         scanned = (
             table.scan(columns=("id",))
             .options(
