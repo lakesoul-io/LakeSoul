@@ -316,29 +316,3 @@ worker.admission > worker defaults`. When `worker.profile` is empty, set the
 explicit `worker.resources`, `worker.threads`, and `worker.execution` values
 instead. Overriding resources can break the Guaranteed and profile sizing
 assumptions; revalidate after such changes.
-
-## Testing and release
-
-Chart validation runs in GitHub Actions:
-
-- `.github/workflows/helm-lint.yml` lints and renders the chart whenever
-  `helm/**` or the workflow changes.
-- `.github/workflows/helm-test.yml` deploys the chart into a kind cluster with
-  `values-dev.yaml`, waits for the Pods, and runs `helm test` with retries.
-  Runs triggered by `helm/**` changes use the `dev-latest` image. After a
-  successful scheduled `LakeSoul Endpoint Image` build, a `workflow_run`
-  trigger tests the image built from that commit (`dev-<commit-sha>`) against
-  the chart from the same commit. This daily regression confirms LakeSoul
-  runtime changes still work with the Helm chart. Manual dispatch is also
-  supported.
-- `.github/workflows/helm-release.yml` packages the chart and pushes it to
-  `oci://ghcr.io/<owner>/charts/lakesoul` on manual dispatch or on a
-  `helmchart-v<Chart.yaml version>` tag. The tag is checked against the
-  version in `helm/lakesoul/Chart.yaml`.
-
-Local checks:
-
-```bash
-helm lint helm/lakesoul -f helm/lakesoul/values-dev.yaml
-helm template lakesoul helm/lakesoul -f helm/lakesoul/values-dev.yaml
-```
