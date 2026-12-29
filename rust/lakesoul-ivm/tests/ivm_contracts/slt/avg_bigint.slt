@@ -1,0 +1,84 @@
+# AVG over BIGINT adds DOUBLE rows, like a plain SELECT.  It must not go through
+# the BIGINT sum_v, which overflows (2^62 + 2^62) and skips the rounding of each
+# row.  Group a holds large values, group b the cast example, group c only keeps
+# the refreshes from emptying the view.
+
+statement ok
+/*ivm-append __SRC__: k=1,g=a,v=4611686018427387904,op=insert; k=3,g=b,v=9007199254740993,op=insert; k=4,g=b,v=-9007199254740992,op=insert; k=5,g=c,v=1,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT g, AVG(v) FROM __SRC__ GROUP BY g
+
+statement ok
+/*ivm-expect-action bootstrap*/
+
+query TIR rowsort
+SELECT g, CAST(avg_v AS BIGINT), avg_v - CAST(avg_v AS BIGINT) FROM __MV__
+----
+a 4611686018427387904 0.0
+b 0 0.0
+c 1 0.0
+
+# The second 2^62 arrives in a refresh.
+statement ok
+/*ivm-append __SRC__: k=2,g=a,v=4611686018427387904,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT g, AVG(v) FROM __SRC__ GROUP BY g
+
+statement ok
+/*ivm-expect-action incremental*/
+
+query TIR rowsort
+SELECT g, CAST(avg_v AS BIGINT), avg_v - CAST(avg_v AS BIGINT) FROM __MV__
+----
+a 4611686018427387904 0.0
+b 0 0.0
+c 1 0.0
+
+# Deletes: a goes back to one row, b keeps the rounded positive row, c is gone.
+statement ok
+/*ivm-append __SRC__: k=1,g=a,v=4611686018427387904,op=delete; k=4,g=b,v=-9007199254740992,op=delete; k=5,g=c,v=1,op=delete*/
+
+statement ok
+INSERT INTO __MV__ SELECT g, AVG(v) FROM __SRC__ GROUP BY g
+
+statement ok
+/*ivm-expect-action incremental*/
+
+query TI rowsort
+SELECT g, CAST(avg_v AS BIGINT) FROM __MV__
+----
+a 4611686018427387904
+b 9007199254740992
+
+# An explicit cast and a HAVING over the average, from the full source.
+statement ok
+/*ivm-append __SRC__: k=6,g=a,v=4611686018427387904,op=insert; k=7,g=b,v=-9007199254740992,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT g, AVG(CAST(v AS DOUBLE)) FROM __SRC__ GROUP BY g HAVING AVG(CAST(v AS DOUBLE)) > 0
+
+statement ok
+/*ivm-expect-action rebuild*/
+
+query TI rowsort
+SELECT g, CAST(avg_v AS BIGINT) FROM __MV__
+----
+a 4611686018427387904
+
+# b passes the HAVING again and a gets a third large value.
+statement ok
+/*ivm-append __SRC__: k=7,g=b,v=-9007199254740992,op=delete; k=8,g=a,v=4611686018427387904,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT g, AVG(CAST(v AS DOUBLE)) FROM __SRC__ GROUP BY g HAVING AVG(CAST(v AS DOUBLE)) > 0
+
+statement ok
+/*ivm-expect-action incremental*/
+
+query TI rowsort
+SELECT g, CAST(avg_v AS BIGINT) FROM __MV__
+----
+a 4611686018427387904
+b 9007199254740992

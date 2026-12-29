@@ -738,6 +738,49 @@ fn sum_value_argument(arg: &Expr, hoisted: &HashMap<String, Expr>) -> Result<Agg
     value_argument(arg, hoisted, true)
 }
 
+/// Whether an `AVG` has a cast that the sum/count view cannot drop.
+///
+/// The planner adds a DOUBLE cast only over integers and floats, which average
+/// as DOUBLE anyway.  A cast over another type was written in the query and
+/// changes the result: a decimal averages as a decimal.  An aggregate with a
+/// `FILTER` is left alone, because the multi-aggregate view does not support
+/// it.
+fn avg_needs_its_cast(
+    expr: &Expr,
+    hoisted: &HashMap<String, Expr>,
+    source_schema: &Schema,
+) -> bool {
+    let Expr::AggregateFunction(function) = strip_alias(expr) else {
+        return false;
+    };
+    let [arg] = function.params.args.as_slice() else {
+        return false;
+    };
+    if function.func.name() != "avg" || function.params.filter.is_some() {
+        return false;
+    }
+    let (Ok(stripped), Ok(written)) = (
+        value_argument(arg, hoisted, true),
+        value_argument(arg, hoisted, false),
+    ) else {
+        return false;
+    };
+    if stripped == written {
+        return false;
+    }
+    let value_type = match &stripped {
+        AggValue::Column(column) => source_schema
+            .field_with_name(column)
+            .ok()
+            .map(|field| field.data_type().clone()),
+        AggValue::Expr(expression) => expression_type(source_schema, expression)
+            .ok()
+            .map(|(data_type, _)| data_type),
+    };
+    value_type
+        .is_some_and(|data_type| !data_type.is_integer() && !data_type.is_floating())
+}
+
 /// The flat key index of a `GROUPING(key)` projection column: the optimizer
 /// rewrites it to `CAST(__grouping_id & <single bit> AS Int32)`.
 /// The `GROUPING(key)` columns of a grouping-sets projection: the optimizer
@@ -1405,12 +1448,16 @@ pub(super) fn analyze_aggregate(
 
     // Mixed aggregate kinds (e.g. `SUM(v), MIN(v)`) are recomputed with the
     // general multi-aggregate view; a SUM/COUNT/AVG-only mix keeps the
-    // incremental sum/count view.
+    // incremental sum/count view.  An AVG that needs its cast is recomputed
+    // too: the sum/count view has one value column, without the cast.
     // A HAVING aggregate the select list does not carry still needs its own
     // column, so the layout decision covers it too.
     let needed = aggregates_needed(aggregate, projection, having_exprs);
     let first_value = needed.iter().any(|expr| is_first_value_aggregate(expr));
-    if first_value || (needed.len() > 1 && !single_family_shapes(&needed)) {
+    let keeps_cast = needed
+        .iter()
+        .any(|expr| avg_needs_its_cast(expr, &hoisted_exprs, &source.schema));
+    if first_value || keeps_cast || (needed.len() > 1 && !single_family_shapes(&needed)) {
         return analyze_multi_agg(
             aggregate,
             projection,

@@ -305,8 +305,12 @@ Supported within the shapes above:
   `MEDIAN`, `APPROX_DISTINCT`, `STRING_AGG`, `ARRAY_AGG`, the bit / regression
   functions, ...) in one view; the affected groups are recomputed from their
   current rows, and a SUM/COUNT/AVG-only mix keeps the incremental sum/count
-  view.  A **computed select expression over the aggregates** (`SELECT g,
-  SUM(v) * 2 AS s2 ... GROUP BY g`) routes to the same general view: the raw
+  view.  That view recomputes an `AVG` over `BIGINT` from the source rows,
+  because a `BIGINT` sum can overflow: such a refresh scans the source.  An
+  `AVG` with an explicit `DOUBLE` cast over a decimal uses the general view, so
+  that the cast is kept (grouping sets and an `AVG` with a `FILTER` still drop
+  it).  A **computed select expression over the aggregates**
+  (`SELECT g, SUM(v) * 2 AS s2 ... GROUP BY g`) routes to the same general view: the raw
   aggregate columns stay materialized (HAVING and the expression reference
   them) and each computed expression appends one view column.  A computed
   output needs an alias; the DISTINCT split, a subquery or window function

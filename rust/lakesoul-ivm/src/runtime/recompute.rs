@@ -3083,11 +3083,12 @@ fn recompute_refresh_sql_with_lookup(
     let columns = parts.aggregate_columns().join(", ");
     let agg = &parts.aggregate_call;
     let keyed = !parts.source.primary_keys.is_empty();
-    let affected_match = key_join_condition_null_safe("src", "a", parts.group_keys);
+    let affected_match =
+        key_join_condition_null_safe(SOURCE_ALIAS, "a", parts.group_keys);
     let src_from = if keyed {
         format!(
-            "src where {}{} and exists (select 1 from affected a where {affected_match})",
-            source_delete_filter("src", change_column(parts.source)),
+            "src {SOURCE_ALIAS} where {}{} and exists (select 1 from affected a where {affected_match})",
+            source_delete_filter(SOURCE_ALIAS, change_column(parts.source)),
             filter_clause(parts.filter),
         )
     } else {
@@ -3098,23 +3099,24 @@ fn recompute_refresh_sql_with_lookup(
             plain_where
         };
         format!(
-            "src{prefix} and exists (select 1 from affected a where {affected_match})"
+            "src {SOURCE_ALIAS}{prefix} and exists (select 1 from affected a where {affected_match})"
         )
     };
-    let active_match = key_join_condition_null_safe("a", "s", parts.group_keys);
-    let already_match = key_join_condition_null_safe("a", "p", parts.group_keys);
+    let (stored, now) = (STORED_ALIAS, RECOMPUTED_ALIAS);
+    let active_match = key_join_condition_null_safe("a", stored, parts.group_keys);
+    let already_match = key_join_condition_null_safe("a", now, parts.group_keys);
     // Groups whose recomputed aggregates equal the stored ones keep their
     // MV row untouched (no delete + reinsert churn when a global lookup
     // re-evaluates every group).  The lookup column is excluded from the
     // comparison: it is refreshed from the lookup table on every pass and
     // never read back from the MV.
-    let retained_keys_match = key_join_condition_null_safe("s", "p", parts.group_keys);
+    let retained_keys_match = key_join_condition_null_safe(stored, now, parts.group_keys);
     let lookup_column = parts.lookup.as_ref().map(|lookup| lookup.column);
     let mut values_match = parts
         .aggregate_columns()
         .iter()
         .filter(|column| Some(column.as_str()) != lookup_column)
-        .map(|column| format!("(s.{column} is not distinct from p.{column})"))
+        .map(|column| format!("({stored}.{column} is not distinct from {now}.{column})"))
         .collect::<Vec<_>>();
     if let Some(having) = &parts.having {
         values_match.push(format!("({having})"));
@@ -3164,20 +3166,20 @@ fn recompute_refresh_sql_with_lookup(
          group_now as ({group_now}), \
          already as (select distinct {keys} from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
          active as (select * from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
-         retained as (select distinct {keys} from active s where exists (select 1 from group_now p where {retained_match})), \
+         retained as (select distinct {keys} from active {stored} where exists (select 1 from group_now {now} where {retained_match})), \
          deletes as (select {keys}, {columns}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from active s \
+                     from active {stored} \
                      where exists (select 1 from affected a where {active_match}) \
                        and not exists (select 1 from retained r where {retained_s_match})), \
          inserts as (select {keys}, {columns}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from group_now p \
+                     from group_now {now} \
                      where not exists (select 1 from already a where {already_match}) \
                        and not exists (select 1 from retained r where {retained_p_match}){having}) \
          select * from deletes union all select * from inserts \
          order by {order}, \"rowKinds\"",
         order = quoted_list(&refresh_order_columns(parts.mv, parts.group_keys)),
-        retained_s_match = key_join_condition_null_safe("r", "s", parts.group_keys),
-        retained_p_match = key_join_condition_null_safe("r", "p", parts.group_keys),
+        retained_s_match = key_join_condition_null_safe("r", stored, parts.group_keys),
+        retained_p_match = key_join_condition_null_safe("r", now, parts.group_keys),
     )
 }
 
@@ -4469,10 +4471,11 @@ impl IvmRuntime {
             context.register_table("__ivm_mv_scan", mv_now.clone().into_view())?;
             context
                 .register_table("__ivm_affected_keys", affected.clone().into_view())?;
-            let key_condition = key_join_condition_null_safe("m", "a", parts.group_keys);
+            let key_condition =
+                key_join_condition_null_safe(STORED_ALIAS, "a", parts.group_keys);
             let sql = format!(
-                "SELECT m.*, CASE WHEN NOT COALESCE(({having}), false) THEN true ELSE false END AS \"__ivm_having_fails\" \
-                 FROM __ivm_mv_scan m CROSS JOIN lookup l \
+                "SELECT {STORED_ALIAS}.*, CASE WHEN NOT COALESCE(({having}), false) THEN true ELSE false END AS \"__ivm_having_fails\" \
+                 FROM __ivm_mv_scan {STORED_ALIAS} CROSS JOIN lookup l \
                  WHERE NOT COALESCE(({having}), false) OR EXISTS ( \
                      SELECT 1 FROM __ivm_affected_keys a WHERE {key_condition})"
             );

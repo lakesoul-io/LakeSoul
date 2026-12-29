@@ -13,14 +13,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::memory::MemTable;
 use datafusion::prelude::SessionContext;
 use lakesoul_ivm::{
     IVM_ROW_KINDS_COLUMN, IVM_VALUE_COLUMN, IvmRuntime, IvmTable, IvmTableOptions,
-    MinMaxKind, MinMaxView, SumCountView, ValueResultKind, sum_count_mv_schema_for,
-    value_count_mv_schema_for, value_count_state_schema_for,
+    MinMaxKind, MinMaxView, SumCountView, ValueResultKind, avg_mv_schema_for,
+    sum_count_mv_schema_for, value_count_mv_schema_for, value_count_state_schema_for,
 };
 use tempfile::tempdir;
 
@@ -369,6 +369,94 @@ async fn append_only_cdc_markers_are_signed() {
         mv_value_state(&runtime, &distinct_mv).await,
         HashMap::from([("a".to_string(), "w".to_string())])
     );
+}
+
+/// A BIGINT AVG over retraction markers: the BIGINT sum of the large values
+/// overflows, and a DOUBLE sum would lose the 1 when they are deleted.
+#[test_log::test(tokio::test)]
+async fn append_only_bigint_avg_does_not_overflow() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let source = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_cdc_avg_src_{suffix}"),
+                table_path(&dir, "src"),
+                append_schema(),
+            )
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let groups = vec!["g".to_string()];
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_cdc_avg_mv_{suffix}"),
+                table_path(&dir, "mv"),
+                avg_mv_schema_for(&source.schema, &groups, "amount").unwrap(),
+            )
+            .with_primary_keys(groups.clone()),
+        )
+        .await
+        .unwrap();
+    let view = SumCountView::new_with_group_keys(
+        format!("cdc_avg_{suffix}"),
+        source.clone(),
+        mv.clone(),
+        groups,
+        Some("amount".to_string()),
+    )
+    .with_average();
+    let big = 1i64 << 62;
+    for (row, expected) in [
+        (("a", big, None, "insert"), big),
+        (("a", big, None, "insert"), big),
+        (("a", 0, None, "insert"), big / 3 * 2),
+        (("a", 0, None, "delete"), big),
+        (("a", 1, None, "insert"), big / 3 * 2),
+        (("a", big, None, "delete"), big / 2),
+        (("a", big, None, "delete"), 1),
+    ] {
+        source
+            .append_batch(runtime.client(), append_batch(&[row]))
+            .await
+            .unwrap();
+        runtime.refresh_sum_count(&view).await.unwrap().unwrap();
+        assert_eq!(mv_average(&runtime, &mv).await, expected as f64, "{row:?}");
+        runtime.rebuild_sum_count(&view).await.unwrap();
+        assert_eq!(mv_average(&runtime, &mv).await, expected as f64, "{row:?}");
+    }
+}
+
+/// The average of a single-group view.
+async fn mv_average(runtime: &IvmRuntime, mv: &IvmTable) -> f64 {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select avg_v from mv")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    batches
+        .iter()
+        .find(|batch| batch.num_rows() == 1)
+        .unwrap()
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap()
+        .value(0)
 }
 
 #[test_log::test(tokio::test)]

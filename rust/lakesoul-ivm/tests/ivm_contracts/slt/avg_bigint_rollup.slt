@@ -1,0 +1,26 @@
+# AVG over BIGINT in grouping sets and over the whole source: the sum of the
+# large values does not fit in BIGINT, the average does.
+
+statement ok
+/*ivm-append __SRC__: k=1,g=a,v=4611686018427387904,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT g, AVG(v) FROM __SRC__ GROUP BY ROLLUP(g)
+
+statement ok
+/*ivm-expect-action bootstrap*/
+
+statement ok
+/*ivm-append __SRC__: k=2,g=a,v=4611686018427387904,op=insert*/
+
+statement ok
+INSERT INTO __MV__ SELECT g, AVG(v) FROM __SRC__ GROUP BY ROLLUP(g)
+
+statement ok
+/*ivm-expect-action incremental*/
+
+query TI rowsort
+SELECT g, CAST(avg_v AS BIGINT) FROM __MV__
+----
+NULL 4611686018427387904
+a 4611686018427387904
