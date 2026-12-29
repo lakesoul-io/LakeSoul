@@ -6,9 +6,9 @@ This directory contains the Kubernetes Helm charts for LakeSoul.
 
 | Chart | Path | Purpose |
 | --- | --- | --- |
-| `lakesoul-pg` | [`lakesoul/`](lakesoul/README.md) | PostgreSQL-wire coordinator, distributed workers, and optional maintenance/subscription runners |
+| `lakesoul` | [`lakesoul/`](lakesoul/README.md) | PostgreSQL-wire coordinator, distributed workers, and optional maintenance/subscription runners |
 
-The chart was moved here from `rust/postgres-lakesoul/helm/lakesoul-pg` so
+The chart was moved here from `rust/postgres-lakesoul/helm` so
 Kubernetes deployment packaging lives at the repository root. The minimal
 hand-applied Kubernetes YAML remains under `rust/postgres-lakesoul/k8s/`.
 
@@ -76,31 +76,31 @@ The Helm lint workflow is `.github/workflows/helm-lint.yml`.
 
 ## Releasing a chart
 
-The workflow `.github/workflows/helm-release.yml` publishes the chart with
-[`helm/chart-releaser-action`](https://github.com/marketplace/actions/helm-chart-releaser):
+The workflow `.github/workflows/helm-release.yml` packages and publishes the
+chart to GHCR:
 
 - Manual: run the `Release Helm chart` workflow; the version comes from
   `helm/lakesoul/Chart.yaml`.
 - Tag: push a tag named `helmchart-v<Chart.yaml version>` (for example
-  `helmchart-v0.1.0`). A tag whose suffix does not match `Chart.yaml` fails
+  `helmchart-v1.0.0`). A tag whose suffix does not match `Chart.yaml` fails
   validation.
 
 The workflow lints the chart, packages it with `helm package`, and pushes the
 packaged chart as an OCI artifact with `helm push` to GHCR:
 
 ```text
-oci://ghcr.io/lakesoul-io/charts/lakesoul-pg
+oci://ghcr.io/lakesoul-io/charts/lakesoul
 ```
 
-It does not create a GitHub Release or update GitHub Pages (`skip_release:
-true`). The version in the OCI artifact comes from `helm/lakesoul/Chart.yaml`.
-The workflow needs `packages: write` for GHCR; make the resulting GHCR package
-public in the repository package settings if anonymous pulls are required.
+It does not create a GitHub Release or update GitHub Pages. The version in the
+OCI artifact comes from `helm/lakesoul/Chart.yaml`. The workflow needs
+`packages: write` for GHCR; make the resulting GHCR package public in the
+repository package settings if anonymous pulls are required.
 
 Example:
 
 ```bash
 helm install lakesoul \
-  oci://ghcr.io/lakesoul-io/charts/lakesoul-pg \
-  --version 0.1.0
+  oci://ghcr.io/lakesoul-io/charts/lakesoul \
+  --version 1.0.0
 ```

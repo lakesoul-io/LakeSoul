@@ -59,7 +59,7 @@ The chart defaults to image `ghcr.io/lakesoul-io/lakesoul:latest`; override
 Connect:
 
 ```bash
-kubectl -n lakesoul port-forward svc/lakesoul-lakesoul-pg-coordinator 5432:5432
+kubectl -n lakesoul port-forward svc/lakesoul-lakesoul-coordinator 5432:5432
 psql "postgresql://postgres@127.0.0.1:5432/default"
 ```
 
