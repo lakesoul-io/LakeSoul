@@ -10,7 +10,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-Install the `lakesoul-pg` chart from GitHub Container Registry (GHCR) to run
+Install the `lakesoul` chart from GitHub Container Registry (GHCR) to run
 one PostgreSQL wire coordinator and two workers. This example uses external
 PostgreSQL for metadata and S3-compatible storage for table data.
 
@@ -43,15 +43,14 @@ kubectl -n lakesoul create secret generic lakesoul-warehouse \
 
 ## Download and inspect the chart
 
-Use the GHCR owner that published the chart. The example assumes version
-`0.1.0` is available under `lakesoul-io`. For a private package, run
-`helm registry login ghcr.io` with an account that can read it.
+Use the official `lakesoul-io` repository. This example uses version `1.0.0`.
+For a private package, run `helm registry login ghcr.io` with an account that
+can read it.
 
 ```bash
-OWNER=lakesoul-io
-VERSION=0.1.0
-CHART="./lakesoul-pg-${VERSION}.tgz"
-helm pull "oci://ghcr.io/${OWNER}/charts/lakesoul-pg" --version "$VERSION"
+VERSION=1.0.0
+CHART="./lakesoul-${VERSION}.tgz"
+helm pull oci://ghcr.io/lakesoul-io/charts/lakesoul --version "$VERSION"
 helm show chart "$CHART"
 ```
 
@@ -80,7 +79,7 @@ helm template lakesoul "$CHART" -n lakesoul -f lakesoul-values.yaml
 ```bash
 helm upgrade --install lakesoul "$CHART" -n lakesoul -f lakesoul-values.yaml --wait
 kubectl -n lakesoul get pods
-kubectl -n lakesoul port-forward svc/lakesoul-lakesoul-pg-coordinator 5432:5432
+kubectl -n lakesoul port-forward svc/lakesoul-lakesoul-coordinator 5432:5432
 ```
 
 Keep port forwarding running and test the connection in another terminal.
@@ -88,6 +87,174 @@ Keep port forwarding running and test the connection in another terminal.
 ```bash
 psql "postgresql://postgres@127.0.0.1:5432/default" -c 'SELECT 1;'
 ```
+
+## Core configuration
+
+The tables below summarize the main chart values by section. The complete
+value list lives in
+[`helm/lakesoul/values.yaml`](https://github.com/lakesoul-io/LakeSoul/blob/main/helm/lakesoul/values.yaml);
+override values with `-f` or `--set`.
+
+### Global
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `image.repository` | `ghcr.io/lakesoul-io/lakesoul` | Image repository used by the coordinator, workers, and runners. |
+| `image.tag` | `latest` | Image tag. Pin a tested release in production. |
+| `image.pullPolicy` | `IfNotPresent` | Image pull policy. |
+| `image.pullSecrets` | `[]` | Pull secrets for private images. |
+| `nameOverride` / `fullnameOverride` | `""` | Override the chart name or generated resource prefix. |
+| `serviceAccount.create` | `true` | Create per-component service accounts. |
+| `serviceAccount.coordinatorName` / `workerName` / `runnerName` | `""` | Existing service account names; empty generates names. |
+| `serviceAccount.imagePullSecrets` | `[]` | Pull secrets added to the generated service accounts. |
+
+### Metadata PostgreSQL
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `metadata.existingSecret` | `""` | Existing Secret with keys `pg-url`, `pg-username`, and `pg-password`. Recommended for production. |
+| `metadata.url` / `username` / `password` | `""` | Inline connection settings when `existingSecret` is empty. `url` is JDBC-formatted. |
+| `metadata.initSchema` | `false` | Run `meta_init.sql` from a Job against an external database. |
+| `metadata.psqlUrl` | `""` | libpq-style URL used by the `initSchema` Job. |
+| `metadata.initImage` | `postgres:18` | Image used by the schema-init Job. |
+| `metadata.postgresql.enabled` | `false` | Deploy the bundled single-replica PostgreSQL StatefulSet. Development/evaluation only. |
+| `metadata.postgresql.image` | `postgres:18` | Image for the bundled PostgreSQL. |
+| `metadata.postgresql.database` / `username` | `lakesoul` / `lakesoul` | Database and user for the bundled PostgreSQL. |
+| `metadata.postgresql.password` | `""` | Required when the bundled PostgreSQL is enabled. |
+| `metadata.postgresql.existingSecret` | `""` | Existing Secret for the bundled PostgreSQL instead of a chart-created Secret. |
+| `metadata.postgresql.persistence.size` / `storageClassName` | `10Gi` / `""` | Data PVC size and storage class (empty uses the cluster default). |
+| `metadata.postgresql.resources` | requests 250m / 512Mi; limits 2 CPU / 2Gi | Resource requests and limits for the bundled PostgreSQL. |
+
+### Warehouse
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `warehouse.type` | `s3` | `s3` for S3-compatible storage; `pvc` only for single-node evaluation. |
+| `warehouse.prefix` | `""` | Warehouse URI prefix; defaults to `s3://<bucket>/warehouse` for inline S3 settings. |
+| `warehouse.existingSecret` | `""` | Existing Secret with keys `warehouse`, `aws-endpoint`, `aws-bucket`, `aws-access-key-id`, `aws-secret-access-key`, and `aws-s3-virtual-host-style`. |
+| `warehouse.s3.endpoint` / `bucket` | `""` | S3-compatible endpoint and bucket for inline configuration. |
+| `warehouse.s3.accessKeyId` / `secretAccessKey` | `""` | Inline S3 credentials. |
+| `warehouse.s3.virtualHostStyle` | `false` | Use virtual-hosted-style S3 URLs. |
+| `warehouse.pvc.existingClaim` | `""` | Existing PVC when `warehouse.type=pvc`. |
+| `warehouse.pvc.size` | `50Gi` | Size of the local warehouse PVC. |
+| `warehouse.pvc.storageClassName` | `""` | Storage class for the local PVC (empty uses the cluster default). |
+| `warehouse.pvc.accessModes` | `[ReadWriteOnce]` | Access modes for the local warehouse PVC. |
+
+### Coordinator
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `coordinator.replicas` | `1` | Must be `1`; the schema rejects other values. |
+| `coordinator.service.type` / `port` | `ClusterIP` / `5432` | PostgreSQL wire Service type and port. |
+| `coordinator.resources` | requests 500m / 1Gi; limits 2 CPU / 4Gi | CPU and memory requests/limits. |
+| `coordinator.threads` | `4` | Worker threads passed as `--worker-threads`. |
+| `coordinator.execution.memoryLimit` | `2Gi` | Execution memory pool limit (`--memory-limit`). |
+| `coordinator.execution.vortexDecodeBudget` | `512Mi` | Vortex decode budget (`--vortex-decode-budget`). |
+| `coordinator.scratch.storageClass` / `size` | `""` / `20Gi` | Scratch PVC storage class and size. |
+| `coordinator.extraEnv` / `extraArgs` | `[]` / `[]` | Additional environment variables and CLI arguments. |
+| `coordinator.nodeSelector` / `tolerations` / `affinity` / `podAnnotations` | empty | Scheduling and Pod metadata controls. |
+
+### Worker
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `worker.replicas` | `2` | Number of worker replicas. |
+| `worker.service.port` | `50051` | Worker Flight Service port. |
+| `worker.profile` | `""` | Select a preset from `workerProfiles` (`4c8g`, `8c16g`, or `16c32g`); empty uses the explicit fields below. |
+| `worker.overrides` | `{}` | Partial deep-merge overrides applied after profile/global admission selection. |
+| `worker.resources` | requests 500m / 2Gi; limits 4 CPU / 8Gi | Worker Pod resources when no profile is selected. |
+| `worker.threads` | `4` | Worker threads when no profile is selected. |
+| `worker.execution.memoryLimit` | `4Gi` | Execution memory pool limit; keep it below the container memory limit. |
+| `worker.execution.vortexDecodeBudget` | `1Gi` | Vortex decode budget. |
+| `worker.admission.queueSize` | unset | Global admission queue size. Profile mode defaults to `128`; without a profile it is only passed when set (worker default `256`). |
+| `worker.admission.waitTimeoutSecs` | unset | Global admission wait timeout. Profile mode defaults to `60`; without a profile it is only passed when set (worker default `60`). |
+| `worker.scratch.storageClass` / `size` | `""` / `40Gi` | Scratch PVC storage class and size. |
+| `worker.extraEnv` / `extraArgs` | `[]` / `[]` | Additional environment variables and CLI arguments. |
+| `worker.nodeSelector` / `tolerations` / `affinity` / `podAnnotations` | empty | Scheduling and Pod metadata controls. |
+
+See [Worker profiles](#worker-profiles) below for preset values, admission
+precedence, and override validation.
+
+### Distributed execution
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `distributed.discovery` | `kubernetes` | Worker discovery mode: `kubernetes` or `static`. |
+| `distributed.workerService` | `""` | Override the worker Service name used for discovery. |
+| `distributed.staticWorkers` | `[]` | Worker URLs when `discovery=static`. |
+| `distributed.pollIntervalSeconds` | `5` | Discovery polling interval. |
+| `distributed.maxStalenessSeconds` | `30` | Maximum accepted staleness of discovery state. |
+| `distributed.fallbackLocal` | `false` | Fall back to coordinator-local execution when distributed planning cannot run; keep `false` to fail instead. |
+| `distributed.targetPartitions` | `4` | Target scan partition count. |
+| `distributed.bytesPerPartition` | `16777216` | Byte target per partition (16 MiB). |
+| `distributed.maxTasksPerStage` | `0` | Maximum planned worker tasks per stage; `0` disables the limit. |
+| `distributed.locality` | `false` | Enable worker locality-aware planning. |
+
+### IVM and authentication
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `ivm.defaultEnabled` | `true` | Default `lakesoul.ivm.enabled` value for new sessions. |
+| `ivm.viewParallelism` | `1` | IVM view parallelism. |
+| `ivm.maxActiveTasks` | `4` | Maximum active IVM tasks. |
+| `ivm.maxDerivedSteps` | `64` | Maximum derived IVM steps. |
+| `ivm.stateIndex` | `auto` | IVM state index mode. |
+| `ivm.internalFileFormat` | `vortex` | Internal file format for IVM state. |
+| `ivm.rebuildRatio` / `topkMaterializeBytes` | `""` | Optional tuning overrides; empty uses application defaults. |
+| `auth.jwt` | `false` | Enable JWT authentication. `helm test` is skipped when enabled. |
+| `auth.rbac` | `false` | Enable RBAC. |
+| `auth.rbacDomain` | `""` | RBAC domain. |
+
+### Subscriptions and maintenance
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `subscriptions.mode` | `runner` | `runner` runs a separate subscription runner Deployment; `coordinator` runs children inside the coordinator and requires `coordinator.replicas=1`. |
+| `subscriptions.logDir` | `/var/log/lakesoul/subscriptions` | Subscription log directory in the runner Pod. |
+| `subscriptions.runner.replicas` | `1` | Subscription runner replicas. |
+| `subscriptions.runner.resources` | requests 250m / 512Mi; limits 2 CPU / 4Gi | Runner resources. |
+| `subscriptions.runner.threads` | `2` | Runner worker threads. |
+| `subscriptions.runner.execution.memoryLimit` | `2Gi` | Runner execution memory limit. |
+| `subscriptions.runner.execution.vortexDecodeBudget` | `512Mi` | Runner Vortex decode budget. |
+| `subscriptions.runner.pollMs` | `2000` | Runner polling interval in milliseconds. |
+| `subscriptions.runner.extraEnv` / `extraArgs` | `[]` / `[]` | Additional runner environment variables and CLI arguments. |
+| `subscriptions.runner.nodeSelector` / `tolerations` / `affinity` / `podAnnotations` | empty | Runner scheduling and Pod metadata controls. |
+| `indexMaintenance.mode` | `runner` | `runner` deploys a separate index-maintenance Deployment; `coordinator` runs one child in the coordinator; `off` disables background index maintenance. |
+| `indexMaintenance.runner.replicas` | `1` | Index-maintenance runner replicas. |
+| `indexMaintenance.runner.resources` | requests 250m / 512Mi; limits 2 CPU / 4Gi | Runner resources. |
+| `indexMaintenance.runner.extraEnv` / `extraArgs` | `[]` / `[]` | Additional runner environment variables and CLI arguments. |
+| `indexMaintenance.runner.nodeSelector` / `tolerations` / `affinity` / `podAnnotations` | empty | Runner scheduling and Pod metadata controls. |
+| `backgroundMaintenance.enabled` | `false` | Enable compaction and cleanup. Enable in exactly one release per metadata database. |
+| `backgroundMaintenance.replicas` | `1` | Must be `1`. |
+| `backgroundMaintenance.compactionPeriodSeconds` / `cleanPeriodSeconds` | `60` / `60` | Compaction and cleanup periods in seconds. |
+| `backgroundMaintenance.executionTimeoutSeconds` | `3600` | Maintenance execution timeout in seconds. |
+| `backgroundMaintenance.historyRetentionSeconds` / `discardRetentionSeconds` | `86400` / `3600` | History and discarded-file retention in seconds. |
+| `backgroundMaintenance.includeMirrorNamespace` / `mirrorNamespace` | `true` / `lakesoul_meta` | Also maintain the mirror namespace. |
+| `backgroundMaintenance.l0FileNumLimit` / `threads` | `4` / `4` | L0 compaction file limit and worker threads. |
+| `backgroundMaintenance.resources` | requests 250m / 1Gi; limits 2 CPU / 4Gi | Maintenance Pod resources. |
+| `backgroundMaintenance.scratch.storageClass` / `size` | `""` / `20Gi` | Scratch PVC storage class and size. |
+| `backgroundMaintenance.extraEnv` / `extraArgs` | `[]` / `[]` | Additional environment variables and CLI arguments. |
+| `backgroundMaintenance.cache.enabled` | `true` | Provision and mount the maintenance disk cache PVC. |
+| `backgroundMaintenance.cache.existingClaim` | `""` | Existing PVC for the maintenance cache. |
+| `backgroundMaintenance.cache.storageClassName` / `size` / `accessModes` | `""` / `10Gi` / `[ReadWriteOnce]` | Cache PVC settings. |
+| `backgroundMaintenance.cache.path` | `/var/cache/lakesoul` | Cache mount path and `LAKESOUL_CACHE_PATH`. |
+| `backgroundMaintenance.nodeSelector` / `tolerations` / `affinity` / `podAnnotations` | empty | Maintenance scheduling and Pod metadata controls. |
+
+### Observability and cluster controls
+
+Coordinator and worker metrics endpoints are always exposed on ports `19090`
+and `19091`.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `observability.serviceMonitor.enabled` | `false` | Create Prometheus Operator `ServiceMonitor` resources. Requires the CRDs. |
+| `observability.serviceMonitor.interval` | `15s` | Scrape interval. |
+| `observability.serviceMonitor.labels` | `{}` | Extra labels added to ServiceMonitor resources. |
+| `observability.tracing.otlpEndpoint` | `""` | Coordinator OTLP tracing endpoint; empty disables export. |
+| `networkPolicy.enabled` | `false` | Create NetworkPolicy resources. |
+| `networkPolicy.apiServerCidr` / `metadataCidr` / `objectStoreCidr` / `sourcePostgresCidr` | `""` | Allowed CIDRs when NetworkPolicy is enabled; empty allows all egress of that kind. |
+| `pdb.worker.enabled` / `minAvailable` | `false` / `1` | Worker PodDisruptionBudget. |
+| `tests.enabled` / `tests.image` | `true` / `postgres:18` | Chart connection test Pod; skipped when `auth.jwt` is enabled. |
 
 ## Worker profiles
 
