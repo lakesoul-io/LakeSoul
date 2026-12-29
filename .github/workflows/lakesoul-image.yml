@@ -60,7 +60,9 @@ jobs:
             echo "Unsupported Cargo.toml workspace version: ${VERSION}" >&2
             exit 1
           fi
-          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          # Use the full commit SHA so the image build and Helm test workflows
+          # cannot disagree on an ambiguous short-SHA prefix.
+          COMMIT_SHA="$(git rev-parse HEAD)"
           RELEASE=false
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -75,7 +77,7 @@ jobs:
           fi
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lakesoul"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "commit_sha=${COMMIT_SHA}" >> "${GITHUB_OUTPUT}"
           echo "release=${RELEASE}" >> "${GITHUB_OUTPUT}"
           echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
 
@@ -107,7 +109,7 @@ jobs:
         id: publish
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+          COMMIT_SHA: ${{ steps.version.outputs.commit_sha }}
           RELEASE: ${{ steps.version.outputs.release }}
           IMAGE: ${{ steps.version.outputs.image }}
         run: |
@@ -115,7 +117,8 @@ jobs:
           if [[ "${RELEASE}" == "true" ]]; then
             TAGS=("${VERSION}" "latest")
           else
-            TAGS=("dev-${SHORT_SHA}" "dev-latest")
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            TAGS=("dev-${COMMIT_SHA}" "dev-${SHORT_SHA}" "dev-latest")
           fi
           for tag in "${TAGS[@]}"; do
             docker tag lakesoul-k8s:dev "${IMAGE}:${tag}"
@@ -136,7 +139,7 @@ jobs:
       - name: Write the summary
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+          COMMIT_SHA: ${{ steps.version.outputs.commit_sha }}
           RELEASE: ${{ steps.version.outputs.release }}
           IMAGE: ${{ steps.version.outputs.image }}
           TAGS: ${{ steps.publish.outputs.tags }}
@@ -147,7 +150,7 @@ jobs:
             if [[ "${RELEASE}" == "true" ]]; then
               echo "Release image for \`${VERSION}\`."
             else
-              echo "Development image from \`${SHORT_SHA}\`."
+              echo "Development image from \`${COMMIT_SHA}\`."
             fi
             echo
             for tag in ${TAGS}; do

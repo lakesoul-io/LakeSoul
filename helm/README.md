@@ -72,7 +72,12 @@ helm template lakesoul helm/lakesoul \
   --set worker.profile=4c8g
 ```
 
-The Helm lint workflow is `.github/workflows/helm-lint.yml`.
+The Helm lint workflow is `.github/workflows/helm-lint.yml`. The kind smoke test
+workflow is `.github/workflows/helm-test.yml`: it runs on `helm/**` changes and
+manual dispatch using `ghcr.io/<owner>/lakesoul:dev-latest`, and after each
+successful scheduled `LakeSoul Endpoint Image` build via `workflow_run` using
+that build's `dev-<commit-sha>` image. It installs the chart with
+`values-dev.yaml`, then runs `helm test` with retries.
 
 ## Releasing a chart
 

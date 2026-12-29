@@ -228,3 +228,8 @@ helm test lakesoul -n lakesoul
 ```
 
 `helm test` uses `postgres:18` and expects JWT authentication to be off.
+
+CI runs `helm lint` and `helm template` in `.github/workflows/helm-lint.yml`,
+and the kind deployment smoke test in `.github/workflows/helm-test.yml` (on
+`helm/**` changes with `dev-latest`, and after each successful scheduled
+`LakeSoul Endpoint Image` build using that build's `dev-<commit-sha>` image).

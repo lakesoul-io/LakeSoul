@@ -289,7 +289,44 @@ helm upgrade lakesoul "$CHART" -n lakesoul -f lakesoul-values.yaml \
   --set worker.overrides.admission.softMaxActiveTasks=20
 ```
 
+选择 profile 或通过 `worker.overrides.admission` 可配置的准入字段：
+
+| 字段 | 可设置位置 | 说明 |
+| --- | --- | --- |
+| `softMaxActiveTasks` | `workerProfiles` / `worker.overrides.admission` | 活跃任务软上限；超过后有新任务排队，最老的查询可使用 hard headroom。 |
+| `hardMaxActiveTasks` | `workerProfiles` / `worker.overrides.admission` | 活跃任务硬上限；必须大于等于 `softMaxActiveTasks`。 |
+| `queueSize` | `worker.admission` / `worker.overrides.admission` | 准入队列长度（选择 profile 时默认 `128`）。 |
+| `waitTimeoutSecs` | `worker.admission` / `worker.overrides.admission` | 准入队列最大等待时间（秒，选择 profile 时默认 `60`）。 |
+
+Schema 只接受三个内置 profile 名（`4c8g`、`8c16g`、`16c32g`）；需要按 release
+微调时使用 `worker.overrides`。不要在 `worker.extraArgs` 中再传准入参数，渲染时
+检测到重复的准入 flag 会直接失败。
+
 优先级为 `worker.overrides > workerProfiles[worker.profile] / 全局 worker.admission > Worker 默认值`。
 `worker.profile` 为空时，使用显式的 `worker.resources`、`worker.threads` 和
 `worker.execution` 配置。覆盖资源会破坏 Guaranteed 和 profile 规格假设，
 修改后需要重新验证内存和准入限制。
+
+## 测试与发布
+
+Chart 校验由 GitHub Actions 执行：
+
+- `.github/workflows/helm-lint.yml`：`helm/**` 或该 workflow 修改时执行
+  `helm lint` 和 `helm template`。
+- `.github/workflows/helm-test.yml`：在 kind 集群中用 `values-dev.yaml` 实际部署
+  Chart，等待 Pod Ready 后执行带重试的 `helm test`。由 `helm/**` 修改触发的
+  PR/push 测试使用 `dev-latest` 镜像；每日定时 `LakeSoul Endpoint Image` 构建
+  成功后通过 `workflow_run` 触发，测试该次构建提交对应的 `dev-<commit-sha>` 镜像和
+  同一提交的 Chart。每日运行用于回归确认 LakeSoul 运行时改动不会破坏 Helm
+  Chart，也支持手动 dispatch。
+- `.github/workflows/helm-release.yml`：手动 dispatch 或推送
+  `helmchart-v<Chart.yaml version>` tag 时打包并推送到
+  `oci://ghcr.io/<owner>/charts/lakesoul`；tag 会与
+  `helm/lakesoul/Chart.yaml` 的版本校验。
+
+本地检查：
+
+```bash
+helm lint helm/lakesoul -f helm/lakesoul/values-dev.yaml
+helm template lakesoul helm/lakesoul -f helm/lakesoul/values-dev.yaml
+```
