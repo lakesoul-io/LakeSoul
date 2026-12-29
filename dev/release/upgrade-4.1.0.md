@@ -362,9 +362,12 @@ commands before upgrading:
 
 `lakesoul background_maintenance` uses the metadata mirror in the
 `lakesoul_meta` namespace in the same metadata database. Provision the mirror
-and logical replication subscription using `script/metadata-mirror/` before
-starting it; the all-in-one image provisions the mirror automatically. The
-background maintenance process also needs at least one `lakesoul worker`.
+and logical replication subscription using `script/metadata-mirror/` after the
+`4.1.0` PostgreSQL endpoint is running (see Section 7 step 12); the mirror
+scripts create `lakesoul_meta` and the subscription through the destination
+LakeSoul SQL endpoint. The all-in-one image provisions the mirror
+automatically. The background maintenance process also needs at least one
+`lakesoul worker`.
 
 ### 4.3 Flink CDC baseline and savepoints
 
@@ -448,8 +451,12 @@ Complete and record every check before stopping the `4.0.0` deployment.
 12. Confirm enough PostgreSQL and object-storage capacity for an immutable
     backup pair plus an isolated restore.
 13. If planning to enable vector/text indexes or Rust `background_maintenance`
-    after the upgrade, confirm object-store settings for all workers and
-    provision the metadata mirror/subscription if required.
+    after the upgrade, confirm object-store settings for all workers and check
+    the metadata-mirror prerequisites only: source PostgreSQL logical WAL
+    (`wal_level=logical`), replication slots/senders and a replication user
+    that can read the three source tables. Do not create the mirror,
+    publication or subscription yet; create them after migration and endpoint
+    startup in Section 7 step 12.
 
 Useful checks:
 
@@ -527,6 +534,13 @@ Record the current migration state if a history table already exists:
 python3 script/metadata_migrate.py status
 ```
 
+These queries are the preflight check. After [Section 5.3](#53-quiescence-check)
+confirms that all writes have stopped, rerun the row-count and schema queries
+immediately before `pg_dump` and use those quiesced results as the baseline
+for restore verification in [Section 6.1](#61-postgresql-metadata-backup).
+Ordinary commits that land after the preflight can otherwise cause a false
+mismatch against the restored dump.
+
 ### 5.3 Quiescence check
 
 Stop all LakeSoul writers and maintenance services. Cancel or drain Spark
@@ -557,10 +571,45 @@ properties for the deployment's storage system.
 
 ### 6.1 PostgreSQL metadata backup
 
-With all LakeSoul activity stopped:
+With all LakeSoul activity stopped, immediately before taking the dump, rerun
+the row-count and schema queries from
+[Section 5.2](#52-metadata-preflight) and save their outputs as the quiesced
+pre-upgrade baseline.
+
+Capture the PostgreSQL cluster roles and memberships separately from the
+single-database dump. `pg_dump` does not include cluster roles, role
+memberships or their attributes, and an RBAC dump fails to restore if roles
+such as the metadata table owner, `base_super_admin_role`, `base_admin_role`,
+`base_user_role`, `<domain>`, `<domain>_admins`, `<domain>_users` or the user
+roles do not exist on the target cluster. Run this as a cluster administrator
+with the same connection environment as `pg_dump`:
 
 ```bash
 mkdir -p "$BACKUP_DIR"
+
+# Contains role definitions, attributes and memberships (and may contain
+# password hashes); protect the backup set accordingly.
+pg_dumpall --roles-only \
+  --file="$BACKUP_DIR/lakesoul-roles.sql"
+sha256sum "$BACKUP_DIR/lakesoul-roles.sql" \
+  > "$BACKUP_DIR/lakesoul-roles.sql.sha256"
+
+# Save a reviewable role and membership inventory beside the dump.
+psql "$PGURI" -v ON_ERROR_STOP=1 -c "
+select rolname, rolsuper, rolbypassrls, rolcanlogin, rolcreaterole, rolcreatedb
+from pg_roles
+order by 1;"
+psql "$PGURI" -v ON_ERROR_STOP=1 -c "
+select r.rolname as role, m.rolname as member
+from pg_auth_members am
+join pg_roles r on r.oid = am.roleid
+join pg_roles m on m.oid = am.member
+order by 1, 2;"
+```
+
+Then create the metadata dump:
+
+```bash
 pg_dump "$PGURI" \
   --format=custom \
   --file="$BACKUP_DIR/lakesoul-metadata.dump"
@@ -570,11 +619,33 @@ sha256sum "$BACKUP_DIR/lakesoul-metadata.dump" \
   > "$BACKUP_DIR/lakesoul-metadata.dump.sha256"
 ```
 
-Save the pre-upgrade row counts, schema output and role/RBAC configuration
+Save the quiesced row-count and schema output and the role/RBAC configuration
 beside the dump.
 
-Restore into an isolated database; listing the dump is not sufficient
-verification:
+Restore into an isolated database on a separate PostgreSQL cluster. A new
+database created in the original cluster already shares its roles and will not
+detect missing role capture or missing role memberships. Before `pg_restore`,
+verify or recreate the required roles and memberships on the target cluster:
+
+```text
+Fresh isolated cluster:
+  Recreate the LakeSoul owner, grant and user roles and their memberships from
+  lakesoul-roles.sql before pg_restore. Skip or reconcile any statements for
+  roles that already exist on the target cluster (for example the cluster
+  bootstrap role such as postgres).
+
+Existing target cluster:
+  Compare the target role/membership inventory with the captured inventory and
+  create every missing role and membership before pg_restore.
+```
+
+For an existing target cluster, verify that every owner and grant role
+referenced by the dump exists and has the captured memberships; create missing
+roles and memberships explicitly before proceeding. Do not use a blind
+`psql -f lakesoul-roles.sql` with `ON_ERROR_STOP` against a cluster that already
+has bootstrap roles unless those existing roles are handled first.
+
+Then restore the database; listing the dump is not sufficient verification:
 
 ```bash
 createdb "$RESTORE_DB"
@@ -586,8 +657,9 @@ pg_restore \
 
 Run the row-count and schema queries from
 [Section 5.2](#52-metadata-preflight) against the isolated database and compare
-them with the captured pre-upgrade results. If RBAC is used, also verify that
-the expected PostgreSQL roles and policy objects are present.
+them with the quiesced baseline captured immediately before the dump. If RBAC
+is used, also verify that the expected PostgreSQL roles, memberships and policy
+objects are present.
 
 ### 6.2 Table-data backup
 
@@ -641,10 +713,14 @@ backup-set record.
    compaction/cleanup job, index maintenance worker, subscription runner,
    background maintenance process, endpoint/worker process and scheduled
    deployment. Keep them stopped.
-3. Create one quiesced PostgreSQL and table-data backup pair using
+3. Immediately before the dump, rerun the row-count and schema queries from
+   [Section 5.2](#52-metadata-preflight) now that all writes have stopped,
+   record them as the quiescent baseline, and create one quiesced PostgreSQL
+   and table-data backup pair using
    [Section 6](#6-verified-backup-procedure).
-4. Restore both backups into an isolated environment and complete the
-   verification reads. Do not continue with an unverified backup.
+4. Restore the roles/memberships and both backups into an isolated environment
+   on a separate PostgreSQL cluster and complete the verification reads. Do not
+   continue with an unverified backup.
 5. Apply and validate the metadata migration before deploying any `4.1.0`
    binary, using [Section 3.3](#33-running-the-migration). Confirm
    `metadata_migrate.py check` reports the schema is current at `V4000001`.
@@ -668,11 +744,16 @@ backup-set record.
     needed.
 11. Upgrade Python environments to LakeSoul Python `2.1.0` on Python `3.11+`
     with a compatible PyArrow version where Python workloads are used.
-12. Start the `4.1.0` readers/coordinators first and validate representative
-    tables. If using `lakesoul background_maintenance`, provision the
-    `lakesoul_meta` mirror and start at least one worker before enabling the
-    maintenance process; do not run it alongside the Flink async clean job
-    against the same discard queue.
+12. Start the `4.1.0` readers/coordinators first, including
+    `lakesoul pg_endpoint` if used, and validate representative tables. If
+    using `lakesoul background_maintenance`, then—with the `4.1.0` endpoint
+    running—create the `lakesoul_meta` mirror database, publication and
+    logical replication subscription using `script/metadata-mirror/` (the
+    mirror subscription requires the destination LakeSoul SQL endpoint and at
+    least one row in source `public.data_commit_info`). Start at least one
+    `lakesoul worker`, and only then enable the background maintenance
+    process; do not run it alongside the Flink async clean job against the
+    same discard queue.
 13. Start controlled writers and validate:
     - Spark, Flink, Presto and Python reads of existing Parquet/Vortex tables;
     - append, partition-filter, primary-key/upsert and CDC writes;
@@ -721,9 +802,16 @@ Use this path to return to `4.0.0`, including after using `4.1`-only features:
    compaction task and metadata client.
 2. Preserve the failed `4.1` database and warehouse for incident analysis; do
    not overwrite the only copy.
-3. Create a new database and a new storage location.
+3. Create a new storage location and a target PostgreSQL cluster/database.
+   Before restoring metadata, ensure every role and membership captured in
+   `$BACKUP_DIR/lakesoul-roles.sql` exists on the target cluster: recreate the
+   captured roles/memberships on a fresh cluster (reconciling any pre-existing
+   bootstrap role), or verify and create any missing roles and memberships on
+   an existing cluster. A database created in the original cluster already
+   shares those roles.
 4. Restore the pre-upgrade table-data backup to the new location.
-5. Restore the matching PostgreSQL dump to the new database.
+5. Restore the matching PostgreSQL dump to the new database. All owner and
+   grant roles and memberships must already exist before `pg_restore`.
 6. Update restored table paths only through a separately tested recovery
    procedure if the storage URI changed. Never combine metadata from one
    backup set with table files from another.
