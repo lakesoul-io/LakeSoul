@@ -1067,7 +1067,9 @@ async fn cancelling_in_flight_flush_aborts_worker_tree() {
         .with_file_rolling_bytes(0)
         .build();
     let mut writer = create_writer_with_io_config(config).await.unwrap();
-    for i in 0..80 {
+    // Keep the total below the pending budget so no files are produced while
+    // writing; the files appear only during the flush being cancelled.
+    for i in 0..16 {
         writer
             .write_record_batch(batch(i * 1000, 1000, 500))
             .await

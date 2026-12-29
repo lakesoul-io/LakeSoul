@@ -1028,6 +1028,9 @@ impl BucketState {
     }
 
     async fn wait_for_flush(&mut self, params: &BucketWriterParams) -> Result<()> {
+        if params.cancel.is_cancelled() {
+            bail!("partitioning writer cancelled");
+        }
         params.shared.request_flush();
         tokio::select! {
             changed = self.flush_completions.changed() => {
@@ -1049,6 +1052,9 @@ impl BucketState {
         let mut unknown_wait_started = None;
         let mut last_reserved = None;
         loop {
+            if params.cancel.is_cancelled() {
+                bail!("partitioning writer cancelled");
+            }
             match self.window.try_reserve(bytes) {
                 Ok(()) => return Ok(()),
                 Err(PendingReserveError::Budget) => {
@@ -1312,6 +1318,9 @@ async fn flush_window(
     if window.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
+    if params.cancel.is_cancelled() {
+        bail!("partitioning writer cancelled");
+    }
     let batches = window.take();
     let _active_flush = params.shared.begin_flush();
     let _sort_slot = params
@@ -1319,11 +1328,17 @@ async fn flush_window(
         .acquire()
         .await
         .map_err(|error| report!("acquire bucket sort slot: {error}"))?;
+    if params.cancel.is_cancelled() {
+        bail!("partitioning writer cancelled");
+    }
     let mut writers: HashMap<String, SendableWriter> = HashMap::new();
     let mut metrics = Vec::new();
     let result: Result<()> = async {
         if params.sort_columns.is_empty() {
             for batch in batches {
+                if params.cancel.is_cancelled() {
+                    bail!("partitioning writer cancelled");
+                }
                 if batch.num_rows() == 0 {
                     continue;
                 }
@@ -1343,6 +1358,9 @@ async fn flush_window(
         let sort_ctx = io_session.task_ctx();
         let (sort_exec, mut stream) = execute_sort(params, batches, &sort_ctx)?;
         while let Some(batch) = stream.next().await {
+            if params.cancel.is_cancelled() {
+                bail!("partitioning writer cancelled");
+            }
             let batch = batch.map_err(|error| report!("bucket sort stream: {error}"))?;
             if batch.num_rows() == 0 {
                 continue;
@@ -1370,6 +1388,12 @@ async fn flush_window(
             let _ = writer.abort_and_close().await;
         }
         return Err(error);
+    }
+    if params.cancel.is_cancelled() {
+        for (_, writer) in writers {
+            let _ = writer.abort_and_close().await;
+        }
+        bail!("partitioning writer cancelled");
     }
 
     let mut outputs = Vec::new();
