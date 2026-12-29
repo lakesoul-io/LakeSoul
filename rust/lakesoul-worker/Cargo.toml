@@ -18,9 +18,13 @@ lakesoul-common = { path = "../lakesoul-common" }
 lakesoul-datafusion = { path = "../lakesoul-datafusion", features = ["ivm"] }
 lakesoul-observability = { path = "../lakesoul-observability" }
 clap.workspace = true
+metrics = { workspace = true }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+metrics-exporter-prometheus = { workspace = true }
 
 [lints]
 workspace = true

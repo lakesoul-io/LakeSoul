@@ -37,6 +37,71 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s:%s" .Values.image.repository (.Values.image.tag | toString) }}
 {{- end }}
 
+{{/*
+Effective worker sizing/admission settings. A non-empty worker.profile selects
+one complete workerProfiles entry; otherwise the explicit worker.* fields are
+used (including worker.admission).
+*/}}
+{{- define "lakesoul-pg.workerProfile" -}}
+{{- $name := default "" .Values.worker.profile -}}
+{{- $globalAdmission := default dict .Values.worker.admission -}}
+{{- $profile := dict -}}
+{{- if $name -}}
+{{- if not (hasKey .Values.workerProfiles $name) -}}
+{{- fail (printf "worker.profile %q is not defined in workerProfiles (available: %s)" $name (keys .Values.workerProfiles | sortAlpha | join ", ")) -}}
+{{- end -}}
+{{- $profile = deepCopy (index .Values.workerProfiles $name) -}}
+{{- $admission := dict -}}
+{{- range $k, $v := (default dict $profile.admission) -}}
+{{- $_ := set $admission $k $v -}}
+{{- end -}}
+{{- $queueSize := 128 -}}
+{{- if hasKey $globalAdmission "queueSize" -}}
+{{- $queueSize = index $globalAdmission "queueSize" -}}
+{{- end -}}
+{{- $_ := set $admission "queueSize" $queueSize -}}
+{{- $waitTimeout := 60 -}}
+{{- if hasKey $globalAdmission "waitTimeoutSecs" -}}
+{{- $waitTimeout = index $globalAdmission "waitTimeoutSecs" -}}
+{{- end -}}
+{{- $_ := set $admission "waitTimeoutSecs" $waitTimeout -}}
+{{- $_ := set $profile "admission" $admission -}}
+{{- else -}}
+{{- $admission := dict -}}
+{{- range $k := list "queueSize" "waitTimeoutSecs" -}}
+{{- if hasKey $globalAdmission $k -}}
+{{- $_ := set $admission $k (index $globalAdmission $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $profile = dict "resources" .Values.worker.resources "threads" .Values.worker.threads "execution" .Values.worker.execution "admission" $admission -}}
+{{- end -}}
+{{- $overrides := default dict .Values.worker.overrides -}}
+{{- if not (empty $overrides) -}}
+{{- $profile = mergeOverwrite (deepCopy $profile) $overrides -}}
+{{- end -}}
+{{- $effectiveAdmission := default dict $profile.admission -}}
+{{- if and (hasKey $effectiveAdmission "softMaxActiveTasks") (hasKey $effectiveAdmission "hardMaxActiveTasks") -}}
+{{- $soft := int $effectiveAdmission.softMaxActiveTasks -}}
+{{- $hard := int $effectiveAdmission.hardMaxActiveTasks -}}
+{{- if lt $hard $soft -}}
+{{- fail (printf "worker admission hardMaxActiveTasks (%d) must be greater than or equal to softMaxActiveTasks (%d)" $hard $soft) -}}
+{{- end -}}
+{{- end -}}
+{{- $flagMap := dict "softMaxActiveTasks" "--soft-max-active-tasks" "hardMaxActiveTasks" "--hard-max-active-tasks" "queueSize" "--admission-queue-size" "waitTimeoutSecs" "--admission-wait-timeout-secs" -}}
+{{- $extraArgs := default list .Values.worker.extraArgs -}}
+{{- range $key := list "softMaxActiveTasks" "hardMaxActiveTasks" "queueSize" "waitTimeoutSecs" -}}
+{{- if hasKey $effectiveAdmission $key -}}
+{{- $flag := index $flagMap $key -}}
+{{- range $arg := $extraArgs -}}
+{{- if or (eq $arg $flag) (hasPrefix (printf "%s=" $flag) (toString $arg)) -}}
+{{- fail (printf "worker.extraArgs contains %s; configure worker.profile, worker.admission, or worker.overrides instead" $flag) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $profile -}}
+{{- end }}
+
 {{- define "lakesoul-pg.coordinatorServiceAccountName" -}}
 {{- default (printf "%s-coordinator" (include "lakesoul-pg.fullname" .)) .Values.serviceAccount.coordinatorName }}
 {{- end }}
