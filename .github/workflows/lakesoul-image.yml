@@ -129,6 +129,16 @@ jobs:
           done
           printf 'tags=%s\n' "${TAGS[*]}" >> "${GITHUB_OUTPUT}"
 
+      - name: Prune old development image versions
+        if: steps.version.outputs.release != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 .github/scripts/prune_ghcr_versions.py \
+            --owner "${{ github.repository_owner }}" \
+            --package "lakesoul" \
+            --keep 7
+
       - name: Write the summary
         env:
           VERSION: ${{ steps.version.outputs.version }}
