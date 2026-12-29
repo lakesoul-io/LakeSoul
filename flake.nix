@@ -187,7 +187,7 @@
         ])
         (pkgs.lib.fileset.unions [
           ./rust/postgres-lakesoul/k8s
-          ./rust/postgres-lakesoul/helm
+          ./helm
           ./rust/postgres-lakesoul/benchmark
         ]);
     };

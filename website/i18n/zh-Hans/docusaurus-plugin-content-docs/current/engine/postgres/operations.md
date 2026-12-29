@@ -126,7 +126,7 @@ lakesoul worker \
 Helm chart 提供 `workerProfiles` 预设，通过 `worker.profile` 选择：
 
 ```bash
-helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm upgrade --install lakesoul helm/lakesoul \
   --set worker.profile=4c8g
 ```
 
@@ -148,7 +148,7 @@ Guaranteed 资源（`requests == limits`），并按 `soft = CPU * 4`、
 （`256`/`60`）以及已有的 `extraEnv`/`extraArgs` 配置：
 
 ```bash
-helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm upgrade --install lakesoul helm/lakesoul \
   --set worker.profile=4c8g \
   --set worker.admission.queueSize=256 \
   --set worker.admission.waitTimeoutSecs=120
@@ -158,7 +158,7 @@ helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
 和全局 admission 配置（或显式 `worker.*` 回落值）之上深合并，并在渲染前校验：
 
 ```bash
-helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm upgrade --install lakesoul helm/lakesoul \
   --set worker.profile=4c8g \
   --set worker.overrides.admission.softMaxActiveTasks=20
 ```

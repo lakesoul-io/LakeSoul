@@ -7,7 +7,7 @@ discovery in the coordinator, shared across all PG sessions.
 For a Helm chart with the external subscription runner, configurable worker
 resources, an optional in-cluster metadata PostgreSQL and a local PVC
 development profile, see
-[`../helm/lakesoul-pg`](../helm/lakesoul-pg/README.md).
+[`../../../helm/lakesoul`](../../../helm/lakesoul/README.md).
 
 ## What this phase does and does not provide
 
