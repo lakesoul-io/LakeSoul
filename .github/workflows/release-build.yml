@@ -735,6 +735,9 @@ jobs:
         with:
           java-version: "17"
           distribution: temurin
+          # Keep the Maven Central and GPG passphrase servers written by the
+          # previous setup-java step.
+          overwrite-settings: false
       - name: Publish Presto
         env:
           MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
