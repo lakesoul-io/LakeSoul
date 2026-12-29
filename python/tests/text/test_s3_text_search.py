@@ -11,8 +11,12 @@ ordered scan and DataFusion SQL (``text_match``/``text_score``) agree on exact
 results and global BM25 scores.  Updates and deletes then follow the same
 path and must stay exact.
 
-The test is skipped unless ``LAKESOUL_S3_TEST=1``, and it uses the same local
-RustFS/MinIO endpoint, bucket and credentials as the other S3 tests::
+The test is skipped unless ``LAKESOUL_S3_TEST=1``. By default it uses the
+local RustFS/MinIO endpoint, bucket and credentials shared by the other S3
+tests; override them with ``LAKESOUL_TEST_S3_ENDPOINT``,
+``LAKESOUL_TEST_S3_BUCKET``, ``LAKESOUL_TEST_S3_ACCESS_KEY``,
+``LAKESOUL_TEST_S3_SECRET_KEY``, ``LAKESOUL_TEST_S3_REGION`` and
+``LAKESOUL_TEST_S3_PREFIX`` when needed::
 
     LAKESOUL_S3_TEST=1 pytest python/tests/text/test_s3_text_search.py
 
@@ -32,12 +36,12 @@ import pytest
 from lakesoul import LakeSoulCatalog
 
 NAMESPACE = "default"
-ENDPOINT = "http://localhost:9000"
-BUCKET = "lakesoul-test-bucket"
-ACCESS = "rustfsadmin"
-SECRET = "rustfsadmin"
-REGION = "us-east-1"
-PREFIX_ROOT = "pytest-text-s3"
+ENDPOINT = os.environ.get("LAKESOUL_TEST_S3_ENDPOINT", "http://localhost:9000")
+BUCKET = os.environ.get("LAKESOUL_TEST_S3_BUCKET", "lakesoul-test-bucket")
+ACCESS = os.environ.get("LAKESOUL_TEST_S3_ACCESS_KEY", "rustfsadmin")
+SECRET = os.environ.get("LAKESOUL_TEST_S3_SECRET_KEY", "rustfsadmin")
+REGION = os.environ.get("LAKESOUL_TEST_S3_REGION", "us-east-1")
+PREFIX_ROOT = os.environ.get("LAKESOUL_TEST_S3_PREFIX", "pytest-text-s3").strip("/")
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("LAKESOUL_S3_TEST") != "1",
