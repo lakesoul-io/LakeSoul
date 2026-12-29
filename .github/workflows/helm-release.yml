@@ -49,11 +49,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run chart-releaser
-        uses: helm/chart-releaser-action@v1.7.0
-        with:
-          charts_dir: helm
-          oci_registry_url: oci://ghcr.io/${{ github.repository_owner }}/charts
-          skip_release: true
-        env:
-          CR_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+      - name: Package and push Helm chart
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          rm -rf dist
+          helm package helm/lakesoul --destination dist
+          helm push dist/*.tgz "oci://ghcr.io/${owner}/charts"

@@ -85,8 +85,8 @@ The workflow `.github/workflows/helm-release.yml` publishes the chart with
   `helmchart-v0.1.0`). A tag whose suffix does not match `Chart.yaml` fails
   validation.
 
-The workflow lints the chart, packages it with `helm/chart-releaser-action`, and
-pushes the packaged chart as an OCI artifact to GHCR:
+The workflow lints the chart, packages it with `helm package`, and pushes the
+packaged chart as an OCI artifact with `helm push` to GHCR:
 
 ```text
 oci://ghcr.io/lakesoul-io/charts/lakesoul-pg
