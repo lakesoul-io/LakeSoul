@@ -14,11 +14,13 @@
 //! and validate the file contents on open (segment magic/key or index
 //! header/fingerprints).  Eviction unlinks files: open descriptors and
 //! existing mappings remain valid on Unix, so a query that already opened an
-//! entry is never invalidated underneath itself.
+//! entry is never invalidated underneath itself.  Long-lived caches that keep
+//! such mappings can subscribe to eviction notifications to drop their handles
+//! and let the unlinked storage be reclaimed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use parking_lot::Mutex;
 use uuid::Uuid;
@@ -42,6 +44,11 @@ struct State {
     /// Namespace directories already created under `root`.
     dirs: HashMap<String, PathBuf>,
     clock: u64,
+    /// Per-namespace counter of entries removed or unlinked from this cache.
+    /// Templates capture it before opening files and require it unchanged at
+    /// admission, so an eviction followed by a same-path rebuild cannot make
+    /// an old mapping look current.
+    namespace_eviction_epochs: HashMap<String, u64>,
 }
 
 pub struct IndexDiskCache {
@@ -71,6 +78,7 @@ impl IndexDiskCache {
                 root,
                 dirs: HashMap::new(),
                 clock: 0,
+                namespace_eviction_epochs: HashMap::new(),
             }),
         }
     }
@@ -168,6 +176,39 @@ impl IndexDiskCache {
         Some(size)
     }
 
+    /// Whether `path` is currently tracked as a resident entry.
+    pub fn is_resident(&self, path: &Path) -> bool {
+        self.state.lock().entries.contains_key(path)
+    }
+
+    /// Number of entries removed or unlinked from `namespace` so far.
+    pub fn eviction_epoch(&self, namespace: &str) -> u64 {
+        self.state
+            .lock()
+            .namespace_eviction_epochs
+            .get(namespace)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether every path is still resident and no entry in `namespace` has
+    /// been evicted since `epoch`.
+    pub fn paths_resident_since(
+        &self,
+        namespace: &str,
+        paths: &[PathBuf],
+        epoch: u64,
+    ) -> bool {
+        let state = self.state.lock();
+        state
+            .namespace_eviction_epochs
+            .get(namespace)
+            .copied()
+            .unwrap_or(0)
+            == epoch
+            && paths.iter().all(|path| state.entries.contains_key(path))
+    }
+
     /// Adopt an existing file into the LRU on first access after restart.
     pub fn adopt(&self, path: &Path) -> Option<u64> {
         {
@@ -182,35 +223,53 @@ impl IndexDiskCache {
             return None;
         }
         let size = meta.len();
-        let mut state = self.state.lock();
-        if let Some(entry) = state.entries.get(path) {
-            let size = entry.size;
-            touch(&mut state, path);
-            return Some(size);
-        }
-        if !Self::insert_locked(&mut state, path.to_path_buf(), size) {
-            return None;
-        }
-        Some(size)
+        let (inserted, evicted) = {
+            let mut state = self.state.lock();
+            if let Some(entry) = state.entries.get(path) {
+                let size = entry.size;
+                touch(&mut state, path);
+                return Some(size);
+            }
+            Self::insert_locked(&mut state, path.to_path_buf(), size)
+        };
+        notify_evicted(&evicted);
+        inserted.then_some(size)
     }
 
     /// Insert or refresh a complete file that already exists at `path`.
     /// Returns false when the entry is not cacheable (disabled, empty, or
     /// larger than the whole budget).
     pub fn insert(&self, path: PathBuf, size: u64) -> bool {
-        let mut state = self.state.lock();
-        Self::insert_locked(&mut state, path, size)
+        let (inserted, evicted) = {
+            let mut state = self.state.lock();
+            Self::insert_locked(&mut state, path, size)
+        };
+        notify_evicted(&evicted);
+        inserted
     }
 
-    fn insert_locked(state: &mut State, path: PathBuf, size: u64) -> bool {
+    fn insert_locked(
+        state: &mut State,
+        path: PathBuf,
+        size: u64,
+    ) -> (bool, Vec<PathBuf>) {
         if state.capacity == 0 || size == 0 || size > state.capacity {
+            let old = state.entries.remove(&path);
+            if let Some(old) = &old {
+                state.used = state.used.saturating_sub(old.size);
+                state.order.remove(&old.tick);
+            }
             let _ = std::fs::remove_file(&path);
-            return false;
+            let evicted: Vec<PathBuf> =
+                old.is_some().then_some(path).into_iter().collect();
+            bump_eviction_epochs(state, &evicted);
+            return (false, evicted);
         }
         if let Some(old) = state.entries.remove(&path) {
             state.used = state.used.saturating_sub(old.size);
             state.order.remove(&old.tick);
         }
+        let mut evicted = Vec::new();
         while state.used + size > state.capacity {
             let Some((_, oldest)) = state.order.pop_first() else {
                 break;
@@ -218,25 +277,59 @@ impl IndexDiskCache {
             if let Some(old) = state.entries.remove(&oldest) {
                 state.used = state.used.saturating_sub(old.size);
                 let _ = std::fs::remove_file(&oldest);
+                evicted.push(oldest);
             }
         }
         let tick = next_tick(state);
         state.entries.insert(path.clone(), Entry { size, tick });
         state.used = state.used.saturating_add(size);
         state.order.insert(tick, path);
-        true
+        bump_eviction_epochs(state, &evicted);
+        (true, evicted)
     }
 
     /// Forget an entry and unlink its backing file.
     pub fn invalidate(&self, path: &Path) -> Option<u64> {
-        let mut state = self.state.lock();
-        let old = state.entries.remove(path);
-        if let Some(old) = &old {
-            state.used = state.used.saturating_sub(old.size);
-            state.order.remove(&old.tick);
+        let (old, changed) = {
+            let mut state = self.state.lock();
+            let old = state.entries.remove(path);
+            if let Some(old) = &old {
+                state.used = state.used.saturating_sub(old.size);
+                state.order.remove(&old.tick);
+            }
+            let unlinked = std::fs::remove_file(path).is_ok();
+            let changed = old.is_some() || unlinked;
+            if changed {
+                bump_eviction_epochs(
+                    &mut state,
+                    std::slice::from_ref(&path.to_path_buf()),
+                );
+            }
+            (old, changed)
+        };
+        if changed {
+            notify_evicted(&[path.to_path_buf()]);
         }
-        let _ = std::fs::remove_file(path);
         old.map(|entry| entry.size)
+    }
+}
+
+/// The namespace directory component of a cache entry path.
+fn path_namespace(path: &Path) -> Option<&str> {
+    path.parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+}
+
+fn bump_eviction_epochs(state: &mut State, paths: &[PathBuf]) {
+    for path in paths {
+        if let Some(namespace) = path_namespace(path) {
+            let epoch = state
+                .namespace_eviction_epochs
+                .entry(namespace.to_string())
+                .or_default();
+            *epoch = epoch.wrapping_add(1);
+        }
     }
 }
 
@@ -257,6 +350,36 @@ fn touch(state: &mut State, path: &Path) {
         entry.tick = tick;
     }
     state.order.insert(tick, path.to_path_buf());
+}
+
+/// Callback invoked after a cached file has been removed from the cache and
+/// unlinked from disk.  It runs after the cache lock is released, so listeners
+/// may query the cache or drop their own handles without deadlocking.
+type EvictionListener = Arc<dyn Fn(&Path) + Send + Sync + 'static>;
+
+static EVICTION_LISTENERS: LazyLock<Mutex<Vec<EvictionListener>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Register a process-wide callback for entries evicted from any index disk
+/// cache instance.  Callers that retain mmap handles to cached files use this
+/// to drop those handles when the cache unlinks their backing file.
+pub fn subscribe_eviction<F>(listener: F)
+where
+    F: Fn(&Path) + Send + Sync + 'static,
+{
+    EVICTION_LISTENERS.lock().push(Arc::new(listener));
+}
+
+fn notify_evicted(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let listeners = EVICTION_LISTENERS.lock().clone();
+    for path in paths {
+        for listener in &listeners {
+            listener(path);
+        }
+    }
 }
 
 /// Global shared index disk cache configured by `LAKESOUL_INDEX_SSD_BYTES`
@@ -362,6 +485,70 @@ mod tests {
         assert!(!paths[1].exists());
         assert!(cache.lookup(&paths[2]).is_some());
         assert!(cache.lookup(&path).is_some());
+    }
+
+    #[test]
+    fn eviction_notifies_listeners_after_unlinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(20, dir.path().to_path_buf());
+        let evicted = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&evicted);
+        let root = dir.path().to_path_buf();
+        subscribe_eviction(move |path| {
+            if path.starts_with(&root) {
+                captured.lock().push(path.to_path_buf());
+            }
+        });
+        let mut paths = Vec::new();
+        for index in 0..3 {
+            let path = dir.path().join(format!("entry-{index}.idx"));
+            std::fs::write(&path, [index as u8; 10]).unwrap();
+            paths.push(path);
+        }
+        assert!(cache.insert(paths[0].clone(), 10));
+        assert!(cache.insert(paths[1].clone(), 10));
+        assert_eq!(cache.lookup(&paths[0]), Some(10));
+        // Inserting the third entry evicts `paths[1]`, the least recently used.
+        assert!(cache.insert(paths[2].clone(), 10));
+        assert_eq!(cache.used_bytes(), 20);
+        assert!(!paths[1].exists());
+        assert_eq!(
+            *evicted.lock(),
+            vec![paths[1].clone()],
+            "the evicted path must be reported after the file is unlinked"
+        );
+        // Refreshing a resident entry does not report an eviction.
+        assert!(cache.insert(paths[2].clone(), 10));
+        assert_eq!(*evicted.lock(), vec![paths[1].clone()]);
+        assert_eq!(cache.invalidate(&paths[0]), Some(10));
+        assert_eq!(*evicted.lock(), vec![paths[1].clone(), paths[0].clone()]);
+    }
+
+    #[test]
+    fn eviction_epoch_is_tracked_per_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(20, dir.path().to_path_buf());
+        let seg = cache
+            .path_for(SEGMENTS_NAMESPACE, "segment-key", "seg")
+            .unwrap();
+        let pk1 = cache.path_for(PK_NAMESPACE, "pk-key-1", "idx").unwrap();
+        std::fs::write(&seg, [1u8; 10]).unwrap();
+        std::fs::write(&pk1, [2u8; 10]).unwrap();
+        assert!(cache.insert(seg.clone(), 10));
+        assert!(cache.insert(pk1.clone(), 10));
+        let pk_epoch = cache.eviction_epoch(PK_NAMESPACE);
+        let seg_epoch = cache.eviction_epoch(SEGMENTS_NAMESPACE);
+        assert!(cache.paths_resident_since(PK_NAMESPACE, &[pk1.clone()], pk_epoch));
+        // Touch the segment so the PK entry is the shared LRU victim.
+        assert!(cache.lookup(&seg).is_some());
+        let pk2 = cache.path_for(PK_NAMESPACE, "pk-key-2", "idx").unwrap();
+        std::fs::write(&pk2, [3u8; 10]).unwrap();
+        assert!(cache.insert(pk2.clone(), 10));
+        assert_eq!(cache.eviction_epoch(PK_NAMESPACE), pk_epoch + 1);
+        assert_eq!(cache.eviction_epoch(SEGMENTS_NAMESPACE), seg_epoch);
+        assert!(!cache.paths_resident_since(PK_NAMESPACE, &[pk1], pk_epoch));
+        assert!(cache.paths_resident_since(PK_NAMESPACE, &[pk2.clone()], pk_epoch + 1));
+        assert!(!cache.paths_resident_since(PK_NAMESPACE, &[pk2], pk_epoch));
     }
 
     #[test]

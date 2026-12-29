@@ -52,6 +52,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
@@ -827,6 +828,9 @@ struct CachedFile {
     index: Arc<MmapIndex>,
     source: FileSource,
     namespace: Arc<StoreCacheNamespace>,
+    /// Shared index-cache file backing `index`, when the mapping is backed by
+    /// a cache entry that can be evicted and unlinked.
+    index_path: Option<PathBuf>,
 }
 
 /// The handle a take path needs, per physical format.
@@ -1102,6 +1106,19 @@ pub struct LookupSourceTemplate {
 }
 
 impl LookupSourceTemplate {
+    /// Shared index-cache files whose mmap handles this template retains.
+    ///
+    /// Evicting an entry from the index disk cache unlinks its file, but the
+    /// mapping keeps the storage alive until every template holding it is
+    /// dropped.  Callers caching templates should invalidate them when one of
+    /// these paths is evicted.
+    pub fn cached_index_paths(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .filter_map(|file| file.entry.index_path.clone())
+            .collect()
+    }
+
     /// Instantiate a fresh lookup source with empty per-file cursors.
     pub fn instantiate(&self, memory_pool: Arc<dyn MemoryPool>) -> LookupSource {
         let files = self
@@ -1952,6 +1969,7 @@ async fn get_or_load_file(
             index: Arc::new(index),
             source,
             namespace: Arc::clone(&namespace),
+            index_path: Some(index_path),
         })));
     }
 
@@ -1980,6 +1998,7 @@ async fn get_or_load_file(
             index: Arc::new(index),
             source,
             namespace: Arc::clone(&namespace),
+            index_path: Some(index_path),
         })));
     }
 
@@ -2051,6 +2070,7 @@ async fn get_or_load_file(
             index: Arc::new(index),
             source,
             namespace,
+            index_path: Some(index_path),
         })));
     }
     if let Err(error) = std::fs::rename(&temp, &index_path) {
@@ -2068,7 +2088,7 @@ async fn get_or_load_file(
             return Ok(None);
         }
     };
-    if !index_cache.insert(index_path, actual_size) {
+    if !index_cache.insert(index_path.clone(), actual_size) {
         warn!("pk index for {location} exceeds the index cache budget");
         return Ok(None);
     }
@@ -2083,6 +2103,7 @@ async fn get_or_load_file(
         index: Arc::new(index),
         source,
         namespace,
+        index_path: Some(index_path),
     })))
 }
 
@@ -3653,6 +3674,7 @@ async fn open_block_file_without_cache(
         index: Arc::new(index?),
         source,
         namespace,
+        index_path: None,
     }))
 }
 
