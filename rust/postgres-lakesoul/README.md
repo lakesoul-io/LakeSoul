@@ -109,13 +109,16 @@ LAKESOUL_SLT_FILTER=queries.slt cargo -q test --profile test-fast -p postgres-la
   there is no automatic answer-update mode. Both legacy/v2 CI compatibility
   commands explicitly include `--test sqllogic`.
 
-The standalone normal corpus has 14 files and 220 SQL records (130 queries, 90
+The standalone normal corpus has 16 files and 313 SQL records (193 queries, 120
 statements). Distributed mode runs those same files plus the 11-record remote-write
-script (15 files, 231 records total). Records include expected errors, not just
+script (17 files, 324 records total). Records include expected errors, not just
 successful commands; enabling worker discovery alone is not accepted as remote
 execution evidence. `pg/semantic_boundaries.slt` distinguishes `ROWS`, `RANGE`
 and `GROUPS` using tied and gapped sort keys, and checks aggregate `FILTER` on
 FALSE/NULL predicates, NULL values and empty input.
+`pg/scalar_set_operations.slt` checks scalar set operations with a parenthesized
+first operand, including an `INTERSECT` whose first operand references an outer
+column through the derived table added by the rewrite.
 `pg/ddl_dml.slt` checks that both a literal `NULL` in `INSERT ... VALUES`
 and a nullable `INSERT ... SELECT` expression return `23502` when written
 to a `NOT NULL` column, over both wire protocols. The literal case
@@ -127,9 +130,9 @@ commit `724edf9bde9d356724ad384a2e196edc3c9f80f7`. Original SQL, `.out`,
 `COPYRIGHT`, hashes and selected ranges are checked in under
 [`tests/upstream/postgresql/`](tests/upstream/postgresql/README.md). Every derived
 record has original SQL/output line references. The first selection contains
-60 queries and 41 setup statements from `subselect.sql` and `join.sql`; SQL is
+63 queries and 41 setup statements from `subselect.sql` and `join.sql`; SQL is
 unchanged and answers come from PostgreSQL's checked-in outputs. Of these,
-58 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
+62 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
 ordinary four protocol/execution runners, including eight `join.sql` queries
 enabled by the `USING` join fix and two `subselect.sql` queries enabled by the
 PostgreSQL-compatible FLOAT text formatter. The second selection adds 22
@@ -140,11 +143,11 @@ bounded sliding-frame `bool_and`/`bool_or` query enabled by the `retract_batch`
 fix, and the `lag`/`lead` query over an unconstrained `::numeric` enabled by
 the minimal-scale numeric formatter. CI needs no source downloads.
 
-The four incompatible queries across both batches keep strict PostgreSQL
-answers in `tests/known_defects/upstream/`. They cover scalar UNION parsing
-and outer references in aggregate FILTER. They are not counted as passing
-coverage. A named ignored test first validates the
-reference PostgreSQL answers, then checks
+The three incompatible queries across both batches keep strict PostgreSQL
+answers in `tests/known_defects/upstream/`: a correlated `IN` subquery at
+`subselect.sql:75–78` and two outer references in aggregate `FILTER` clauses.
+They are not counted as passing coverage. A named ignored test first validates
+the reference PostgreSQL answers, then checks
 every LakeSoul query in all four protocol/execution combinations and reports all
 failures; a fixture failure still stops that suite. Run it explicitly:
 

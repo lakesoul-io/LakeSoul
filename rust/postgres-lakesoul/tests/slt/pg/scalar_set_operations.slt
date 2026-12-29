@@ -45,6 +45,16 @@ ORDER BY id
 3 4
 4 5
 
+# The first operand must still resolve o.v through the derived table added by the rewrite.
+query II
+SELECT o.id, ((SELECT 10 WHERE o.v = 10) INTERSECT SELECT 10) AS matched
+FROM sso_items o ORDER BY o.id
+----
+1 10
+2 NULL
+3 NULL
+4 10
+
 # Extra parentheses do not turn a set of rows into a scalar.
 query ITT
 SELECT id,
