@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索引随写入维护，top-k 查询由索引回答，而不是全表扫描。
+LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。写路径只提交数据；自动维护由统一的 `lakesoul index_maintenance` 进程异步追平。满足覆盖证明的 top-k 查询由索引回答，避免逐候选回表；无法证明时回退精确校验或扫描。
 
 ## 能获得什么
 
@@ -22,18 +22,14 @@ LakeSoul 在表数据旁边维护 Tantivy 全文索引，用 BM25 排序。索�
 
 ## 性能与实现要点
 
-- **准备好的查询路径**：每个不可变 split 的 reader snapshot 和主键 fast-field 列会被缓存，后续查询复用，避免在每个 top-k 命中上重开主键列。生产分片缓存保存的是 prepared split，而不是每次查询重建 reader。
-- **流式索引构建**：构建器从 merge-on-read 行流逐批写入 Tantivy，不需要先把整个 shard 的文本收集到内存。输入主键严格递增且唯一时跳过逐文档 `delete_term`；无法证明顺序或存在重复主键时回退通用 upsert 路径，保持“最后一条胜出”语义。
-- **流式 bundle 上传**：索引打包使用 `LSTX v1` 格式，按文件流式计算 CRC，并通过通用 `object_store` API 分块上传；不依赖 Parquet、Vortex 或其他湖仓数据文件格式，也不依赖特定对象存储实现。
-- **精确校验与 index-only 快路径**：查询先由各 split 返回 BM25 top-k 候选，再结合当前行文本做精确校验，因此历史版本或已删除行不会作为结果返回。对于有序 PK/score 查询，若单个 split 完整覆盖当前 bucket 的全部活动文件、索引 analyzer 与表配置一致且无待应用 mutation，可直接由索引返回候选和分数，跳过回表。CDC 表在 split 由 CDC 可见行构建（merge-on-read 后过滤 delete 墓碑）且记录的 change column 与表属性一致时同样满足条件；CDC 写会使被写到的 shard 从完整活动快照重建为单个这样的 split，无剩余文档时发布覆盖空 split。旧格式/增量多 split、用其他 change column 构建的 CDC split、索引滞后、payload 投影与额外过滤仍回退精确校验。跨 split 的陈旧候选仍可能占用候选预算，大量更新后应适时 compaction。
+- **统一维护**：写路径只提交数据文件；`lakesoul index_maintenance` 通过持久化队列/租约异步追平（PG 端点与 ES 网关默认 `local` 子进程监督，也支持 `external`/`off`）。同一文本列的各 shard 默认并行构建（shard 数 ≤4 → 2 路，>4 → 3 路）；长驻每 300 秒、`--once` 每轮执行表级文本 GC sweep。显式构建（`build_text_index()`、PG `REINDEX TABLE`/`lakesoul_rebuild_index`、非 deferred 的 `CREATE INDEX`）是同步入口，不属于写路径。
+- **准备好的查询路径**：每个不可变 split 的 reader snapshot 和主键 fast-field 列会被缓存，后续查询复用；生产分片缓存保存 prepared split，而不是每次查询重建 reader。
+- **流式索引构建与上传**：构建器从 merge-on-read 行流逐批写入 Tantivy，不需要先把整个 shard 的文本收集到内存；输入主键严格递增且唯一时跳过逐文档 `delete_term`，否则回退通用 upsert 路径（最后一条胜出）。索引打包使用 `LSTX v1` 格式，按文件流式计算 CRC 并通过通用 `object_store` 分块上传；不依赖 Parquet/Vortex 或特定对象存储实现。
+- **快路径与精确校验**：SQL 未分区单主键普通有序查询在证明成立时可走 index-only、宽投影（只物化 top-k）或 mutation 覆盖（CDC 增量/非 CDC 重叠链），存在未覆盖活动文件时走 pending-tail；Python 有序 scan 只对 PK/分数窄投影走 index-only，payload 投影回退校验，且不实现 pending-tail；Daft 仍是候选+校验。无法证明时回退 merge-on-read + 精确校验（普通 OR 用 `matching_ids`，显式 Tantivy 语法用 `matching_scores`）。CDC 表由统一维护做增量追平，显式构建仍全量重建；旧版本通过 mutation 链或精确校验被过滤。
+- **全局排名**：普通查询（非显式 Tantivy 语法）使用 live 统计：SQL 与多 bucket 的 Python/Daft 查询在查询时合并参与 shard 的 live BM25 统计（Python/Daft 要求每 bucket 恰一个文本 shard，否则回落 native 默认）；原生有序 scan 与 ES 网关在 mutation-backed shard 上默认使用 live 统计（clean 多 split 合并 inclusive，单 clean split 本地即全局）。显式 Tantivy 语法与底层 split 级原语（`PreparedTextIndex`/`search_splits`）仍使用本地统计。2026-12 下旬复测的 Python native / SQL / pg_endpoint 三入口（1b/4b）p50 与 baseline 在 ±1% 内，nDCG@10 均为 0.6611（300/300 parity）。
+- **实测边界**：2026-12 下旬本地门禁中并行维护 4/8/16/32 bucket 的中位加速为 1.50×/1.88×/1.90×/2.01×，峰值 RSS 最坏 +8.5%（≤10% 约束内）；门禁并非全绿——并发写/维护与 pending-tail 查询重叠时 p50 约 +19%、p99 达 1.66–2.43×，冷启动无收益，filter-only pending bucket 仍整桶精确扫描。T9 的五个数据集真实 CDC 复测中，普通查询在追平后 native/SQL/pg_endpoint 的 top-10 顺序在 SciFact 300/300、T2Retrieval 100/100、MS MARCO 50/50 上一致；ES 网关追平与 compaction 后 `nDCG@10` 在 SciFact 均为 0.664347（与原生 BM25 公式/IDF 口径不同，不要求逐条分数相等）。多 split 与 compaction 单 split 之间，TREC-COVID 有 10/50 条 top-10 顺序差异，mMARCO 集合与 nDCG 相同但并列分数导致顺序 49/50（top-100 顺序 37/50）；ES 在五个数据集上两阶段逐查询完全一致。T9 另显示 CDC 后 live 统计在 8.84M 语料上成本显著（MS MARCO native/SQL/pg_endpoint p50 约 1.4 s，mMARCO 约 1.04–1.05 s；compaction 后分别恢复约 30–36 ms 与 21–25 ms）；本阶段未新增缓存，后续缓存阶段优先优化 live 统计。详见[架构 §8](architecture.md)与 [Benchmarks](benchmarks.md)（含 T8 历史与 T9 四入口复测）。
 
-在 8.84M 文档全量 MS MARCO（真实 MinIO）上，需要区分两层口径：
-
-- **引擎级**（Rust `lakesoul-text` 直接查询 prepared split，旧口径）：p50 从 55.0 ms 降到 5.12 ms，构建峰值 RSS 从 15.8 GiB 降到 5.3 GiB，索引构建从 130.0 s 降到 98.1 s。该数字只衡量索引引擎本身，**不是** Python scan / DataFusion SQL 的端到端延迟。
-- **端到端（index-only 快路径，2026-12-21 查询修复后）**（Python SDK 流式写入 + `build_text_index`，同一张表用 Python 有序 scan 或 DataFusion SQL 查 top-100，单 shard）：MS MARCO 数据写入 92.2 s、索引构建 94.1 s、构建峰值 RSS 6.20 GiB；100 条均匀采样查询中，Python scan p50 为 19.69 ms（42.3 QPS），DataFusion SQL p50 为 20.30 ms（41.5 QPS），两者 top-100 集合与顺序一致。修复前同一口径为 1,762 / 1,599 ms；主要成本曾是 10× 候选过取、精确校验回表、SQL 残余谓词与投影问题、Python 物化。SciFact、TREC-COVID、T2Retrieval、mMARCO 及 CDC/更新/回退路径的结果和边界见 T8。
-- **质量得分（全查询，2026-12-21 查询语法与 jieba 标点过滤修复后）**：nDCG@10 为 SciFact **0.661084**、TREC-COVID **0.570176**、T2Retrieval **0.626140**、MS MARCO **0.220687**、mMARCO **0.146956**；SciFact/TREC-COVID 与 bm25s/Tantivy/Lucene 基本持平，T2Retrieval/mMARCO 高于 Tantivy、距 bm25s/Lucene 约 0.003/0.006（jieba 实现差异）；完整对照见 T8。
-
-完整对比、查询采样口径和 4-bucket 对照见 [Benchmark](benchmarks.md) 的 T8 一节。Python 排序扫描的接口说明见 [API 参考](api.md) 与[配置](configuration.md)。
+T8（2026-12，MinIO，1 shard / 4-bucket 对照）是快路径早期的端到端口径：MS MARCO 写入 92.2 s、构建 94.1 s、峰值 RSS 6.20 GiB，top-100 p50 为 Python scan 19.69 ms / DataFusion SQL 20.30 ms（100 条采样）；旧口径为 1,762 / 1,599 ms。T8 的延迟、质量与 4-bucket 对照保留为历史证据；Python 排序扫描的接口说明见 [API 参考](api.md) 与[配置](configuration.md)，当前查询路径与边界以本文、[架构](architecture.md)和 T9 为准。
 
 ## 示例
 
@@ -47,7 +43,7 @@ LIMIT 10;
 
 ## 创建索引
 
-文本索引通过 Python SDK 在表上声明：
+文本索引可以通过 Python SDK 或 PostgreSQL DDL 在表上声明：
 
 ```python
 catalog.create_table(
@@ -59,7 +55,12 @@ catalog.create_table(
 )
 ```
 
-之后 PostgreSQL 端点用 `text_match` 和 `text_score` 查询这张表。
+```sql
+-- PostgreSQL 端点：建表时声明，或在已有表上 CREATE INDEX
+CREATE INDEX docs_body_idx ON docs USING gin (body);
+```
+
+之后 PostgreSQL 端点用 `text_match` 和 `text_score` 查询这张表。写入只提交数据文件；自动维护由 `lakesoul index_maintenance` 追平，显式构建/重建与 PG `CREATE INDEX` 的 deferred 语义见[索引管理](index-management.md)和[PostgreSQL 索引 DDL](../postgres/index-ddl.md)。
 
 ## 下一步
 

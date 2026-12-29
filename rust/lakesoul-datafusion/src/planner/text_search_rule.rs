@@ -19,13 +19,18 @@
 //! and appends the internal search marker to `TableScan.filters`; the
 //! provider's `scan` turns that into a text-index candidate read.
 //!
-//! * Without a relevance `Sort`, the predicate is left untouched: the
-//!   physical planner rewrites it to the analyzer-configured form and it is
-//!   evaluated exactly above the scan, removing stale index candidates.
+//! * Without a `Sort` (a filter-only query with a finite `LIMIT`), the
+//!   predicate remains above the scan and is evaluated exactly, removing
+//!   stale index candidates.  The scan may return score-ordered candidates
+//!   because an unordered `LIMIT` accepts any `k` matching rows.
 //! * With `ORDER BY text_score(column, query) DESC`, the rule removes the
 //!   `Sort` and marks the search as ordered; the scan then returns the
 //!   global top-`k` by BM25 score.  `text_score` cannot be projected into
 //!   the result yet (the score column is not part of the table schema).
+//! * With any other `Sort` (for example `ORDER BY id`), the rule leaves the
+//!   query untouched.  The score-ordered candidate path cannot guarantee an
+//!   arbitrary ordering: every match would be needed before the final sort
+//!   and limit, so the ordinary exact scan, sort and limit run instead.
 //!
 //! Without a finite `LIMIT` the rule does not rewrite (the index path
 //! returns only the top candidates); such queries fall back to an exact full
@@ -34,10 +39,12 @@
 use std::sync::Arc;
 
 use datafusion::common::Result as DFResult;
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::default_table_source::DefaultTableSource;
 use datafusion::logical_expr::TableSource;
-use datafusion::logical_expr::{Expr, Filter, LogicalPlan, Sort, TableScan};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{Expr, Filter, LogicalPlan, Operator, Sort, TableScan};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
 use crate::datasource::table_provider::LakeSoulTableProvider;
@@ -58,6 +65,10 @@ struct Detected {
     top_k: usize,
     /// `ORDER BY text_score(column, query) DESC` was present.
     order_by: bool,
+    /// Predicates other than the detected `text_match` term exist on the
+    /// path (or were pushed into the scan).  The index candidate path cannot
+    /// apply them before top-k, so the scan must read exact visible rows.
+    force_exact: bool,
     /// Output name of every projected `text_score(column, query)` call, so
     /// `ORDER BY <alias> DESC` can be recognized as a relevance sort.
     score_aliases: std::collections::HashMap<String, (String, String)>,
@@ -102,10 +113,21 @@ impl OptimizerRule for TextSearchPushdownRule {
 /// parameters.
 fn detect(plan: &LogicalPlan) -> Option<Detected> {
     // The finite `LIMIT` may still be a `Limit` node, or `LimitPushdown` may
-    // have already folded it into the relevance `Sort`'s fetch.
+    // have already folded it into the relevance `Sort`'s fetch.  An ordered
+    // query with `OFFSET` must collect `OFFSET + LIMIT` candidates from the
+    // scan: the outer `Limit(skip, fetch)` drops the first `skip` rows, so a
+    // scan truncated to `fetch` alone would return an incomplete window.
     let (top_k, mut current) = match plan {
         LogicalPlan::Limit(limit) => {
-            let top_k = fetch_value(limit.fetch.as_deref())?;
+            let fetch = fetch_value(limit.fetch.as_deref())?;
+            if fetch == 0 {
+                return None;
+            }
+            let skip = match limit.skip.as_deref() {
+                Some(skip) => fetch_value(Some(skip))?,
+                None => 0,
+            };
+            let top_k = fetch.checked_add(skip)?;
             (top_k, Arc::clone(&limit.input))
         }
         LogicalPlan::Sort(sort) => (sort.fetch?, Arc::new(plan.clone())),
@@ -114,10 +136,19 @@ fn detect(plan: &LogicalPlan) -> Option<Detected> {
     if top_k == 0 {
         return None;
     }
+    // Deep pagination is a correctness fallback, not an error: keep the
+    // marker so score projections still work, but force exact scoring and
+    // bound the marker value.  The outer Limit(skip, fetch) still produces
+    // the requested window from the complete, exactly ordered row set.
+    let deep_pagination = top_k > MAX_TEXT_SEARCH_CANDIDATES;
+    let top_k = top_k.min(MAX_TEXT_SEARCH_CANDIDATES);
 
     let mut order_by = false;
     let mut sort_key: Option<(String, String)> = None;
     let mut filter_key: Option<(String, String)> = None;
+    // Every predicate on the path, so residual filters can disable the
+    // candidate path when they cannot be applied before top-k.
+    let mut predicates: Vec<Expr> = Vec::new();
     // Every `text_score(column, query)` projected above the filter.
     let mut projected_scores: Vec<(String, String)> = Vec::new();
     let mut score_aliases: std::collections::HashMap<String, (String, String)> =
@@ -142,8 +173,15 @@ fn detect(plan: &LogicalPlan) -> Option<Detected> {
                 current = Arc::clone(&projection.input);
             }
             LogicalPlan::Sort(sort) => {
-                // A relevance sort must be the only one and sit above the
-                // filter; any other sort is kept and merely passed through.
+                // Only the relevance order may be served by the scan's
+                // score-ordered top-k.  A relevance sort must be the only one
+                // and sit above the filter.  A projected score alias is
+                // resolved against the projections below; every other sort
+                // (including `ORDER BY id` and any ascending sort) keeps the
+                // exact scan + Sort + Limit plan: truncating candidates by
+                // score first could drop rows that belong in the requested
+                // order, for example the smallest primary keys when many
+                // matches share the candidate budget.
                 if sort_contains_text_score(sort) {
                     if order_by || filter_key.is_some() {
                         return None;
@@ -160,7 +198,7 @@ fn detect(plan: &LogicalPlan) -> Option<Detected> {
                         return None;
                     }
                     sort_alias = Some(column.name.clone());
-                } else if sort.expr.len() == 1 && !sort.expr[0].asc {
+                } else {
                     return None;
                 }
                 current = Arc::clone(&sort.input);
@@ -169,6 +207,7 @@ fn detect(plan: &LogicalPlan) -> Option<Detected> {
                 if filter_key.is_none() {
                     filter_key = find_user_text_match(&filter.predicate);
                 }
+                predicates.push(filter.predicate.as_ref().clone());
                 current = Arc::clone(&filter.input);
             }
             LogicalPlan::TableScan(scan) => {
@@ -194,11 +233,47 @@ fn detect(plan: &LogicalPlan) -> Option<Detected> {
                 if projected_scores.iter().any(|projected| *projected != key) {
                     return None;
                 }
+                // DataFusion leaves pushed predicates in `TableScan.filters`
+                // while keeping its own `FilterExec` above the scan.  Those
+                // predicates, like filters above the scan, must run before
+                // LIMIT; the candidate path cannot do that, so force exact
+                // visible rows whenever one exists besides the search match.
+                // Range-partition predicates are the exception: when they
+                // were pushed and prune whole partitions, every row of every
+                // remaining file satisfies them, so they cannot hide matches
+                // from the index candidate budget.
+                let pushed: Vec<Expr> = scan
+                    .filters
+                    .iter()
+                    .filter(|filter| !is_marker_expr(filter))
+                    .flat_map(|filter| split_conjunction(filter))
+                    .cloned()
+                    .collect();
+                predicates.extend(pushed.iter().cloned());
+                let range_partitions = scan
+                    .source
+                    .downcast_ref::<DefaultTableSource>()
+                    .and_then(|source| {
+                        source
+                            .table_provider
+                            .as_ref()
+                            .downcast_ref::<LakeSoulTableProvider>()
+                    })
+                    .map(|provider| provider.range_partition_columns().to_vec())
+                    .unwrap_or_default();
+                let force_exact = deep_pagination
+                    || has_residual_predicates(
+                        &predicates,
+                        &pushed,
+                        &range_partitions,
+                        &key,
+                    );
                 return Some(Detected {
                     column,
                     query,
                     top_k,
                     order_by,
+                    force_exact,
                     score_aliases,
                     source: Arc::clone(&scan.source),
                 });
@@ -206,6 +281,91 @@ fn detect(plan: &LogicalPlan) -> Option<Detected> {
             _ => return None,
         }
     }
+}
+
+/// Whether any conjunct on the path is a predicate other than the exact
+/// `text_match(column, query)` that produced the search.
+///
+/// The index candidate path applies only the search match before top-k.  Any
+/// broader predicate, including one pushed into `TableScan.filters`, could
+/// discard top candidates and hide lower-ranked matches, so it forces the
+/// exact-row path where the plan's `FilterExec` runs before LIMIT.
+///
+/// A pushed filter that references only range-partition columns is safe: the
+/// provider prunes whole partitions with it before listing files, so every
+/// row the scan can return already satisfies it.
+fn has_residual_predicates(
+    predicates: &[Expr],
+    pushed: &[Expr],
+    range_partitions: &[String],
+    key: &(String, String),
+) -> bool {
+    predicates
+        .iter()
+        .flat_map(|predicate| split_conjunction(predicate))
+        .any(|conjunct| {
+            if is_exact_user_text_match(conjunct)
+                && parse_text_match_call(conjunct).as_ref() == Some(key)
+            {
+                return false;
+            }
+            if is_safe_partition_filter(conjunct, pushed, range_partitions) {
+                return false;
+            }
+            true
+        })
+}
+
+/// A conjunct that only references range-partition columns and was pushed to
+/// the scan, so the provider evaluates it by pruning partitions exactly.
+///
+/// Only plain comparisons (and AND/OR of them) over partition columns and
+/// literals qualify.  `prune_partitions` ignores a filter it cannot evaluate
+/// physically; restricting to expressions DataFusion always supports keeps
+/// the safety argument independent of that fallback.
+fn is_safe_partition_filter(
+    expr: &Expr,
+    pushed: &[Expr],
+    range_partitions: &[String],
+) -> bool {
+    if range_partitions.is_empty() {
+        return false;
+    }
+    let refs = expr.column_refs();
+    if refs.is_empty()
+        || !refs
+            .iter()
+            .all(|column| range_partitions.contains(&column.name))
+    {
+        return false;
+    }
+    is_simple_partition_predicate(expr) && pushed.iter().any(|pushed| pushed == expr)
+}
+
+/// Comparisons and boolean combinations over columns/literals only.
+fn is_simple_partition_predicate(expr: &Expr) -> bool {
+    let Expr::BinaryExpr(binary) = expr else {
+        return false;
+    };
+    match binary.op {
+        Operator::And | Operator::Or => {
+            is_simple_partition_predicate(&binary.left)
+                && is_simple_partition_predicate(&binary.right)
+        }
+        Operator::Eq
+        | Operator::NotEq
+        | Operator::Lt
+        | Operator::LtEq
+        | Operator::Gt
+        | Operator::GtEq => {
+            is_partition_operand(&binary.left) && is_partition_operand(&binary.right)
+        }
+        _ => false,
+    }
+}
+
+fn is_partition_operand(expr: &Expr) -> bool {
+    matches!(expr, Expr::Column(_) | Expr::Literal(_, _))
 }
 
 /// Whether a `Sort` is the relevance order of the detected search, either
@@ -266,6 +426,11 @@ fn expr_contains_text_score(expr: &Expr) -> bool {
         _ => false,
     }
 }
+
+/// Upper bound on the score-ordered top-k budget (`LIMIT + OFFSET`) for the
+/// candidate path.  Deeper pagination keeps the plan shape but forces the
+/// exact scan so the request cannot allocate an unbounded score top-k heap.
+const MAX_TEXT_SEARCH_CANDIDATES: usize = 10_000;
 
 /// Evaluate a literal `LIMIT` fetch expression.
 fn fetch_value(fetch: Option<&Expr>) -> Option<usize> {
@@ -381,6 +546,7 @@ fn rewrite_plan(
             &found.query,
             found.top_k,
             found.order_by,
+            found.force_exact,
         ));
         return Some(LogicalPlan::TableScan(TableScan {
             table_name: scan.table_name.clone(),
@@ -398,7 +564,23 @@ fn rewrite_plan(
         && let LogicalPlan::Sort(sort) = &plan
         && sort_is_relevance_order(sort, found)
     {
-        return rewrite_plan((*sort.input).clone(), found, false);
+        let input = rewrite_plan((*sort.input).clone(), found, false)?;
+        // The optimizer can fold the SQL LIMIT into the relevance sort's
+        // fetch.  Removing that sort must restore the row-count limit as a
+        // Limit node: the index path already truncates to top_k, but the exact
+        // BM25 fallback returns every match so residual filters can run before
+        // LIMIT.  Without this node fallback would leak rows past the limit.
+        return Some(match sort.fetch {
+            Some(fetch) => LogicalPlan::Limit(datafusion::logical_expr::Limit {
+                skip: None,
+                fetch: Some(Box::new(Expr::Literal(
+                    ScalarValue::Int64(Some(fetch as i64)),
+                    None,
+                ))),
+                input: Arc::new(input),
+            }),
+            None => input,
+        });
     }
     let mut changed = false;
     let rewritten = plan
@@ -414,4 +596,132 @@ fn rewrite_plan(
         })
         .ok()?;
     changed.then_some(rewritten.data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::logical_expr::expr::ScalarFunction;
+    use datafusion::logical_expr::{BinaryExpr, Operator};
+
+    fn search_match() -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(
+            crate::udf::text_search_marker::text_match_udf(),
+            vec![
+                Expr::Column(datafusion::common::Column::new_unqualified("body")),
+                Expr::Literal(ScalarValue::Utf8(Some("apple".to_string())), None),
+            ],
+        ))
+    }
+
+    fn key() -> (String, String) {
+        ("body".to_string(), "apple".to_string())
+    }
+
+    fn partition_filter() -> Expr {
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(Expr::Column(datafusion::common::Column::new_unqualified(
+                "dt",
+            ))),
+            Operator::Eq,
+            Box::new(Expr::Literal(
+                ScalarValue::Utf8(Some("2026-01-01".to_string())),
+                None,
+            )),
+        ))
+    }
+
+    fn and_expr(left: Expr, right: Expr) -> Expr {
+        Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(left),
+            Operator::And,
+            Box::new(right),
+        ))
+    }
+
+    #[test]
+    fn only_the_exact_search_match_is_not_residual() {
+        assert!(!has_residual_predicates(
+            &[search_match()],
+            &[],
+            &[],
+            &key()
+        ));
+        assert!(!has_residual_predicates(&[], &[], &[], &key()));
+    }
+
+    #[test]
+    fn any_other_conjunct_is_residual() {
+        let extra = Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(Expr::Column(datafusion::common::Column::new_unqualified(
+                "id",
+            ))),
+            Operator::Gt,
+            Box::new(Expr::Literal(ScalarValue::Int64(Some(3)), None)),
+        ));
+        assert!(has_residual_predicates(
+            std::slice::from_ref(&extra),
+            &[],
+            &[],
+            &key()
+        ));
+        let both = and_expr(search_match(), extra);
+        assert!(has_residual_predicates(&[both], &[], &[], &key()));
+        let pushed = and_expr(
+            search_match(),
+            Expr::Literal(ScalarValue::Boolean(Some(true)), None),
+        );
+        assert!(
+            has_residual_predicates(&[pushed], &[], &[], &key()),
+            "predicates already pushed into TableScan.filters are still residual"
+        );
+    }
+
+    #[test]
+    fn pushed_partition_filters_keep_the_index_path() {
+        let dt = partition_filter();
+        let partitions = vec!["dt".to_string()];
+        let predicate = and_expr(search_match(), dt.clone());
+        assert!(
+            !has_residual_predicates(
+                std::slice::from_ref(&predicate),
+                std::slice::from_ref(&dt),
+                &partitions,
+                &key()
+            ),
+            "a pushed range-partition filter prunes files and is safe before top-k"
+        );
+        assert!(
+            has_residual_predicates(
+                std::slice::from_ref(&predicate),
+                &[],
+                &partitions,
+                &key()
+            ),
+            "a partition filter that was not pushed cannot be assumed to prune"
+        );
+        assert!(
+            has_residual_predicates(
+                std::slice::from_ref(&predicate),
+                std::slice::from_ref(&dt),
+                &[],
+                &key()
+            ),
+            "a pushed filter on a non-partition column is residual"
+        );
+
+        // A non-comparison partition expression may be ignored by the
+        // provider's expression evaluation; it must stay residual.
+        let negated = Expr::Not(Box::new(dt.clone()));
+        let predicate = and_expr(search_match(), negated.clone());
+        assert!(
+            has_residual_predicates(
+                std::slice::from_ref(&predicate),
+                std::slice::from_ref(&negated),
+                &partitions,
+                &key()
+            ),
+            "only simple pushed partition comparisons keep the index path"
+        );
+    }
 }

@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 LakeSoul contributors
 
-"""Distributed text-index maintenance for Daft writes.
+"""Explicit distributed text-index maintenance for Daft.
 
-After a Daft dataframe has been written through :class:`LakeSoulDataSink` and
-committed, configured text indexes are updated in a distributed manner: the
-per-bucket new-file information is materialized as a Daft dataframe (one row
-per ``(partition_desc, bucket, column)`` shard), repartitioned by shard count,
-and a ``@daft.cls`` class-UDF actor pool invokes the generic text builder for
-each row. Daft places those rows across its executors, so text builds run in
+This module is an explicit maintenance helper, not part of any write path.
+Given a table and the files produced by a committed write, configured text
+indexes are updated in a distributed manner: the per-bucket write-file
+information is materialized as a Daft dataframe (one row per
+``(partition_desc, bucket, column)`` shard), repartitioned by shard count, and
+a ``@daft.cls`` class-UDF actor pool invokes the generic text builder for each
+row. Daft places those rows across its executors, so text builds run in
 parallel across shards.
 
-Vector-index publication is not part of a write. Use the vector maintenance
-worker or the explicit vector build/rebuild APIs.
+Data writes only commit data; automatic text-index maintenance is deferred to
+the unified ``lakesoul index_maintenance`` worker. Vector-index publication is
+not part of a write. Use the vector maintenance worker or the explicit vector
+build/rebuild APIs.
 """
 
 from __future__ import annotations
@@ -52,12 +55,14 @@ def build_index_daft(
     *,
     cpus: float = 1,
 ) -> None:
-    """Build/update configured text-index shards after a Daft write commit.
+    """Build/update configured text-index shards for a committed write.
 
-    Sparse contributions update only text indexes for columns physically
-    present in each file. Placeholder tables and writes that produced no files
-    are skipped. Vector index publication is deferred to the worker or explicit
-    vector build APIs.
+    This is an explicit maintenance entry point: a maintenance worker or
+    operator invokes it over the files of an already committed write. Data
+    writes themselves never call it. Sparse contributions update only text
+    indexes for columns physically present in each file. Placeholder tables
+    and writes that produced no files are skipped. Vector index publication is
+    deferred to the worker or explicit vector build APIs.
 
     Args:
         table: The :class:`lakesoul.catalog.LakeSoulTable` that was written to.
@@ -69,7 +74,7 @@ def build_index_daft(
     """
     if not _is_lakesoul_table(table):
         _LOG.warning(
-            "Skipping index auto-build: %s is not a LakeSoul table",
+            "Skipping index maintenance: %s is not a LakeSoul table",
             type(table).__name__,
         )
         return
@@ -97,8 +102,8 @@ def build_index_daft(
     )
     primary_keys = table.primary_keys
     if not primary_keys:
-        # write_lakesoul validates this pre-commit; direct callers get a
-        # clear error here instead of an IndexError on primary_keys[0].
+        # Writes validate nothing about indexes; direct callers get a clear
+        # error here instead of an IndexError on primary_keys[0].
         raise ValueError(
             "an index requires an id column: the table has index properties "
             "but no primary key"

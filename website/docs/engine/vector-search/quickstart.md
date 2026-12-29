@@ -133,7 +133,10 @@ The worker catches up new files, applies same-generation bounded encoded-run con
 > **RBAC deployment**: the worker must connect as the metadata table owner or a
 > `BYPASSRLS` service role (for example a role that holds
 > `base_super_admin_role`); tenants can search the index but cannot publish
-> vector metadata. See
+> vector metadata. The unified worker also runs automatic text catch-up, which
+> requires the metadata table owner (or an equivalent owner role) because
+> `public.text_maintenance_queue` is owner-only; a `BYPASSRLS`-only role cannot
+> consume that queue. See
 > [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
 ### 3.2 One-shot explicit build/rebuild (tests/offline)
@@ -269,7 +272,7 @@ The 1000-round run above used that earlier direct sweep every three minutes; it 
 4. Keep the maintenance worker running for long-running upserts and tune `shard_max_delta_ratio`;
 5. Watch segK, GC reclaim and bucket size; automatic GC cannot reclaim same-generation replacements until a generation switch, and the history budget can defer long runs, so keep the unified worker running and retrain/rebuild regularly;
 6. SQL ordering must match the metric: L2 ascending, IP descending; use `rerank="exact"` when recall matters more than throughput;
-7. In RBAC deployments, run the worker and explicit builds as the metadata table owner or a `BYPASSRLS` service role; tenants keep search access but do not publish vector metadata.
+7. In RBAC deployments, run explicit vector builds as the metadata table owner or a `BYPASSRLS` service role; tenants keep search access but do not publish vector metadata. Automatic text catch-up requires the metadata owner because the text queue is owner-only.
 
 ## 8. Drop and rebuild
 

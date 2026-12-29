@@ -585,9 +585,9 @@ async fn publish_rewrite(
         .await
     {
         Ok(_) => {
-            // Rebuild text shards over the rewritten partitions. The vector
-            // worker discovers the new files from the published data snapshot.
-            rebuild_text_indexes_after_delete(meta_client, &planned.table_info).await;
+            // Writes commit data only: the metadata change is the whole
+            // DELETE path. The deferred text and vector maintenance workers
+            // discover the rewritten files from the published snapshot.
             Ok(())
         }
         Err(error) => {
@@ -596,45 +596,6 @@ async fn publish_rewrite(
             }
             Err(commit_error(error))
         }
-    }
-}
-
-/// Rebuild the table's pending text index shards after a rewrite.
-///
-/// The builder's future is not `Send`, so it runs on a blocking thread with
-/// its own current-thread runtime. A failure is logged after data publication.
-async fn rebuild_text_indexes_after_delete(
-    meta_client: &MetaDataClientRef,
-    table_info: &lakesoul_metadata_proto::entity::TableInfo,
-) {
-    let client = Arc::clone(meta_client);
-    let table = table_info.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                datafusion::error::DataFusionError::Execution(error.to_string())
-            })?;
-        runtime.block_on(
-            lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table(
-                client, table,
-            ),
-        )
-    })
-    .await;
-    match result {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => tracing::warn!(
-            table = %table_info.table_name,
-            %error,
-            "building text indexes after DELETE failed; search will use the exact path"
-        ),
-        Err(error) => tracing::warn!(
-            table = %table_info.table_name,
-            %error,
-            "text index task after DELETE failed; search will use the exact path"
-        ),
     }
 }
 

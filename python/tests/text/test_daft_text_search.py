@@ -7,7 +7,8 @@
 Validates that a Daft query can use the text index for full-text filtering:
 
 - ``scan.options(reader_options={...}).to_daft()`` runs the per-bucket
-  Tantivy search inside the native reader;
+  Tantivy search inside the native reader with shared query-wide BM25
+  statistics;
 - ``lakesoul.daft.text_search`` returns exact matches (the native reader
   verifies candidates against the current rows, so stale index entries do
   not leak);
@@ -20,11 +21,13 @@ from __future__ import annotations
 
 import os
 import shutil
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
 from lakesoul import LakeSoulCatalog
+from lakesoul import index as _index
 
 NAMESPACE = "default"
 
@@ -92,8 +95,29 @@ def _create_table(
     return table, table_path
 
 
+def _text_index_files(table) -> list[str]:
+    """Files under the table's ``_text_index`` directory."""
+    root = Path(str(table.path).removeprefix("file://")) / "_text_index"
+    if not root.exists():
+        return []
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()
+    )
+
+
+def _run_text_worker(table, result) -> None:
+    """Simulate the deferred maintenance worker's catch-up for one commit."""
+    _index.incremental_build_index("text", table=table, file_infos=list(result.files))
+
+
 def _write(table, rows: list[tuple[int, str]]) -> None:
-    table.write_arrow(_rows_table(rows))
+    """Commit data only, verify no text shard is published, then catch up."""
+    before = _text_index_files(table)
+    result = table.write_arrow(_rows_table(rows))
+    assert _text_index_files(table) == before, (
+        "write_arrow must commit data only; no text index shard may be published"
+    )
+    _run_text_worker(table, result)
 
 
 def test_daft_text_search_candidates() -> None:
@@ -165,65 +189,92 @@ def test_text_search_drops_stale_rows() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+def _sql_text_ids_scores(
+    table, query: str, limit: int
+) -> tuple[list[int], list[float]]:
+    literal = "'" + query.replace("'", "''") + "'"
+    sql = (
+        f'SELECT id, text_score(body, {literal}) AS "__lakesoul_text_score" '
+        f'FROM "lakesoul"."{NAMESPACE}"."{table.name}" '
+        f"WHERE text_match(body, {literal}) "
+        f"ORDER BY text_score(body, {literal}) DESC LIMIT {limit}"
+    )
+    rows = table.catalog.session().sql(sql)
+    return (
+        [int(value) for value in rows.column("id").to_pylist()],
+        [float(value) for value in rows.column("__lakesoul_text_score").to_pylist()],
+    )
+
+
 def test_text_search_returns_global_topk_in_order() -> None:
     """The result is the global top-k, best BM25 score first."""
     from lakesoul.daft import text_search
 
-    # A single shard so all documents share one BM25 statistics set.
-    table, table_path = _create_table("text_daft_order", hash_bucket_num=1)
-    try:
-        _write(
-            table,
-            [
-                (1, "apple apple apple"),
-                (2, "apple apple banana"),
-                (3, "apple banana banana"),
-                (4, "banana banana banana"),
-            ],
+    for hash_bucket_num in (1, 2, 4):
+        table, table_path = _create_table(
+            f"text_daft_order_{hash_bucket_num}", hash_bucket_num=hash_bucket_num
         )
-        assert text_search(table, "apple", top_k=2).collect().to_arrow().column(
-            "id"
-        ).to_pylist() == [1, 2]
-        assert text_search(table, "apple", top_k=3).collect().to_arrow().column(
-            "id"
-        ).to_pylist() == [1, 2, 3]
-        assert text_search(table, "apple", top_k=10).collect().to_arrow().column(
-            "id"
-        ).to_pylist() == [1, 2, 3]
-    finally:
-        table.drop()
-        shutil.rmtree(table_path, ignore_errors=True)
+        try:
+            _write(
+                table,
+                [
+                    (1, "apple apple apple"),
+                    (2, "apple apple banana"),
+                    (3, "apple banana banana"),
+                    (4, "banana banana banana"),
+                ],
+            )
+            # All buckets must rank with the query-wide BM25 statistics;
+            # per-bucket local statistics differ as soon as rows are split.
+            for top_k in (2, 3, 10):
+                expected, _ = _sql_text_ids_scores(table, "apple", top_k)
+                got = (
+                    text_search(table, "apple", top_k=top_k)
+                    .collect()
+                    .to_arrow()
+                    .column("id")
+                    .to_pylist()
+                )
+                assert got == expected, f"top_k={top_k}: {got} != {expected}"
+        finally:
+            table.drop()
+            shutil.rmtree(table_path, ignore_errors=True)
 
 
 def test_text_search_with_score_exposes_bm25() -> None:
     from lakesoul.daft import text_search
 
-    table, table_path = _create_table("text_daft_score", hash_bucket_num=1)
-    try:
-        _write(
-            table,
-            [
-                (1, "apple apple apple"),
-                (2, "apple apple banana"),
-                (3, "apple banana banana"),
-            ],
+    for hash_bucket_num in (1, 2, 4):
+        table, table_path = _create_table(
+            f"text_daft_score_{hash_bucket_num}", hash_bucket_num=hash_bucket_num
         )
-        scored = (
-            text_search(table, "apple", top_k=3, with_score=True).collect().to_arrow()
-        )
-        assert scored.column_names == ["id", "body", "__lakesoul_text_score"]
-        ids = scored.column("id").to_pylist()
-        scores = scored.column("__lakesoul_text_score").to_pylist()
-        assert ids == [1, 2, 3], ids
-        assert all(score > 0 for score in scores), scores
-        assert scores == sorted(scores, reverse=True), scores
+        try:
+            _write(
+                table,
+                [
+                    (1, "apple apple apple"),
+                    (2, "apple apple banana"),
+                    (3, "apple banana banana"),
+                ],
+            )
+            scored = (
+                text_search(table, "apple", top_k=3, with_score=True)
+                .collect()
+                .to_arrow()
+            )
+            assert scored.column_names == ["id", "body", "__lakesoul_text_score"]
+            ids = scored.column("id").to_pylist()
+            scores = scored.column("__lakesoul_text_score").to_pylist()
+            expected_ids, expected_scores = _sql_text_ids_scores(table, "apple", 3)
+            assert ids == expected_ids, ids
+            assert scores == pytest.approx(expected_scores), scores
 
-        # Scores are dropped unless explicitly requested.
-        plain = text_search(table, "apple", top_k=3).collect().to_arrow()
-        assert plain.column_names == ["id", "body"]
-    finally:
-        table.drop()
-        shutil.rmtree(table_path, ignore_errors=True)
+            # Scores are dropped unless explicitly requested.
+            plain = text_search(table, "apple", top_k=3).collect().to_arrow()
+            assert plain.column_names == ["id", "body"]
+        finally:
+            table.drop()
+            shutil.rmtree(table_path, ignore_errors=True)
 
 
 def test_text_search_validation() -> None:
@@ -266,16 +317,26 @@ def test_text_search_validation() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-def test_text_index_auto_builds_on_daft_write() -> None:
-    """write_daft builds the text index through the distributed UDF path."""
+def test_daft_write_is_deferred_and_explicit_maintenance_catches_up() -> None:
+    """write_daft commits data only; explicit distributed maintenance catches up."""
     import daft
 
     from lakesoul.daft import text_search
+    from lakesoul.daft.index_build import build_index_daft
 
     table, table_path = _create_table("text_daft_write")
     try:
-        dataframe = daft.from_arrow(_rows_table(ROWS))
-        table.write_daft(dataframe)
+        before = _text_index_files(table)
+        result = table.write_daft(daft.from_arrow(_rows_table(ROWS)))
+        assert _text_index_files(table) == before, (
+            "write_daft must commit data only; no text index shard may be published"
+        )
+
+        # Explicit distributed maintenance over the committed files (what the
+        # deferred worker or an operator runs) makes the index searchable.
+        build_index_daft(table, result)
+        assert _text_index_files(table) != before
+
         ids = set(
             text_search(table, "fox", top_k=10)
             .collect()
@@ -289,16 +350,105 @@ def test_text_index_auto_builds_on_daft_write() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+def test_text_search_rejects_uncovered_pending_files() -> None:
+    """Python/Daft scans fail instead of returning a partial pending-tail view."""
+    from lakesoul.daft import text_search
+
+    table, table_path = _create_table("text_daft_pending_tail")
+    try:
+        _write(table, ROWS)
+        # Commit data only: active files now include a file that no text shard
+        # covers.  The SQL executor would scan that tail exactly; the native
+        # reader has no hybrid path, so it must fail rather than hide rows.
+        table.write_arrow(_rows_table([(6, "A new quick fox appears")]))
+        with pytest.raises(Exception, match="maintenance|pending-tail|does not cover"):
+            text_search(table, "fox", top_k=10).collect()
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_sparse_write_into_bucket_without_text_shard() -> None:
+    """A sparse write can reach a bucket that has no text shard.
+
+    The initial write publishes a shard for its hash bucket.  The later sparse
+    batch omits the text column and spreads across both buckets, so the other
+    bucket has no shard at all.  Both the Arrow ordered scan and the Daft text
+    API must skip that bucket instead of failing shard resolution.
+    """
+    from lakesoul.daft import text_search
+
+    cat = _catalog()
+    name = "text_sparse_bucket_without_shard"
+    table_path = f"/tmp/lakesoul_test/{name}"
+    try:
+        cat.drop_table(name, if_exists=True)
+    except Exception:
+        pass
+    shutil.rmtree(table_path, ignore_errors=True)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("body", pa.string()),
+        ]
+    )
+    table = cat.create_table(
+        name,
+        path=f"file://{table_path}",
+        schema=schema,
+        primary_keys=["id"],
+        hash_bucket_num=2,
+        text_index=[{"column": "body"}],
+    )
+    try:
+        table.write_arrow(
+            pa.table(
+                {
+                    "id": pa.array([1], type=pa.uint64()),
+                    "body": pa.array(["apple pie"]),
+                }
+            )
+        )
+        table.build_text_index()
+        # No "body" column: the sparse batch lands in both hash buckets, but
+        # only the first bucket can have a text shard.
+        table.write_arrow(pa.table({"id": pa.array(range(2, 1001), type=pa.uint64())}))
+        scanned = (
+            table.scan(columns=("id",))
+            .options(
+                reader_options={
+                    "text_search_query": "apple",
+                    "text_search_order_by": "true",
+                    "text_search_limit": "10",
+                }
+            )
+            .to_arrow_table()
+        )
+        assert scanned.column("id").to_pylist() == [1]
+        matches = text_search(table, "apple").collect().to_arrow()
+        assert matches.column("id").to_pylist() == [1]
+        assert matches.column("body").to_pylist() == ["apple pie"]
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
 def test_build_text_index_explicit() -> None:
-    """The catalog build API creates/rebuilds the index without a write."""
+    """The catalog build API publishes the index for an already committed write."""
     from lakesoul.daft import text_search
 
     table, table_path = _create_table("text_build_explicit")
     try:
-        _write(table, ROWS)
+        before = _text_index_files(table)
+        table.write_arrow(_rows_table(ROWS))
+        assert _text_index_files(table) == before, (
+            "write_arrow must commit data only; no text index shard may be published"
+        )
+
         result = table.build_text_index(rebuild=True)
         assert result["status"] == "ok", result
         assert result["text_column"] == "body"
+        assert _text_index_files(table) != before
         ids = set(
             text_search(table, "fox", top_k=10)
             .collect()

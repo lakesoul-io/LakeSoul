@@ -23,6 +23,8 @@
 //!       --scenario build --corpus docs.jsonl --queries queries.jsonl \
 //!       --qrels qrels.tsv --limit 100000 --work-dir /tmp/text-bench/msmarco
 
+#![recursion_limit = "256"]
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -33,6 +35,7 @@ use std::time::Instant;
 use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use lakesoul_common::IndexKind;
+use lakesoul_common::misc::SecretMap;
 use lakesoul_datafusion::index::IndexManagementConfig;
 use lakesoul_datafusion::text_index::{
     TextIndexParams, TextIndexTableConfig, auto_build_text_index,
@@ -57,11 +60,24 @@ use serde_json::{Value, json};
 
 const PK_COLUMN: &str = "id";
 const DOC_COLUMN: &str = "content";
+/// Synthetic extra payload column used only by the bench-only
+/// `--sql-payload` SQL scenario to exercise top-k materialisation projection
+/// pruning.  Deterministic pseudo-random lower-case text keeps the column
+/// poorly compressible, so reading it is real work rather than a no-op.
+const PAYLOAD_COLUMN: &str = "payload";
+const PAYLOAD_BYTES: usize = 512;
 const WRITE_BATCH_SIZE: usize = 8192;
 /// A ratio small enough that any non-empty delta triggers a rebuild.
 const FORCE_REBUILD_RATIO: f32 = 1e-9;
 /// Quality metrics are computed from the top 100 results.
 const QUALITY_K: usize = 100;
+/// Result of one overlapping benchmark catch-up: shards built and elapsed ms.
+type CatchUpResult = Result<(usize, f64), String>;
+/// A catch-up running while the next round's write commits.
+struct PendingCatchUp {
+    round: usize,
+    handle: tokio::task::JoinHandle<CatchUpResult>,
+}
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -125,6 +141,40 @@ struct Args {
     table: String,
     sql_hash_buckets: usize,
     sql_format: String,
+    sql_deferred: bool,
+    sql_defer_tail: bool,
+    sql_defer_tail_multisplit: bool,
+    sql_defer_tail_overlap: bool,
+    sql_defer_tail_updates: bool,
+    sql_cdc_tail: bool,
+    sql_cdc_auto: bool,
+    sql_cdc_overlap: bool,
+    sql_upsert_existing: bool,
+    sql_data_compact_every: usize,
+    gc_grace_seconds: u64,
+    sql_residual: bool,
+    sql_filter_only: bool,
+    /// Filter-only without relevance ordering (`WHERE text_match(...) LIMIT k`):
+    /// exercises the per-bucket candidate/verify path for healthy buckets and
+    /// the exact scan fallback for pending buckets.
+    sql_filter_unordered: bool,
+    /// After the normal query measurement, run the same queries while a
+    /// background thread performs write + catch-up maintenance rounds on the
+    /// table.  Records `search_concurrent_maintenance` (latency/path/errors
+    /// only; the physical row set is moving, so quality is not comparable).
+    sql_concurrent_maintenance: bool,
+    sql_concurrent_rounds: usize,
+    /// Clear the local split cache after building/maintaining the table and
+    /// right before the measured queries, so the first queries pay cold split
+    /// download/unpack/open costs (new-generation cold start).
+    cold_query_start: bool,
+    /// Run the first N queries once untimed before measuring, to remove
+    /// in-process reader/stats cache warm-up from the reported latency.
+    warmup_queries: usize,
+    sql_select_body: bool,
+    sql_payload: bool,
+    sql_select_payload: bool,
+    sql_s3_location: Option<String>,
 }
 
 impl Default for Args {
@@ -158,6 +208,28 @@ impl Default for Args {
             table: "text_bench_sql".to_string(),
             sql_hash_buckets: 1,
             sql_format: "parquet".to_string(),
+            sql_deferred: false,
+            sql_defer_tail: false,
+            sql_defer_tail_multisplit: false,
+            sql_defer_tail_overlap: false,
+            sql_defer_tail_updates: false,
+            sql_cdc_tail: false,
+            sql_cdc_auto: false,
+            sql_cdc_overlap: false,
+            sql_upsert_existing: false,
+            sql_data_compact_every: 0,
+            gc_grace_seconds: 3600,
+            sql_residual: false,
+            sql_filter_only: false,
+            sql_filter_unordered: false,
+            sql_concurrent_maintenance: false,
+            sql_concurrent_rounds: 3,
+            cold_query_start: false,
+            warmup_queries: 0,
+            sql_select_body: false,
+            sql_payload: false,
+            sql_select_payload: false,
+            sql_s3_location: None,
         }
     }
 }
@@ -193,6 +265,28 @@ fn usage() -> String {
   --table <name>                            SQL scenario table name
   --sql-hash-buckets <n>                    SQL scenario hash buckets
   --sql-format <parquet|vortex>             SQL scenario file format
+  --sql-deferred                            SQL scenario writes with automatic maintenance disabled for the run (all queries exact fallback; no worker catch-up)
+  --sql-defer-tail                          SQL scenario builds the base index explicitly, then leaves later rounds deferred (pending-tail fallback path)
+  --sql-defer-tail-multisplit               Like --sql-defer-tail, but catches up the first round into a delta prefix split before leaving later rounds deferred (multi-split prefix+tail hybrid)
+  --sql-defer-tail-overlap                  With --sql-defer-tail-multisplit --sql-defer-tail-updates, catches up round 1's overlapping updates as a non-clean delta before leaving later update rounds deferred (non-clean multi-split prefix + touched tail)
+  --sql-defer-tail-updates                  With --sql-defer-tail[-multisplit], later rounds update existing prefix keys instead of appending new keys (tail touched-set hybrid); --sql-defer-tail-multisplit round 0 still appends to build a clean delta prefix
+  --sql-cdc-tail                            SQL scenario creates a CDC table, builds the base index, then leaves rounds with CDC update/delete/insert operations deferred (CDC prefix + raw-touched tail hybrid; compare with --sql-residual for the exact fallback)
+  --sql-cdc-auto                            SQL scenario creates a CDC table with automatic deferred maintenance: each round writes data, then a worker catch-up maintenance pass incrementally appends a CDC delta split (or consolidates when drift requires) and publishes its mutation chain; write and maintenance latency are reported separately (baseline for --sql-cdc-tail)
+  --sql-cdc-overlap                         With --sql-cdc-auto, overlap each round's write with the previous round's worker catch-up (pipelined): the first write runs alone, later writes run while the prior catch-up is building; rounds_wall_ms shows the overlapped wall time
+  --sql-upsert-existing                     Non-CDC SQL scenario updates a rotating window of existing keys each round instead of appending new keys (plain upsert path; exercises non-CDC overlap/compaction and its query fallback)
+  --sql-data-compact-every <n>              With --sql-upsert-existing, compact each bucket's active data files into one file before every n-th round (the write then runs and the round's worker catch-up rebuilds the text index for the replacement files); 0 disables data compaction. Local work dirs only.
+  --gc-grace-seconds <n>                    Text index GC grace period recorded in the table's management config (default 3600; 0 lets GC reclaim superseded files during a long run)
+  --sql-residual                            SQL scenario adds a residual predicate (exact-row fallback path)
+  --sql-filter-only                         SQL scenario uses a filter-only query (no relevance ordering; exact-id order LIMIT) instead of ORDER BY text_score
+  --sql-filter-unordered                    With --sql-filter-only, drop the ORDER BY id too: the planner rewrites to the text scan, healthy buckets use index candidates + exact verification and pending buckets scan exactly (implies --sql-filter-only)
+  --sql-concurrent-maintenance              After the normal query measurement, run the queries while a background thread writes rounds and catches up the text index (latency/path/error statistics in search_concurrent_maintenance; quality is not comparable while rows move)
+  --sql-concurrent-rounds <n>               Background write + catch-up rounds for --sql-concurrent-maintenance (default 3)
+  --cold-query-start                        Clear the local split cache right before the measured queries (cold/new-generation split open)
+  --warmup-queries <n>                      Run the first n queries once untimed before measuring (in-process reader/stats cache warm-up; 0 disables)
+  --sql-select-body                         SQL scenario projects id and body (wide projection) instead of id only
+  --sql-payload                             SQL scenario adds a deterministic 512-byte payload string column (bench-only; exercises top-k materialisation projection pruning)
+  --sql-select-payload                      SQL scenario projects id and payload instead of id only (implies --sql-payload)
+  --sql-s3-location <s3://bucket/prefix>    SQL scenario stores the table under this S3 location while the GT index stays under --work-dir; AWS_ENDPOINT/AWS_BUCKET/AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY configure the object store
 "#
     .to_string()
 }
@@ -268,6 +362,41 @@ fn parse_args() -> Result<Args, String> {
             "--table" => args.table = value()?,
             "--sql-hash-buckets" => args.sql_hash_buckets = parse_num(&value()?)?,
             "--sql-format" => args.sql_format = value()?,
+            "--sql-deferred" => args.sql_deferred = true,
+            "--sql-defer-tail" => args.sql_defer_tail = true,
+            "--sql-defer-tail-multisplit" => args.sql_defer_tail_multisplit = true,
+            "--sql-defer-tail-overlap" => args.sql_defer_tail_overlap = true,
+            "--sql-defer-tail-updates" => args.sql_defer_tail_updates = true,
+            "--sql-cdc-tail" => args.sql_cdc_tail = true,
+            "--sql-cdc-auto" => args.sql_cdc_auto = true,
+            "--sql-cdc-overlap" => args.sql_cdc_overlap = true,
+            "--sql-upsert-existing" => args.sql_upsert_existing = true,
+            "--sql-data-compact-every" => {
+                args.sql_data_compact_every = parse_num(&value()?)?;
+            }
+            "--gc-grace-seconds" => {
+                args.gc_grace_seconds = value()?
+                    .parse()
+                    .map_err(|e| format!("invalid gc-grace-seconds: {e}"))?
+            }
+            "--sql-residual" => args.sql_residual = true,
+            "--sql-filter-only" => args.sql_filter_only = true,
+            "--sql-filter-unordered" => args.sql_filter_unordered = true,
+            "--sql-concurrent-maintenance" => {
+                args.sql_concurrent_maintenance = true;
+            }
+            "--sql-concurrent-rounds" => {
+                args.sql_concurrent_rounds = parse_num(&value()?)?.max(1);
+            }
+            "--cold-query-start" => args.cold_query_start = true,
+            "--warmup-queries" => args.warmup_queries = parse_num(&value()?)?,
+            "--sql-select-body" => args.sql_select_body = true,
+            "--sql-payload" => args.sql_payload = true,
+            "--sql-select-payload" => {
+                args.sql_payload = true;
+                args.sql_select_payload = true;
+            }
+            "--sql-s3-location" => args.sql_s3_location = Some(value()?),
             "-h" | "--help" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -277,8 +406,130 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument: {other}\n\n{}", usage())),
         }
     }
+    if args.sql_select_payload && args.sql_select_body {
+        return Err(
+            "--sql-select-payload and --sql-select-body are mutually exclusive"
+                .to_string(),
+        );
+    }
+    if args.sql_filter_unordered {
+        // Unordered filter-only shares every reference/explain rule with the
+        // ordered filter-only scenario; only the SQL ORDER BY clause differs.
+        args.sql_filter_only = true;
+    }
+    if args.sql_concurrent_maintenance
+        && (args.sql_cdc_tail || args.sql_cdc_auto || args.sql_deferred)
+    {
+        return Err(
+            "--sql-concurrent-maintenance supports non-CDC indexed SQL scenarios; it is not available with --sql-deferred or --sql-cdc-tail/--sql-cdc-auto"
+                .to_string(),
+        );
+    }
     if args.corpus.as_os_str().is_empty() {
         return Err("--corpus is required".to_string());
+    }
+    if args.sql_defer_tail_multisplit && args.rounds < 2 {
+        return Err(
+            "--sql-defer-tail-multisplit requires --rounds >= 2: the first round is caught up into the prefix and the remaining rounds form the tail"
+                .to_string(),
+        );
+    }
+    if args.sql_defer_tail_overlap
+        && !(args.sql_defer_tail_multisplit && args.sql_defer_tail_updates)
+    {
+        return Err(
+            "--sql-defer-tail-overlap requires --sql-defer-tail-multisplit and --sql-defer-tail-updates"
+                .to_string(),
+        );
+    }
+    if args.sql_defer_tail_overlap && args.rounds < 3 {
+        return Err(
+            "--sql-defer-tail-overlap requires --rounds >= 3: round 0 builds a clean delta prefix, round 1 catches up overlapping updates into a non-clean prefix, later rounds form the tail"
+                .to_string(),
+        );
+    }
+    if args.sql_defer_tail_updates
+        && !(args.sql_defer_tail || args.sql_defer_tail_multisplit)
+    {
+        return Err(
+            "--sql-defer-tail-updates requires --sql-defer-tail or --sql-defer-tail-multisplit"
+                .to_string(),
+        );
+    }
+    if args.sql_cdc_tail && args.sql_cdc_auto {
+        return Err(
+            "--sql-cdc-tail and --sql-cdc-auto are mutually exclusive: one leaves CDC maintenance pending, the other catches it up after every round"
+                .to_string(),
+        );
+    }
+    if args.sql_cdc_overlap && !args.sql_cdc_auto {
+        return Err(
+            "--sql-cdc-overlap requires --sql-cdc-auto: it overlaps writes with the automatic worker catch-up"
+                .to_string(),
+        );
+    }
+    if args.sql_cdc_overlap && args.rounds < 2 {
+        return Err(
+            "--sql-cdc-overlap requires --rounds >= 2: the first write cannot overlap a previous catch-up"
+                .to_string(),
+        );
+    }
+    if (args.sql_cdc_tail || args.sql_cdc_auto)
+        && (args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_defer_tail_updates
+            || args.sql_deferred
+            || args.sql_filter_only
+            || args.sql_payload
+            || args.sql_select_payload)
+    {
+        return Err(
+            "--sql-cdc-tail/--sql-cdc-auto are self-contained CDC scenarios: do not combine them with --sql-defer-*/--sql-deferred/--sql-filter-only/--sql-payload".to_string(),
+        );
+    }
+    if (args.sql_cdc_tail || args.sql_cdc_auto) && args.rounds == 0 {
+        return Err(
+            "--sql-cdc-tail/--sql-cdc-auto require --rounds >= 1: rounds apply CDC update/delete/insert operations"
+                .to_string(),
+        );
+    }
+    if args.sql_upsert_existing
+        && (args.sql_cdc_tail
+            || args.sql_cdc_auto
+            || args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_defer_tail_updates
+            || args.sql_filter_only)
+    {
+        return Err(
+            "--sql-upsert-existing is the non-CDC plain-upsert scenario: do not combine it with CDC/tail/filter-only modes"
+                .to_string(),
+        );
+    }
+    if args.sql_upsert_existing && args.per_round > args.limit.max(1) {
+        return Err(
+            "--sql-upsert-existing requires --per-round <= --limit so one round updates distinct existing keys"
+                .to_string(),
+        );
+    }
+    if args.sql_data_compact_every > 0
+        && (!args.sql_upsert_existing
+            || args.sql_deferred
+            || args.sql_filter_only
+            || args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_defer_tail_updates
+            || args.sql_cdc_tail
+            || args.sql_cdc_auto
+            || args.sql_s3_location.is_some())
+    {
+        return Err(
+            "--sql-data-compact-every requires the plain non-CDC local --sql-upsert-existing scenario with per-round worker catch-up"
+                .to_string(),
+        );
     }
     if args.queries.as_os_str().is_empty() {
         return Err("--queries is required".to_string());
@@ -317,6 +568,7 @@ fn sanitize_query(query: &str) -> String {
 // Dataset
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Doc {
     key: u64,
     text: String,
@@ -434,13 +686,10 @@ impl Dataset {
     }
 
     /// Documents used as the update pool: everything after the base limit.
-    /// The loader stops at `limit`, so the pool is re-read lazily.
-    fn load_pool(args: &Args) -> Result<Vec<Doc>, String> {
-        // Held-out documents from the tail of the corpus (a disjoint id range
-        // from the base prefix), so appends simulate a distribution shift.
-        let capacity = args.rounds * args.per_round + 1024;
-        let mut tail: std::collections::VecDeque<Doc> =
-            std::collections::VecDeque::with_capacity(capacity);
+    /// Held-out documents from the tail of the corpus (a disjoint id range
+    /// from the base prefix), so appends simulate a distribution shift.
+    fn load_pool(args: &Args) -> Result<DocPool, String> {
+        let mut docs: Vec<Doc> = Vec::new();
         let mut seen = 0usize;
         for line in reader(&args.corpus)?.lines() {
             let line = line.map_err(|e| format!("read line: {e}"))?;
@@ -459,15 +708,60 @@ impl Dataset {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if tail.len() == capacity {
-                tail.pop_front();
-            }
-            tail.push_back(Doc {
+            docs.push(Doc {
                 key: key as u64,
                 text,
             });
         }
-        Ok(tail.into_iter().collect())
+        Ok(DocPool::new(docs))
+    }
+}
+
+/// A reusable pool of corpus documents for update/insert workloads.
+///
+/// The corpus tail is finite (3,183 documents for the SciFact benchmark with
+/// the default 2,000-document base).  A long-running benchmark needs many
+/// more updates than that: once the tail was drained, the old owner of this
+/// code fell back to one constant generated string, which made every query
+/// stop matching after ~18 rounds and silently turned later quality numbers
+/// into zeros.  Cycle the held-out documents instead, adding a unique suffix
+/// on every replay so that replayed keys are still distinct documents and
+/// query terms keep matching real corpus text.  The suffix tokens are not
+/// query terms, so BM25 ranking over the query terms stays meaningful.
+struct DocPool {
+    docs: Vec<Doc>,
+    next: usize,
+    generation: u64,
+    emitted: u64,
+}
+
+impl DocPool {
+    fn new(docs: Vec<Doc>) -> Self {
+        Self {
+            docs,
+            next: 0,
+            generation: 0,
+            emitted: 0,
+        }
+    }
+
+    fn pop(&mut self) -> Option<Doc> {
+        if self.docs.is_empty() {
+            return None;
+        }
+        let index = self.next;
+        self.next += 1;
+        if self.next >= self.docs.len() {
+            self.next = 0;
+            self.generation += 1;
+        }
+        let mut doc = self.docs[index].clone();
+        if self.generation > 0 {
+            self.emitted += 1;
+            doc.text
+                .push_str(&format!(" lakesoulcycle{}", self.emitted));
+        }
+        Some(doc)
     }
 }
 
@@ -548,6 +842,26 @@ fn index_size_bytes(root: &Path) -> u64 {
     total
 }
 
+/// Uploaded text index splits under the benchmark table directory.
+fn index_split_count(root: &Path) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "split") {
+                total += 1;
+            }
+        }
+    }
+    total
+}
+
 fn rss_mb() -> f64 {
     status_kb("VmRSS").unwrap_or(0) as f64 / 1024.0
 }
@@ -589,22 +903,57 @@ fn schema() -> SchemaRef {
     ]))
 }
 
-fn doc_batch_sql(docs: &[(u64, String)]) -> Result<RecordBatch, String> {
+fn sql_payload(key: u64) -> String {
+    let mut state = key
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    let mut payload = String::with_capacity(PAYLOAD_BYTES);
+    for _ in 0..PAYLOAD_BYTES {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        payload.push((b'a' + ((state >> 33) % 26) as u8) as char);
+    }
+    payload
+}
+
+fn doc_batch_sql(
+    docs: &[(u64, String)],
+    payload: bool,
+    cdc_ops: Option<&[&str]>,
+) -> Result<RecordBatch, String> {
     // The SQL table declares `id BIGINT`, so the batch uses Int64 ids.
-    let schema = Arc::new(Schema::new(vec![
+    let mut fields = vec![
         Field::new(PK_COLUMN, DataType::Int64, false),
         Field::new(DOC_COLUMN, DataType::Utf8, true),
-    ]));
-    let ids: Vec<i64> = docs.iter().map(|(key, _)| *key as i64).collect();
-    let texts: Vec<String> = docs.iter().map(|(_, text)| text.clone()).collect();
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(arrow::array::Int64Array::from(ids)) as ArrayRef,
-            Arc::new(StringArray::from(texts)) as ArrayRef,
-        ],
-    )
-    .map_err(|e| format!("document batch: {e}"))
+    ];
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(arrow::array::Int64Array::from(
+            docs.iter().map(|(key, _)| *key as i64).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            docs.iter()
+                .map(|(_, text)| text.clone())
+                .collect::<Vec<_>>(),
+        )),
+    ];
+    if payload {
+        fields.push(Field::new(PAYLOAD_COLUMN, DataType::Utf8, true));
+        columns.push(Arc::new(StringArray::from(
+            docs.iter()
+                .map(|(key, _)| sql_payload(*key))
+                .collect::<Vec<_>>(),
+        )));
+    }
+    if let Some(ops) = cdc_ops {
+        if ops.len() != docs.len() {
+            return Err("CDC op count does not match document count".to_string());
+        }
+        fields.push(Field::new("op", DataType::Utf8, true));
+        columns.push(Arc::new(StringArray::from(ops.to_vec())));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    RecordBatch::try_new(schema, columns).map_err(|e| format!("document batch: {e}"))
 }
 
 fn doc_batch(docs: &[(u64, String)]) -> Result<RecordBatch, String> {
@@ -736,9 +1085,10 @@ fn table_config(args: &Args, rebuild_mode: &str, ratio: f32) -> TextIndexTableCo
             shard_max_delta_ratio: 0.1,
             // Production defaults: superseded generations are collected
             // after the grace period, so index size includes files still
-            // protected for in-flight readers.
+            // protected for in-flight readers.  A long-run benchmark can pass
+            // `--gc-grace-seconds 0` to model the post-grace steady state.
             gc_enabled: true,
-            gc_grace_seconds: 3600,
+            gc_grace_seconds: args.gc_grace_seconds,
             gc_keep_generations: 1,
         },
     }
@@ -920,6 +1270,15 @@ impl GtIndex {
             .map(|hit| hit.id)
             .collect())
     }
+
+    /// Exact BM25 score of every matching live document for one query.
+    fn all_scores(&self, query: &str, limit: usize) -> Result<HashMap<u64, f32>, String> {
+        Ok(search_index(&self.index, query, limit)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|hit| (hit.id, hit.score))
+            .collect())
+    }
 }
 
 impl Drop for GtIndex {
@@ -940,6 +1299,29 @@ struct Timing {
     qps: f64,
 }
 
+/// Read a `kB` value from `/proc/self/status` (Linux only).
+fn proc_status_kb(field: &str) -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix(field)?;
+        rest.trim()
+            .trim_end_matches(" kB")
+            .trim()
+            .parse::<u64>()
+            .ok()
+    })
+}
+
+/// Current resident set size in MiB, when the OS exposes it.
+fn current_rss_mb() -> Option<f64> {
+    proc_status_kb("VmRSS:").map(|kb| kb as f64 / 1024.0)
+}
+
+/// Peak resident set size in MiB, when the OS exposes it.
+fn proc_peak_rss_mb() -> Option<f64> {
+    proc_status_kb("VmHWM:").map(|kb| kb as f64 / 1024.0)
+}
+
 async fn measure<F, Fut>(
     queries: &[Query],
     mut run: F,
@@ -958,6 +1340,16 @@ where
         outcomes.push(outcome);
     }
     let total = started.elapsed().as_secs_f64();
+    let timing = timing_from_latencies(latencies, total, queries.len());
+    Ok((outcomes, timing))
+}
+
+/// Summarise already-collected query latencies (ms) and the phase wall time.
+fn timing_from_latencies(
+    mut latencies: Vec<f64>,
+    total_secs: f64,
+    count: usize,
+) -> Timing {
     latencies.sort_by(f64::total_cmp);
     let mean = latencies.iter().sum::<f64>() / latencies.len().max(1) as f64;
     let pct = |p: f64| -> f64 {
@@ -967,16 +1359,23 @@ where
         let idx = ((latencies.len() - 1) as f64 * p).round() as usize;
         latencies[idx]
     };
-    Ok((
-        outcomes,
-        Timing {
-            mean_ms: mean,
-            p50_ms: pct(0.50),
-            p95_ms: pct(0.95),
-            p99_ms: pct(0.99),
-            qps: queries.len() as f64 / total.max(1e-9),
-        },
-    ))
+    Timing {
+        mean_ms: mean,
+        p50_ms: pct(0.50),
+        p95_ms: pct(0.95),
+        p99_ms: pct(0.99),
+        qps: count as f64 / total_secs.max(1e-9),
+    }
+}
+
+/// Print a phase marker with a wall-clock timestamp so external proxies can
+/// attribute object-store requests to the measured query window.
+fn phase_marker(phase: &str) {
+    let ts_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    eprintln!("bench_phase={phase} ts_unix_ms={ts_unix_ms}");
 }
 
 fn dcg(grades: &[u32]) -> f64 {
@@ -1047,6 +1446,11 @@ fn eval_quality(
 
 struct QualitySummary {
     recall_at_k: f64,
+    /// Fraction of the returned top-k ids that also belong to the exact BM25
+    /// top-k list (stricter than `recall_at_k`, which only asks whether a
+    /// returned id is anywhere in the exact top-100).  Ranking drift from
+    /// inclusive BM25 statistics shows up here even when top-100 recall is 1.0.
+    exact_top_k_overlap: f64,
     ndcg_at_10: f64,
     recall_at_100: f64,
     mrr_at_10: f64,
@@ -1061,6 +1465,7 @@ fn summarize_quality(
 ) -> QualitySummary {
     let count = outcomes.len().max(1) as f64;
     let mut recall_at_k = 0.0;
+    let mut exact_top_k_overlap = 0.0;
     let mut ndcg = 0.0;
     let mut recall100 = 0.0;
     let mut mrr = 0.0;
@@ -1068,12 +1473,24 @@ fn summarize_quality(
         let judged = qrels.get(&queries[index].id);
         let (r, n, r100, m) = eval_quality(&outcome.ids, &gt[index], judged, k);
         recall_at_k += r;
+        if k > 0 {
+            let exact_top: std::collections::HashSet<u64> =
+                gt[index].iter().take(k).copied().collect();
+            let overlap = outcome
+                .ids
+                .iter()
+                .take(k)
+                .filter(|id| exact_top.contains(id))
+                .count();
+            exact_top_k_overlap += overlap as f64 / k as f64;
+        }
         ndcg += n;
         recall100 += r100;
         mrr += m;
     }
     QualitySummary {
         recall_at_k: recall_at_k / count,
+        exact_top_k_overlap: exact_top_k_overlap / count,
         ndcg_at_10: ndcg / count,
         recall_at_100: recall100 / count,
         mrr_at_10: mrr / count,
@@ -1093,6 +1510,7 @@ fn quality_json(
         outcomes.iter().map(|o| o.verify_ms).sum::<f64>() / outcomes.len().max(1) as f64;
     json!({
         "recall_at_k_vs_exact_bm25": quality.recall_at_k,
+        "exact_top_k_overlap": quality.exact_top_k_overlap,
         "ndcg_at_10": quality.ndcg_at_10,
         "recall_at_100": quality.recall_at_100,
         "mrr_at_10": quality.mrr_at_10,
@@ -1115,6 +1533,8 @@ struct SplitStats {
     generation: u64,
     splits: usize,
     indexed_docs: u64,
+    index_bytes: u64,
+    mutation_records: u32,
     max_delta_ratio: f32,
 }
 
@@ -1125,6 +1545,8 @@ async fn collect_stats(
     let mut generation = 0u64;
     let mut splits = 0usize;
     let mut indexed_docs = 0u64;
+    let mut index_bytes = 0u64;
+    let mut mutation_records = 0u32;
     let mut max_ratio = 0f32;
     for prefix in prefixes {
         let Some(view) = catalog
@@ -1136,6 +1558,12 @@ async fn collect_stats(
         };
         generation = generation.max(view.generation);
         splits += view.segments.len();
+        index_bytes += view
+            .segments
+            .iter()
+            .map(|split| split.file_size)
+            .sum::<u64>();
+        mutation_records += view.mutation_records;
         let total: u64 = view.segments.iter().map(|split| split.num_docs).sum();
         indexed_docs += total;
         let base = view
@@ -1151,6 +1579,8 @@ async fn collect_stats(
         generation,
         splits,
         indexed_docs,
+        index_bytes,
+        mutation_records,
         max_delta_ratio: max_ratio,
     })
 }
@@ -1319,6 +1749,7 @@ async fn run_build(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         (
             json!({
                 "recall_at_k_vs_exact_bm25": quality.recall_at_k,
+                "exact_top_k_overlap": quality.exact_top_k_overlap,
                 "ndcg_at_10": quality.ndcg_at_10,
                 "recall_at_100": quality.recall_at_100,
                 "mrr_at_10": quality.mrr_at_10,
@@ -1735,6 +2166,328 @@ async fn run_stream_inner(
 // SQL scenario
 // ---------------------------------------------------------------------------
 
+/// Build pending text shards for one partition, the way the asynchronous
+/// maintenance worker does after a write commits.
+async fn catch_up_text_partition(
+    client: &lakesoul_datafusion::MetaDataClientRef,
+    table: &str,
+    partition_desc: &str,
+    object_store_options: SecretMap,
+) -> Result<usize, String> {
+    let table_info = client
+        .get_table_info_by_table_name(table, "default")
+        .await
+        .map_err(|e| format!("table info: {e}"))?
+        .ok_or_else(|| "table info missing for text index catch-up".to_string())?;
+    lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+        client.clone(),
+        table_info,
+        object_store_options,
+        DOC_COLUMN.to_string(),
+        partition_desc.to_string(),
+    )
+    .await
+    .map_err(|e| format!("text index catch-up: {e}"))
+}
+
+/// Measure queries while a background thread writes update/append rounds and
+/// catches up the text index.  The physical row set is moving during this
+/// phase, so only latency, errors, phase path counts and background write /
+/// catch-up timings are reported; quality is measured by the idle phase.
+#[allow(clippy::too_many_arguments)]
+async fn run_concurrent_maintenance<F, Fut>(
+    args: &Args,
+    table: &str,
+    location: &str,
+    partition_desc: &str,
+    object_store_options: SecretMap,
+    pool: &mut DocPool,
+    next_key: &mut u64,
+    live: &HashMap<u64, String>,
+    queries: &[Query],
+    mut run_query: F,
+) -> Result<Value, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<SearchOutcome, String>>,
+{
+    let rounds = args.sql_concurrent_rounds.max(1);
+    let per_round = args.per_round.max(1);
+    let upsert_existing = args.sql_upsert_existing;
+    let payload = args.sql_payload;
+    let mut plan: Vec<Vec<(u64, String)>> = Vec::with_capacity(rounds);
+    if upsert_existing {
+        let mut keys: Vec<u64> = live.keys().copied().collect();
+        keys.sort_unstable();
+        if keys.is_empty() {
+            return Err("concurrent maintenance found no existing keys".to_string());
+        }
+        for round in 0..rounds {
+            let mut batch = Vec::with_capacity(per_round);
+            for slot in 0..per_round {
+                let key = keys[(round * per_round + slot) % keys.len()];
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                batch.push((key, text));
+            }
+            plan.push(batch);
+        }
+    } else {
+        for _ in 0..rounds {
+            let mut batch = Vec::with_capacity(per_round);
+            for _ in 0..per_round {
+                let key = *next_key;
+                *next_key += 1;
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                batch.push((key, text));
+            }
+            plan.push(batch);
+        }
+    }
+    let total_writes: usize = plan.iter().map(Vec::len).sum();
+    let table = table.to_string();
+    let partition_desc = partition_desc.to_string();
+    let location = location.to_string();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<Value, String>>();
+    let background_thread = std::thread::Builder::new()
+        .name("bench-concurrent-maint".to_string())
+        .spawn(move || {
+            let result = (|| -> Result<Value, String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("concurrent maintenance runtime: {e}"))?;
+                runtime.block_on(async move {
+                    let client: lakesoul_datafusion::MetaDataClientRef = Arc::new(
+                        lakesoul_metadata::MetaDataClient::from_env()
+                            .await
+                            .map_err(|e| {
+                                format!("concurrent maintenance metadata client: {e}")
+                            })?,
+                    );
+                    let handle =
+                        lakesoul_datafusion::lakesoul_table::LakeSoulTable::for_name(
+                            &table,
+                        )
+                        .await
+                        .map_err(|e| format!("concurrent maintenance open table: {e}"))?;
+                    started_tx.send(()).ok();
+                    let wall = Instant::now();
+                    let mut write_ms = 0.0;
+                    let mut catch_up_ms = 0.0;
+                    let mut built_total = 0usize;
+                    for batch in plan {
+                        let t = Instant::now();
+                        handle
+                            .execute_upsert(doc_batch_sql(&batch, payload, None)?)
+                            .await
+                            .map_err(|e| format!("concurrent maintenance write: {e}"))?;
+                        write_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        let t = Instant::now();
+                        let built = catch_up_text_partition(
+                            &client,
+                            &table,
+                            &partition_desc,
+                            object_store_options.clone(),
+                        )
+                        .await?;
+                        catch_up_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        built_total += built;
+                    }
+                    Ok(json!({
+                        "rounds": rounds,
+                        "per_round": per_round,
+                        "upsert_existing": upsert_existing,
+                        "writes": total_writes,
+                        "write_ms": write_ms,
+                        "catch_up_ms": catch_up_ms,
+                        "built_total": built_total,
+                        "wall_ms": wall.elapsed().as_secs_f64() * 1000.0,
+                        "location": location,
+                    }))
+                })
+            })();
+            done_tx.send(result).ok();
+        })
+        .map_err(|e| format!("spawn concurrent maintenance thread: {e}"))?;
+    started_rx
+        .await
+        .map_err(|e| format!("concurrent maintenance did not start: {e}"))?;
+    phase_marker("concurrent_measure_start");
+    let started = Instant::now();
+    let mut latencies = Vec::with_capacity(queries.len());
+    let mut errors = 0usize;
+    let mut error_samples: Vec<String> = Vec::new();
+    for query in queries {
+        let escaped = query.text.replace('\'', "''");
+        let t = Instant::now();
+        let result = run_query(escaped).await;
+        latencies.push(t.elapsed().as_secs_f64() * 1000.0);
+        if let Err(error) = result {
+            errors += 1;
+            if error_samples.len() < 5 {
+                error_samples.push(error);
+            }
+        }
+    }
+    let total_secs = started.elapsed().as_secs_f64();
+    phase_marker("concurrent_measure_end");
+    let background = done_rx
+        .await
+        .map_err(|e| format!("concurrent maintenance did not finish: {e}"))??;
+    background_thread
+        .join()
+        .map_err(|_| "concurrent maintenance thread panicked".to_string())?;
+    let timing = timing_from_latencies(latencies, total_secs, queries.len());
+    Ok(json!({
+        "queries": queries.len(),
+        "errors": errors,
+        "error_samples": error_samples,
+        "mean_ms": timing.mean_ms,
+        "p50_ms": timing.p50_ms,
+        "p95_ms": timing.p95_ms,
+        "p99_ms": timing.p99_ms,
+        "qps": timing.qps,
+        "phase_wall_ms": total_secs * 1000.0,
+        "background": background,
+    }))
+}
+
+/// Compact each hash bucket's active data files into one file and publish the
+/// replacement as a normal LakeSoul `CompactionCommit`.
+///
+/// This uses the existing per-bucket data-compaction path and snapshot CAS; it
+/// does not touch the text index.  The caller runs the normal per-round worker
+/// catch-up afterwards, which sees that the active file set changed and
+/// rebuilds each text shard from the compacted files.
+async fn compact_data_partition(
+    client: &lakesoul_datafusion::MetaDataClientRef,
+    table: &str,
+    location: &str,
+    partition_desc: &str,
+) -> Result<(usize, usize, u64), String> {
+    let table_info = client
+        .get_table_info_by_table_name(table, "default")
+        .await
+        .map_err(|e| format!("data compaction table info: {e}"))?
+        .ok_or_else(|| "data compaction found no table".to_string())?;
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .map_err(|e| format!("data compaction partitions: {e}"))?;
+    let partition = partitions
+        .into_iter()
+        .find(|partition| partition.partition_desc == partition_desc)
+        .ok_or_else(|| format!("data compaction found no partition {partition_desc}"))?;
+    let infos = client
+        .get_data_file_infos_of_single_partition(&partition)
+        .await
+        .map_err(|e| format!("data compaction files: {e}"))?;
+    let input_files = infos.len();
+    let mut by_bucket: std::collections::BTreeMap<
+        isize,
+        Vec<lakesoul_metadata::transfusion::DataFileInfo>,
+    > = std::collections::BTreeMap::new();
+    for info in infos {
+        // `active_added_files` leaves `bucket_id` unset; recover it from the
+        // file name exactly as the metadata catalog does on read.
+        let bucket = if info.bucket_id() >= 0 {
+            info.bucket_id()
+        } else {
+            lakesoul_metadata::transfusion::DataFileInfo::parse_bucket_id(&info.path)
+                .filter(|bucket| *bucket >= 0)
+                .unwrap_or(0)
+        };
+        by_bucket.entry(bucket).or_default().push(info);
+    }
+    let root = location.trim_end_matches('/');
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("data compaction clock: {e}"))?
+        .as_millis();
+    let mut new_files = Vec::new();
+    let mut output_bytes = 0u64;
+    for (bucket, files) in by_bucket {
+        if files.len() <= 1 {
+            continue;
+        }
+        // `active_added_files` preserves add order (oldest first), which is
+        // what the merge reader expects.
+        let paths = files
+            .iter()
+            .map(|file| {
+                file.path
+                    .strip_prefix("file://")
+                    .unwrap_or(&file.path)
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        let output = format!(
+            "{root}/part-compact{stamp:x}{}_{bucket:04}.parquet",
+            new_files.len()
+        );
+        let options = lakesoul_io::compaction::CompactToOneOptions::new(vec![
+            PK_COLUMN.to_string(),
+        ]);
+        let result =
+            lakesoul_io::compaction::compact_to_one_file(&paths, &output, &options)
+                .await
+                .map_err(|e| format!("data compaction merge bucket {bucket}: {e}"))?;
+        output_bytes += result.output_bytes;
+        new_files.push(lakesoul_metadata::transfusion::DataFileInfo {
+            partition_desc: partition.partition_desc.clone(),
+            path: format!("file://{output}"),
+            file_op: "add".to_string(),
+            size: result.output_bytes as i64,
+            bucket_id: Some(bucket),
+            modification_time: stamp as i64,
+            file_exist_cols: result.file_exist_cols.join(","),
+        });
+    }
+    if new_files.is_empty() {
+        return Ok((input_files, 0, 0));
+    }
+    let output_files = new_files.len();
+    client
+        .commit_compaction(table, "default", new_files, vec![partition])
+        .await
+        .map_err(|e| format!("data compaction commit: {e}"))?;
+    Ok((input_files, output_files, output_bytes))
+}
+
+/// Number and compressed size of the current snapshot's data files.
+async fn active_data_file_stats(
+    client: &lakesoul_datafusion::MetaDataClientRef,
+    table: &str,
+    partition_desc: &str,
+) -> Result<(usize, u64), String> {
+    let table_info = client
+        .get_table_info_by_table_name(table, "default")
+        .await
+        .map_err(|e| format!("active data stats table info: {e}"))?
+        .ok_or_else(|| "active data stats found no table".to_string())?;
+    let partitions = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .map_err(|e| format!("active data stats partitions: {e}"))?;
+    let partition = partitions
+        .into_iter()
+        .find(|partition| partition.partition_desc == partition_desc)
+        .ok_or_else(|| {
+            format!("active data stats found no partition {partition_desc}")
+        })?;
+    let infos = client
+        .get_data_file_infos_of_single_partition(&partition)
+        .await
+        .map_err(|e| format!("active data stats files: {e}"))?;
+    let bytes = infos.iter().map(|file| file.size.max(0) as u64).sum();
+    Ok((infos.len(), bytes))
+}
+
 async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     use datafusion::prelude::SessionContext;
     use lakesoul_datafusion::cli::CoreArgs;
@@ -1744,41 +2497,68 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             .await
             .map_err(|e| format!("metadata client: {e}"))?,
     );
-    let ctx: Arc<SessionContext> = lakesoul_datafusion::create_lakesoul_session_ctx(
-        client.clone(),
-        &CoreArgs {
-            warehouse_prefix: None,
-            endpoint: None,
-            s3_bucket: None,
-            s3_access_key: None,
-            s3_secret_key: None,
-            s3_virtual_host_style: false,
-            worker_threads: 2,
-        },
-    )
-    .map_err(|e| format!("session: {e}"))?;
+    // Read the object-store settings from the same AWS_*/LAKESOUL_* variables
+    // the production session uses, so an S3 run can point the table at a real
+    // bucket while the ground-truth index stays local under --work-dir.
+    let core_args = CoreArgs::from_env();
+    let object_store_options = SecretMap::from_map(core_args.s3_options());
+    let ctx: Arc<SessionContext> =
+        lakesoul_datafusion::create_lakesoul_session_ctx(client.clone(), &core_args)
+            .map_err(|e| format!("session: {e}"))?;
 
     let table = args.table.clone();
+    let cdc_scenario = args.sql_cdc_tail || args.sql_cdc_auto;
     let _ = client.drop_table(&table, "default").await;
     let work_dir = prepare_work_dir(&args.work_dir)?;
     clean_work_dir(&work_dir)?;
+    if args.clear_split_cache {
+        clear_split_cache();
+    }
 
-    let text_option = serde_json::json!([{
-        "column": DOC_COLUMN,
-        "tokenizer": args.tokenizer,
-        "with_positions": args.with_positions,
-        "stored": args.stored,
-    }])
-    .to_string()
-    .replace('\'', "''");
-    let location = work_dir.display().to_string();
+    // The SQL table must carry the same management knobs as the native
+    // scenarios: `--gc-grace-seconds`, ratios and GC toggles are only
+    // effective on the server when they are part of the table property.
+    // Earlier revisions wrote only the tokenizer fields here, so a
+    // `--gc-grace-seconds 10` run silently used the 3600s default and never
+    // collected a superseded generation.
+    let text_option =
+        serde_json::to_string(&[table_config(args, "auto", args.max_delta_ratio)])
+            .map_err(|e| format!("serialize text index config: {e}"))?
+            .replace('\'', "''");
+    let location = args
+        .sql_s3_location
+        .clone()
+        .unwrap_or_else(|| work_dir.display().to_string());
+    // Automatic maintenance is deferred-only: every scenario stores the
+    // explicit deferred property so a mixed-version worker (old binary) can
+    // also pick the table up; the write path never builds or compacts shards.
+    let deferred_option = ", 'index_maintenance' 'deferred'";
+    let payload_column = if args.sql_payload {
+        format!(",\n            {PAYLOAD_COLUMN} STRING")
+    } else {
+        String::new()
+    };
+    let cdc_column = if cdc_scenario {
+        ",\n            op STRING".to_string()
+    } else {
+        String::new()
+    };
+    let cdc_options = if cdc_scenario {
+        // DataFusion's CREATE EXTERNAL TABLE option keys are `format.`-prefixed
+        // (the same form the text index option arrives in); the SQL CDC path
+        // resolves the change column from `format.cdc_column` and adds it to
+        // the logical schema automatically.
+        ", 'format.use_cdc' 'true', 'format.cdc_column' 'op'"
+    } else {
+        ""
+    };
     let create_sql = format!(
         "CREATE EXTERNAL TABLE \"lakesoul\".default.{table} (
             id BIGINT NOT NULL PRIMARY KEY,
-            {DOC_COLUMN} STRING
+            {DOC_COLUMN} STRING{payload_column}{cdc_column}
          ) STORED AS LAKESOUL \
          LOCATION '{location}' \
-         OPTIONS ('text_index_columns' '{text_option}', 'hashBucketNum' '{}', 'file_format' '{}')",
+         OPTIONS ('text_index_columns' '{text_option}', 'hashBucketNum' '{}', 'file_format' '{}'{cdc_options}{deferred_option})",
         args.sql_hash_buckets, args.sql_format
     );
     ctx.sql(&create_sql)
@@ -1800,49 +2580,402 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         .map(|doc| (doc.key, doc.text.clone()))
         .collect();
     let mut live: HashMap<u64, String> = rows.iter().cloned().collect();
+    let base_ops: Vec<&str> = if cdc_scenario {
+        vec!["insert"; rows.len()]
+    } else {
+        Vec::new()
+    };
     let t = Instant::now();
     table_handle
-        .execute_upsert(doc_batch_sql(&rows)?)
+        .execute_upsert(doc_batch_sql(
+            &rows,
+            args.sql_payload,
+            (!base_ops.is_empty()).then_some(base_ops.as_slice()),
+        )?)
         .await
         .map_err(|e| format!("base insert: {e}"))?;
     let base_insert_ms = t.elapsed().as_secs_f64() * 1000.0;
 
+    // Worker catch-up for the base write.  Tail scenarios build only the base
+    // and leave later rounds pending; healthy/auto scenarios catch up after
+    // every round.  `--sql-deferred` and ordered `--sql-filter-only` skip
+    // maintenance entirely because their queries are exact scans.  Unordered
+    // `--sql-filter-unordered` is the indexed filter-only shape: the planner
+    // rewrites it to the text scan, so the base index and round catch-up are
+    // built normally and healthy buckets use candidate + exact verification.
+    let filter_unordered = args.sql_filter_unordered;
+    let auto_maintenance = !args.sql_deferred
+        && (!args.sql_filter_only || filter_unordered)
+        && !(args.sql_defer_tail
+            || args.sql_defer_tail_multisplit
+            || args.sql_defer_tail_overlap
+            || args.sql_cdc_tail);
+    let mut base_index_ms = 0.0;
+    let mut prefix_partition_desc: Option<String> = None;
+    if auto_maintenance
+        || args.sql_defer_tail
+        || args.sql_defer_tail_multisplit
+        || args.sql_defer_tail_overlap
+        || args.sql_cdc_tail
+    {
+        let t = Instant::now();
+        let table_info = client
+            .get_table_info_by_table_name(&table, "default")
+            .await
+            .map_err(|e| format!("table info: {e}"))?
+            .ok_or_else(|| "table info missing after create".to_string())?;
+        let partitions = client
+            .get_all_partition_info(&table_info.table_id)
+            .await
+            .map_err(|e| format!("partitions: {e}"))?;
+        let partition_desc = partitions
+            .first()
+            .map(|partition| partition.partition_desc.clone())
+            .ok_or_else(|| "base build found no partition".to_string())?;
+        prefix_partition_desc = Some(partition_desc.clone());
+        let built =
+            lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+                client.clone(),
+                table_info,
+                object_store_options.clone(),
+                DOC_COLUMN.to_string(),
+                partition_desc,
+            )
+            .await
+            .map_err(|e| format!("base text index build: {e}"))?;
+        if built == 0 {
+            return Err("base text index build produced no split".to_string());
+        }
+        base_index_ms = t.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    let overlap_maintenance = args.sql_cdc_auto && args.sql_cdc_overlap;
     let mut pool = Dataset::load_pool(args)?;
     let mut round_ms = Vec::new();
+    let mut round_maintenance_ms = if overlap_maintenance {
+        vec![0.0; args.rounds]
+    } else {
+        Vec::new()
+    };
+    let rounds_started = Instant::now();
+    let mut pending_maintenance: Option<PendingCatchUp> = None;
     let mut next_key = args.limit as u64;
-    for _ in 0..args.rounds {
+    let mut delta_keys: Vec<u64> = Vec::new();
+    let mut cdc_updated = 0usize;
+    let mut cdc_deleted = 0usize;
+    let mut data_compaction_ms = 0.0;
+    let mut data_compaction_runs = 0usize;
+    let mut data_files_peak = 0usize;
+    for round in 0..args.rounds {
+        if args.sql_data_compact_every > 0
+            && round > 0
+            && round % args.sql_data_compact_every == 0
+            && auto_maintenance
+            && !overlap_maintenance
+            && !cdc_scenario
+        {
+            let partition_desc = prefix_partition_desc
+                .as_deref()
+                .ok_or_else(|| "data compaction found no partition desc".to_string())?;
+            let t = Instant::now();
+            let (before, after, bytes) =
+                compact_data_partition(&client, &table, &location, partition_desc)
+                    .await?;
+            let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+            data_compaction_ms += elapsed;
+            data_compaction_runs += 1;
+            data_files_peak = data_files_peak.max(before);
+            if std::env::var_os("LAKESOUL_QUERY_TRACE").is_some() {
+                eprintln!(
+                    "data_compact round={round} before={before} after={after} out_bytes={bytes} ms={elapsed:.3}"
+                );
+            }
+        }
         let mut updates: Vec<(u64, String)> = Vec::new();
-        for _ in 0..args.per_round {
-            let text = pool
-                .pop()
-                .map(|doc| doc.text)
-                .unwrap_or_else(|| "lakesoul benchmark generated document".to_string());
-            let key = next_key;
-            next_key += 1;
-            live.insert(key, text.clone());
-            updates.push((key, text));
+        let mut cdc_ops: Vec<&str> = Vec::new();
+        if cdc_scenario {
+            // CDC tail: each round updates half of the live keys, deletes a
+            // tenth, and inserts the rest as new keys.  Tombstones keep the
+            // old body (as CDC delete rows usually do) so only the raw PK
+            // identifies the overwritten prefix row.  The live map mirrors
+            // the CDC-visible current rows for the exact-BM25 baseline.
+            let mut live_keys: Vec<u64> = live.keys().copied().collect();
+            live_keys.sort_unstable();
+            let update_count = (args.per_round / 2).min(live_keys.len());
+            let delete_count = (args.per_round / 10)
+                .max(1)
+                .min(live_keys.len().saturating_sub(update_count));
+            for key in live_keys.iter().copied().take(update_count) {
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                live.insert(key, text.clone());
+                updates.push((key, text));
+                cdc_ops.push("update");
+                cdc_updated += 1;
+            }
+            for key in live_keys
+                .iter()
+                .copied()
+                .skip(update_count)
+                .take(delete_count)
+            {
+                let text = live.remove(&key).unwrap_or_default();
+                updates.push((key, text));
+                cdc_ops.push("delete");
+                cdc_deleted += 1;
+            }
+            let insert_count = args.per_round.saturating_sub(updates.len());
+            for _ in 0..insert_count {
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                let key = next_key;
+                next_key += 1;
+                live.insert(key, text.clone());
+                updates.push((key, text));
+                cdc_ops.push("insert");
+            }
+        } else if args.sql_upsert_existing {
+            // Non-CDC plain upsert: each round rewrites a rotating window of
+            // existing keys.  The write path is the same `execute_upsert` as
+            // append-only rounds; only the key set differs, so maintenance
+            // sees an overlapping delta and the clean-chain proof is lost.
+            let mut live_keys: Vec<u64> = live.keys().copied().collect();
+            live_keys.sort_unstable();
+            for slot in 0..args.per_round {
+                let key = live_keys[(round * args.per_round + slot) % live_keys.len()];
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                live.insert(key, text.clone());
+                updates.push((key, text));
+            }
+        } else {
+            // `--sql-defer-tail-updates` turns later rounds into updates of
+            // already-indexed keys (the tail touched-set case).  A multi-split
+            // prefix still needs its first round to append new keys so the
+            // delta split has a clean append-only proof; later rounds update
+            // half of those delta keys and half base keys.  A single-split
+            // base prefix updates base keys directly.
+            let update_round = args.sql_defer_tail_updates
+                && !(args.sql_defer_tail_multisplit && round == 0);
+            for slot in 0..args.per_round {
+                let text = pool.pop().map(|doc| doc.text).unwrap_or_else(|| {
+                    "lakesoul benchmark generated document".to_string()
+                });
+                let key = if update_round {
+                    if args.sql_defer_tail_multisplit {
+                        if slot % 2 == 0 {
+                            delta_keys[slot / 2]
+                        } else {
+                            ((slot / 2) % args.limit) as u64
+                        }
+                    } else {
+                        ((round * args.per_round + slot) % args.limit) as u64
+                    }
+                } else {
+                    let key = next_key;
+                    next_key += 1;
+                    if round == 0 && args.sql_defer_tail_multisplit {
+                        delta_keys.push(key);
+                    }
+                    key
+                };
+                live.insert(key, text.clone());
+                updates.push((key, text));
+            }
         }
         let t = Instant::now();
         table_handle
-            .execute_upsert(doc_batch_sql(&updates)?)
+            .execute_upsert(doc_batch_sql(
+                &updates,
+                args.sql_payload,
+                cdc_scenario.then_some(cdc_ops.as_slice()),
+            )?)
             .await
             .map_err(|e| format!("round insert: {e}"))?;
         round_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        if overlap_maintenance {
+            // Pipelined mode: this round's write has just run while the
+            // previous round's catch-up was in flight.  Wait for that catch-up
+            // now, then start this round's catch-up so the next write overlaps
+            // it.  A zero-build catch-up is valid here: an earlier overlapping
+            // build may already have covered the files.
+            if let Some(PendingCatchUp {
+                round: previous_round,
+                handle,
+            }) = pending_maintenance.take()
+            {
+                let (built, elapsed_ms) = handle
+                    .await
+                    .map_err(|e| format!("round text index task: {e}"))??;
+                let _ = built;
+                round_maintenance_ms[previous_round] = elapsed_ms;
+            }
+            let partition_desc = prefix_partition_desc
+                .clone()
+                .ok_or_else(|| "round text index build found no partition".to_string())?;
+            let client_clone = client.clone();
+            let table_clone = table.clone();
+            let options_clone = object_store_options.clone();
+            pending_maintenance = Some(PendingCatchUp {
+                round,
+                handle: tokio::task::spawn_blocking(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("round text index runtime: {e}"))?;
+                    let t = Instant::now();
+                    let built = runtime.block_on(catch_up_text_partition(
+                        &client_clone,
+                        &table_clone,
+                        &partition_desc,
+                        options_clone,
+                    ))?;
+                    Ok((built, t.elapsed().as_secs_f64() * 1000.0))
+                }),
+            });
+        } else {
+            let tail_catch_up_round = args.sql_defer_tail_multisplit
+                && (round == 0 || (args.sql_defer_tail_overlap && round == 1));
+            let catch_up_round = auto_maintenance || tail_catch_up_round;
+            if catch_up_round {
+                // Healthy/auto scenarios model the asynchronous worker catching up
+                // one shard after each committed round; (multi-split) tail
+                // scenarios catch up only the rounds needed to form their prefix.
+                let t = Instant::now();
+                let partition_desc = prefix_partition_desc.clone().ok_or_else(|| {
+                    "round text index build found no partition".to_string()
+                })?;
+                let built = catch_up_text_partition(
+                    &client,
+                    &table,
+                    &partition_desc,
+                    object_store_options.clone(),
+                )
+                .await
+                .map_err(|e| format!("round text index build: {e}"))?;
+                if built == 0 {
+                    return Err("round text index build produced no split".to_string());
+                }
+                round_maintenance_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            } else {
+                round_maintenance_ms.push(0.0);
+            }
+        }
     }
+    if overlap_maintenance
+        && let Some(PendingCatchUp { round, handle }) = pending_maintenance.take()
+    {
+        let (built, elapsed_ms) = handle
+            .await
+            .map_err(|e| format!("round text index task: {e}"))??;
+        let _ = built;
+        round_maintenance_ms[round] = elapsed_ms;
+    }
+    let rounds_wall_ms = rounds_started.elapsed().as_secs_f64() * 1000.0;
+    let (active_data_files, active_data_bytes) = match prefix_partition_desc.as_deref() {
+        Some(partition_desc) => {
+            active_data_file_stats(&client, &table, partition_desc).await?
+        }
+        None => (0, 0),
+    };
+    data_files_peak = data_files_peak.max(active_data_files);
 
     // Search through SQL: candidate scan + residual exact predicate.
+    let filter_only = args.sql_filter_only;
+    // Filter-only (`WHERE text_match(...) ORDER BY id LIMIT 100`) is the
+    // second user query shape: no relevance ordering or score projection.
+    // Its reference is every matching live row ordered by id, not a BM25
+    // ranking, so the filter exact-match metric below compares id sets.
+    // The unordered variant drops `ORDER BY id`, which lets the planner
+    // rewrite the scan: the reference is the full matching id set (to verify
+    // every returned row and, when there are at most LIMIT matches, that no
+    // match is missing).
+    let filter_all_ids: Option<Vec<Vec<u64>>> = if filter_only {
+        let live_rows: Vec<(u64, Option<String>)> = live
+            .iter()
+            .map(|(id, text)| (*id, Some(text.clone())))
+            .collect();
+        let config = text_config(args);
+        Some(
+            dataset
+                .queries
+                .iter()
+                .map(|query| {
+                    let mut ids = matching_ids(&config, &live_rows, &query.text)
+                        .map_err(|e| format!("filter reference: {e}"))?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    ids.sort_unstable();
+                    Ok(ids)
+                })
+                .collect::<Result<_, String>>()?,
+        )
+    } else {
+        None
+    };
+    let filter_gt_ids: Option<Vec<Vec<u64>>> = filter_all_ids.as_ref().map(|all| {
+        all.iter()
+            .map(|ids| {
+                let mut ids = ids.clone();
+                ids.truncate(QUALITY_K);
+                ids
+            })
+            .collect()
+    });
     let gt = GtIndex::build(&work_dir, &text_config(args), &live)?;
-    let gt_ids: Vec<Vec<u64>> = dataset
-        .queries
-        .iter()
-        .map(|query| gt.top_k(&query.text, QUALITY_K))
-        .collect::<Result<_, _>>()?;
+    let gt_ids: Vec<Vec<u64>> = match &filter_gt_ids {
+        Some(ids) => ids.clone(),
+        None => dataset
+            .queries
+            .iter()
+            .map(|query| gt.top_k(&query.text, QUALITY_K))
+            .collect::<Result<_, _>>()?,
+    };
+    // Every matching live document's exact BM25 score, used for a tie-aware
+    // top-k check: when many live documents share a score at the cutoff, any
+    // order among them is valid BM25 output and strict id overlap would report
+    // artificial ranking drift.
+    let gt_scores: Option<Vec<HashMap<u64, f32>>> = if filter_only {
+        None
+    } else {
+        Some(
+            dataset
+                .queries
+                .iter()
+                .map(|query| gt.all_scores(&query.text, live.len().max(1)))
+                .collect::<Result<_, _>>()?,
+        )
+    };
 
-    let explain_sql = format!(
-        "EXPLAIN VERBOSE SELECT id FROM \"lakesoul\".default.{table} \
-         WHERE text_match({DOC_COLUMN}, 'benchmark') \
-         ORDER BY text_score({DOC_COLUMN}, 'benchmark') DESC LIMIT 10"
-    );
+    let residual = if args.sql_residual { " AND id > 0" } else { "" };
+    let projection = if args.sql_select_payload {
+        format!("id, {PAYLOAD_COLUMN}")
+    } else if args.sql_select_body {
+        format!("id, {DOC_COLUMN}")
+    } else {
+        "id".to_string()
+    };
+    let explain_sql = if filter_unordered {
+        format!(
+            "EXPLAIN VERBOSE SELECT {projection} FROM \"lakesoul\".default.{table} \
+             WHERE text_match({DOC_COLUMN}, 'benchmark'){residual} LIMIT 10"
+        )
+    } else if filter_only {
+        format!(
+            "EXPLAIN VERBOSE SELECT {projection} FROM \"lakesoul\".default.{table} \
+             WHERE text_match({DOC_COLUMN}, 'benchmark'){residual} \
+             ORDER BY id LIMIT 10"
+        )
+    } else {
+        format!(
+            "EXPLAIN VERBOSE SELECT {projection} FROM \"lakesoul\".default.{table} \
+             WHERE text_match({DOC_COLUMN}, 'benchmark'){residual} \
+             ORDER BY text_score({DOC_COLUMN}, 'benchmark') DESC LIMIT 10"
+        )
+    };
     let explain = ctx
         .sql(&explain_sql)
         .await
@@ -1851,26 +2984,53 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         .await
         .map_err(|e| format!("explain: {e}"))?;
     let explain_text = format!("{explain:?}");
-    let uses_index = explain_text.contains("LakeSoulTextSearchExec");
+    let pushdown = explain_text.contains("LakeSoulTextSearchExec");
+    // `--sql-defer-tail` builds a base index over the base files and then
+    // appends only new keys, so ordered queries use the prefix+tail hybrid
+    // (covered prefix index + exact tail + inclusive global statistics); it
+    // is still an indexed path, unlike the fully deferred/fallback scenarios.
+    // `--sql-defer-tail-multisplit` additionally catches up the first round as
+    // a delta split, so the prefix consists of two splits before the tail.
+    let prefix_tail_hybrid =
+        (args.sql_defer_tail || args.sql_defer_tail_multisplit || args.sql_cdc_tail)
+            && args.rounds > 0;
+    let uses_index = pushdown && !(args.sql_deferred || args.sql_residual);
 
-    let (outcomes, timing) = measure(&dataset.queries, |query| {
-        let sql = format!(
-            "SELECT id FROM \"lakesoul\".default.{table} \
-             WHERE text_match({DOC_COLUMN}, '{}') \
-             ORDER BY text_score({DOC_COLUMN}, '{}') DESC LIMIT {}",
-            query.replace('\'', "''"),
-            query.replace('\'', "''"),
-            QUALITY_K
-        );
+    let filter_order = if filter_unordered { "" } else { " ORDER BY id" };
+    let query_sql = |escaped: &str| -> String {
+        if filter_only {
+            format!(
+                "SELECT {projection} FROM \"lakesoul\".default.{table} \
+                 WHERE text_match({DOC_COLUMN}, '{escaped}'){residual}{filter_order} LIMIT {QUALITY_K}"
+            )
+        } else {
+            format!(
+                "SELECT {projection} FROM \"lakesoul\".default.{table} \
+                 WHERE text_match({DOC_COLUMN}, '{escaped}'){residual} \
+                 ORDER BY text_score({DOC_COLUMN}, '{escaped}') DESC LIMIT {QUALITY_K}"
+            )
+        }
+    };
+    let trace_query = std::env::var_os("LAKESOUL_BENCH_QUERY_TRACE").is_some();
+    let run_query = |escaped: String| {
         let ctx = Arc::clone(&ctx);
+        let sql = query_sql(&escaped);
         async move {
-            let batches = ctx
-                .sql(&sql)
-                .await
-                .map_err(|e| format!("sql: {e}"))?
+            let t_plan = Instant::now();
+            let dataframe = ctx.sql(&sql).await.map_err(|e| format!("sql: {e}"))?;
+            let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+            let t_collect = Instant::now();
+            let batches = dataframe
                 .collect()
                 .await
                 .map_err(|e| format!("collect: {e}"))?;
+            if trace_query {
+                eprintln!(
+                    "bench_query plan_ms={:.3} collect_ms={:.3}",
+                    plan_ms,
+                    t_collect.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             let mut ids = Vec::new();
             for batch in batches {
                 let values = batch
@@ -1889,8 +3049,36 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
                 verify_ms: 0.0,
             })
         }
+    };
+    let rss_before_queries_mb = current_rss_mb();
+    if args.cold_query_start {
+        clear_split_cache();
+        phase_marker("cold_query_start");
+    }
+    let mut warmup_ms = 0.0;
+    if args.warmup_queries > 0 {
+        phase_marker("warmup");
+        let t_warmup = Instant::now();
+        for query in dataset
+            .queries
+            .iter()
+            .take(args.warmup_queries.min(dataset.queries.len()))
+        {
+            let escaped = query.text.replace('\'', "''");
+            run_query(escaped).await?;
+        }
+        warmup_ms = t_warmup.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("bench_warmup_ms={warmup_ms:.3}");
+    }
+    phase_marker("measure_start");
+    eprintln!("bench_measure_queries={}", dataset.queries.len());
+    let (outcomes, timing) = measure(&dataset.queries, |query| {
+        run_query(query.replace('\'', "''"))
     })
     .await?;
+    phase_marker("measure_end");
+    let rss_after_queries_mb = current_rss_mb();
+    let rss_peak_mb = proc_peak_rss_mb();
     let quality = summarize_quality(
         &outcomes,
         &gt_ids,
@@ -1898,7 +3086,140 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         &dataset.qrels,
         args.top_k,
     );
+    let filter_exact_match = (filter_only && !filter_unordered).then(|| {
+        outcomes
+            .iter()
+            .zip(&gt_ids)
+            .filter(|(outcome, expected)| outcome.ids == **expected)
+            .count() as f64
+            / outcomes.len().max(1) as f64
+    });
+    let filter_unordered_valid_fraction = filter_unordered.then(|| {
+        let all = filter_all_ids.as_ref().expect("filter reference");
+        outcomes
+            .iter()
+            .zip(all)
+            .filter(|(outcome, expected)| {
+                let mut seen = std::collections::HashSet::new();
+                outcome
+                    .ids
+                    .iter()
+                    .all(|id| expected.contains(id) && seen.insert(*id))
+            })
+            .count() as f64
+            / outcomes.len().max(1) as f64
+    });
+    // A complete unordered answer must return min(LIMIT, matching rows) valid
+    // current rows; when fewer than LIMIT rows match it must return them all.
+    // Candidate-budget misses or pending-tail rows omitted from the scan would
+    // show up here.
+    let filter_unordered_complete_fraction = filter_unordered.then(|| {
+        let all = filter_all_ids.as_ref().expect("filter reference");
+        outcomes
+            .iter()
+            .zip(all)
+            .filter(|(outcome, expected)| {
+                let mut seen = std::collections::HashSet::new();
+                outcome.ids.len() == expected.len().min(QUALITY_K)
+                    && outcome
+                        .ids
+                        .iter()
+                        .all(|id| expected.contains(id) && seen.insert(*id))
+            })
+            .count() as f64
+            / outcomes.len().max(1) as f64
+    });
+    // Tie-aware recall@k: a returned id counts when its exact BM25 score is at
+    // least the exact k-th score.  With distinct scores this equals strict
+    // top-k overlap; with ties it measures ranking drift without penalising a
+    // different valid tie order.
+    let tie_aware_top_k_recall = gt_scores.as_ref().map(|scores_by_query| {
+        let mut total = 0.0;
+        for (outcome, scores) in outcomes.iter().zip(scores_by_query) {
+            let mut ordered: Vec<f32> = scores.values().copied().collect();
+            ordered.sort_by(|left, right| right.total_cmp(left));
+            let cutoff = ordered
+                .get(args.top_k.saturating_sub(1))
+                .copied()
+                .unwrap_or(f32::NEG_INFINITY);
+            let hits = outcome
+                .ids
+                .iter()
+                .take(args.top_k)
+                .filter(|id| scores.get(id).is_some_and(|score| *score >= cutoff - 1e-4))
+                .count();
+            total += hits as f64 / args.top_k.max(1) as f64;
+        }
+        total / outcomes.len().max(1) as f64
+    });
 
+    // Storage/amplification accounting: active catalog segments vs the files
+    // physically retained under the table directory (superseded splits and
+    // mutation sidecars stay until GC's grace period expires).
+    let catalog = bench_catalog().await?;
+    let index_prefixes: Vec<String> = (0..args.sql_hash_buckets)
+        .map(|bucket| {
+            format!(
+                "{}/_text_index/{DOC_COLUMN}/-5/{bucket}",
+                location.trim_end_matches('/')
+            )
+        })
+        .collect();
+    let active_stats = collect_stats(&catalog, &index_prefixes).await?;
+    let local_storage = (!location.starts_with("s3://")).then(|| {
+        let root = PathBuf::from(&location);
+        let text_index_dir = root.join("_text_index");
+        let data_files: Vec<String> = find_data_files(&root)
+            .into_iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let data_bytes: u64 = data_files
+            .iter()
+            .filter_map(|file| fs::metadata(file).ok())
+            .map(|meta| meta.len())
+            .sum();
+        (
+            index_size_bytes(&text_index_dir),
+            index_split_count(&text_index_dir),
+            data_files.len(),
+            data_bytes,
+        )
+    });
+    let (
+        text_index_retained_bytes,
+        text_index_retained_splits,
+        data_files_on_disk,
+        data_bytes_on_disk,
+    ) = match local_storage {
+        Some((bytes, splits, files, data_bytes)) => {
+            (Some(bytes), Some(splits), Some(files), Some(data_bytes))
+        }
+        None => (None, None, None, None),
+    };
+    let concurrent_maintenance = if args.sql_concurrent_maintenance {
+        let partition_desc = prefix_partition_desc
+            .clone()
+            .ok_or_else(|| "concurrent maintenance found no partition".to_string())?;
+        let rss_before_concurrent_mb = current_rss_mb();
+        let mut value = run_concurrent_maintenance(
+            args,
+            &table,
+            &location,
+            &partition_desc,
+            object_store_options.clone(),
+            &mut pool,
+            &mut next_key,
+            &live,
+            &dataset.queries,
+            |escaped| run_query(escaped),
+        )
+        .await?;
+        value["rss_before_mb"] = json!(rss_before_concurrent_mb);
+        value["rss_after_mb"] = json!(current_rss_mb());
+        Some(value)
+    } else {
+        None
+    };
     let summary = json!({
         "scenario": "sql",
         "table": table,
@@ -1906,23 +3227,78 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         "with_positions": args.with_positions,
         "shards": args.sql_hash_buckets,
         "format": args.sql_format,
+        "deferred": args.sql_deferred,
+        "deferred_tail": args.sql_defer_tail,
+        "deferred_tail_multisplit": args.sql_defer_tail_multisplit,
+        "deferred_tail_overlap": args.sql_defer_tail_overlap,
+        "deferred_tail_updates": args.sql_defer_tail_updates,
+        "cdc_tail": args.sql_cdc_tail,
+        "cdc_auto": args.sql_cdc_auto,
+        "cdc_overlap": args.sql_cdc_overlap,
+        "upsert_existing": args.sql_upsert_existing,
+        "maintenance_mode": "deferred",
+        "n_cdc_updated": cdc_updated,
+        "n_cdc_deleted": cdc_deleted,
+        "prefix_tail_hybrid": prefix_tail_hybrid,
+        "filter_only": args.sql_filter_only,
+        "filter_unordered": filter_unordered,
+        "filter_hybrid": prefix_tail_hybrid && args.sql_filter_only,
+        "filter_unordered_valid_fraction": filter_unordered_valid_fraction,
+        "filter_unordered_complete_fraction": filter_unordered_complete_fraction,
+        "warmup_queries": args.warmup_queries,
+        "warmup_ms": warmup_ms,
+        "cold_query_start": args.cold_query_start,
+        "search_concurrent_maintenance": concurrent_maintenance,
+        "select_body": args.sql_select_body,
+        "payload_column": args.sql_payload,
+        "select_payload": args.sql_select_payload,
+        "residual_filter": args.sql_residual,
         "n_base": rows.len(),
         "n_rounds": args.rounds,
         "n_written": rows.len() + args.rounds * args.per_round,
         "base_insert_ms": base_insert_ms,
+        "base_index_ms": base_index_ms,
         "round_insert_ms": round_ms,
+        "round_maintenance_ms": round_maintenance_ms,
+        "rounds_wall_ms": rounds_wall_ms,
+        "total_write_ms": base_insert_ms + round_ms.iter().sum::<f64>(),
+        "total_maintenance_ms": base_index_ms
+            + round_maintenance_ms.iter().sum::<f64>(),
         "uses_index": uses_index,
         "quality": {
             "recall_at_k_vs_exact_bm25": quality.recall_at_k,
+            "tie_aware_top_k_recall": tie_aware_top_k_recall,
             "ndcg_at_10": quality.ndcg_at_10,
             "recall_at_100": quality.recall_at_100,
             "mrr_at_10": quality.mrr_at_10,
+            "filter_exact_match": filter_exact_match,
         },
         "search": quality_json(&quality, &timing, &outcomes),
         "index_size_bytes": index_size_bytes(&work_dir),
+        "index_splits": index_split_count(&work_dir),
+        "active_index_splits": active_stats.splits,
+        "active_index_bytes": active_stats.index_bytes,
+        "active_indexed_docs": active_stats.indexed_docs,
+        "active_mutation_records": active_stats.mutation_records,
+        "active_max_delta_ratio": active_stats.max_delta_ratio,
+        "text_index_retained_bytes": text_index_retained_bytes,
+        "text_index_retained_splits": text_index_retained_splits,
+        "data_files_on_disk": data_files_on_disk,
+        "data_bytes_on_disk": data_bytes_on_disk,
+        "data_compaction_every": args.sql_data_compact_every,
+        "data_compaction_runs": data_compaction_runs,
+        "data_compaction_ms": data_compaction_ms,
+        "active_data_files": active_data_files,
+        "active_data_bytes": active_data_bytes,
+        "active_data_files_peak": data_files_peak,
+        "rss_before_queries_mb": rss_before_queries_mb,
+        "rss_after_queries_mb": rss_after_queries_mb,
+        "rss_peak_mb": rss_peak_mb,
     });
 
-    let _ = client.drop_table(&table, "default").await;
+    if std::env::var_os("LAKESOUL_BENCH_KEEP_TABLE").is_none() {
+        let _ = client.drop_table(&table, "default").await;
+    }
     write_summary(args, &summary)?;
     Ok(summary)
 }

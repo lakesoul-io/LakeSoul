@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use lakesoul_es_gateway::config::IndexBuildMode;
 use lakesoul_es_gateway::{GatewayConfig, build_router, build_state};
 
 #[derive(Debug, Parser)]
@@ -35,23 +34,51 @@ async fn main() -> anyhow::Result<()> {
     let config = GatewayConfig::load(&args.config)?;
     let listen = config.server.listen.clone();
     let state = build_state(config).await?;
-    if state.config.defaults.index_build == IndexBuildMode::Deferred {
-        tracing::info!("deferred secondary-index maintenance enabled");
-        let namespace = state.config.lakesoul.namespace.clone();
-        let interval = std::time::Duration::from_secs(
-            state.config.defaults.index_build_interval_secs.max(1),
-        );
-        lakesoul_es_gateway::maintenance::spawn(
-            namespace,
-            std::sync::Arc::clone(&state.index_tables),
-            interval,
-        );
-    }
+    // The unified `lakesoul index_maintenance` runner owns both deferred text
+    // and vector catch-up.  Stop it explicitly on the server's shutdown path
+    // so it can release leases before the process exits.
+    let maintenance = lakesoul_es_gateway::maintenance::spawn(
+        &state.config.defaults,
+        &state.config.lakesoul,
+    );
     let router = build_router(state);
 
     let address: SocketAddr = listen.parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!("lakesoul-es-gateway listening on {address}");
-    axum::serve(listener, router).await?;
+    let served = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    if let Some(maintenance) = maintenance {
+        maintenance.stop().await;
+    }
+    served?;
     Ok(())
+}
+
+/// Wait for Ctrl-C or SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "failed to listen for Ctrl-C");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

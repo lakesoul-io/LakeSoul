@@ -33,6 +33,7 @@ mod peer;
 mod retry;
 mod state;
 mod storage;
+pub mod text_maintenance;
 pub mod tpch;
 mod tpch_driver;
 mod tpch_workers;

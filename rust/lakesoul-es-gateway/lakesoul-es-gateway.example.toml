@@ -11,6 +11,11 @@ version = "8.19.6"
 [lakesoul]
 namespace = "default"
 warehouse_prefix = "file:///tmp/lakesoul-es-gateway"
+# Optional S3 settings (`endpoint`, `s3_bucket`, `s3_access_key`,
+# `s3_secret_key`, `s3_virtual_host_style`) are used by the gateway session and
+# forwarded to the local unified maintenance child as `LAKESOUL_WAREHOUSE` /
+# `AWS_*`, so the child follows the config even without `AWS_*` in the process
+# environment.  Metadata always comes from `LAKESOUL_PG_*`.
 provision_on_start = true
 
 [defaults]
@@ -18,6 +23,13 @@ hash_bucket_num = 4
 tokenizer = "jieba"
 with_positions = true
 nprobe = 64
+# Deferred text/vector catch-up is owned by the unified `lakesoul
+# index_maintenance` command.  `local` supervises one child process (default);
+# `external` expects an operator-managed runner; `off` disables it.
+# index_maintenance_executor = "local"
+# Optional path to the `lakesoul` binary; defaults to the sibling binary next
+# to `lakesoul-es-gateway` or `LAKESOUL_INDEX_MAINTENANCE_BIN`.
+# index_maintenance_bin = "/usr/local/bin/lakesoul"
 
 [[indexes]]
 name = "weknora"

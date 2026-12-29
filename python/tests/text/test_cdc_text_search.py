@@ -3,21 +3,24 @@
 
 """CDC tables: BM25 search over the visible snapshot and index-only fast path.
 
-CDC writes can update or delete rows across several data files. The text
-index must be built from the merge-on-read CDC-visible rows (delete
-tombstones filtered) as a single split covering every active file; that
-split is the exact-cover proof used by the index-only fast path.
+CDC writes can update or delete rows across several data files. Data writes
+commit data only; the deferred text maintenance rebuilds the touched shards
+from the merge-on-read CDC-visible rows (delete tombstones filtered) as a
+single split covering every active file; that split is the exact-cover proof
+used by the index-only fast path.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
 
 from lakesoul import LakeSoulCatalog
+from lakesoul import index as _index
 
 NAMESPACE = "default"
 
@@ -142,6 +145,43 @@ def _sql_id_partition_rows(
     ]
 
 
+def _text_index_files(table: object) -> list[str]:
+    """Files under the table's ``_text_index`` directory."""
+    root = Path(str(table.path).removeprefix("file://")) / "_text_index"
+    if not root.exists():
+        return []
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()
+    )
+
+
+def _run_text_worker(table: object, result: object) -> None:
+    """Simulate the deferred maintenance worker's CDC catch-up for one commit."""
+    _index.incremental_build_index("text", table=table, file_infos=list(result.files))
+
+
+def _write(table: object, data: pa.Table, *, format: str = "parquet"):
+    """Commit data only, verify no text shard is published, then catch up."""
+    before = _text_index_files(table)
+    result = table.write_arrow(data, format=format)
+    assert _text_index_files(table) == before, (
+        "write_arrow must commit data only; no text index shard may be published"
+    )
+    _run_text_worker(table, result)
+    return result
+
+
+def _write_daft(table: object, dataframe: object):
+    """Commit Daft data only, verify no text shard, then catch up."""
+    before = _text_index_files(table)
+    result = table.write_daft(dataframe)
+    assert _text_index_files(table) == before, (
+        "write_daft must commit data only; no text index shard may be published"
+    )
+    _run_text_worker(table, result)
+    return result
+
+
 def _assert_fast_path_used(capfd: pytest.CaptureFixture[str], query_call) -> None:
     capfd.readouterr()
     query_call()
@@ -178,20 +218,18 @@ def test_cdc_text_search_uses_visible_rows_and_fast_path(
         },
     )
     try:
-        table.write_arrow(
+        _write(
+            table,
             _batch([(1, "apple pie", "insert"), (2, "banana bread", "insert")]),
-            format="parquet",
         )
         assert _ordered_ids(table, "apple") == [1]
         assert _ordered_ids(table, "banana") == [2]
 
         # Update row 1, delete row 2 (the tombstone carries the old body) and
         # insert row 3 in separate writes. Each write creates its own file.
-        table.write_arrow(_batch([(1, "cherry tart", "update")]), format="parquet")
-        table.write_arrow(_batch([(2, "banana bread", "delete")]), format="parquet")
-        table.write_arrow(
-            _batch([(3, "apple banana bread", "insert")]), format="parquet"
-        )
+        _write(table, _batch([(1, "cherry tart", "update")]))
+        _write(table, _batch([(2, "banana bread", "delete")]))
+        _write(table, _batch([(3, "apple banana bread", "insert")]))
 
         files, _ = table.catalog._client.get_data_files_and_pks_by_table_name(
             table.name, namespace=table.namespace
@@ -246,10 +284,11 @@ def test_cdc_text_search_uses_visible_rows_and_fast_path(
             ),
         )
 
-        # Sparse CDC writes can omit the text column: a column-less update
-        # must trigger a full rebuild so the preserved body stays searchable,
-        # and a column-less delete must remove the row from the rebuilt index.
-        table.write_arrow(_sparse_batch([(3, "update")]), format="parquet")
+        # Sparse CDC writes can omit the text column: the deferred maintenance
+        # must still rebuild from all active files so the preserved body stays
+        # searchable, and a column-less delete must remove the row from the
+        # rebuilt index.
+        _write(table, _sparse_batch([(3, "update")]))
         files, _ = table.catalog._client.get_data_files_and_pks_by_table_name(
             table.name, namespace=table.namespace
         )
@@ -258,7 +297,7 @@ def test_cdc_text_search_uses_visible_rows_and_fast_path(
         file_after_sparse_update = list(files)
         _assert_fast_path_used(capfd, lambda: _ordered_ids(table, "apple"))
 
-        table.write_arrow(_sparse_batch([(3, "delete")]), format="parquet")
+        _write(table, _sparse_batch([(3, "delete")]))
         files, _ = table.catalog._client.get_data_files_and_pks_by_table_name(
             table.name, namespace=table.namespace
         )
@@ -305,21 +344,21 @@ def test_cdc_all_delete_shard_publishes_covered_empty_split(
         },
     )
     try:
-        table.write_arrow(_batch([(1, "apple pie", "insert")]), format="parquet")
+        _write(table, _batch([(1, "apple pie", "insert")]))
         assert _ordered_ids(table, "apple") == [1]
 
         # Deleting the only row leaves the rebuild empty. The builder still
         # publishes a CDC-covered empty split over the active tombstone file,
         # so the proof is exact (no stale rows) and the fast path is used for
         # an empty result instead of repeatedly rebuilding the shard.
-        table.write_arrow(_batch([(1, "apple pie", "delete")]), format="parquet")
+        _write(table, _batch([(1, "apple pie", "delete")]))
         monkeypatch.setenv("LAKESOUL_TEXT_SEARCH_PROFILE", "1")
         _assert_fast_path_used(capfd, lambda: _ordered_ids(table, "apple"))
         assert _ordered_ids(table, "pie") == []
         _assert_fast_path_used(capfd, lambda: _sql_ids(table, "apple"))
 
         # A later insert replaces the empty split with a visible one.
-        table.write_arrow(_batch([(2, "banana bread", "insert")]), format="parquet")
+        _write(table, _batch([(2, "banana bread", "insert")]))
         assert _ordered_ids(table, "banana") == [2]
         _assert_fast_path_used(capfd, lambda: _ordered_ids(table, "banana"))
     finally:
@@ -358,7 +397,8 @@ def test_cdc_incremental_build_rebuilds_only_touched_shards(
         },
     )
     try:
-        table.write_arrow(
+        _write(
+            table,
             _batch(
                 [
                     (1, "apple pie", "insert"),
@@ -367,7 +407,6 @@ def test_cdc_incremental_build_rebuilds_only_touched_shards(
                     (4, "date cake", "insert"),
                 ]
             ),
-            format="parquet",
         )
         files_before, _ = table.catalog._client.get_data_files_and_pks_by_table_name(
             table.name, namespace=table.namespace
@@ -398,7 +437,7 @@ def test_cdc_incremental_build_rebuilds_only_touched_shards(
             )
 
         monkeypatch.setattr("lakesoul.index.build_shard", recording_build_shard)
-        table.write_arrow(_batch([(5, "elderberry jam", "insert")]), format="parquet")
+        _write(table, _batch([(5, "elderberry jam", "insert")]))
 
         files_after, _ = table.catalog._client.get_data_files_and_pks_by_table_name(
             table.name, namespace=table.namespace
@@ -455,7 +494,8 @@ def test_cdc_partitioned_text_search_filters_and_recovers(
         },
     )
     try:
-        table.write_arrow(
+        _write(
+            table,
             _partitioned_batch(
                 [
                     (1, "apple pie", "insert", "2026-01-01"),
@@ -464,7 +504,6 @@ def test_cdc_partitioned_text_search_filters_and_recovers(
                     (4, "cherry cake", "insert", "2026-01-02"),
                 ]
             ),
-            format="parquet",
         )
         assert set(_ordered_ids(table, "apple")) == {1, 3}
         assert set(_sql_ids(table, "apple")) == {1, 3}
@@ -478,21 +517,21 @@ def test_cdc_partitioned_text_search_filters_and_recovers(
 
         # CDC update in one partition, delete in the other, then move row 2
         # across partitions (delete in the old partition + insert in the new).
-        table.write_arrow(
+        _write(
+            table,
             _partitioned_batch([(1, "banana split", "update", "2026-01-01")]),
-            format="parquet",
         )
-        table.write_arrow(
+        _write(
+            table,
             _partitioned_batch([(3, "apple tart", "delete", "2026-01-02")]),
-            format="parquet",
         )
-        table.write_arrow(
+        _write(
+            table,
             _partitioned_batch([(2, "banana bread", "delete", "2026-01-01")]),
-            format="parquet",
         )
-        table.write_arrow(
+        _write(
+            table,
             _partitioned_batch([(2, "apple strudel", "insert", "2026-01-02")]),
-            format="parquet",
         )
 
         assert set(_ordered_ids(table, "apple")) == {2}
@@ -508,14 +547,14 @@ def test_cdc_partitioned_text_search_filters_and_recovers(
         _assert_fast_path_used(capfd, lambda: _ordered_ids(table, "apple"))
 
         # Delete every remaining row of partition 2026-01-02, then restore it.
-        table.write_arrow(
+        _write(
+            table,
             _partitioned_batch(
                 [
                     (2, "apple strudel", "delete", "2026-01-02"),
                     (4, "cherry cake", "delete", "2026-01-02"),
                 ]
             ),
-            format="parquet",
         )
         assert _ordered_ids(table, "apple") == []
         assert set(_ordered_ids(table, "banana")) == {1}
@@ -524,9 +563,9 @@ def test_cdc_partitioned_text_search_filters_and_recovers(
             (1, "2026-01-01")
         ]
 
-        table.write_arrow(
+        _write(
+            table,
             _partitioned_batch([(5, "apple crumble", "insert", "2026-01-02")]),
-            format="parquet",
         )
         assert _ordered_ids(table, "apple") == [5]
         assert _sql_id_partition_rows(table, "apple", "2026-01-02") == [
@@ -541,8 +580,8 @@ def test_cdc_partitioned_text_search_filters_and_recovers(
         shutil.rmtree(table_path, ignore_errors=True)
 
 
-def test_cdc_daft_write_rebuilds_visible_text_index() -> None:
-    """Daft writes on CDC tables also rebuild a CDC-visible text index."""
+def test_cdc_daft_deferred_maintenance_rebuilds_visible_text_index() -> None:
+    """Daft writes commit data; deferred maintenance rebuilds a CDC-visible index."""
     daft = pytest.importorskip("daft")
     catalog = _catalog()
     name = "text_cdc_daft_visible"
@@ -565,13 +604,14 @@ def test_cdc_daft_write_rebuilds_visible_text_index() -> None:
         },
     )
     try:
-        table.write_daft(
+        _write_daft(
+            table,
             daft.from_arrow(
                 _batch([(1, "apple pie", "insert"), (2, "banana bread", "insert")])
-            )
+            ),
         )
         assert _ordered_ids(table, "apple") == [1]
-        table.write_daft(daft.from_arrow(_batch([(1, "cherry tart", "update")])))
+        _write_daft(table, daft.from_arrow(_batch([(1, "cherry tart", "update")])))
         assert _ordered_ids(table, "apple") == []
         assert _ordered_ids(table, "cherry") == [1]
         assert _ordered_ids(table, "banana") == [2]
@@ -583,12 +623,19 @@ def test_cdc_daft_write_rebuilds_visible_text_index() -> None:
         shutil.rmtree(table_path, ignore_errors=True)
 
 
+@pytest.mark.parametrize("hash_bucket_num", [1, 2])
 def test_cdc_ordered_scores_match_verified_projection(
-    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    hash_bucket_num: int,
 ) -> None:
-    """CDC BM25 scores/order match the verified fallback path."""
+    """CDC BM25 scores/order match the verified fallback path.
+
+    A multi-bucket CDC table must score every bucket against the merged live
+    statistics, just like SQL; per-bucket local scores would drift.
+    """
     catalog = _catalog()
-    name = "text_cdc_score_parity"
+    name = f"text_cdc_score_parity_{hash_bucket_num}"
     table_path = f"/tmp/lakesoul_test/{name}"
     try:
         catalog.drop_table(name, if_exists=True)
@@ -600,7 +647,7 @@ def test_cdc_ordered_scores_match_verified_projection(
         path=f"file://{table_path}",
         schema=_schema(),
         primary_keys=["id"],
-        hash_bucket_num=1,
+        hash_bucket_num=hash_bucket_num,
         text_index=[{"column": "body", "tokenizer": "default"}],
         properties={
             "use_cdc": "true",
@@ -608,7 +655,8 @@ def test_cdc_ordered_scores_match_verified_projection(
         },
     )
     try:
-        table.write_arrow(
+        _write(
+            table,
             _batch(
                 [
                     (1, "apple banana banana", "insert"),
@@ -617,19 +665,18 @@ def test_cdc_ordered_scores_match_verified_projection(
                     (4, "apple apple apple apple", "insert"),
                 ]
             ),
-            format="parquet",
         )
-        table.write_arrow(
+        _write(
+            table,
             _batch([(1, "apple apple apple apple apple", "update")]),
-            format="parquet",
         )
-        table.write_arrow(
+        _write(
+            table,
             _batch([(4, "apple apple apple apple", "delete")]),
-            format="parquet",
         )
-        table.write_arrow(
+        _write(
+            table,
             _batch([(5, "apple apple banana", "insert")]),
-            format="parquet",
         )
 
         table_name = f'"lakesoul"."{NAMESPACE}"."{name}"'
@@ -684,14 +731,17 @@ def test_cdc_ordered_scores_match_verified_projection(
             doc_id for doc_id, _ in fast_pairs
         ]
 
-        # SQL score projections keep the text column in the scan projection,
-        # so they are served by the verified path; IDs and BM25 scores must
-        # match the index-only results.
+        # SQL score projections use global index-only scoring and materialize
+        # the top-k current rows (wide-projection hybrid).  The materialized
+        # rows and their BM25 scores must match the index-only results, and no
+        # bucket may fall back to the exact whole-query scan.
         for sql in (score_sql, verified_sql):
             session = table.catalog.session(reuse=False)
             capfd.readouterr()
             rows = session.sql(sql).to_pylist()
-            assert "text_index_only" not in capfd.readouterr().err
+            profile = capfd.readouterr().err
+            assert "wide_materialized=true" in profile
+            assert "exact_fallback=false" in profile
             pairs = [(int(row["id"]), float(row["score"])) for row in rows]
             assert [doc_id for doc_id, _ in pairs] == [
                 doc_id for doc_id, _ in fast_pairs

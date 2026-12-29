@@ -50,7 +50,7 @@ SPDX-License-Identifier: Apache-2.0
 
 向量索引维护**默认自动开启**。只要声明 `vector_index_columns`，写路径（Rust/DataFusion writer 与 Python SDK）只提交湖仓原生数据，由统一的常驻进程 `lakesoul index_maintenance` 通过持久化维护队列发布带源覆盖证明的索引，并完成补建、同代有界合并、按比例重训、旧对象自动 GC，以及延迟文本索引补建。不需要任何表属性来开启。
 
-把 `index_maintenance=off` 写进表属性即可关闭该表的自动维护。文本索引默认仍为 `inline`；`index_maintenance=deferred` 会同时把文本和向量维护交给统一 worker。`table.build_vector_index()` / `table.rebuild_vector_index()` 仍保留为运维/测试的一次性构建入口。所有公开的 Python 向量构建入口都会发布源覆盖证明：`build_vector_index()`、全表 `rebuild_vector_index()` 以及指定分区的 `rebuild_vector_index(partition_desc=...)`。全表 rebuild 会重训并推进 epoch；增量构建与分区 rebuild 复用当前 epoch，并会为分区快照已推进但文件未变的 shard 刷新证明。只有不携带元数据 table id 的底层 shard builder 直接调用仍是 coverage-only。没有 worker 时查询按证明/覆盖情况回退 exact scan（或已覆盖文件的 index+exact 混合路径），结果正确但失去索引加速。RBAC 部署中，worker 和显式构建必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+把 `index_maintenance=off` 写进表属性即可关闭该表的自动维护。未设置 `index_maintenance` 或设为 `deferred` 时，文本与向量索引都允许统一的自动维护；只有 `off` 会关闭自动维护。文本与向量索引维护都不会由 writer 内联执行，二者都延迟到统一的 `lakesoul index_maintenance` worker。`table.build_vector_index()` / `table.rebuild_vector_index()` 仍保留为运维/测试的一次性构建入口。所有公开的 Python 向量构建入口都会发布源覆盖证明：`build_vector_index()`、全表 `rebuild_vector_index()` 以及指定分区的 `rebuild_vector_index(partition_desc=...)`。全表 rebuild 会重训并推进 epoch；增量构建与分区 rebuild 复用当前 epoch，并会为分区快照已推进但文件未变的 shard 刷新证明。只有不携带元数据 table id 的底层 shard builder 直接调用仍是 coverage-only。没有 worker 时查询按证明/覆盖情况回退 exact scan（或已覆盖文件的 index+exact 混合路径），结果正确但失去索引加速。RBAC 部署中，worker 和显式构建必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。同一个统一 worker 也执行自动文本补建，而 `public.text_maintenance_queue` 仅限 owner，因此文本补建要求以元数据表 owner（或等价 owner 角色）运行；`BYPASSRLS` 服务角色可以发布向量元数据，但不能消费该队列。
 
 阈值全部是比例值，不随数据集大小变化。
 
@@ -94,7 +94,7 @@ ALTER TABLE docs SET (index_maintenance = 'off');
 | 属性 | 用途 |
 |---|---|
 | `vector_index_columns` | 声明向量索引。只声明它就会开启自动后台维护。 |
-| `index_maintenance` | `inline`（文本默认）、`deferred`（文本与向量都交给统一 worker）或 `off`（关闭该表的自动维护）。 |
+| `index_maintenance` | `deferred`（或未设置，等价）：文本与向量维护交给统一 worker；`off`：关闭自动维护。 |
 | `vector_index_available` | 派生标记：初始 `false`，worker 或显式构建发布源覆盖证明后置为 `true`。 |
 
 ### 统一 worker 与显式维护
@@ -230,7 +230,7 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 |---|---|---|
 | `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` | `300` | 交互式单查 reader lease 的 TTL（秒）；原生 batch 的读租约固定为 120 秒 TTL、30 秒续租 |
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | 取会话设置（10） | 进程级覆盖 exact 模式每 bucket 的候选倍数 |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | 文本索引写路径 GC 的节流；向量写入不构建索引，向量回收走 registry/自动 GC，不使用该变量 |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | 文本索引构建 GC 的节流；向量写入不构建索引，向量回收走 registry/自动 GC，不使用该变量 |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | 关闭 | 设置后打印每个 bucket 的耗时（排障） |
 | `LAKESOUL_VECTOR_QUERY_TRACE` | 关闭 | 设置后打印每 query 的 `clusters / block_reads / candidates / lazy_loads` 及 native batch fallback 原因 |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | 开 | 设为 `0` 关闭查询快照缓存；写入/rebuild 后复用旧 session 时建议关闭或重开 session |
@@ -278,4 +278,4 @@ rm -rf "$LAKESOUL_CACHE_PATH"      # 统一根目录：pages/（数据页）、i
 | 缓存配置不生效 | 在 `import lakesoul` 之后才设置 | 重启进程，在 import 前设置 |
 | 向量 L2 或 PK 索引不生效 | 索引磁盘缓存关闭 | 将 `LAKESOUL_INDEX_SSD_BYTES` 设为正值 |
 | 召回低 | `nprobe` / `total_bits` 小 | 调大参数或重建索引 |
-| 写入慢 | 每个小批都触发了文本索引构建（向量索引已不在写路径） | 文本索引用 `auto_build_vector_index=False` 批量后统一补建；向量索引交给 worker |
+| 写入慢 | 写路径上显式调用了文本/向量索引构建（正常写入只提交数据） | 写入保持只提交数据；移除内联的 `build_text_index()`/`build_vector_index()` 调用，让 deferred 的 `lakesoul index_maintenance` worker 追平 |

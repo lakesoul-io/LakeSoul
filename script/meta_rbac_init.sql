@@ -1363,16 +1363,40 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_user
 -- read or mutate it. This includes base_super_admin_role despite BYPASSRLS.
 REVOKE ALL PRIVILEGES ON TABLE public.vector_gc_object_registry
     FROM PUBLIC, base_super_admin_role, base_admin_role, base_user_role;
+-- public.text_maintenance_queue is the internal per-column text maintenance
+-- queue in the 4.1 metadata schema (V4000001). It is not a tenant-facing
+-- catalog: only the metadata-table owner (or a service role with equivalent
+-- ownership) may read or mutate it. An RBAC-first rollout runs this script
+-- while the table does not exist yet; the 4.1 migration later creates the
+-- table after the blanket ALL TABLES grants, so it starts owner-only. Only
+-- revoke when present.
+DO
+$text_queue_owner_only$
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+              FROM pg_catalog.pg_class c
+             WHERE c.oid = pg_catalog.to_regclass('public.text_maintenance_queue')
+               AND c.relkind IN ('r', 'p')
+        ) THEN
+            REVOKE ALL PRIVILEGES ON TABLE public.text_maintenance_queue
+                FROM PUBLIC, base_super_admin_role, base_admin_role, base_user_role;
+        END IF;
+    END
+$text_queue_owner_only$;
 -- Index ledger tables are shared by vector and text indexes. Tenant roles
--- keep their table grants because a tenant owns and maintains the text index
--- of its own tables; the restrictive vector-ledger policies above keep
+-- keep their table grants because a tenant owns and explicitly builds the text
+-- index of its own tables; the restrictive vector-ledger policies above keep
 -- vector-kind ledger rows service-owned instead of revoking the shared table
--- privileges.  Never blanket-REVOKE DML here: that would break text-index
--- maintenance for base_admin_role/base_user_role in multi-tenant deployments.
+-- privileges.  Never blanket-REVOKE DML here: that would break explicit
+-- text-index maintenance for base_admin_role/base_user_role in multi-tenant
+-- deployments.  Automatic text catch-up uses the separate owner-only
+-- text_maintenance_queue above, not these tenant ledger grants.
 --
--- Text-index maintenance runs in the writer's tenant session, so tenants also
--- need the ledger ID sequences.  Sequence USAGE cannot bypass the restrictive
--- policies: tenant INSERTs that do target vector rows are still rejected.
+-- Explicit text-index maintenance runs in the caller's tenant session, so
+-- tenants also need the ledger ID sequences.  Sequence USAGE cannot bypass the
+-- restrictive policies: tenant INSERTs that do target vector rows are still
+-- rejected.
 GRANT USAGE, SELECT ON SEQUENCE index_shard_shard_id_seq, index_commit_commit_id_seq
     TO base_super_admin_role, base_admin_role, base_user_role;
 

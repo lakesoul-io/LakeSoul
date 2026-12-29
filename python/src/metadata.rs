@@ -151,6 +151,7 @@ fn metadata_error_to_py(error: LakeSoulMetaDataError, missing: MissingObject) ->
         | LakeSoulMetaDataError::Other(_)
         | LakeSoulMetaDataError::InsertConflict { .. }
         | LakeSoulMetaDataError::CommitConflict(_)
+        | LakeSoulMetaDataError::TextMaintenanceClaimLost
         | LakeSoulMetaDataError::DependentObjects(_)
         | LakeSoulMetaDataError::IndexVersionConflict { .. }
         | LakeSoulMetaDataError::IndexDropped { .. } => MetadataError::new_err(message),
@@ -243,6 +244,50 @@ impl NativeMetadataClient {
                 self.client
                     .get_data_files_of_single_partition(&partition_info),
             )
+        })
+        .map_err(|error| metadata_error_to_py(error, MissingObject::Table))
+    }
+
+    /// Active files with the top-level columns physically present in each
+    /// file. This is the same `file_exist_cols` metadata used by index
+    /// maintenance, exposed so readers can distinguish "column omitted by this
+    /// sparse contribution" from "column present but not yet indexed".
+    fn get_data_file_infos_of_single_partition(
+        &self,
+        py: Python,
+        table_id: String,
+        partition_desc: String,
+        snapshot: Vec<(u64, u64)>,
+    ) -> PyResult<Vec<(String, Vec<String>)>> {
+        let partition_info = PartitionInfo {
+            table_id,
+            partition_desc,
+            snapshot: snapshot
+                .into_iter()
+                .map(|(high, low)| Uuid { high, low })
+                .collect(),
+            ..Default::default()
+        };
+        py.detach(|| {
+            RUNTIME.block_on(
+                self.client
+                    .get_data_file_infos_of_single_partition(&partition_info),
+            )
+        })
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|file| {
+                    let columns = file
+                        .file_exist_cols
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|column| !column.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    (file.path, columns)
+                })
+                .collect()
         })
         .map_err(|error| metadata_error_to_py(error, MissingObject::Table))
     }

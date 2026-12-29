@@ -13,7 +13,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
@@ -25,7 +25,7 @@ import pyarrow.dataset as ds
 from lakesoul._lib._utils import _schema_from_metadata_str
 from lakesoul._write import normalize_write_data, validate_write_schema
 from lakesoul.exceptions import AlreadyExistsError
-from lakesoul.io import FileInfo, IOConfig, Writer, WriteResult, merge_blob_option
+from lakesoul.io import IOConfig, Writer, WriteResult, merge_blob_option
 from lakesoul.metadata import (
     NativeMetadataClient,
     PostgresMetadataConfig,
@@ -500,9 +500,10 @@ class LakeSoulCatalog:
         omitted, and ``rebuild_mode``/``max_delta_ratio`` control the
         automatic compaction of the text index (defaults ``"auto"``/``1.0``).
         Vector indexes are maintained by the deferred worker (writes only
-        commit data); text indexes are updated by ``write_arrow`` unless the
-        generic ``index_maintenance`` property defers them.  An index requires
-        an Int64/UInt64
+        commit data); text indexes are deferred as well: writes commit data
+        only, and the unified ``lakesoul index_maintenance`` worker (or an
+        explicit build) maintains the index later.  An index requires an
+        Int64/UInt64
         ``primary_keys`` column; vector columns must be Float32 with a
         matching dimension, text columns must be Utf8.  The configuration is
         validated here, before any metadata is created.
@@ -1838,24 +1839,15 @@ class LakeSoulTable:
     ) -> WriteResult:
         """Write Arrow data and publish its files.
 
-        Vector index maintenance is deferred: this call only commits data, and
-        the maintenance worker (or an explicit ``build_vector_index``) publishes
-        the index later.  Configured text indexes are still updated here.
+        This call commits data only: automatic text and vector index
+        maintenance is deferred to the unified ``lakesoul index_maintenance``
+        worker (or an explicit ``build_text_index`` / ``build_vector_index``
+        call).  No index is built or compacted inside the write.
 
         ``auto_build_vector_index``/``auto_build_index`` are kept for source
-        compatibility and now only gate text-index auto maintenance; vector
-        writes never build an index in the write path.
+        compatibility and are no-ops.
         """
-        # ``auto_build_index`` is the generic spelling; the vector-named
-        # parameter is kept working for existing callers.
-        auto_build = (
-            auto_build_vector_index
-            if auto_build_index is None
-            else bool(auto_build_index)
-        )
-        # Fail before writing/committing if an auto-build cannot be satisfied.
-        if auto_build:
-            self._require_index_writable()
+        del auto_build_vector_index, auto_build_index
         write_config = self.write_config(format=format)
         if not isinstance(data, (pa.RecordBatch, pa.Table, pa.RecordBatchReader)):
             raise TypeError(
@@ -1900,53 +1892,7 @@ class LakeSoulTable:
         if result is None:
             raise RuntimeError("writer finished without a result")
         self._catalog._commit_write_result(self, result)
-
-        if auto_build:
-            self._auto_build_after_write(result)
-
         return result
-
-    def _auto_build_after_write(self, result: WriteResult) -> None:
-        """Update configured text indexes for an already committed write."""
-        file_infos = list(result.files)
-        if not file_infos or not _index.table_index_configs(self, "text"):
-            return
-        self._auto_build_index_kind("text", file_infos)
-
-    def _auto_build_index_kind(self, kind: str, file_infos: list[FileInfo]) -> None:
-        """Incrementally maintain a configured text index after a data commit.
-
-        Vector index maintenance is deferred-only; no path in this helper may
-        publish vector ledger entries, even if called directly with that kind.
-        """
-        if kind != "text" or _index.find_index_kind_spec(kind) is None:
-            return
-        cdc_column = _index.text_cdc_column_from_properties(
-            getattr(self, "properties", {}) or {}
-        )
-        for config in _index.table_index_configs(self, kind):
-            column = config["column"]
-            # A sparse CDC write may omit the text column while still
-            # updating/deleting rows (or changing active file coverage).
-            # Rebuild the touched partitions from all active files regardless
-            # of which columns this batch carried; the CDC-aware reader
-            # resolves current visible text. Non-CDC sparse writes keep the
-            # existing "only index files carrying the column" behavior.
-            if cdc_column:
-                _index.incremental_build_index(
-                    kind, table=self, file_infos=file_infos, column=column
-                )
-                continue
-            # Sparse writes contribute only columns present in their files.
-            column_files = [
-                file_info
-                for file_info in file_infos
-                if column in file_info.existing_columns
-            ]
-            if column_files:
-                _index.incremental_build_index(
-                    kind, table=self, file_infos=column_files, column=column
-                )
 
     def write_ray(
         self,
@@ -1997,12 +1943,14 @@ class LakeSoulTable:
     ) -> WriteResult:
         """Write a Daft DataFrame (distributed).
 
-        If the table declares text index properties, they are updated after
-        the write commits via a distributed ``@daft.cls`` actor-pool UDF over
-        the new files.  Vector maintenance is deferred-only: the daft write
-        never builds the vector index, which the maintenance worker publishes
-        later.  Pass ``auto_build_vector_index=False`` to skip the text
-        actor-pool update.
+        This call commits data only: automatic text and vector index
+        maintenance is deferred to the unified ``lakesoul index_maintenance``
+        worker (or an explicit build API / the distributed
+        ``build_index_daft`` maintenance helper).  No index is built or
+        compacted inside the write.
+
+        ``auto_build_vector_index`` and ``vector_index_cpus`` are kept for
+        source compatibility and are no-ops.
         """
         from lakesoul.daft import write_lakesoul
 
@@ -2480,8 +2428,11 @@ class LakeSoulTable:
     ) -> dict[str, Any]:
         """Build or update the Tantivy text index for this table.
 
-        The text column and its tokenizer options are auto-detected from the
-        ``text_index_columns`` table property; explicit args override them.
+        This is an explicit maintenance entry point (the maintenance worker or
+        an operator calls it); it is never invoked automatically by a data
+        write.  The text column and its tokenizer options are auto-detected
+        from the ``text_index_columns`` table property; explicit args override
+        them.
 
         Args:
             column: Text column name (auto-detected if omitted).
@@ -2569,23 +2520,6 @@ class LakeSoulTable:
     def _text_configs(self) -> list[dict[str, Any]]:
         """Parse the ``text_index_columns`` property into config dicts."""
         return self._index_configs("text")
-
-    def _require_index_writable(self) -> None:
-        """Validate write-time automatic indexes against the table.
-
-        Vector indexes are deferred and are not validated/built on data writes;
-        the worker or an explicit build owns their publication. This pre-write
-        check only protects configured indexes maintained inline, currently
-        text, so an index failure cannot block a native data commit.
-        """
-        for kind in _index.configured_index_kinds(self.properties):
-            if kind != "text" or _index.find_index_kind_spec(kind) is None:
-                continue
-            configs = self._index_configs(kind)
-            if configs:
-                _index.validate_index_configs(
-                    kind, configs, self.schema, self.primary_keys
-                )
 
     def _partition_desc(self, partitions: Mapping[str, str]) -> str:
         """Construct the partition descriptor in the table's partition order."""
@@ -2815,9 +2749,52 @@ class LakeSoulScan:
 
         return lakesoul_dataset(self._scan_config())
 
-    def to_scan_config(self) -> Any:
+    def to_scan_config(self, *, include_text_global_stats: bool = False) -> Any:
+        """Return the native scan config for an external consumer.
+
+        ``include_text_global_stats`` is opt-in for Daft, which splits one
+        logical scan into per-bucket tasks.  Ray/Torch and other adapters use
+        the default and keep the plain scan config.
+        """
         self._require_unsupported_text_order("to_scan_config")
+        if include_text_global_stats:
+            return self._scan_config_with_text_stats()
         return self._scan_config()
+
+    def _scan_config_with_text_stats(self) -> Any:
+        """Resolve query-wide BM25 statistics for Daft's per-bucket tasks.
+
+        Daft turns each scan partition into a separate native reader task.  A
+        per-bucket reader would otherwise score with that bucket's local
+        statistics, so compute the query-wide statistics once here and pass
+        them through ``text_search_global_stats``.  Python's own ordered scan
+        keeps computing them in the native multi-bucket reader; Ray/Torch are
+        not ordered-BM25 paths and keep the plain ``to_scan_config``.
+        """
+        scan_config = self._scan_config()
+        if not _text_search_uses_scores(scan_config.reader_options):
+            return scan_config
+        from lakesoul._lib._reader import _text_global_stats
+
+        partitions = scan_config.scan_partitions
+        file_exist_cols = {
+            file_path: columns
+            for partition in partitions
+            for file_path, columns in partition.file_exist_cols.items()
+        }
+        global_stats = _text_global_stats(
+            [partition.files for partition in partitions],
+            [partition.primary_keys for partition in partitions],
+            [partition.partition_info for partition in partitions],
+            list(scan_config.object_store_options.items()),
+            list(scan_config.reader_options.items()),
+            file_exist_cols or None,
+        )
+        if global_stats is None:
+            return scan_config
+        reader_options = dict(scan_config.reader_options)
+        reader_options["text_search_global_stats"] = global_stats
+        return replace(scan_config, reader_options=reader_options)
 
     def _raw_arrow_dataset(self) -> ds.Dataset:
         from lakesoul.arrow import lakesoul_dataset
@@ -2976,7 +2953,7 @@ class LakeSoulScan:
 
             read_columns = self._text_read_columns()
             dataframe = LakeSoulDataSource(
-                self._scan_config(),
+                self._scan_config_with_text_stats(),
                 columns=read_columns,
                 partition_columns=self._table.partition_by,
             ).read()
@@ -3078,6 +3055,22 @@ class LakeSoulScan:
                     "set 'text_search_column' explicitly"
                 )
             reader_options["text_search_column"] = column
+        cfg = next((c for c in configs if c.get("column") == column), None)
+        if cfg is not None:
+            # Validate the resolved shard header against the table analyzer on
+            # every text scan, not only the ordered fast path; an index built
+            # with another tokenizer cannot be repaired by verification.
+            reader_options.setdefault(
+                "text_search_expected_tokenizer", str(cfg.get("tokenizer", "jieba"))
+            )
+            reader_options.setdefault(
+                "text_search_expected_positions",
+                str(bool(cfg.get("with_positions", True))).lower(),
+            )
+            reader_options.setdefault(
+                "text_search_expected_stored",
+                str(bool(cfg.get("stored", False))).lower(),
+            )
         limit = _text_order_limit_from_options(reader_options)
         if limit is None:
             reader_options.pop("text_search_order_by", None)
@@ -3091,21 +3084,11 @@ class LakeSoulScan:
         reader_options["text_search_scores"] = "true"
         reader_options["text_search_verify"] = "true"
         reader_options["text_search_top_k"] = str(max(10 * limit, 100))
-        cfg = next((c for c in configs if c.get("column") == column), None)
         if cfg is not None:
             # The native reader enables the exact-cover index-only fast
             # path only when the index header matches this analyzer and a
             # single split covers the bucket's only active data file.
             reader_options["text_search_index_only"] = "true"
-            reader_options["text_search_expected_tokenizer"] = str(
-                cfg.get("tokenizer", "jieba")
-            )
-            reader_options["text_search_expected_positions"] = str(
-                bool(cfg.get("with_positions", True))
-            ).lower()
-            reader_options["text_search_expected_stored"] = str(
-                bool(cfg.get("stored", False))
-            ).lower()
 
     def _scan_config(self) -> Any:
         from lakesoul.arrow import LakeSoulScanConfig

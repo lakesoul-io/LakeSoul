@@ -8,7 +8,7 @@ LakeSoul ships `lakesoul-es-gateway`, a small HTTP service that exposes the Elas
 
 - keyword retrieval runs against the text index with BM25 scores;
 - vector retrieval runs against the vector index with cosine similarity;
-- document writes, delete-by-query and partial updates map onto LakeSoul upserts (merge-on-read plus CDC tombstones), and the indexes are maintained synchronously — a document is searchable when the write request returns.
+- document writes, delete-by-query and partial updates map onto LakeSoul upserts (merge-on-read plus CDC tombstones); writes commit data only and the unified maintenance worker catches up the indexes asynchronously, while searches scan pending data files exactly — a document is searchable when the write request returns.
 
 Indexes are declared in a TOML configuration; the gateway provisions the declared tables at startup. With `defaults.dynamic_indexes` (on by default) an index the client creates through `PUT /{index}` is provisioned on its first write, so a RAG client can manage its own indexes without editing the gateway configuration.
 
@@ -224,22 +224,35 @@ writers need more parallelism.  Other knobs:
 
 - **`nprobe`** (vector, default 64) — clusters probed per shard; lower it for
   latency, raise it for recall.
-- **Write-path index GC** — with the default `gc_grace_seconds = 3600` a
-  fresh write cannot make any index file collectible, so GC is amortized:
-  it runs on every 16th write and can be tuned with
-  `LAKESOUL_INDEX_GC_EVERY` (set `1` for the old per-write behavior; a grace
-  of `0` always runs it per write).
-- **`index_build`** — `inline` (default) builds index deltas before the
-  write response returns; `deferred` commits data only and a background task
-  builds the pending shards every `index_build_interval_secs` (default 15).
-  While shards are pending, searches scan the not-yet-indexed data files
-  exactly, so every write is searchable immediately at the cost of reading
-  the backlog.  On the 20K-document corpus above (1 bucket, 500-document
-  batches) deferred writes reached ~12,900 docs/s against ~3,100 docs/s
-  inline, with identical recall@100; search p50 was ~160 ms while a backlog
-  existed and ~46 ms once the background build caught up.  The mode is a
-  table property set at provisioning; existing tables keep inline and the
-  gateway logs a warning when the configuration differs.
+- **Post-commit index GC** — with the default `gc_grace_seconds = 3600` a
+  fresh index commit cannot make any index file collectible, so shard-local GC
+  is amortized: it runs after every 16th text index shard commit and can be
+  tuned with `LAKESOUL_INDEX_GC_EVERY` (set `1` for every-commit behavior; a
+  grace of `0` always runs it per commit). The unified maintenance worker also
+  sweeps GC periodically.
+- **`index_build`** — always `deferred`: writes commit data only, and the
+  unified `lakesoul index_maintenance` process catches up pending text and
+  vector shards. While shards are pending, searches scan the not-yet-indexed
+  data files exactly, so every write is searchable immediately at the cost of
+  reading the backlog. On the 20K-document corpus above (1 bucket, 500-document
+  batches), deferred writes reached ~12,900 docs/s with recall@100 identical to
+  the index-backed baseline; search p50 was ~160 ms while a backlog existed and
+  ~46 ms once the background build caught up. The mode is a table property set
+  at provisioning and is fixed to `deferred`.
+- **`index_maintenance_executor`** — who runs the unified maintenance process:
+  `local` (default) makes the gateway supervise one `lakesoul index_maintenance`
+  child; `external` expects an operator-managed Deployment; `off` disables
+  automatic catch-up. `index_maintenance_bin` (or
+  `LAKESOUL_INDEX_MAINTENANCE_BIN`) locates the `lakesoul` binary; by default
+  the gateway uses a sibling `lakesoul` next to its executable, then `PATH`.
+  The local child inherits the gateway's `LAKESOUL_PG_*` metadata environment,
+  and the `[lakesoul]` warehouse/endpoint/S3 settings are forwarded to it as
+  `LAKESOUL_WAREHOUSE` / `AWS_*`. Under RBAC, the `local` child or the external
+  runner must connect as the metadata table owner so automatic text catch-up can
+  consume the owner-only `public.text_maintenance_queue`; a `BYPASSRLS` service
+  role can publish vector metadata but not consume that queue. The legacy
+  `index_build_interval_secs` key is accepted for configuration compatibility
+  and ignored; scheduling is owned by the unified runner.
 - **Per-phase timings** — start the gateway with
   `LAKESOUL_ES_GATEWAY_TIMING=1` and
   `RUST_LOG=lakesoul_es_gateway::timing=info` to log write

@@ -12,8 +12,8 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 LakeSoul keeps a Tantivy full-text index next to the table data and ranks results
-with BM25. The index is maintained on write, and a top-k query is answered from
-the index instead of a full scan.
+with BM25. The index is maintained asynchronously by the background worker, and
+a top-k query is answered from the index instead of a full scan.
 
 ## What you get
 
@@ -38,20 +38,18 @@ the index instead of a full scan.
 - **Streaming bundle upload**: `LSTX v1` bundles compute CRCs while streaming and
   upload in chunks through the generic `object_store` API; the index does not
   depend on Parquet, Vortex, or a particular object store.
-- **Exact verification and index-only fast path**: splits return BM25
-  candidates, then current row text is checked exactly, so superseded or
-  deleted rows are not returned. For ordered PK/score queries, when one split
-  covers every active file of the bucket, the analyzer matches the table
-  configuration, and there are no pending mutations, candidates and scores can
-  be returned directly from the index without row reads. CDC tables qualify
-  when the split was built from CDC-visible rows (delete tombstones filtered
-  after merge-on-read) with a matching recorded change column; CDC writes
-  rebuild the touched shard from the complete active snapshot into one such
-  split, including a covered empty split when no rows remain. Legacy/delta/
-  multi-split indexes, CDC splits built with another change column, lagging
-  builds, payload projections and extra filters fall back to exact
-  verification. Stale candidates can still consume candidate budget; compact
-  after heavy updates.
+- **Exact verification and index fast paths**: splits return BM25 candidates,
+  then current row text is checked exactly, so superseded or deleted rows are
+  not returned. Ordered queries can skip full row reads when a coverage proof
+  holds: a clean cover (one split covering every active file, or clean non-CDC
+  multi-split chains), a valid mutation chain (CDC `base + cdc_delta` or non-CDC
+  overlapping upserts) that filters stale documents before top-k, or an SQL
+  pending-tail prefix. CDC tables are maintained incrementally when the base
+  proof is valid; explicit CDC builds and repair/compaction rebuild from the
+  complete active snapshot. Ordinary queries use live BM25 statistics on
+  mutation-backed shards; legacy/invalid proofs, payload projections, extra
+  filters and other fallbacks use exact verification. Stale entries can still
+  consume candidate budget on fallback paths; compact after heavy updates.
 
 On full MS MARCO (8.84M documents, real MinIO), two measurement levels must be
 kept separate:

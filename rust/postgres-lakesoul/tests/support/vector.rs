@@ -15,6 +15,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, ensure};
 use datafusion::arrow::array::{Array, Float32Array, Int64Array, ListArray};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::prelude::SessionContext;
 use lakesoul_common::IndexKind;
 use lakesoul_datafusion::index::store_for_files;
 use lakesoul_datafusion::vector_maintenance::maintain_verified_vector_indexes;
@@ -229,8 +230,11 @@ impl StartupState {
     }
 
     /// A controlled text corpus with one committed `text_match` index. The
-    /// UPDATE contract moves row 1 from `apple pie` to `elderberry pie`, so
-    /// `apple` loses that row and `elderberry` gains it.
+    /// write only commits the data files; the fixture then runs the same
+    /// deferred maintenance worker a production cluster runs before it starts
+    /// the server, so committed index artifacts exist for the contracts. The
+    /// UPDATE and upsert contracts move row 1 from `apple pie` to
+    /// `elderberry pie`, so `apple` loses that row and `elderberry` gains it.
     async fn create_text_table(&mut self) -> Result<()> {
         self.create_vector_table(
             TEXT_TABLE,
@@ -256,15 +260,24 @@ impl StartupState {
             management_row_count(&self.management, &self.namespace, TEXT_TABLE).await?,
             4,
         )?;
-        // The insert above commits the data and, inline, the text index.
+        // The insert above commits the data only. Run the deferred worker so
+        // committed text index artifacts exist before the server starts.
+        let built =
+            super::text_maintenance::catch_up(&self.meta, &self.namespace, TEXT_TABLE)
+                .await?;
+        ensure!(
+            built > 0,
+            "{TEXT_TABLE}: deferred text maintenance built no shard"
+        );
         self.verify_text_index(TEXT_TABLE).await?;
         Ok(())
     }
 
     /// The text fixture must have written committed index artifacts before the
-    /// server starts, and a `text_match` query on the fixture session must be
-    /// served by the text search node; the wire contract then questions the
-    /// same index through `UPDATE`.
+    /// server starts. Results are asserted deterministically through the exact
+    /// `ORDER BY id` path, and the relevance-ordered query separately proves
+    /// the committed index serves the text search node; the wire contract then
+    /// questions the same index through `UPDATE`.
     async fn verify_text_index(&self, table: &str) -> Result<()> {
         let directory = self.warehouse_dir.join(&self.namespace).join(table);
         let artifacts = index_artifact_files(&directory, IndexKind::Text.directory())?;
@@ -275,65 +288,50 @@ impl StartupState {
             directory.display()
         );
 
-        let sql = format!(
+        // `ORDER BY id` is not a relevance order: it must keep the exact scan
+        // plus Sort and Limit, and only has to return deterministic results.
+        let exact_sql = format!(
             "SELECT id FROM lakesoul.{}.{table} WHERE text_match(body, 'apple') \
              ORDER BY id LIMIT 10",
             self.namespace
         );
-        let batches = bounded(OPERATION_TIMEOUT, "fixture text_match query", async {
-            let frame = self
-                .management
-                .sql(&sql)
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-            frame.collect().await.map_err(|error| format!("{error:?}"))
-        })
-        .await
-        .with_context(|| format!("{table}: fixture text_match query"))?;
-        let mut ids = Vec::new();
-        for batch in &batches {
-            let column = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .ok_or_else(|| anyhow!("{table}: text_match id column is not Int64"))?;
-            for row in 0..batch.num_rows() {
-                ids.push(column.value(row));
-            }
-        }
+        let ids = fixture_query_ids(&self.management, &exact_sql, table).await?;
         ensure!(
             ids == vec![1i64, 4],
-            "{table}: fixture text_match(apple) returned {ids:?}, expected [1, 4]"
+            "{table}: fixture text_match(apple) ORDER BY id returned {ids:?}, \
+             expected [1, 4]"
+        );
+        let exact_plan =
+            fixture_physical_plan(&self.management, &exact_sql, table).await?;
+        ensure!(
+            !exact_plan.contains("LakeSoulTextSearchExec"),
+            "{table}: ORDER BY id must use the exact scan, not the text index:\n{exact_plan}"
         );
 
-        let explain = bounded(OPERATION_TIMEOUT, "fixture text_match EXPLAIN", async {
-            let frame = self
-                .management
-                .sql(&format!("EXPLAIN VERBOSE {sql}"))
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-            frame.collect().await.map_err(|error| format!("{error:?}"))
-        })
-        .await
-        .with_context(|| format!("{table}: fixture text_match EXPLAIN"))?;
-        let mut plan = String::new();
-        for batch in &explain {
-            for row in 0..batch.num_rows() {
-                plan.push_str(&datafusion::arrow::util::display::array_value_to_string(
-                    batch.column(1),
-                    row,
-                )?);
-                plan.push('\n');
-            }
-        }
+        // A relevance-ordered top-k is the shape the text index serves. The
+        // fixture rows have equal scores, so only the match set is asserted.
+        let route_sql = format!(
+            "SELECT id FROM lakesoul.{}.{table} WHERE text_match(body, 'apple') \
+             ORDER BY text_score(body, 'apple') DESC LIMIT 10",
+            self.namespace
+        );
+        let mut routed = fixture_query_ids(&self.management, &route_sql, table).await?;
+        routed.sort_unstable();
+        ensure!(
+            routed == vec![1i64, 4],
+            "{table}: score-ordered text_match(apple) returned {routed:?}, \
+             expected [1, 4]"
+        );
+        let plan = fixture_physical_plan(&self.management, &route_sql, table).await?;
         ensure!(
             plan.contains("LakeSoulTextSearchExec"),
-            "{table}: fixture text_match query did not use the text index:\n{plan}"
+            "{table}: relevance-ordered text_match query did not use the text \
+             index:\n{plan}"
         );
 
         eprintln!(
             "vector fixture proof: table={table} text_index_artifacts={artifacts} \
-             committed=true route=LakeSoulTextSearchExec"
+             committed=true route=LakeSoulTextSearchExec deterministic=exact-scan"
         );
         Ok(())
     }
@@ -606,6 +604,64 @@ impl StartupState {
         );
         Ok(())
     }
+}
+
+/// Run one fixture query through the management session and collect its first
+/// column as `BIGINT` ids.
+async fn fixture_query_ids(
+    management: &SessionContext,
+    sql: &str,
+    table: &str,
+) -> Result<Vec<i64>> {
+    let batches = bounded(OPERATION_TIMEOUT, "fixture text_match query", async {
+        let frame = management
+            .sql(sql)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        frame.collect().await.map_err(|error| format!("{error:?}"))
+    })
+    .await
+    .with_context(|| format!("{table}: fixture query `{sql}`"))?;
+    let mut ids = Vec::new();
+    for batch in &batches {
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| anyhow!("{table}: fixture id column is not Int64"))?;
+        for row in 0..batch.num_rows() {
+            ids.push(column.value(row));
+        }
+    }
+    Ok(ids)
+}
+
+/// The final physical plan text of `EXPLAIN VERBOSE <sql>` for a fixture query.
+async fn fixture_physical_plan(
+    management: &SessionContext,
+    sql: &str,
+    table: &str,
+) -> Result<String> {
+    let explain = bounded(OPERATION_TIMEOUT, "fixture text_match EXPLAIN", async {
+        let frame = management
+            .sql(&format!("EXPLAIN VERBOSE {sql}"))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        frame.collect().await.map_err(|error| format!("{error:?}"))
+    })
+    .await
+    .with_context(|| format!("{table}: fixture EXPLAIN of `{sql}`"))?;
+    let mut plan = String::new();
+    for batch in &explain {
+        for row in 0..batch.num_rows() {
+            plan.push_str(&datafusion::arrow::util::display::array_value_to_string(
+                batch.column(1),
+                row,
+            )?);
+            plan.push('\n');
+        }
+    }
+    Ok(plan)
 }
 
 /// The `vector_index_columns` value for [`ANN_TABLE`]; every field is

@@ -6,12 +6,695 @@
 
 use crate::support;
 
+use std::collections::BTreeMap;
+
 use crate::support::Harness;
 use anyhow::{Context, Result, ensure};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_and_truncate_contract() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { scenarios(h).await })).await
+}
+
+/// A committed text index must keep matching current rows through the
+/// non-CDC `DELETE` rewrite path and through `TRUNCATE`, including the stale
+/// index left after a truncate and later inserts.
+///
+/// Text maintenance is deferred: the initial catch-up commits the shards, while
+/// DELETE republishes rewritten data files without touching the index and
+/// TRUNCATE publishes an empty snapshot without touching it either. Every
+/// relevance-ordered query must use the stale index commit plus the pending
+/// tail/fallback exactly, never trust stale coverage, and only the deferred
+/// worker may publish new index artifacts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_index_delete_and_truncate_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move { text_index_delete_and_truncate(h).await })
+    })
+    .await
+}
+
+/// Deferred text index + pending tail + DELETE/TRUNCATE: the tail rows are
+/// unindexed before the DELETE rewrite, and because DELETE/TRUNCATE never
+/// rebuild the index, the stale commit and pending tail survive both. Queries
+/// must match the current relation at every step and never trust stale
+/// coverage until the worker catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_index_pending_tail_delete_truncate_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move { text_index_pending_tail_delete_truncate(h).await })
+    })
+    .await
+}
+
+/// `DELETE ... RETURNING` plans the standard rewrite rather than the keyed
+/// path. It must still commit data only: the deferred text worker owns the
+/// rebuild, so no index artifacts may change inside the DELETE statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_index_delete_returning_stays_deferred_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move { text_index_delete_returning_stays_deferred(h).await })
+    })
+    .await
+}
+
+async fn text_index_delete_returning_stays_deferred(h: &Harness) -> Result<()> {
+    let table = "del_text_returning";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+             WITH (text_index_columns = '[{{\"column\":\"body\"}}]', \
+                   index_maintenance = 'deferred')"
+        ))
+        .await
+        .context("CREATE TABLE deferred text fixture for DELETE RETURNING")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 'apple pie'), (2, 'apple juice'), (3, 'banana bread')"
+        ))
+        .await
+        .context("INSERT deferred text fixture for DELETE RETURNING")?;
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must build the deferred text index"
+    );
+    let index_before = h
+        .table_file_bytes(table)
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.contains("_text_index"))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        !index_before.is_empty(),
+        "deferred catch-up must commit text index artifacts"
+    );
+
+    let rows = h
+        .lake
+        .query(
+            &format!("DELETE FROM {table} WHERE id = 1 RETURNING id"),
+            &[],
+        )
+        .await
+        .context("DELETE ... RETURNING on deferred text table")?;
+    ensure!(
+        rows.len() == 1 && rows[0].get::<_, i64>(0) == 1,
+        "DELETE RETURNING must report the deleted key"
+    );
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            == index_before,
+        "DELETE RETURNING must not publish text index artifacts before the worker"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![2],
+        "pending tail must hide the deleted key and keep key 2"
+    );
+    ensure!(
+        text_index_ids(h, table, "pie").await? == Vec::<i64>::new(),
+        "pending tail must hide the deleted key's old body"
+    );
+
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must catch up after DELETE RETURNING"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![2],
+        "rebuilt index must match the post-DELETE relation"
+    );
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            != index_before,
+        "worker catch-up must advance the text index artifacts"
+    );
+    eprintln!(
+        "PASS case=text-index-delete-returning deferred-write=ok pending-tail=ok worker-catchup=ok"
+    );
+    Ok(())
+}
+
+/// Range-partitioned deferred text index + whole-table `DELETE` and
+/// `TRUNCATE PARTITION`: both take the partition-clear path, which must leave
+/// stale index artifacts untouched and never rebuild inside the statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_index_partition_clear_stays_deferred_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move { text_index_partition_clear_stays_deferred(h).await })
+    })
+    .await
+}
+
+async fn text_index_partition_clear_stays_deferred(h: &Harness) -> Result<()> {
+    let table = "del_text_part";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (part INT NOT NULL, id BIGINT NOT NULL, body TEXT, \
+             PRIMARY KEY (id)) PARTITIONED BY (part) \
+             WITH (text_index_columns = '[{{\"column\":\"body\"}}]', \
+                   index_maintenance = 'deferred', hash_bucket_num = 1)"
+        ))
+        .await
+        .context("CREATE TABLE partitioned deferred text fixture")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 1, 'apple pie'), (1, 2, 'banana bread'), \
+             (2, 3, 'apple tart'), (2, 4, 'cherry cake')"
+        ))
+        .await
+        .context("INSERT partitioned deferred text fixture")?;
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must build the partitioned deferred text index"
+    );
+    let index_before = h
+        .table_file_bytes(table)
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.contains("_text_index"))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        !index_before.is_empty(),
+        "partitioned catch-up must commit text index artifacts"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![1, 3],
+        "initial partitioned apple rows"
+    );
+
+    // Whole-table DELETE without WHERE is a partition clear: it publishes
+    // empty snapshots and must not touch the index inside the statement.
+    let deleted = h
+        .lake
+        .execute(&format!("DELETE FROM {table}"), &[])
+        .await
+        .context("DELETE all rows from partitioned text table")?;
+    ensure!(deleted == 4, "expected DELETE 4, actual {deleted}");
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            == index_before,
+        "whole-table DELETE must not publish text index artifacts before the worker"
+    );
+    ensure!(
+        scalar(h, &format!("SELECT count(*) FROM {table}")).await? == 0,
+        "whole-table DELETE must publish empty partitions"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == Vec::<i64>::new(),
+        "stale partitioned text index after DELETE must not return apple rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "pie").await? == Vec::<i64>::new(),
+        "stale partitioned text index after DELETE must not return pie rows"
+    );
+
+    // Reinsert into both partitions: before catch-up the stale index commit
+    // plus the pending tail must answer exactly; after catch-up the new
+    // artifacts must replace the stale coverage.
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 5, 'apple crumble'), (2, 6, 'banana split')"
+        ))
+        .await
+        .context("INSERT after partitioned whole-table DELETE")?;
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![5],
+        "post-DELETE partitioned insert apple rows must exclude old rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == vec![6],
+        "post-DELETE partitioned insert banana rows must exclude old rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "pie").await? == Vec::<i64>::new(),
+        "pre-DELETE terms must stay hidden after reinsert"
+    );
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must catch up after partitioned DELETE/reinsert"
+    );
+    let index_after_delete = h
+        .table_file_bytes(table)
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.contains("_text_index"))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        index_after_delete != index_before,
+        "partitioned catch-up must advance the text index artifacts"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![5],
+        "rebuilt partitioned index must keep only the new apple row"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == vec![6],
+        "rebuilt partitioned index must keep only the new banana row"
+    );
+
+    // TRUNCATE PARTITION clears only partition 2. The remaining partition's
+    // index commit must stay untouched while queries hide the cleared rows.
+    h.lake
+        .batch_execute(&format!("TRUNCATE TABLE {table} PARTITION (part = 2)"))
+        .await
+        .context("TRUNCATE partition of deferred text table")?;
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            == index_after_delete,
+        "TRUNCATE PARTITION must not publish text index artifacts before the worker"
+    );
+    ensure!(
+        scalar(h, &format!("SELECT count(*) FROM {table}")).await? == 1,
+        "TRUNCATE PARTITION must keep partition 1 only"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![5],
+        "surviving partitioned apple row must remain visible"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == Vec::<i64>::new(),
+        "cleared partition banana row must be hidden"
+    );
+    ensure!(
+        text_index_ids(h, table, "split").await? == Vec::<i64>::new(),
+        "cleared partition split term must be hidden"
+    );
+
+    // A worker pass over the cleared partition has no active files to index and
+    // must not build a split for it; the surviving partition is already covered.
+    let built = h.run_text_index_worker(table).await?;
+    ensure!(
+        built == 0,
+        "worker must not build an index for an all-cleared partition, built {built}"
+    );
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            == index_after_delete,
+        "worker pass over a cleared partition must leave text index artifacts unchanged"
+    );
+
+    // Reinsert into the cleared partition and catch up: old rows must not
+    // reappear and the new row must be served by the repaired partition index.
+    h.lake
+        .batch_execute(&format!("INSERT INTO {table} VALUES (2, 7, 'apple scone')"))
+        .await
+        .context("INSERT into previously cleared partition")?;
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![5, 7],
+        "reinserted partition rows must join current apple matches"
+    );
+    ensure!(
+        text_index_ids(h, table, "tart").await? == Vec::<i64>::new(),
+        "pre-truncate partition terms must stay hidden after reinsert"
+    );
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must catch up after partition reinsert"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![5, 7],
+        "caught-up partition index must keep the reinserted apple row"
+    );
+    ensure!(
+        text_index_ids(h, table, "tart").await? == Vec::<i64>::new(),
+        "caught-up partition index must not resurrect cleared rows"
+    );
+    eprintln!(
+        "PASS case=text-index-partition-clear delete-all=ok reinsert=ok \
+         truncate-partition=ok cleared-partition-worker=no-op"
+    );
+    Ok(())
+}
+
+async fn text_index_pending_tail_delete_truncate(h: &Harness) -> Result<()> {
+    let table = "del_text_deferred";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+             WITH (text_index_columns = '[{{\"column\":\"body\"}}]', \
+                   index_maintenance = 'deferred')"
+        ))
+        .await
+        .context("CREATE TABLE deferred text-indexed fixture")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 'apple pie'), (2, 'banana bread'), (3, 'apple juice')"
+        ))
+        .await
+        .context("INSERT deferred text-indexed fixture")?;
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "queue worker must build the deferred text index"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![1, 3],
+        "built deferred index apple rows"
+    );
+
+    // Pending tail: update key 1 to a non-apple body and add key 4.  Neither
+    // row is in the committed index yet; the ordered query reads the prefix
+    // plus the exact tail.
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 'elderberry pie'), (4, 'apple crumble') \
+             ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body"
+        ))
+        .await
+        .context("INSERT pending tail over deferred text index")?;
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![3, 4],
+        "pending-tail apple rows must hide key 1 and include key 4"
+    );
+    ensure!(
+        text_index_ids(h, table, "elderberry").await? == vec![1],
+        "pending-tail elderberry row"
+    );
+
+    // DELETE while the pending tail exists: the rewrite publishes current rows
+    // without rebuilding the index, so the stale commit plus the new pending
+    // tail must answer exactly.
+    let index_before_delete = h
+        .table_file_bytes(table)
+        .await?
+        .into_iter()
+        .filter(|(path, _)| path.contains("_text_index"))
+        .collect::<BTreeMap<_, _>>();
+    let deleted = h
+        .lake
+        .execute(&format!("DELETE FROM {table} WHERE id = 1"), &[])
+        .await
+        .context("DELETE with pending text tail")?;
+    ensure!(deleted == 1, "expected DELETE 1, actual {deleted}");
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            == index_before_delete,
+        "DELETE must leave the deferred text index artifacts stale until catch-up"
+    );
+    ensure!(
+        text_index_ids(h, table, "elderberry").await? == Vec::<i64>::new(),
+        "DELETE must hide the pending-tail elderberry body of key 1"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![3, 4],
+        "DELETE must keep untouched key 3 and the pending-tail apple row from key 4"
+    );
+    ensure!(
+        text_index_ids(h, table, "pie").await? == Vec::<i64>::new(),
+        "DELETE must hide key 1's old pie body"
+    );
+
+    // Another pending tail after the DELETE, then TRUNCATE with both a stale
+    // index commit and pending rows outstanding.
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (2, 'banana split'), (5, 'apple tart') \
+             ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body"
+        ))
+        .await
+        .context("INSERT pending tail after text-indexed DELETE")?;
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![3, 4, 5],
+        "post-DELETE pending tail apple rows: untouched key 3, key 4, new key 5"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == vec![2],
+        "post-DELETE pending tail banana row"
+    );
+    ensure!(
+        text_index_ids(h, table, "split").await? == vec![2],
+        "post-DELETE pending tail must replace key 2's old bread body"
+    );
+    ensure!(
+        text_index_ids(h, table, "bread").await? == Vec::<i64>::new(),
+        "post-DELETE pending tail must hide key 2's old bread body"
+    );
+
+    let files_before_truncate = h.table_file_bytes(table).await?;
+    ensure!(
+        files_before_truncate
+            .keys()
+            .any(|path| path.contains("_text_index")),
+        "deferred text index artifacts must exist before TRUNCATE"
+    );
+    h.lake
+        .batch_execute(&format!("TRUNCATE TABLE {table}"))
+        .await
+        .context("TRUNCATE deferred text-indexed table with pending tail")?;
+    let files_after_truncate = h.table_file_bytes(table).await?;
+    ensure!(
+        files_after_truncate
+            .keys()
+            .any(|path| path.contains("_text_index")),
+        "TRUNCATE must leave the stale deferred text index artifacts"
+    );
+    ensure!(
+        scalar(h, &format!("SELECT count(*) FROM {table}")).await? == 0,
+        "TRUNCATE must publish an empty relation"
+    );
+    for term in ["apple", "banana", "split", "tart"] {
+        ensure!(
+            text_index_ids(h, table, term).await? == Vec::<i64>::new(),
+            "stale deferred text index after TRUNCATE must not return '{term}' rows"
+        );
+    }
+
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (6, 'banana bread'), (7, 'elderberry tart')"
+        ))
+        .await
+        .context("INSERT after deferred text-indexed TRUNCATE")?;
+    ensure!(
+        text_index_ids(h, table, "banana").await? == vec![6],
+        "post-TRUNCATE banana rows must exclude pre-truncate rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "elderberry").await? == vec![7],
+        "post-TRUNCATE elderberry rows must exclude pre-truncate rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "tart").await? == vec![7],
+        "post-TRUNCATE tart row"
+    );
+    for term in ["apple", "split"] {
+        ensure!(
+            text_index_ids(h, table, term).await? == Vec::<i64>::new(),
+            "pre-truncate term '{term}' must stay hidden after new writes"
+        );
+    }
+
+    eprintln!(
+        "PASS case=text-index-pending-tail-delete-truncate deferred-build=ok \
+         pending-tail=ok delete-stale=ok truncate-stale=hidden insert-after-truncate=ok"
+    );
+    Ok(())
+}
+
+async fn text_index_delete_and_truncate(h: &Harness) -> Result<()> {
+    let table = "del_text_index";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, body TEXT) \
+             WITH (text_index_columns = '[{{\"column\":\"body\"}}]')"
+        ))
+        .await
+        .context("CREATE TABLE text-indexed delete/truncate fixture")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (1, 'apple pie'), (2, 'banana bread'), \
+             (3, 'apple juice'), (4, 'cherry tart')"
+        ))
+        .await
+        .context("INSERT text-indexed delete/truncate fixture")?;
+    ensure!(
+        h.catch_up_text_index(table).await? > 0,
+        "deferred worker must build the initial text index"
+    );
+
+    let files_before = h.table_file_bytes(table).await?;
+    ensure!(
+        files_before.keys().any(|path| path.contains("_text_index")),
+        "deferred catch-up must commit text index artifacts: {:?}",
+        files_before.keys().collect::<Vec<_>>()
+    );
+    let index_before = files_before
+        .iter()
+        .filter(|(path, _)| path.contains("_text_index"))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![1, 3],
+        "pre-delete apple rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == vec![2],
+        "pre-delete banana rows"
+    );
+
+    let deleted = h
+        .lake
+        .execute(&format!("DELETE FROM {table} WHERE id = 1"), &[])
+        .await
+        .context("DELETE from text-indexed table")?;
+    ensure!(deleted == 1, "expected DELETE 1, actual {deleted}");
+    ensure!(
+        scalar(h, &format!("SELECT count(*) FROM {table}")).await? == 3,
+        "DELETE must remove exactly one row"
+    );
+    ensure!(
+        h.table_file_bytes(table)
+            .await?
+            .into_iter()
+            .filter(|(path, _)| path.contains("_text_index"))
+            .collect::<BTreeMap<_, _>>()
+            == index_before,
+        "DELETE must leave the deferred text index artifacts stale until catch-up"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![3],
+        "DELETE must hide the deleted row's old apple body"
+    );
+    ensure!(
+        text_index_ids(h, table, "pie").await? == Vec::<i64>::new(),
+        "DELETE must hide the deleted row's old pie body"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == vec![2],
+        "untouched banana row must survive DELETE"
+    );
+
+    // A later insert must be visible alongside the DELETE rows without the
+    // write path rebuilding the index.
+    h.lake
+        .batch_execute(&format!("INSERT INTO {table} VALUES (5, 'apple crumble')"))
+        .await
+        .context("INSERT after text-indexed DELETE")?;
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![3, 5],
+        "post-DELETE insert must join current apple rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "crumble").await? == vec![5],
+        "post-DELETE insert must be findable by its new term"
+    );
+
+    // TRUNCATE publishes an empty snapshot but leaves the previous text index
+    // commit in place; queries must return empty, not stale rows or an error.
+    let files_before_truncate = h.table_file_bytes(table).await?;
+    ensure!(
+        files_before_truncate
+            .keys()
+            .any(|path| path.contains("_text_index")),
+        "text index artifacts must exist before TRUNCATE"
+    );
+    h.lake
+        .batch_execute(&format!("TRUNCATE TABLE {table}"))
+        .await
+        .context("TRUNCATE text-indexed table")?;
+    let files_after_truncate = h.table_file_bytes(table).await?;
+    ensure!(
+        files_after_truncate
+            .keys()
+            .any(|path| path.contains("_text_index")),
+        "TRUNCATE must leave previous text index artifacts as a stale-index fixture"
+    );
+    ensure!(
+        scalar(h, &format!("SELECT count(*) FROM {table}")).await? == 0,
+        "TRUNCATE must publish an empty relation"
+    );
+    ensure!(
+        text_index_ids(h, table, "apple").await? == Vec::<i64>::new(),
+        "stale text index after TRUNCATE must not return apple rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == Vec::<i64>::new(),
+        "stale text index after TRUNCATE must not return banana rows"
+    );
+
+    // Writing after TRUNCATE must make only the new rows visible; the previous
+    // index coverage no longer matches the active files.
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {table} VALUES \
+             (6, 'apple tart'), (7, 'banana split')"
+        ))
+        .await
+        .context("INSERT after text-indexed TRUNCATE")?;
+    ensure!(
+        text_index_ids(h, table, "apple").await? == vec![6],
+        "post-TRUNCATE insert apple rows must exclude pre-truncate rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "banana").await? == vec![7],
+        "post-TRUNCATE insert banana rows must exclude pre-truncate rows"
+    );
+    ensure!(
+        text_index_ids(h, table, "crumble").await? == Vec::<i64>::new(),
+        "pre-truncate terms must stay hidden after new writes"
+    );
+    ensure!(
+        text_index_ids(h, table, "pie").await? == Vec::<i64>::new(),
+        "deleted pre-truncate terms must stay hidden"
+    );
+
+    eprintln!(
+        "PASS case=text-index-delete-truncate delete=ok insert-after-delete=ok \
+         truncate=empty stale-after-truncate=hidden insert-after-truncate=ok"
+    );
+    Ok(())
+}
+
+/// Relevance-ordered `text_match` ids over a text-indexed fixture, sorted so
+/// assertions compare sets. `ORDER BY text_score(...)` is the shape that routes
+/// through the text index, so stale commits and pending tails are exercised
+/// rather than bypassed by the exact-scan path used for `ORDER BY id`.
+async fn text_index_ids(h: &Harness, table: &str, term: &str) -> Result<Vec<i64>> {
+    let sql = format!(
+        "SELECT id FROM {table} WHERE text_match(body, '{term}') \
+         ORDER BY text_score(body, '{term}') DESC LIMIT 10"
+    );
+    let mut ids = h
+        .lake
+        .query(&sql, &[])
+        .await
+        .with_context(|| format!("query `{sql}`"))?
+        .iter()
+        .map(|row| row.get::<_, i64>(0))
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 /// CDC tombstones publish with the same strict version check as every other

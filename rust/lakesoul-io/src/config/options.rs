@@ -80,6 +80,17 @@ pub static OPTION_KEY_TEXT_SEARCH_SCORES: &str = "text_search_scores";
 /// the index configuration matches the table, and no CDC column or residual
 /// filter is present.  The reader still validates every precondition.
 pub static OPTION_KEY_TEXT_SEARCH_INDEX_ONLY: &str = "text_search_index_only";
+/// Text search: serialized cross-shard BM25 statistics supplied by the SQL
+/// executor when one query spans several hash buckets.  Readers score every
+/// bucket with these corpus-wide numbers so merged scores and ordering are
+/// comparable across buckets; unset keeps shard-local statistics.
+pub static OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS: &str = "text_search_global_stats";
+/// Text search: internal comma-separated primary keys to exclude from index
+/// candidates before top-k truncation.  The SQL prefix+tail touched-set fast
+/// path supplies tail-touched keys so the Tantivy collector never lets a
+/// stale prefix document occupy a top-k slot.  This is an internal execution
+/// option, not a user query parameter; unset means no exclusion.
+pub static OPTION_KEY_TEXT_SEARCH_EXCLUDED_PKS: &str = "text_search_excluded_pks";
 /// Text search: analyzer configuration the caller expects the index header
 /// to match before `text_search_index_only` may bypass row verification.
 pub static OPTION_KEY_TEXT_SEARCH_EXPECTED_TOKENIZER: &str =

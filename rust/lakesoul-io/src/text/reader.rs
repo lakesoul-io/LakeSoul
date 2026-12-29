@@ -58,6 +58,36 @@ pub fn collect_text_values(
     Ok(rows)
 }
 
+/// Every non-null primary key in row order, including rows whose text is
+/// null or empty.
+///
+/// Append-only delta verification needs the complete PK set: a row that
+/// updates an existing key to empty text produces no new document, but it still
+/// makes an older split's document stale, so it must invalidate the clean
+/// chain just like an ordinary overlapping key.
+pub fn collect_pk_ids(batch: &RecordBatch, pk_column: &str) -> Result<Vec<u64>> {
+    if batch.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    let pk_array = batch
+        .column_by_name(pk_column)
+        .ok_or_else(|| report!("primary key column '{}' not found", pk_column))?;
+    match pk_array.data_type() {
+        DataType::UInt64 => {
+            let ids = pk_array.as_any().downcast_ref::<UInt64Array>().unwrap();
+            Ok(ids.iter().flatten().collect())
+        }
+        DataType::Int64 => {
+            let ids = pk_array.as_any().downcast_ref::<Int64Array>().unwrap();
+            Ok(ids.iter().flatten().map(|id| id as u64).collect())
+        }
+        other => bail!(
+            "text index primary key '{}' must be UInt64 or Int64, got {other}",
+            pk_column
+        ),
+    }
+}
+
 /// Documents to index: null/empty primary keys and texts are skipped.
 pub fn collect_text_documents(
     batch: &RecordBatch,

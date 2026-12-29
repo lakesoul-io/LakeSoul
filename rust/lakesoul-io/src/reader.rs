@@ -327,6 +327,69 @@ impl LakeSoulReader {
         self.io_session
             .execution_props_mut()
             .mark_start_execution(options);
+        // Text index-only fast path: an ordered, unfiltered PK/score query over
+        // a single exact-cover text shard needs neither the table schema nor
+        // any data-file object metadata.  Resolve the query and its candidates
+        // first; if the index proof does not hold, fall through to the full
+        // reader setup below and verify rows as before.  This avoids HEADing
+        // every active data file twice (planner listing plus reader schema
+        // resolution) on a path that reads no data rows.
+        {
+            let io_config = self.io_session.io_config();
+            let requests = parse_search_requests(io_config);
+            let text_only_request = requests.len() == 1
+                && matches!(requests[0].kind, lakesoul_common::IndexKind::Text);
+            let original_schema = io_config.target_schema.0.clone();
+            let explicit_keys_present = !io_config.explicit_pk_keys_slice().is_empty();
+            let user_filters_present = io_config.has_filter_exprs();
+            if let Some(request) = crate::text::verify::text_verify_request(io_config)
+                && text_index_only_pk_type(
+                    io_config,
+                    &original_schema,
+                    &request,
+                    user_filters_present,
+                    text_only_request,
+                    explicit_keys_present,
+                    false,
+                    false,
+                    false,
+                )
+                .is_some()
+                && {
+                    let shards = io_config.resolved_index_shards_slice();
+                    shards.len() == 1 && text_index_only_covered(io_config, &shards[0])
+                }
+            {
+                let t_fast = profile.then(std::time::Instant::now);
+                let candidate_scores = self.text_candidate_scores(&requests[0]).await?;
+                if let Some(stream) = text_index_only_stream(
+                    io_config,
+                    &original_schema,
+                    &request,
+                    &candidate_scores,
+                    user_filters_present,
+                    text_only_request,
+                    explicit_keys_present,
+                    false,
+                    false,
+                    false,
+                )? {
+                    if profile {
+                        eprintln!(
+                            "text_index_only candidates={} schema_ms=0.000 filters_ms=0.000 index_ms={:.3} start_ms={:.3}",
+                            candidate_scores.len(),
+                            t_fast.map_or(0.0, |started| {
+                                started.elapsed().as_secs_f64() * 1000.0
+                            }),
+                            t_total.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                    self.schema = Some(original_schema);
+                    self.stream = Some(stream);
+                    return Ok(());
+                }
+            }
+        }
         let t_phase = std::time::Instant::now();
         let table_schema = self.io_session.get_table_schema().await?;
         let schema_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
@@ -392,7 +455,14 @@ impl LakeSoulReader {
             )?
         {
             if profile {
-                eprintln!("text_index_only candidates={}", text_candidate_scores.len());
+                eprintln!(
+                    "text_index_only candidates={} schema_ms={:.3} filters_ms={:.3} index_ms={:.3} start_ms={:.3}",
+                    text_candidate_scores.len(),
+                    schema_ms,
+                    filters_ms,
+                    index_ms,
+                    t_total.elapsed().as_secs_f64() * 1000.0
+                );
             }
             self.schema = Some(original_schema);
             self.stream = Some(stream);
@@ -877,6 +947,34 @@ impl LakeSoulReader {
         ))
     }
 
+    /// Score the text query's candidates directly through the resolved index
+    /// shard, without resolving the table schema or listing data files.
+    async fn text_candidate_scores(
+        &self,
+        request: &SearchRequest,
+    ) -> Result<std::collections::HashMap<u64, f32>> {
+        let io_config = self.io_session.io_config();
+        let raw_prefix = io_config.prefix().trim_end_matches('/');
+        let table_path = raw_prefix
+            .trim_start_matches("file://")
+            .trim_start_matches("s3://")
+            .trim_start_matches("s3a://");
+        let table_url = ListingTableUrl::parse(raw_prefix)
+            .map_err(|e| rootcause::report!("invalid table path: {}", e))?;
+        let store = self
+            .io_session
+            .runtime_env()
+            .object_store(table_url.object_store())
+            .map_err(|e| rootcause::report!("failed to get object store: {}", e))?;
+        let candidates =
+            crate::text::search::search_request(io_config, &store, request, table_path)
+                .await?;
+        Ok(candidates
+            .into_iter()
+            .filter_map(|candidate| candidate.score.map(|score| (candidate.id, score)))
+            .collect())
+    }
+
     /// Retrieves the next record batch from the reader.
     ///
     /// # Returns
@@ -1244,11 +1342,126 @@ impl Iterator for SyncSendableMutableLakeSoulReader {
     }
 }
 
-/// Return PK/score candidates directly from the index when a bucket has one
-/// immutable split covering every active data file, for CDC tables built from
-/// CDC-visible rows, the index header matches the caller's analyzer, and the
-/// query is an ordered, unfiltered PK/score projection. Any deviation falls
-/// back to verified row reading.
+/// Static eligibility of the text index-only fast path: reader option, query
+/// shape, analyzer identity, single text shard and the PK/score-only schema.
+///
+/// It does not inspect index coverage or candidate scores, so the reader can
+/// decide whether to run the candidate search *before* resolving the table
+/// schema or listing object metadata.  [`text_index_only_stream`] reuses the
+/// same check and then proves coverage before answering.
+#[allow(clippy::too_many_arguments)]
+fn text_index_only_pk_type(
+    io_config: &LakeSoulIOConfig,
+    original_schema: &SchemaRef,
+    request: &TextVerifyRequest,
+    user_filters_present: bool,
+    text_only_request: bool,
+    explicit_keys_present: bool,
+    key_candidates_present: bool,
+    vector_pins_present: bool,
+    vector_distances_present: bool,
+) -> Option<DataType> {
+    let enabled = io_config
+        .option(crate::config::OPTION_KEY_TEXT_SEARCH_INDEX_ONLY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    if !enabled
+        || user_filters_present
+        || !text_only_request
+        || explicit_keys_present
+        || key_candidates_present
+        || vector_pins_present
+        || vector_distances_present
+        || !request.with_scores
+    {
+        return None;
+    }
+    let primary_keys = io_config.primary_keys_slice();
+    if primary_keys.len() != 1 {
+        return None;
+    }
+    let pk_name = &primary_keys[0];
+    let (Some(expected_tokenizer), Some(expected_positions), Some(expected_stored)) = (
+        io_config.option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_TOKENIZER),
+        io_config
+            .option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_POSITIONS)
+            .and_then(|value| value.parse::<bool>().ok()),
+        io_config
+            .option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_STORED)
+            .and_then(|value| value.parse::<bool>().ok()),
+    ) else {
+        return None;
+    };
+    if expected_tokenizer != request.config.tokenizer
+        || expected_positions != request.config.with_positions
+        || expected_stored != request.config.stored
+    {
+        return None;
+    }
+    let shards = io_config.resolved_index_shards_slice();
+    if shards.len() != 1 || !shards[0].is_kind(lakesoul_common::IndexKind::Text) {
+        return None;
+    }
+    let mut pk_type = None;
+    for field in original_schema.fields() {
+        if field.name() == pk_name {
+            pk_type = Some(field.data_type().clone());
+        } else if field.name() == TEXT_SCORE_FIELD {
+            if field.data_type() != &DataType::Float32 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    let pk_type = pk_type?;
+    matches!(pk_type, DataType::UInt64 | DataType::Int64).then_some(pk_type)
+}
+
+/// Whether a single resolved text shard proves it covers exactly the reader's
+/// active files (or carries a valid mutation chain over them).
+///
+/// Exact cover: a single split must have been built from every active file of
+/// this bucket with the reader's CDC visibility identity; a multi-split commit
+/// is trusted only when every split carries the non-CDC append-only clean-chain
+/// proof and the splits exactly cover the active files.  A commit may instead
+/// append mutation-backed delta splits (CDC, or overlapping plain upserts on a
+/// non-CDC table): the collector applies the mutation chain before top-k, so
+/// the candidate rows are exactly the visible rows at this snapshot.  Only then
+/// does the index row set equal the reader's visible snapshot.
+fn text_index_only_covered(
+    io_config: &LakeSoulIOConfig,
+    shard: &crate::index::commit::ResolvedIndex,
+) -> bool {
+    let Ok(splits) = shard.segments_as::<lakesoul_text::TextSplitEntry>() else {
+        return false;
+    };
+    let cdc_column = io_config.cdc_column();
+    let cdc_column = (!cdc_column.is_empty()).then_some(cdc_column.as_str());
+    let mutation_cover = shard.mutation_head.is_some()
+        && shard.mutation_records > 0
+        && lakesoul_text::text_mutation_incremental_ready(
+            &splits,
+            io_config.files_slice(),
+            cdc_column,
+            shard.mutation_head.as_deref(),
+            shard.mutation_records,
+            shard.version,
+        );
+    mutation_cover
+        || lakesoul_text::text_index_only_cover(
+            &splits,
+            io_config.files_slice(),
+            cdc_column,
+        )
+}
+
+/// Return PK/score candidates directly from the index when a bucket's splits
+/// cover every active data file under the clean-chain proof, or for CDC tables
+/// under the CDC snapshot / mutation-backed incremental proof, the index header
+/// matches the caller's analyzer, and the query is an ordered, unfiltered
+/// PK/score projection.  Mutation-backed candidates are filtered through the
+/// commit's mutation chain before top-k.  Any deviation falls back to verified
+/// row reading.
 #[allow(clippy::too_many_arguments)]
 fn text_index_only_stream(
     io_config: &LakeSoulIOConfig,
@@ -1262,82 +1475,22 @@ fn text_index_only_stream(
     vector_pins_present: bool,
     vector_distances_present: bool,
 ) -> Result<Option<SendableRecordBatchStream>> {
-    let enabled = io_config
-        .option(crate::config::OPTION_KEY_TEXT_SEARCH_INDEX_ONLY)
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    if !enabled
-        || user_filters_present
-        || !text_only_request
-        || explicit_keys_present
-        || key_candidates_present
-        || vector_pins_present
-        || vector_distances_present
-        || !request.with_scores
-    {
-        return Ok(None);
-    }
-    let primary_keys = io_config.primary_keys_slice();
-    if primary_keys.len() != 1 {
-        return Ok(None);
-    }
-    let pk_name = &primary_keys[0];
-    let (Some(expected_tokenizer), Some(expected_positions), Some(expected_stored)) = (
-        io_config.option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_TOKENIZER),
-        io_config
-            .option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_POSITIONS)
-            .and_then(|value| value.parse::<bool>().ok()),
-        io_config
-            .option(crate::config::OPTION_KEY_TEXT_SEARCH_EXPECTED_STORED)
-            .and_then(|value| value.parse::<bool>().ok()),
+    let Some(pk_type) = text_index_only_pk_type(
+        io_config,
+        original_schema,
+        request,
+        user_filters_present,
+        text_only_request,
+        explicit_keys_present,
+        key_candidates_present,
+        vector_pins_present,
+        vector_distances_present,
     ) else {
         return Ok(None);
     };
-    if expected_tokenizer != request.config.tokenizer
-        || expected_positions != request.config.with_positions
-        || expected_stored != request.config.stored
-    {
-        return Ok(None);
-    }
+    let pk_name = &io_config.primary_keys_slice()[0];
     let shards = io_config.resolved_index_shards_slice();
-    if shards.len() != 1 || !shards[0].is_kind(lakesoul_common::IndexKind::Text) {
-        return Ok(None);
-    }
-    // Mutation/delete chains require merge-on-read verification. Text commits
-    // are split-based today; keep this guard explicit so the fast path cannot
-    // silently outgrow its exact-cover assumptions.
-    if shards[0].mutation_head.is_some() || shards[0].mutation_records != 0 {
-        return Ok(None);
-    }
-    let Ok(splits) = shards[0].segments_as::<lakesoul_text::TextSplitEntry>() else {
-        return Ok(None);
-    };
-    // Exact cover: the single split must have been built from every active
-    // file of this bucket, and its CDC visibility identity must match the
-    // reader's CDC mode/change column. Only then does the index row set equal
-    // the reader's visible snapshot.
-    let cdc_column = io_config.cdc_column();
-    let cdc_column = (!cdc_column.is_empty()).then_some(cdc_column.as_str());
-    if splits.len() != 1
-        || !splits[0].covers_exactly_for(io_config.files_slice(), cdc_column)
-    {
-        return Ok(None);
-    }
-    let mut pk_type = None;
-    for field in original_schema.fields() {
-        if field.name() == pk_name {
-            pk_type = Some(field.data_type().clone());
-        } else if field.name() == TEXT_SCORE_FIELD {
-            if field.data_type() != &DataType::Float32 {
-                return Ok(None);
-            }
-        } else {
-            return Ok(None);
-        }
-    }
-    let Some(pk_type) = pk_type else {
-        return Ok(None);
-    };
-    if !matches!(pk_type, DataType::UInt64 | DataType::Int64) {
+    if !text_index_only_covered(io_config, &shards[0]) {
         return Ok(None);
     }
     if pk_type == DataType::Int64

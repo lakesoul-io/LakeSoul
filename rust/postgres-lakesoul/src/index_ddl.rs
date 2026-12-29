@@ -49,7 +49,7 @@ use datafusion_postgres::pgwire;
 use lakesoul_common::IndexKind;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
-use lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_with_options;
+use lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_explicit_with_options;
 use lakesoul_datafusion::text_index::{
     DropTextIndexOptions, TextIndexTableConfig, declare_text_index_for_table,
     drop_text_index_for_table, parse_text_index_columns,
@@ -718,7 +718,7 @@ impl IndexStatementHook {
                         .map_err(|error| rootcause::report!("{error}"))?;
                     Ok(built)
                 } else {
-                    build_pending_text_indices_for_table_with_options(
+                    build_pending_text_indices_for_table_explicit_with_options(
                         client_ref,
                         build_info,
                         object_store_options,

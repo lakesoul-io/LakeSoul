@@ -55,6 +55,25 @@ async fn gateway_keyword_search_contract() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["errors"], false);
 
+    // Publish a text prefix index before the later delete.  The delete will
+    // then arrive as an uncovered CDC tail over that prefix, exercising the
+    // gateway's tombstone-filtered pending-tail path rather than a tail-only
+    // read of the complete corpus.
+    let info = state
+        .client
+        .get_table_info_by_table_name(&table, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    let built =
+        lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table(
+            Arc::clone(&state.client),
+            info,
+        )
+        .await
+        .unwrap();
+    assert!(built > 0, "the gateway test index must build a text shard");
+
     // Keyword search with a filter and the v8 `_source.excludes`.
     let (status, _, body) = call(
         &app,

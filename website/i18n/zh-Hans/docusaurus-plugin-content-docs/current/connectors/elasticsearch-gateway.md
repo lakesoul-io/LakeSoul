@@ -123,7 +123,8 @@ export LAKESOUL_PG_PASSWORD=lakesoul_test
 
 - **`nprobe`**（向量，默认 64）——每个 shard 探测的聚类数；降低可减延迟，提高可增召回。
 - **写路径索引 GC**——默认 `gc_grace_seconds = 3600` 时新写入不可能产生可回收文件，因此 GC 已摊销：默认每 16 次写入执行一次，可用 `LAKESOUL_INDEX_GC_EVERY` 调整（设为 `1` 恢复旧的每次写入都执行；grace 为 `0` 时始终每次执行）。
-- **`index_build`**——`inline`（默认）在写入返回前完成索引增量构建；`deferred` 只提交数据，由后台任务按 `index_build_interval_secs`（默认 15 秒）构建未入索引的 shard。存在积压期间，检索会精确扫描尚未入索引的数据文件，因此写入立即可检索，代价是读取积压数据；在 20K 文档、1 bucket、每批 500 条的实测中，deferred 写入约 12,900 docs/s（inline 约 3,100 docs/s），recall@100 完全一致；存在积压时检索 p50 约 160 ms，后台追平后约 46 ms。该模式是 provision 时写入的表属性；已有表保持 inline，配置不一致时网关会输出警告。
+- **`index_build`**——始终为 `deferred`：写入只提交数据，由统一的 `lakesoul index_maintenance` 进程追平待处理的文本与向量 shard。shard 尚未追平时，检索会精确扫描尚未索引的数据文件（pending-tail），因此每次写入都立即可检索，代价是读取积压数据。在上述 20K 文档语料（1 bucket、每批 500 文档）中，deferred 写入约 12,900 docs/s，recall@100 与索引路径基线一致；存在积压时检索 p50 约 160 ms，后台追平后约 46 ms。该模式是 provision 时设置的表属性，固定为 `deferred`。
+- **`index_maintenance_executor`**——由谁运行统一维护进程：`local`（默认）由网关监督一个 `lakesoul index_maintenance` 子进程；`external` 期望由运维独立部署；`off` 关闭自动追平。`index_maintenance_bin`（或 `LAKESOUL_INDEX_MAINTENANCE_BIN`）用于定位 `lakesoul` 可执行文件；默认网关使用其可执行文件同级的 `lakesoul`，其次在 `PATH` 中查找。本地子进程继承网关的 `LAKESOUL_PG_*` 元数据环境，`[lakesoul]` 的 warehouse/endpoint/S3 配置以 `LAKESOUL_WAREHOUSE` / `AWS_*` 转发给它。RBAC 部署中，`local` 子进程或外部 runner 必须以元数据表 owner 连接，才能消费仅限 owner 的 `public.text_maintenance_queue` 完成自动文本补建；`BYPASSRLS` 服务角色可以发布向量元数据，但不能消费该队列。旧 `index_build_interval_secs` 键为兼容配置而被接受但已忽略；调度由统一 runner 负责。
 - **分阶段计时**——启动网关时设置 `LAKESOUL_ES_GATEWAY_TIMING=1` 与 `RUST_LOG=lakesoul_es_gateway::timing=info`，即可按请求打印写（`parse`、`upsert`）与检索（`files`、`resolve`、`lease`、`shard_search`、`fetch`、`verify`）各阶段耗时。
 
 ## 排序与聚合

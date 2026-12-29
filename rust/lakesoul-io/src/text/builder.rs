@@ -14,21 +14,26 @@ use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lakesoul_common::IndexKind;
 use lakesoul_text::{
     DEFAULT_WRITER_MEMORY_BUDGET, TextError, TextIndexConfig, TextSplitEntry,
-    TextSplitMode, TextSplitWriter, write_split,
+    TextSplitMode, TextSplitWriter, splits_form_clean_chain,
+    text_mutation_incremental_ready, write_split,
 };
 use object_store::ObjectStore;
 use rootcause::report;
 use tracing::{info, warn};
 
 use crate::Result;
+use crate::index::cache::store_identity;
 use crate::index::commit::ResolvedIndex;
 use crate::index::prefix::shard_index_prefix;
 use crate::index::reader::{read_shard_batches_with_cdc, stream_shard_batches_with_cdc};
-use crate::text::reader::collect_text_documents;
+use crate::text::reader::{collect_pk_ids, collect_text_documents};
+use crate::text::search::{CachedTextShard, open_cached_shard};
+use crate::vector::reader::filter_cdc_delete_rows;
 
 /// Splits produced by a build, for the caller to commit.
 #[derive(Debug, Clone)]
@@ -39,6 +44,13 @@ pub struct TextBuildOutcome {
     /// New splits only: the delta split of an incremental build, or the
     /// replacement splits of a rebuild.
     pub new_splits: Vec<TextSplitEntry>,
+    /// Primary keys whose older indexed copies must be invalidated by the
+    /// commit mutation chain.  For a CDC delta this includes delete tombstones
+    /// and rows whose text is empty; for a non-CDC overlapping delta it is
+    /// every primary key in the delta (a superset of the keys that actually
+    /// exist in earlier splits).  Empty for full rebuilds and append-only
+    /// clean-chain deltas.
+    pub mutation_keys: Vec<u64>,
 }
 
 impl TextBuildOutcome {
@@ -60,6 +72,9 @@ enum StreamingAttempt {
     NotSorted,
 }
 
+/// Ordered documents and all raw primary keys, read in a single pass.
+type ReadDocuments = (Vec<(u64, String)>, Vec<u64>);
+
 /// Builds text index splits from a shard's data files.
 pub struct TextShardIndexBuilder {
     store: Arc<dyn ObjectStore>,
@@ -69,10 +84,15 @@ pub struct TextShardIndexBuilder {
     object_store_options: SecretMap,
     default_fs: Option<String>,
     base: Option<ResolvedIndex>,
-    /// CDC change column. When present, rows are read through the CDC-aware
-    /// merge-on-read path with delete tombstones filtered, and the produced
-    /// split records `cdc_visibility_complete = true`.
+    /// CDC change column.  For a full rebuild rows are read through the
+    /// CDC-aware merge-on-read path with delete tombstones filtered, and the
+    /// produced split records `cdc_visibility_complete = true`.  For a delta
+    /// build the raw events are read with tombstones preserved as mutation
+    /// keys and the split records `cdc_delta = true`.
     cdc_column: Option<String>,
+    /// Set by a maintenance heartbeat when its claim is lost; the build checks
+    /// it between batches so a superseded worker stops instead of publishing.
+    cancelled: Option<Arc<AtomicBool>>,
 }
 
 impl TextShardIndexBuilder {
@@ -93,7 +113,27 @@ impl TextShardIndexBuilder {
             default_fs,
             base: None,
             cdc_column: None,
+            cancelled: None,
         }
+    }
+
+    /// Stop the build promptly when `cancelled` becomes true.
+    pub fn with_cancellation(mut self, cancelled: Arc<AtomicBool>) -> Self {
+        self.cancelled = Some(cancelled);
+        self
+    }
+
+    fn ensure_not_cancelled(&self) -> Result<()> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(Ordering::SeqCst))
+        {
+            return Err(report!(
+                "text index build cancelled: the maintenance claim lease was lost"
+            ));
+        }
+        Ok(())
     }
 
     /// Run an incremental build on top of the resolved base commit.
@@ -102,11 +142,12 @@ impl TextShardIndexBuilder {
         self
     }
 
-    /// Build from CDC-visible rows: filter delete tombstones after
-    /// merge-on-read and mark the split as CDC visibility complete.
-    ///
-    /// This requires a full shard rebuild over the complete active file set.
-    /// Combining it with [`Self::with_base`] is rejected by [`Self::build`].
+    /// Enable CDC semantics.  Without [`Self::with_base`] this builds a full
+    /// CDC-visible snapshot over the complete active file set and marks the
+    /// split `cdc_visibility_complete`.  With [`Self::with_base`] this reads
+    /// raw CDC delta events, returns every touched primary key as a mutation
+    /// key and marks the new split `cdc_delta`; stale copies in earlier splits
+    /// are hidden by the commit mutation chain.
     pub fn with_cdc_column(mut self, cdc_column: impl Into<String>) -> Self {
         let column = cdc_column.into();
         let column = column.trim();
@@ -139,15 +180,9 @@ impl TextShardIndexBuilder {
     }
 
     async fn build_impl(self) -> Result<TextBuildOutcome> {
-        // CDC proof is only valid for a full rebuild over the complete active
-        // file set. A delta build on top of an existing commit cannot retract
-        // old versions or delete tombstones, so reject the combination here
-        // instead of relying on every caller to choose the right commit mode.
+        self.ensure_not_cancelled()?;
         if self.base.is_some() && self.cdc_column.is_some() {
-            return Err(report!(
-                "CDC text index builds must be full shard rebuilds: \
-                 with_base cannot be combined with with_cdc_column"
-            ));
+            return self.build_cdc_delta().await;
         }
         let index_prefix = self.index_prefix();
         let header = serde_json::to_vec(&self.config).map_err(|error| {
@@ -160,7 +195,73 @@ impl TextShardIndexBuilder {
             files = self.file_paths.len(),
             "building text index split"
         );
-        let mut split = match self.build_sorted_streaming(&index_prefix).await? {
+        // The index-only fast path trusts a multi-split commit only when every
+        // split carries the append-only proof.  A rebuild can establish it by
+        // itself (strictly increasing, unique current rows from merge-on-read).
+        // A delta can only extend it when the previous chain is clean and the
+        // new files do not touch any key already in the earlier splits.  CDC
+        // full rebuilds never qualify (deletes and old versions are not
+        // retractable by appending a split), and CDC deltas take
+        // `build_cdc_delta`, which relies on the mutation chain instead.
+        let cdc_mode = self.cdc_column.is_some();
+        let mut clean_chain = !cdc_mode
+            && match &self.base {
+                None => true,
+                Some(base) => base
+                    .segments_as::<TextSplitEntry>()
+                    .is_ok_and(|splits| splits_form_clean_chain(&splits)),
+            };
+        // A non-CDC overlapping delta may start or extend a mutation chain
+        // only when the base commit is dead-document-free (a clean chain or a
+        // single trusted snapshot) or already carries a valid mutation chain.
+        // Appending mutation keys to a legacy overlapping chain without a
+        // sidecar would let the new proof trust those older stale documents.
+        let base_allows_mutation = match &self.base {
+            Some(base) => match base.segments_as::<TextSplitEntry>() {
+                Ok(splits) if base.mutation_head.is_some() => {
+                    let covered: Vec<String> = splits
+                        .iter()
+                        .flat_map(|split| split.data_files.iter().cloned())
+                        .collect();
+                    text_mutation_incremental_ready(
+                        &splits,
+                        &covered,
+                        None,
+                        base.mutation_head.as_deref(),
+                        base.mutation_records,
+                        base.version,
+                    )
+                }
+                Ok(splits) => splits_form_clean_chain(&splits) || splits.len() == 1,
+                Err(_) => false,
+            },
+            _ => false,
+        };
+        let mut base_membership: Option<Arc<CachedTextShard>> = None;
+        if clean_chain && let Some(base) = &self.base {
+            let identity = store_identity(&self.store, Some(&self.object_store_options));
+            match open_cached_shard(&identity, &self.store, base).await {
+                Ok(shard) => base_membership = Some(shard),
+                Err(error) => {
+                    warn!(
+                        index_prefix = %base.index_prefix,
+                        "cannot open base text shard to verify an append-only delta; \
+                         keeping the clean-chain proof off: {error}"
+                    );
+                    clean_chain = false;
+                }
+            }
+        }
+        let mut delta_keys: Vec<u64> = Vec::new();
+        let mut split = match self
+            .build_sorted_streaming(
+                &index_prefix,
+                base_membership.as_deref(),
+                &mut clean_chain,
+                &mut delta_keys,
+            )
+            .await?
+        {
             StreamingAttempt::Built(split) => split,
             StreamingAttempt::Empty => {
                 match self.build_empty_split(&index_prefix).await? {
@@ -170,17 +271,24 @@ impl TextShardIndexBuilder {
                             index_prefix,
                             header,
                             new_splits: Vec::new(),
+                            mutation_keys: Vec::new(),
                         });
                     }
                 }
             }
             StreamingAttempt::NotSorted => {
+                // The general upsert build does not prove that earlier splits
+                // hold no overlapping keys.
+                self.ensure_not_cancelled()?;
+                clean_chain = false;
                 warn!(
                     index_prefix,
                     "text index input is not strictly ordered by primary key; \
                      falling back to the upsert build path"
                 );
-                let documents = self.read_documents().await?;
+                let (documents, documents_keys) = self.read_documents().await?;
+                self.ensure_not_cancelled()?;
+                delta_keys = documents_keys;
                 if documents.is_empty() {
                     match self.build_empty_split(&index_prefix).await? {
                         Some(split) => split,
@@ -189,6 +297,7 @@ impl TextShardIndexBuilder {
                                 index_prefix,
                                 header,
                                 new_splits: Vec::new(),
+                                mutation_keys: Vec::new(),
                             });
                         }
                     }
@@ -209,38 +318,160 @@ impl TextShardIndexBuilder {
                 }
             }
         };
+        // A non-CDC delta that failed the clean-chain proof (an existing key
+        // was touched, the input was unordered, or the previous chain was
+        // already mutation-backed) publishes mutation keys for every primary
+        // key in the delta, including rows whose text became empty and
+        // therefore produced no document.  The commit records those keys in
+        // the mutation chain, and the query collector hides older copies
+        // before top-k, mirroring the CDC path for plain upsert tables.
+        // Every primary key of a non-CDC delta was collected during the
+        // single streaming read above (including rows whose text is empty),
+        // so no second reader pass is needed to build the mutation chain.
+        let mutation_keys =
+            if !cdc_mode && self.base.is_some() && !clean_chain && base_allows_mutation {
+                delta_keys
+            } else {
+                Vec::new()
+            };
         // Coverage bookkeeping: the split indexes exactly these data files.
         split.data_files = self.file_paths.clone();
         split.cdc_visibility_complete = self.cdc_column.is_some();
+        split.cdc_delta = false;
         split.cdc_change_column = self.cdc_column.clone();
+        split.clean_chain = clean_chain;
         info!(
             index_prefix,
             docs = split.num_docs,
             bytes = split.file_size,
+            mutation_keys = mutation_keys.len(),
             "text index split built"
         );
         Ok(TextBuildOutcome {
             index_prefix,
             header,
             new_splits: vec![split],
+            mutation_keys,
         })
     }
 
-    /// Publish an empty split for a CDC full rebuild whose visible rows have
-    /// no indexable text.
+    /// Build a CDC delta split from raw events and collect every touched key.
     ///
-    /// The split still records the complete active file set and the CDC proof
-    /// identity, so exact-cover checks stop treating the shard as pending and
-    /// the fast path can answer with an empty result. Without this, an
-    /// all-delete shard has no split to cover its active tombstone files and
-    /// deferred maintenance would rebuild it on every cycle. Non-CDC builds
-    /// keep the historical "no split for no documents" behaviour, which their
-    /// delta/compaction accounting operates on.
+    /// Raw events (including delete tombstones) are read with merge-on-read
+    /// applied.  Every non-null primary key becomes a mutation key, so old
+    /// copies of deleted, updated, or emptied rows are masked across all
+    /// earlier splits.  Documents are built only from rows that survive CDC
+    /// delete filtering.  Delete-only or empty-text deltas still publish an
+    /// empty split so the commit's file coverage stays exact.
+    async fn build_cdc_delta(self) -> Result<TextBuildOutcome> {
+        self.ensure_not_cancelled()?;
+        let index_prefix = self.index_prefix();
+        let header = serde_json::to_vec(&self.config).map_err(|error| {
+            report!("failed to serialize text index config: {}", error)
+        })?;
+        let cdc_column = self
+            .cdc_column
+            .clone()
+            .ok_or_else(|| report!("CDC text delta build requires a change column"))?;
+        info!(
+            index_prefix,
+            column = %self.config.column_name,
+            files = self.file_paths.len(),
+            "building CDC delta text index split"
+        );
+        // Stream CDC batches instead of materialising the entire delta.  The
+        // mutation key set and documents still accumulate for the split, but
+        // the reader's merge-on-read batches no longer do.
+        let mut stream = Box::pin(stream_shard_batches_with_cdc(
+            self.file_paths.clone(),
+            vec![self.pk_column.clone()],
+            vec![self.config.column_name.clone()],
+            self.object_store_options.clone().into(),
+            self.default_fs.clone(),
+            Some(cdc_column.clone()),
+            false,
+        ));
+        let mut mutation_keys = std::collections::BTreeSet::new();
+        let mut documents: Vec<(u64, String)> = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            self.ensure_not_cancelled()?;
+            // Source keys come from every source row (delete tombstones
+            // included) so they mask older indexed copies.
+            mutation_keys.extend(collect_pk_ids(&batch, &self.pk_column).map_err(
+                |error| report!("failed to extract CDC delta primary keys: {error}"),
+            )?);
+            let visible = filter_cdc_delete_rows(&batch, &cdc_column)?;
+            documents.extend(collect_text_documents(
+                &visible,
+                &self.pk_column,
+                &self.config.column_name,
+            )?);
+        }
+        let mut split = if documents.is_empty() {
+            match self.build_empty_split(&index_prefix).await? {
+                Some(split) => split,
+                None => {
+                    return Ok(TextBuildOutcome {
+                        index_prefix,
+                        header,
+                        new_splits: Vec::new(),
+                        mutation_keys: mutation_keys.into_iter().collect(),
+                    });
+                }
+            }
+        } else {
+            write_split(
+                &self.store,
+                &index_prefix,
+                &self.config,
+                &documents,
+                DEFAULT_WRITER_MEMORY_BUDGET,
+            )
+            .await
+            .map_err(|error| {
+                report!(
+                    "failed to write CDC delta text index split at '{index_prefix}': {error}"
+                )
+            })?
+        };
+        split.data_files = self.file_paths.clone();
+        split.cdc_visibility_complete = false;
+        split.cdc_delta = true;
+        split.cdc_change_column = Some(cdc_column);
+        split.clean_chain = false;
+        info!(
+            index_prefix,
+            docs = split.num_docs,
+            bytes = split.file_size,
+            mutation_keys = mutation_keys.len(),
+            "CDC delta text index split built"
+        );
+        Ok(TextBuildOutcome {
+            index_prefix,
+            header,
+            new_splits: vec![split],
+            mutation_keys: mutation_keys.into_iter().collect(),
+        })
+    }
+
+    /// Publish an empty split for a build whose visible rows have no
+    /// indexable text.
+    ///
+    /// The split still records the complete active file set, so exact-cover
+    /// checks stop treating the shard as pending and the fast path can answer
+    /// with an empty result.  This applies to CDC snapshots/deltas and to
+    /// non-CDC append-only deltas or full rebuilds: without a split, an
+    /// all-empty-text write would leave the target permanently pending even
+    /// though no documents can ever be indexed.  A CDC delta's raw keys are
+    /// recorded in the mutation chain separately, so its empty split only has
+    /// to keep file coverage exact.
     async fn build_empty_split(
         &self,
         index_prefix: &str,
     ) -> Result<Option<TextSplitEntry>> {
-        if self.cdc_column.is_none() || self.file_paths.is_empty() {
+        self.ensure_not_cancelled()?;
+        if self.file_paths.is_empty() {
             return Ok(None);
         }
         let writer = TextSplitWriter::new(
@@ -254,7 +485,7 @@ impl TextShardIndexBuilder {
             .await
             .map_err(|error| {
                 report!(
-                    "failed to finish empty CDC text index split at '{index_prefix}': {error}"
+                    "failed to finish empty text index split at '{index_prefix}': {error}"
                 )
             })?;
         Ok(Some(split))
@@ -272,13 +503,20 @@ impl TextShardIndexBuilder {
     async fn build_sorted_streaming(
         &self,
         index_prefix: &str,
+        base_membership: Option<&CachedTextShard>,
+        clean_chain: &mut bool,
+        mutation_keys: &mut Vec<u64>,
     ) -> Result<StreamingAttempt> {
+        self.ensure_not_cancelled()?;
+        let trace_build = std::env::var_os("LAKESOUL_TEXT_BUILD_TRACE").is_some();
+        let t_writer = std::time::Instant::now();
         let mut writer = TextSplitWriter::new(
             &self.config,
             DEFAULT_WRITER_MEMORY_BUDGET,
             TextSplitMode::StrictlyIncreasing,
         )
         .map_err(|error| report!("failed to create text split writer: {error}"))?;
+        let writer_new_ms = t_writer.elapsed().as_secs_f64() * 1000.0;
         let cdc_column = self.cdc_column.clone();
         let filter_deletes = cdc_column.is_some();
         let mut stream = Box::pin(stream_shard_batches_with_cdc(
@@ -290,8 +528,66 @@ impl TextShardIndexBuilder {
             cdc_column,
             filter_deletes,
         ));
+        let mut last_clean_id: Option<u64> = None;
+        let t_loop = std::time::Instant::now();
+        let mut first_batch_ms = 0.0;
+        let mut first_batch = true;
+        let mut add_ms = 0.0;
+        let mut batches = 0usize;
+        // A non-CDC delta on top of an existing commit may start or extend a
+        // mutation chain; collect every source primary key (empty text
+        // included) in the same pass so the builder never reads the delta
+        // twice.  Rebuilds have no base and need no mutation keys.
+        let collect_mutation_keys = self.cdc_column.is_none() && self.base.is_some();
         while let Some(batch) = stream.next().await {
+            self.ensure_not_cancelled()?;
             let batch = batch?;
+            if first_batch {
+                first_batch_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
+                first_batch = false;
+            }
+            batches += 1;
+            let t_add = std::time::Instant::now();
+            if *clean_chain || collect_mutation_keys {
+                // Check every PK, including rows whose text is empty/skipped:
+                // such a row can still make an older split's document stale.
+                let row_ids =
+                    collect_pk_ids(&batch, &self.pk_column).map_err(|error| {
+                        report!("failed to extract text primary keys: {error}")
+                    })?;
+                if collect_mutation_keys {
+                    mutation_keys.extend(row_ids.iter().copied());
+                }
+                for id in &row_ids {
+                    if let Some(previous) = last_clean_id
+                        && *id <= previous
+                    {
+                        *clean_chain = false;
+                        break;
+                    }
+                    last_clean_id = Some(*id);
+                }
+                if *clean_chain && let Some(base) = base_membership {
+                    for prepared in &base.prepared {
+                        match prepared.contains_any_ids(&row_ids) {
+                            Ok(true) => {
+                                *clean_chain = false;
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                warn!(
+                                    index_prefix,
+                                    "cannot verify append-only delta membership; \
+                                     keeping the clean-chain proof off: {error}"
+                                );
+                                *clean_chain = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let documents =
                 collect_text_documents(&batch, &self.pk_column, &self.config.column_name)
                     .map_err(|error| {
@@ -310,26 +606,64 @@ impl TextShardIndexBuilder {
                     }
                 }
             }
+            add_ms += t_add.elapsed().as_secs_f64() * 1000.0;
         }
+        let loop_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
         if writer.num_documents() == 0 {
+            if trace_build {
+                eprintln!(
+                    "builder_stream prefix={} files={} batches={} writer_new_ms={:.3} first_batch_ms={:.3} loop_ms={:.3} add_ms={:.3} docs=0",
+                    index_prefix,
+                    self.file_paths.len(),
+                    batches,
+                    writer_new_ms,
+                    first_batch_ms,
+                    loop_ms,
+                    add_ms
+                );
+            }
             return Ok(StreamingAttempt::Empty);
         }
+        self.ensure_not_cancelled()?;
+        let t_finish = std::time::Instant::now();
         let split = writer
             .finish(&self.store, index_prefix)
             .await
             .map_err(|error| {
                 report!("failed to finish text index split at '{index_prefix}': {error}")
             })?;
+        if trace_build {
+            eprintln!(
+                "builder_stream prefix={} files={} batches={} writer_new_ms={:.3} first_batch_ms={:.3} loop_ms={:.3} add_ms={:.3} finish_ms={:.3} docs={} bytes={}",
+                index_prefix,
+                self.file_paths.len(),
+                batches,
+                writer_new_ms,
+                first_batch_ms,
+                loop_ms,
+                add_ms,
+                t_finish.elapsed().as_secs_f64() * 1000.0,
+                split.num_docs,
+                split.file_size
+            );
+        }
         Ok(StreamingAttempt::Built(split))
     }
 
-    fn read_documents<'a>(&'a self) -> LocalBoxFuture<'a, Result<Vec<(u64, String)>>> {
-        let future: LocalBoxFuture<'a, Result<Vec<(u64, String)>>> =
+    /// Read every document and every raw primary key in one pass.
+    ///
+    /// Only the unordered fallback path uses this.  The streamed ordered path
+    /// collects the same keys while building documents, so an overlapping
+    /// non-CDC delta never reads its data files twice.  Keys include rows
+    /// whose text is empty or skipped: such a row can still make an older
+    /// split's document stale.
+    fn read_documents<'a>(&'a self) -> LocalBoxFuture<'a, Result<ReadDocuments>> {
+        let future: LocalBoxFuture<'a, Result<ReadDocuments>> =
             Box::pin(Self::read_documents_impl(self));
         future
     }
 
-    async fn read_documents_impl(&self) -> Result<Vec<(u64, String)>> {
+    async fn read_documents_impl(&self) -> Result<ReadDocuments> {
         let cdc_column = self.cdc_column.clone();
         let filter_deletes = cdc_column.is_some();
         let batches = read_shard_batches_with_cdc(
@@ -344,13 +678,15 @@ impl TextShardIndexBuilder {
         .await?;
 
         let mut documents = Vec::new();
+        let mut keys = Vec::new();
         for batch in &batches {
+            keys.extend(collect_pk_ids(batch, &self.pk_column)?);
             documents.extend(collect_text_documents(
                 batch,
                 &self.pk_column,
                 &self.config.column_name,
             )?);
         }
-        Ok(documents)
+        Ok((documents, keys))
     }
 }

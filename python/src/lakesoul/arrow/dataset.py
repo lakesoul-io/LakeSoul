@@ -106,13 +106,16 @@ class Dataset(ds.Dataset):
         file_urls = []
         pks = []
         partition_infos = []
+        file_exist_cols = {}
         for scan_part in filtered_scan_partitions:
             file_urls.append(scan_part.files)
             pks.append(scan_part.primary_keys)
             partition_infos.append(scan_part.partition_info)
+            file_exist_cols.update(scan_part.file_exist_cols)
         self._file_urls = file_urls
         self._pks = pks
         self._partition_infos = partition_infos
+        self._file_exist_cols = file_exist_cols
         self._filter = scan_config.filter
 
     def count_rows(
@@ -156,6 +159,11 @@ class Dataset(ds.Dataset):
                 oss_conf,
                 self._partition_schema,
                 filter if filter is not None else self._filter,
+                file_exist_cols={
+                    url: self._file_exist_cols[url]
+                    for url in urls
+                    if url in self._file_exist_cols
+                },
             )
 
     def head(
@@ -332,6 +340,9 @@ class Dataset(ds.Dataset):
     def partition_infos(self) -> list[list[tuple[str, str]]]:
         return self._partition_infos
 
+    def file_exist_cols(self) -> dict[str, tuple[str, ...]]:
+        return self._file_exist_cols
+
     def partitions(self) -> dict[str, str]:
         return self._partitions
 
@@ -452,6 +463,7 @@ class Fragment(ds.Fragment):
         oss_conf: list[tuple[str, str]],
         partition_schema: pa.Schema | None,
         filter: ds.Expression | None,
+        file_exist_cols: Mapping[str, tuple[str, ...]] | None = None,
     ) -> None:
         self._batch_size = batch_size
         self._thread_count = thread_count
@@ -464,6 +476,7 @@ class Fragment(ds.Fragment):
             pa.schema(partition_schema) if partition_schema is not None else None
         )  # copy
         self._filter = filter
+        self._file_exist_cols = dict(file_exist_cols or {})
 
     @property
     def partition_expression(self) -> ds.Expression:
@@ -630,6 +643,9 @@ class Fragment(ds.Fragment):
     def primary_keys(self) -> list[str]:
         return self._pks
 
+    def file_exist_cols(self) -> dict[str, tuple[str, ...]]:
+        return self._file_exist_cols
+
     def partitions(self) -> list[tuple[str, str]]:
         return self._partitions
 
@@ -728,6 +744,7 @@ class Scanner(ds.Scanner):
         oss_conf: list[tuple[str, str]],
         partiion_schema: pa.Schema | None,
         filter: bytes | None,
+        file_exist_cols: Mapping[str, tuple[str, ...]] | None = None,
     ) -> None:
         self._batch_size = batch_size
         self._thread_count = thread_count
@@ -738,6 +755,7 @@ class Scanner(ds.Scanner):
         self._partition_infos = copy.deepcopy(partition_infos)
         self._oss_conf = oss_conf
         self._filter = filter
+        self._file_exist_cols = dict(file_exist_cols or {})
 
     def count_rows(self) -> int:
         return self.to_table().num_rows
@@ -797,6 +815,7 @@ class Scanner(ds.Scanner):
             list(dataset.oss_conf().items()),
             dataset.partition_schema(),
             filter,
+            dataset.file_exist_cols(),
         )
         scanner._reader_options = getattr(dataset, "_reader_options", {})
         _apply_readahead_options(scanner, batch_readahead, fragment_readahead)
@@ -842,6 +861,7 @@ class Scanner(ds.Scanner):
             fragment.oss_conf(),
             fragment.partition_schema(),
             filter,
+            fragment.file_exist_cols(),
         )
         _apply_readahead_options(scanner, batch_readahead, fragment_readahead)
         return scanner
@@ -886,6 +906,7 @@ class Scanner(ds.Scanner):
             list(opts.items())
             if (opts := getattr(self, "_reader_options", {}))
             else None,
+            self._file_exist_cols or None,
         )
 
     def to_table(self) -> pa.Table:

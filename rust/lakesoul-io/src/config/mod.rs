@@ -319,6 +319,20 @@ impl LakeSoulIOConfig {
         &self.options
     }
 
+    /// Return a copy with one runtime option added, without exposing a new
+    /// user-facing setting.  The SQL text executor uses this to hand the
+    /// cross-shard BM25 statistics to the per-bucket readers it launches.
+    pub fn with_runtime_option(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let mut options = self.options.into_inner();
+        options.insert(key.into(), value.into());
+        self.options = SecretMap::from_map(options);
+        self
+    }
+
     /// Returns the merge operators of the primary-key columns.
     ///
     /// The merge kernel reads them when it combines versions of one key; a
@@ -1063,6 +1077,18 @@ impl LakeSoulIOConfigBuilder {
 }
 
 impl LakeSoulIOConfig {
+    /// Whether any user filter expression was configured on this reader.
+    ///
+    /// Used by the text index-only fast path to decide, before schema
+    /// resolution, whether it may skip the generic reader setup.  It only
+    /// inspects the raw containers; it does not parse or consume them.
+    pub fn has_filter_exprs(&self) -> bool {
+        !self.filter_strs.is_empty()
+            || !self.filters.is_empty()
+            || !self.filter_protos.is_empty()
+            || !self.filter_buf.is_empty()
+    }
+
     /// Get filter in datafusion logical expr
     ///
     /// This will consume all filters

@@ -30,8 +30,9 @@ pub struct ResolvedIndex {
     ///
     /// The catalog stores the same JSON in `index_commit.segments`.
     pub segments: serde_json::Value,
-    /// Head object of the vector index mutation chain (`None` for text
-    /// indexes and for vector commits without mutations).
+    /// Head object of the commit's mutation chain (`None` for commits without
+    /// mutations).  Vector and CDC text indexes share the same sidecar layout
+    /// and chain semantics; text keys are canonical big-endian primary keys.
     pub mutation_head: Option<String>,
     /// Number of records in the mutation chain.
     pub mutation_records: u32,

@@ -96,36 +96,52 @@ PGPASSWORD=lakesoul_test psql -h localhost -p 5432 -U lakesoul_test \
 
 Text and vector indexes share the `index_shard` / `index_commit` ledger in
 `public`. The RBAC script keeps the tenant `SELECT/INSERT/UPDATE/DELETE` grants
-on those tables: a tenant maintains the text index of its own tables in its own
-session, including the ledger ID sequences. Vector-kind rows (`kind = 'vector'`)
-are service-owned by restrictive row-level security policies: tenant
-`INSERT`/`UPDATE` of vector shards or commits is rejected, while `DELETE` stays
-allowed so dropping a table or index can remove the caller's own ledger rows.
-Tenants can still read the ledger and `index_source_snapshot` proofs, so vector
-search keeps using the verified index fast path.
+on those tables, and tenants may write text-kind ledger rows. Vector-kind rows
+(`kind = 'vector'`) are service-owned by restrictive row-level security
+policies: tenant `INSERT`/`UPDATE` of vector shards or commits is rejected,
+while `DELETE` stays allowed so dropping a table or index can remove the
+caller's own ledger rows. Tenants can still read the ledger and
+`index_source_snapshot` proofs, so vector search keeps using the verified index
+fast path.
+
+Automatic text maintenance, however, uses the owner-only
+`public.text_maintenance_queue`. The queue is revoked from `PUBLIC` and from
+`base_super_admin_role`, `base_admin_role` and `base_user_role`, so the
+metadata table owner (or an equivalent owner role) must run the unified
+`lakesoul index_maintenance` worker for text catch-up. The V4000001 migration
+transfers queue ownership to the metadata table owner. `base_super_admin_role`
+has `BYPASSRLS` for vector maintenance but cannot read or write the text queue.
 
 Vector index publication therefore runs as the metadata table owner or a
 `BYPASSRLS` service role, for example a role that holds
 `base_super_admin_role`:
 
-- `lakesoul index_maintenance` (daemon or `--once`);
+- `lakesoul index_maintenance` (daemon or `--once`), which also runs text
+  catch-up when invoked by the queue owner;
 - explicit `table.rebuild_vector_index()`;
 - automatic vector-object GC and other derived-layout maintenance.
 
-A tenant session that tries to publish vector metadata receives an explicit
+Explicit `table.build_text_index()` still runs in the caller's tenant session
+and maintains text ledger rows, which tenants may write; it is separate from
+the automatic owner-only queue. A tenant session that tries to publish vector
+metadata receives an explicit
 `vector maintenance requires the metadata owner or a BYPASSRLS service role`
-error; normal writes are unaffected because they commit data only and the
-worker publishes the index asynchronously. Automatic GC and maintenance-queue
-work stay with the service-role worker; a tenant session cannot claim or reclaim
-vector metadata.
+error; normal writes are unaffected because they commit data only and all
+automatic text and vector index maintenance is deferred to the unified worker.
+Automatic GC and maintenance-queue work stay with the metadata owner;
+vector-only work may use a `BYPASSRLS` service role. A tenant session cannot
+claim or reclaim vector metadata or the text maintenance queue.
 
 These policies only control index control-plane metadata. Data files, commits,
 snapshots, MOR/CDC and time travel are unchanged.
 
 Existing RBAC deployments must re-run `script/meta_rbac_init.sql` after
-upgrading to install the kind-scoped policies and the ledger sequence grants.
-The runtime guard fails closed with an "apply the current RBAC script" error
-when tenant ledger writes exist but those policies are missing.
+upgrading to install the kind-scoped policies and the ledger sequence grants,
+and must ensure the V4000001 migration has transferred
+`public.text_maintenance_queue` ownership to the metadata table owner so that
+owner can run the unified worker. The runtime guard fails closed with an
+"apply the current RBAC script" error when tenant ledger writes exist but those
+policies are missing.
 
 ## Create a workspace
 

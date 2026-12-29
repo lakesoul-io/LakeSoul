@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,7 +38,6 @@ use datafusion::{execution::context::SessionState, logical_expr::Expr};
 use datafusion_datasource::file_sink_config::FileOutputMode;
 use futures::StreamExt;
 use futures::TryStreamExt;
-use futures::stream::FuturesUnordered;
 
 use lakesoul_io::config::{
     DEFAULT_VECTOR_DATA_BLOCK_TARGET_BYTES, DEFAULT_VECTOR_ROW_BLOCK_SIZE,
@@ -1380,21 +1378,19 @@ impl LakeSoulTableProvider {
             .or_else(|| cmd.options.get("append_only"))
             .cloned();
 
-        // Secondary index maintenance mode. `deferred` makes writes commit
-        // data only; the background runner builds the pending shards.
+        // Secondary index maintenance is deferred-only: writes commit data
+        // and the background runner builds pending text/vector shards.
+        // `off` opts a table out; the default is deferred.
         let index_maintenance = cmd
             .options
             .get("format.index_maintenance")
             .or_else(|| cmd.options.get("index_maintenance"))
-            .cloned();
+            .map(|value| value.to_ascii_lowercase());
         if let Some(value) = &index_maintenance
-            && !matches!(
-                value.to_ascii_lowercase().as_str(),
-                "inline" | "deferred" | "off"
-            )
+            && !matches!(value.as_str(), "deferred" | "off")
         {
             return Err(report!(
-                "invalid index_maintenance option '{value}': expects inline, deferred or off"
+                "invalid index_maintenance option '{value}': expects deferred or off"
             ));
         }
         // Vector background maintenance is the default whenever a vector index
@@ -1794,139 +1790,6 @@ impl LakeSoulTableProvider {
         &self.options().table_partition_cols
     }
 
-    /// Lists the work units that survive `partition_filters`.
-    ///
-    /// The caller hands in predicates that classify as
-    /// [`FilterRole::partition_pruning`]: they are evaluated on the partition
-    /// values, so a work unit whose values cannot match is left out before
-    /// any file is opened. Row-level pushdown is a separate decision
-    /// ([`ClassifiedFilters::pre_merge_pushdown`]); a predicate reaching this
-    /// function is not thereby allowed below the merge.
-    #[instrument(
-        name = "list_files_for_scan",
-        level = "info",
-        skip_all,
-        fields(
-            table_id = %self.table_id(),
-            table_name = %self._table_name(),
-            partition_filter_count = partition_filters.len(),
-            limit = ?_limit,
-        )
-    )]
-    pub(crate) async fn list_files_for_scan<'a>(
-        &'a self,
-        ctx: &'a SessionState,
-        partition_filters: &'a [Expr],
-        _limit: Option<usize>,
-    ) -> Result<(Vec<Vec<PartitionedFile>>, Statistics)> {
-        let store = if let Some(url) = self.table_paths().first() {
-            ctx.runtime_env()
-                .object_store(url)
-                .attach(format!("{:?}", ctx.runtime_env().object_store_registry))?
-        } else {
-            debug!("table has no listing path; returning an empty file set");
-            return Ok((vec![], Statistics::new_unknown(&self.file_schema())));
-        };
-
-        let snapshot = match &self.read_snapshot {
-            Some(_) => Some(self.read_partition_info().await.map_err(|error| {
-                report!(error).attach(self.table_info().table_name.clone())
-            })?),
-            None => self.scan_snapshot(ctx).map_err(|error| {
-                report!(error).attach(self.table_info().table_name.clone())
-            })?,
-        };
-        let client = if snapshot.is_some() {
-            Arc::new(self.client.primary_only().await)
-        } else {
-            self.client()
-        };
-        let all_partition_info = match snapshot {
-            Some(partitions) => (*partitions).clone(),
-            None => self
-                .client
-                .get_all_partition_info(self.table_id())
-                .await
-                .map_err(|e| report!(e).attach(self.table_info().table_name.clone()))?,
-        };
-        let total_partition_count = all_partition_info.len();
-        let prune_partition_info = prune_partitions(
-            all_partition_info,
-            partition_filters,
-            self.table_partition_cols(),
-        )
-        .await
-        .map_err(|report| report.attach(self.table_info().table_name.clone()))?;
-        let selected_partition_count = prune_partition_info.len();
-        debug!(
-            total_partition_count,
-            selected_partition_count,
-            pruned_partition_count =
-                total_partition_count.saturating_sub(selected_partition_count),
-            "partition pruning completed"
-        );
-
-        let mut futures = FuturesUnordered::new();
-        for partition in prune_partition_info {
-            futures.push(listing_partition_info(
-                partition,
-                store.as_ref(),
-                client.clone(),
-            ))
-        }
-
-        let mut file_groups = Vec::new();
-
-        while let Some((partition, object_metas)) = futures.next().await.transpose()? {
-            let cols = self.table_partition_cols().iter().map(|x| x.0.as_str());
-            let parsed =
-                parse_partitions_for_partition_desc(&partition.partition_desc, cols);
-
-            let partition_values = parsed
-                .into_iter()
-                .flatten()
-                .zip(self.table_partition_cols())
-                .map(|(parsed, (_, datatype))| {
-                    lakesoul_io::helpers::into_scalar_value(parsed, datatype).map_err(
-                        |error| {
-                            DataFusionError::Execution(format!(
-                                "partition value {parsed:?}: {error}"
-                            ))
-                        },
-                    )
-                })
-                .collect::<Result<Vec<_>, DataFusionError>>()?;
-
-            let files = object_metas
-                .into_iter()
-                .map(|object_meta| {
-                    PartitionedFile::new_from_meta(object_meta)
-                        .with_partition_values(partition_values.clone())
-                })
-                .collect::<Vec<_>>();
-            file_groups.push(files)
-        }
-        let file_count = file_groups.iter().map(Vec::len).sum::<usize>();
-        debug!(
-            listed_partition_count = file_groups.len(),
-            file_count, "object metadata listing completed"
-        );
-
-        Ok((file_groups, Statistics::new_unknown(self.schema().deref())))
-    }
-
-    /// Build the vector-index candidate scan for a marker request.
-    ///
-    /// Returns `Ok(None)` when the request cannot be served — no primary
-    /// key, no `vector_index_columns` table property declaring the searched
-    /// column, an unsupported metric, a non-vector column, or an empty
-    /// scan — in which case the caller runs the regular full scan instead.
-    /// List the files of the current snapshot for the vector scan path.
-    ///
-    /// Same result as [`Self::list_files_for_scan`], but the file list of each
-    /// partition version is cached: the version is immutable once published,
-    /// so a warm vector query only pays the (cheap) partition-info query
-    /// instead of re-issuing the data-file query and one HEAD per file.
     /// Object metas for one partition's data files from the metadata client.
     ///
     /// The vector scan only needs `(location, size)`; the generic listing path
@@ -1980,6 +1843,137 @@ impl LakeSoulTableProvider {
         Ok(Some(metas))
     }
 
+    /// List the current snapshot's data files for a text-index query without
+    /// issuing one object-store `HEAD` per file.
+    ///
+    /// The generic listing path learns each file's size with a `HEAD`; an
+    /// index-backed text query only needs file
+    /// identities to prove index coverage and, for an unindexed tail, to read
+    /// those tail rows.  The catalog already records each file's size and
+    /// modification time, so build the descriptors from metadata and fall
+    /// back to `HEAD` only for legacy rows with no recorded size.  This keeps
+    /// text query setup proportional to metadata volume instead of object
+    /// store round trips, with no cross-query file-list cache.
+    async fn list_files_for_text_scan<'a>(
+        &'a self,
+        ctx: &'a SessionState,
+        partition_filters: &'a [Expr],
+    ) -> Result<Vec<Vec<PartitionedFile>>> {
+        let Some(url) = self.table_paths().first() else {
+            debug!("table has no listing path; returning an empty file set");
+            return Ok(Vec::new());
+        };
+        let store = ctx
+            .runtime_env()
+            .object_store(url)
+            .attach(format!("{:?}", ctx.runtime_env().object_store_registry))?;
+
+        let snapshot = match &self.read_snapshot {
+            Some(_) => Some(self.read_partition_info().await.map_err(|error| {
+                report!(error).attach(self.table_info().table_name.clone())
+            })?),
+            None => self.scan_snapshot(ctx).map_err(|error| {
+                report!(error).attach(self.table_info().table_name.clone())
+            })?,
+        };
+        let client = if snapshot.is_some() {
+            Arc::new(self.client.primary_only().await)
+        } else {
+            self.client()
+        };
+        // A pinned/fixed view resolves its file list from a snapshot, not the
+        // latest catalog: keep the original HEAD-backed listing there so the
+        // pinned file set is identical to the generic scanner's.  Latest
+        // reads use catalog-recorded sizes and never HEAD data files.
+        let metadata_listing = snapshot.is_none();
+        let all_partition_info = match snapshot {
+            Some(partitions) => (*partitions).clone(),
+            None => self
+                .client
+                .get_all_partition_info(self.table_id())
+                .await
+                .map_err(|e| report!(e).attach(self.table_info().table_name.clone()))?,
+        };
+        let prune_partition_info = prune_partitions(
+            all_partition_info,
+            partition_filters,
+            self.table_partition_cols(),
+        )
+        .await
+        .map_err(|report| report.attach(self.table_info().table_name.clone()))?;
+
+        // List partitions concurrently, as the generic scanner does, so a
+        // partitioned text table does not pay one metadata round trip per
+        // partition in series.  `join_all` keeps the partition order stable.
+        let listings = prune_partition_info.into_iter().map(|partition| {
+            let store = store.clone();
+            let client = client.clone();
+            async move {
+                let object_metas = match if metadata_listing {
+                    self.vector_scan_file_metas(&partition).await?
+                } else {
+                    None
+                } {
+                    Some(object_metas) => object_metas,
+                    None => {
+                        let (returned, object_metas) = listing_partition_info(
+                            partition.clone(),
+                            store.as_ref(),
+                            client,
+                        )
+                        .await
+                        .map_err(|report| {
+                            report.attach(self.table_info().table_name.clone())
+                        })?;
+                        debug_assert_eq!(
+                            returned.partition_desc,
+                            partition.partition_desc
+                        );
+                        object_metas
+                    }
+                };
+                Ok::<_, rootcause::Report>((partition, object_metas))
+            }
+        });
+        let listed = futures::future::join_all(listings).await;
+        let mut file_groups = Vec::with_capacity(listed.len());
+        for result in listed {
+            let (partition, object_metas) = result?;
+            let cols = self.table_partition_cols().iter().map(|x| x.0.as_str());
+            let parsed =
+                parse_partitions_for_partition_desc(&partition.partition_desc, cols);
+            let partition_values = parsed
+                .into_iter()
+                .flatten()
+                .zip(self.table_partition_cols())
+                .map(|(parsed, (_, datatype))| {
+                    lakesoul_io::helpers::into_scalar_value(parsed, datatype).map_err(
+                        |error| {
+                            DataFusionError::Execution(format!(
+                                "partition value {parsed:?}: {error}"
+                            ))
+                        },
+                    )
+                })
+                .collect::<Result<Vec<_>, DataFusionError>>()?;
+            let files: Vec<PartitionedFile> = object_metas
+                .into_iter()
+                .map(|object_meta| {
+                    PartitionedFile::new_from_meta(object_meta)
+                        .with_partition_values(partition_values.clone())
+                })
+                .collect();
+            file_groups.push(files);
+        }
+        Ok(file_groups)
+    }
+
+    /// List the current snapshot's files for the vector scan path.
+    ///
+    /// Same result as the regular scan's file listing, but the file list of
+    /// each partition version is cached: the version is immutable once
+    /// published, so a warm vector query only pays the (cheap) partition-info
+    /// query instead of re-issuing the data-file query and one HEAD per file.
     async fn list_files_for_vector_scan<'a>(
         &'a self,
         ctx: &'a SessionState,
@@ -2667,7 +2661,7 @@ impl LakeSoulTableProvider {
         session_state: &SessionState,
         request: crate::udf::text_search_marker::TextSearchRequest,
         partition_filters: &[Expr],
-        limit: Option<usize>,
+        _limit: Option<usize>,
         projection: Option<&[usize]>,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let record_fallback = |reason: &'static str| {
@@ -2708,15 +2702,10 @@ impl LakeSoulTableProvider {
             record_fallback("invalid_column_type");
             return Ok(None);
         }
-        let (partitioned_file_lists, _) = self
-            .list_files_for_scan(session_state, partition_filters, limit)
+        let partitioned_file_lists = self
+            .list_files_for_text_scan(session_state, partition_filters)
             .await
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
-        if partitioned_file_lists.is_empty() {
-            record_fallback("no_files");
-            return Ok(None);
-        }
-
         let mut groups = Vec::with_capacity(partitioned_file_lists.len());
         let mut partition_values = Vec::with_capacity(partitioned_file_lists.len());
         for files in &partitioned_file_lists {
@@ -2737,6 +2726,18 @@ impl LakeSoulTableProvider {
                 groups.push(bucket_files);
                 partition_values.push(values);
             }
+        }
+        if groups.is_empty() {
+            record_fallback("no_files");
+            // No active file can match.  Returning an explicit empty plan
+            // keeps an ordered text query valid for an empty table or an
+            // empty partition; falling back would hit the ordered-scan guard
+            // after the planner removed its Sort.  Grouping can be empty even
+            // when the listing returned an empty file set for a partition.
+            let projection_indices = self.scan_projection(projection)?;
+            let projected_schema =
+                project_schema(&self.scan_schema, projection_indices.as_ref())?;
+            return Ok(Some(Arc::new(EmptyExec::new(projected_schema))));
         }
 
         let bucket_group_count = groups.len();
@@ -3103,8 +3104,22 @@ impl LakeSoulTableProvider {
             .filter(|f| !crate::udf::vector_search_marker::is_marker_expr(f))
             .cloned()
             .collect();
-        let text_search = if index_pushdown_allowed {
-            crate::udf::text_search_marker::parse_text_search_request(&filters)
+        // Pinned snapshots and fixed-snapshot sessions cannot use the latest
+        // index, but ordered text searches still need exact BM25 top-k.  Keep
+        // the text marker for them and force the executor's exact fallback;
+        // it reads the pinned files and never resolves index shards.
+        let pinned_or_fixed = self.read_snapshot.is_some()
+            || crate::write_mode::LakeSoulFixedSnapshot::from_session(session_state)
+                .is_some();
+        let text_search = if index_pushdown_allowed || pinned_or_fixed {
+            crate::udf::text_search_marker::parse_text_search_request(&filters).map(
+                |mut request| {
+                    if !index_pushdown_allowed {
+                        request.force_exact = true;
+                    }
+                    request
+                },
+            )
         } else {
             None
         };
@@ -3147,6 +3162,9 @@ impl LakeSoulTableProvider {
                     .unwrap_or_default()
             })
         });
+        let text_order_only_column = text_search
+            .as_ref()
+            .and_then(|request| request.order_by.then(|| request.column.clone()));
         // Vector search pushdown: when the optimizer annotated the scan
         // with the vector-search marker, read only the index candidates
         // through the native reader.  The `Sort` + `Limit` above the scan
@@ -3197,6 +3215,17 @@ impl LakeSoulTableProvider {
             record_scan_strategy("text_index");
             debug!(strategy = "text_index", "selected scan strategy");
             return Ok(exec);
+        }
+        // The optimizer removed the relevance Sort when it annotated this
+        // scan.  Falling back to a regular scan here would emit rows in file
+        // order with no relevance sort, so fail instead of silently returning
+        // an unordered answer.
+        if let Some(column) = &text_order_only_column {
+            return Err(DataFusionError::Execution(format!(
+                "text index is unavailable for column '{column}' on this table; \
+                 run text index maintenance first or use an exact query without \
+                 index ordering"
+            )));
         }
 
         let key_constraint_started = Instant::now();

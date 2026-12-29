@@ -79,21 +79,62 @@ but do not use the top-k index path.
   ordinary text; only explicit syntax (quoted phrases, standalone
   `AND`/`OR`/`NOT`/`TO`, leading unary `+`/`-`, `text:` field prefix,
   prefix/suffix wildcards, `~`/`^`) uses the query parser.
-- Exact-cover queries (one split covering every active file of the bucket,
-  matching analyzer, PK/score-only projection, no pending mutations; CDC tables
-  also need a CDC-visible split built by a full rebuild whose recorded change
-  column matches the table property) use the index-only fast path. In SQL,
-  projecting `text_score(...)` keeps the text column in the scan projection, so
-  score-projecting SQL queries are served by the verified path; Python ordered
-  scans projecting only the PK and `__lakesoul_text_score` use the fast path.
-  CDC writes rebuild the touched shard from all active files; an all-delete
-  rebuild publishes a covered empty split, and the fast path returns no rows.
-  Queries with extra predicates (for example `AND id > 0`) or payload
-  projections still read and verify rows; extra predicates are evaluated after
-  `LIMIT`. On partitioned tables the SQL scan materialises the partition
-  columns and honours the projection, but SQL partitioned text queries
-  currently stay on the verified path; Python ordered scans can still use the
-  per-partition exact-cover fast path.
+- Fallback candidates are re-verified against current rows, so stale index
+  entries are not returned. Healthy fast paths filter stale documents before
+  top-k through coverage proofs or mutation chains.
+- CDC tables are maintained incrementally by the unified worker; explicit CDC
+  builds always rebuild from active files. Changing `lakesoul_cdc_change_column`
+  invalidates the old proof and falls back to verification until maintenance
+  rebuilds the shard.
+- **Fast paths (DataFusion SQL / pg_endpoint only):** for unpartitioned,
+  single-primary-key, plain queries with `ORDER BY text_score DESC`, the
+  following can skip full row reads:
+  - Narrow PK/score projections: one split covering every active file without
+    mutations (a CDC single split must be a `cdc_visibility_complete` snapshot
+    for the current change column), or non-CDC multi-split chains whose union
+    exactly covers active files and are all clean.
+  - Wide projections (for example `SELECT id, body`, or `text_score(...)` when
+    output columns map directly to data files): index ranking plus top-k row
+    materialization; pending tails are scanned exactly and participate in
+    ranking.
+  - Mutation-backed covers: valid mutation chains (CDC `base + cdc_delta`,
+    non-CDC overlapping upserts); the collector filters stale documents before
+    top-k. CDC also requires `text_index_cdc_proof_ready`; a covered empty
+    snapshot after deleting all rows is valid.
+  - Pending-tail: when uncovered active files exist, the covered prefix uses the
+    index and the tail is scanned exactly; tail-touched keys (including CDC
+    tombstones) are excluded from the index prefix before top-k, up to a limit.
+    Above the limit or when coverage/proof cannot be established, the whole
+    query falls back to exact scan.
+- **Fallbacks and boundaries:** non-`text_score` ordering, filter-only queries
+  with pending buckets, `LIMIT + OFFSET > 10,000`, SQL partitioned scans,
+  residual predicates, wide projections that cannot map to file columns, legacy
+  overlapping splits without a mutation chain, and mismatched CDC/time-travel
+  proofs use exact scan/verification. Filter-only queries on healthy buckets may
+  use the candidate path but do not guarantee order. Residual predicates are
+  evaluated before `LIMIT`.
+- **Statistics and ordering:** ordinary (non-explicit Tantivy syntax) queries
+  use live BM25 statistics on mutation-backed shards. SQL and multi-bucket
+  Python/Daft queries merge query-wide live statistics across participating
+  shards; native ordered scans use shard-live statistics by default (inclusive
+  merge for clean multi-split, local for a single clean split); the ES gateway
+  uses live statistics for candidate retrieval and corpus-wide rescoring.
+  Explicit Tantivy syntax and query-time analyzer overrides keep per-shard local
+  statistics. Fast-path tie truncation is not guaranteed to match full exact
+  sorting; sets, tie-aware/recall metrics and nDCG are preserved.
+- **Python and Daft:** Python ordered scans use index-only only for PK/score
+  narrow projections over resolved index shards; payload projections fall back to
+  verification. Pending-tail and wide top-k materialization are not implemented
+  in Python native paths: Python ordered scans read resolved shards only and do
+  not scan uncovered active files, so wait for maintenance catch-up or use SQL
+  ordered queries when files are pending. Daft `text_search` uses
+  `max(3 × top_k, 16)` candidates per bucket plus verification and global
+  ranking; ordinary queries use query-wide live statistics when each bucket has a
+  single text shard (otherwise native defaults), and Daft does not use SQL
+  index-only/pending-tail/wide-projection fast paths.
+- On partitioned tables, SQL scans materialise partition columns and honour the
+  projection, but SQL partitioned text queries currently stay on the verified
+  path; Python ordered scans can still use the per-partition PK/score fast path.
 
 ## Tokenizers
 

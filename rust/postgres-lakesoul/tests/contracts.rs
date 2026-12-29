@@ -74,6 +74,9 @@ mod index_catalog_contract;
 #[path = "contracts/index_ddl_contract.rs"]
 mod index_ddl_contract;
 
+#[path = "contracts/text_maintenance_contract.rs"]
+mod text_maintenance_contract;
+
 #[path = "contracts/insert_contract.rs"]
 mod insert_contract;
 

@@ -40,3 +40,9 @@ class _NativeMetadataClient:
         table_name: str,
         namespace: str = "default",
     ) -> None: ...
+    def get_data_file_infos_of_single_partition(
+        self,
+        table_id: str,
+        partition_desc: str,
+        snapshot: list[tuple[int, int]],
+    ) -> list[tuple[str, list[str]]]: ...

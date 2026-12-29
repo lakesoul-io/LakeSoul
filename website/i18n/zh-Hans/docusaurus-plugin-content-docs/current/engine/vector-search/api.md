@@ -119,14 +119,14 @@ table.vector_index_columns# 已声明向量列
 ### 1.2 写入
 
 ```python
-table.write_arrow(batch)        # 提交数据（向量索引由 worker/显式 build 发布）
-table.write_daft(daft_df)       # Daft 写入：文本索引仍自动维护，向量为 deferred
+table.write_arrow(batch)        # 只提交数据（文本与向量索引由 worker/显式 build 发布）
+table.write_daft(daft_df)       # Daft 写入：只提交数据，文本与向量索引不在写路径构建
 ```
 
 - 数据文件和索引文件都不可变；更新通过追加 + merge-on-read 完成；
 - 向量索引写入始终只提交数据（deferred 单一模式）：索引由维护 worker 做 catch-up + 同代合并（局部折叠或有界 encoded-run 替换）+ 比例重训后发布；发布前查询回退 exact scan，结果仍正确；
 - `rebuild_mode=auto` / `max_delta_ratio` / `shard_max_delta_ratio` 是维护策略阈值：worker 用 durable mutation 链比例决定整 shard 重训，显式增量构建仍按 per-cluster `max_delta_ratio` 判断；
-- 文本索引仍由 writer 自动维护（除非 `index_maintenance = 'deferred'`）；
+- 文本索引同样不由 writer 内联构建：自动文本与向量维护延迟到统一 worker，除非 `index_maintenance=off`；显式 `build_text_index()` 在调用者 session 中执行；
 - 写入/rebuild 后复用旧查询 session 可能读到旧快照；做一致性验证时请重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
 
 ### 1.3 构建、重建与声明
@@ -398,12 +398,12 @@ rows = df.collect().to_arrow()
 
 ### 1.6 维护 worker、自动 compaction 与查询诊断
 
-**自动维护**：声明了向量索引的 CDC 与非 CDC 表在 `index_maintenance` 不为 `off` 时由统一 worker 自动维护：
+**自动维护**：声明了向量索引或文本索引的 CDC 与非 CDC 表，在 `index_maintenance` 未设置或为 `deferred` 时由统一 worker 自动维护；只有 `off` 关闭自动维护。worker 会执行：
 
 - 同代合并：在当前 generation 内用有界 encoded-run 替换 delta 段，查询不会读到无限增长的 delta 栈（每 claim 预算、每批一次同 cut 原子发布、持久化恢复游标，详见[维护页](upsert-compaction.md) 4.5）；
 - 漂移重训：自上次重训以来变更的 key 超过 `shard_max_delta_ratio`（默认 0.1）时，整 shard 重训并原子切换到新 generation；
 - GC：通过 registry 自动回收已被证明发布退役的对象；
-- 当 `index_maintenance=deferred` 时，同一 worker 也补建延迟文本索引。
+- 当 `index_maintenance` 未设置或为 `deferred` 时，同一 worker 也会执行自动文本补建。
 
 cluster 的 split / merge / 边界 reassign 以及自动 generation repack **不属于已发布的维护路径**；需要改变质心分布时走上面的重训（或 `REINDEX TABLE`）。
 

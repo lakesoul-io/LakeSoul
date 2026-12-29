@@ -626,10 +626,11 @@ def text_search(
             key and the text column.
 
     Returns:
-        A lazy ``daft.DataFrame`` with the top-``top_k`` exact matches,
-        best-scoring first.  Cross-bucket ranking uses each bucket's BM25
-        statistics, so it is approximate (the same trade-off as a default
-        Elasticsearch search across shards).
+        A lazy ``daft.DataFrame`` with up to ``top_k`` exact row matches,
+        best-scoring first.  Cross-bucket ranking uses query-wide BM25
+        statistics, the same as SQL and the native Python scan.  Each bucket
+        contributes up to ``max(3 * top_k, 16)`` verified candidates, which
+        are then sorted globally in Daft.
 
     Raises:
         ValueError: If the table has no text index configuration, the

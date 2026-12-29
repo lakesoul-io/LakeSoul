@@ -21,6 +21,16 @@ pub(crate) fn security_ddl() -> &'static str {
     )
 }
 
+/// DDL for the internal per-column text maintenance queue consolidated into
+/// V4000001 while 4.1 remains unreleased.
+#[allow(dead_code)]
+pub(crate) fn text_queue_ddl() -> &'static str {
+    migration_section(
+        "-- Consolidated V4000002__text_maintenance_queue.sql",
+        "-- Consolidated V4000003__vector_maintenance.sql",
+    )
+}
+
 fn migration_section(start: &str, end: &str) -> &'static str {
     RELEASE_MIGRATION
         .split_once(start)

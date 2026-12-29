@@ -12,9 +12,10 @@ Every index kind (vector, text, ...) shares the same orchestration:
 3. files are grouped by ``(partition_desc, hash_bucket_id)`` shard,
 4. each shard is built by the kind's native builder,
 5. explicit builds use ``build_partition_index`` / ``build_table_index``;
-   post-write callers use ``incremental_build_index`` for text indexes,
-6. after text-index writes, ``compact_index`` rebuilds shards whose delta
-   history outweighs their compacted base back into a single split.
+   the deferred maintenance worker (or explicit maintenance) uses
+   ``incremental_build_index`` for text indexes,
+6. after text-index maintenance updates, ``compact_index`` rebuilds shards
+   whose delta history outweighs their compacted base back into a single split.
 
 Kind-specific modules (``lakesoul.vector_index``, ``lakesoul.text_index``)
 stay thin: they only map configs onto their native builder.
@@ -612,11 +613,13 @@ def incremental_build_index(
     file_infos: Sequence[Any],
     column: str | None = None,
 ) -> int:
-    """Build/update configured index shards from freshly written files.
+    """Build/update configured index shards from committed write files.
 
     This low-level helper is callable by explicit maintenance code for either
-    index kind. The catalog's post-write auto-maintenance dispatcher only calls
-    it for text; vector writes are deferred to the maintenance worker. Normal
+    index kind and is the per-write delta+compaction entry point a maintenance
+    worker runs for text indexes. Data writes never call it: writes commit
+    data only and index publication is deferred to the unified
+    ``lakesoul index_maintenance`` worker or an explicit build API. Normal
     explicit vector API users should use ``table.build_vector_index`` or
     ``table.rebuild_vector_index`` so availability/proof publication semantics
     are preserved.
@@ -740,7 +743,7 @@ def compact_index(
     partitions: Sequence[str],
     column: str | None = None,
 ) -> int:
-    """Compact the drifted shards of ``kind`` touched by a write.
+    """Compact the drifted shards of ``kind`` touched by a data write.
 
     A shard accumulates one split per delta build; superseded and deleted
     documents stay in the older splits until it is rebuilt from its full
@@ -748,10 +751,11 @@ def compact_index(
     partitions whose delta history outweighs its compacted base (the kind's
     ``should_compact`` hook), the shard is rebuilt into a single split.
 
-    Best-effort: a failed compaction is reported but does not fail the
-    already-committed data write, since the stale splits stay valid (the
-    reader verifies candidates exactly).  Returns the number of compacted
-    shards.
+    This is a maintenance helper run by the deferred worker (or explicit
+    maintenance); no data write calls it.  Best-effort: a failed compaction is
+    reported but does not abort the maintenance run, since the stale splits
+    stay valid (the reader verifies candidates exactly) and a later pass can
+    rebuild the shard.  Returns the number of compacted shards.
     """
     spec = index_kind_spec(kind)
     if spec.should_compact is None:

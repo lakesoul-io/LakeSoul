@@ -5,14 +5,14 @@ sidebar_position: 8
 # Text Index Benchmark
 
 LakeSoul's full-text search is built on an **inverted index** (Tantivy) that
-is maintained incrementally as data is written.  Every write produces
-immutable index *deltas* alongside the data files; compaction merges them
-into fresh splits and removes the entries of deleted rows.  A search reads
-the per-split BM25 top-k, merges the candidates by primary key, and then
-**exactly re-verifies** each candidate against the current row text before
-returning it.  This page documents the benchmark suite used to quantify that
-behaviour on real IR corpora, the results obtained, and what each experiment
-tells us.
+is maintained asynchronously by the unified maintenance worker. Writes commit
+data only; maintenance appends immutable index *deltas* (or `cdc_delta` splits
+with a mutation chain for CDC tables) and compaction merges them into fresh
+splits while removing superseded rows. A search reads per-split BM25 candidates,
+merges them by primary key, filters stale rows through coverage/mutation proofs
+or exact verification, and returns current matches. This page documents the
+benchmark suite used to quantify that behaviour on real IR corpora, the results
+obtained, and what each experiment tells us.
 
 The benchmark is a self-contained Rust scenario runner
 (`rust/lakesoul-datafusion/benches/text_index_bench.rs`) orchestrated by
@@ -29,6 +29,13 @@ The benchmark is a self-contained Rust scenario runner
 > [T8](#t8--2026-12-end-to-end-retest-python-scan--datafusion-sql-minio).
 > Because machine, corpus size, and access path differ, T1–T7 absolute latencies
 > should not be compared directly with T8.
+>
+> **Historical scope:** T1–T8 were measured before the incremental
+> CDC/mutation-chain maintenance and live BM25 statistics work. Several T8
+> statements (CDC full rebuilds on every catch-up, per-shard-only ranking, and
+> the old test counts) describe that earlier revision. For T9 and the current
+> maintenance, ranking and compaction semantics, see the zh-Hans benchmark page
+> and the architecture/index-management pages.
 
 ## What the benchmark answers
 
@@ -370,10 +377,10 @@ latency-optimized endpoint.
 
 - Table data and `.split` objects are stored in real MinIO (bucket `lakesoul-text-bm25-bench`, prefix `rootcause-20261221/`).
 - `hash_bucket_num=1`, matching the old single-index scope; SDK default is 4, covered by the 4-bucket check below.
-- Build: Python `write_arrow` streams the corpus (`auto_build_index=False`), then `build_text_index()` runs; write and index-build times are reported separately and peak RSS is `VmHWM`.
+- Build: Python `write_arrow` streams the corpus, then `build_text_index()` runs; write and index-build times are reported separately and peak RSS is `VmHWM`.
 - Query: top-100; Python ordered scan uses `text_search_order_by=true`, `text_search_limit=100`, `columns=("id",)`; DataFusion SQL uses `SELECT id ... WHERE text_match(body, q) ORDER BY text_score(body, q) DESC LIMIT 100`. Both use candidate budget `max(10 × 100, 100) = 1000` per bucket; sequential single-thread queries; warmup 20; a fresh process per API; cgroup `CPUQuota=1600%` / `MemoryMax=48G` and jemalloc.
 - Query sets: SciFact (300/300) and TREC-COVID (50/50) use all judged queries; T2Retrieval, MS MARCO and mMARCO use 100 evenly spaced queries (`stride:100/22812`, `stride:100/6980`, `stride:100/6980`), so their quality values describe the sample only.
-- Exact-cover index-only fast path: when an ordered query projects only PK/score, one split covers every active file of the bucket, the index header matches the table analyzer configuration, there are no pending mutations and no extra filter, candidate PKs and BM25 scores are returned directly from the index. In SQL, projecting `text_score(...)` keeps the text column in the scan projection and therefore uses verification; the SQL timings above project only `id`, while the Python scan qualifies with `columns=("id",)` or `columns=("id", "__lakesoul_text_score")`. For CDC tables the split must also have been built from CDC-visible rows (`cdc_visibility_complete=true`) with a matching `cdc_change_column`: CDC writes rebuild the touched shard from the complete active snapshot, filtering delete tombstones after merge-on-read, and publish a covered empty split when no rows remain. Legacy/delta/multi-split indexes, CDC splits built with another change column, lagging builds, payload projections and extra predicates use merge-on-read plus exact verification.
+- **At the time of T8**, the exact-cover index-only fast path applied when an ordered query projected only PK/score, one split covered every active file of the bucket, the index header matched the table analyzer configuration, there were no pending mutations and no extra filter; candidate PKs and BM25 scores were returned directly from the index. In SQL, projecting `text_score(...)` kept the text column in the scan projection and therefore used verification; the SQL timings above project only `id`, while the Python scan qualified with `columns=("id",)` or `columns=("id", "__lakesoul_text_score")`. For CDC tables the split also had to be built from CDC-visible rows (`cdc_visibility_complete=true`) with a matching `cdc_change_column`: CDC writes rebuilt the touched shard from the complete active snapshot, filtering delete tombstones after merge-on-read, and published a covered empty split when no rows remained. Legacy/delta/multi-split indexes, CDC splits built with another change column, lagging builds, payload projections and extra predicates used merge-on-read plus exact verification.
 
 **Build (Python SDK, one shard, real MinIO):**
 
@@ -402,7 +409,7 @@ T2Retrieval/MS MARCO/mMARCO latency uses the 100-query sample; the quality score
 | Dataset | Queries | nDCG@10 | MRR@10 | Recall@10 | Recall@100 | Best other method nDCG |
 |---|---:|---:|---:|---:|---:|---|
 | SciFact (1b) | 300 | **0.661084** | 0.627037 | 0.790944 | **0.889222** | bm25s 0.662213 (-0.0011); Recall@100 above all three baselines |
-| SciFact (4b) | 300 | **0.660019** | 0.627249 | 0.785111 | 0.889222 | differs from 1b through per-shard BM25 statistics |
+| SciFact (4b) | 300 | **0.660019** | 0.627249 | 0.785111 | 0.889222 | differs from 1b through per-shard BM25 statistics (T8 scope; current ordinary queries merge query-wide live statistics on mutation-backed shards) |
 | TREC-COVID | 50 | **0.570176** | 0.810833 | 0.015966 | 0.097368 | Lucene 0.573483 (-0.0033); Tantivy 0.568486 (+0.0017) |
 | T2Retrieval | 22,812 | **0.626140** | 0.777706 | 0.611616 | 0.790229 | bm25s 0.629801 (-0.0037); Tantivy 0.624300 (+0.0018) |
 | MS MARCO | 6,980 | **0.220687** | 0.177003 | 0.368350 | 0.625251 | bm25s 0.222503 (-0.0018); Tantivy 0.221119 (-0.0004) |
@@ -449,7 +456,7 @@ After the fix, natural-language punctuation is ordinary text; only quoted phrase
 - CDC incremental maintenance is covered by a two-bucket regression: writing to one bucket rebuilds only the touched `(partition, bucket)` shard, from that shard's complete active file list, while untouched shards keep their split; a contract test verifies that per-config/partition failures are isolated and aggregated after every remaining pair is attempted. Another regression changes `lakesoul_cdc_change_column` on a CDC table: the old split no longer satisfies the fast-path identity, queries fall back to the exact scan until maintenance rebuilds the shard with the new column, and the recorded proof follows the new column.
 - Partitioned CDC tables are covered by a two-partition regression: SQL materialises `dt` and honours `SELECT id, dt` projection, partition predicates prune to one partition, updates/deletes and a partition move (delete old + insert new) rebuild the visible per-partition splits, an all-deleted partition returns no stale rows and recovers after reinsert; Python ordered scans keep the per-partition fast path, while SQL partitioned scans use the verified path.
 - `pytest tests/text -q`: 39 passed (covering ordered scans with arbitrary projections, explicit score projection, PK tie-break, explicit `text_search_order_by=false`, `to_arrow_dataset()`/`to_scan_config()` rejection, `index_lease` row cleanup, 1/2-bucket CDC insert/update/delete/reinsert, sparse CDC writes, all-delete empty-split fast path/recovery, touched-shard CDC rebuild, maintenance failure isolation, legacy-extension/old-spec compatibility, canonical CDC property parsing, Daft writes, ordered Daft scan, partitioned CDC tables, and Python fast-path BM25 score parity against SQL verified projections); Rust `text_search_tests`: 13 passed (including deferred CDC maintenance, covered empty split, CDC change-column proof invalidation and partitioned CDC SQL); `lakesoul-text`: 30 + 9 passed; `lakesoul-io`: lib 302 passed, 1 ignored, `io_contracts` 122 passed, 9 ignored (including the CDC builder base+incremental rejection).
-- CDC tables now support BM25 with an exact-cover fast path after the CDC-aware full rebuild. An all-delete CDC rebuild publishes a covered empty split and the fast path returns no rows; time-travel snapshots whose active files differ from the current index, legacy/other-change-column CDC splits, non-CDC shards with no split, SQL partitioned scans, payload projections and extra predicates still use verified fallback. Extra predicates are still evaluated after `LIMIT` and need pushdown before top-k. Large 4-bucket CDC runs were not benchmarked.
+- At the time of T8, CDC tables supported BM25 with an exact-cover fast path after the CDC-aware full rebuild. An all-delete CDC rebuild published a covered empty split and the fast path returned no rows; time-travel snapshots whose active files differed from the current index, legacy/other-change-column CDC splits, non-CDC shards with no split, SQL partitioned scans, payload projections and extra predicates used verified fallback. At that time extra predicates were evaluated after `LIMIT` and needed pushdown before top-k; the current SQL fast path evaluates residual predicates before `LIMIT` and supports incremental CDC `base + cdc_delta` maintenance. Large 4-bucket CDC runs were not benchmarked.
 - With four buckets, SQL (12.91 ms) is faster than Python scan (22.75 ms) because SQL reads buckets in parallel while Python merges and sorts them after serial native reads.
 - Quality scope: all query sets are full-query; latency scope: SciFact/TREC-COVID full-query, T2Retrieval/MS MARCO/mMARCO 100-query sample.
 

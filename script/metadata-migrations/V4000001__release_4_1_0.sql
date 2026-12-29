@@ -1028,9 +1028,110 @@ on conflict do nothing;
 -- ---------------------------------------------------------------------------
 -- Consolidated 4.1 vector/index maintenance schema
 -- ---------------------------------------------------------------------------
--- These idempotent definitions were formerly separate V4000003–V4000008
+-- These idempotent definitions were formerly separate V4000002–V4000008
 -- files. Keep them in V4000001 while 4.1 remains unreleased; the complete
 -- fresh-install counterpart is in script/meta_init.sql.
+
+-- ---------------------------------------------------------------------------
+-- Consolidated V4000002__text_maintenance_queue.sql
+-- ---------------------------------------------------------------------------
+-- Per-column text maintenance queue.
+--
+-- public.maintenance_queue keeps its original (table_id, partition_desc) schema
+-- for rolling compatibility: existing vector workers insert, claim and coalesce
+-- rows with that key. Per-column text maintenance work lives in a separate
+-- internal queue keyed by (table_id, partition_desc, target), where target is
+-- `text:<column>`. Text queue claims reuse the existing
+-- maintenance_queue_lease_token_seq fence; no new sequence is created.
+--
+-- Every statement is idempotent so the migration also runs after meta_init.sql
+-- on a fresh database.
+create table if not exists text_maintenance_queue
+(
+    table_id                 text        not null references table_info (table_id) on delete cascade,
+    partition_desc           text        not null,
+    target                   text        not null,
+    desired_source_version   integer     not null default -1,
+    completed_source_version integer     not null default -1,
+    desired_index_epoch      bigint      not null default -1,
+    completed_index_epoch    bigint      not null default -1,
+    requested_actions        integer     not null default 0,
+    state                    text        not null default 'idle',
+    priority                 integer     not null default 0,
+    lease_owner              text,
+    lease_token              bigint      not null default 0,
+    lease_until              timestamptz,
+    attempts                 integer     not null default 0,
+    next_run_at              timestamptz not null default clock_timestamp(),
+    last_error               text,
+    progress                 jsonb       not null default '{"targets": {}}'::jsonb,
+    created_at               timestamptz not null default clock_timestamp(),
+    updated_at               timestamptz not null default clock_timestamp(),
+    primary key (table_id, partition_desc, target),
+    constraint text_maintenance_queue_target_check
+        check (target like 'text:%' and length(target) > 5),
+    constraint text_maintenance_queue_state_check
+        check (state in ('idle', 'pending', 'running', 'backoff')),
+    constraint text_maintenance_queue_action_mask_check
+        check (requested_actions between 0 and 31),
+    constraint text_maintenance_queue_version_order_check
+        check (
+            desired_source_version >= -1
+            and completed_source_version >= -1
+            and desired_source_version >= completed_source_version
+        ),
+    constraint text_maintenance_queue_epoch_order_check
+        check (
+            desired_index_epoch >= -1
+            and completed_index_epoch >= -1
+            and desired_index_epoch >= completed_index_epoch
+        ),
+    constraint text_maintenance_queue_attempts_check
+        check (attempts >= 0),
+    constraint text_maintenance_queue_lease_token_check
+        check (lease_token >= 0),
+    constraint text_maintenance_queue_progress_object_check
+        check (
+            jsonb_typeof(progress) = 'object'
+            and coalesce(jsonb_typeof(progress -> 'targets') = 'object', false)
+        ),
+    constraint text_maintenance_queue_lease_state_check
+        check (
+            (state = 'running' and lease_owner is not null and lease_until is not null)
+            or
+            (state <> 'running' and lease_owner is null and lease_until is null)
+        ),
+    constraint text_maintenance_queue_idle_fulfilled_check
+        check (
+            state <> 'idle'
+            or (
+                requested_actions = 0
+                and desired_source_version <= completed_source_version
+                and desired_index_epoch <= completed_index_epoch
+            )
+        )
+);
+
+create index if not exists text_maintenance_queue_ready_index
+    on text_maintenance_queue (priority desc, next_run_at, table_id, partition_desc, target)
+    where state in ('pending', 'backoff');
+
+create index if not exists text_maintenance_queue_expired_lease_index
+    on text_maintenance_queue (lease_until, priority desc, table_id, partition_desc, target)
+    where state = 'running';
+
+comment on table text_maintenance_queue is
+    'Durable per-column text maintenance work, isolated from the vector maintenance_queue for rolling compatibility';
+comment on column text_maintenance_queue.target is
+    'Internal text queue isolation key: ''text:<column>''; one row per table partition and text column, isolated from the vector maintenance_queue for rolling compatibility';
+comment on column text_maintenance_queue.progress is
+    'Opaque per-target JSON receipts; action semantics belong to the executor';
+comment on column text_maintenance_queue.requested_actions is
+    'Action bitmask: 0b00001 DATA_COMPACT, 0b00010 INDEX_CATCHUP, 0b00100 CONSOLIDATE, 0b01000 RETRAIN, 0b10000 TEXT_CATCHUP';
+comment on column text_maintenance_queue.desired_source_version is
+    'Monotonic within one partition lifetime; fenced drop/restore resets the queue row';
+comment on column text_maintenance_queue.lease_token is
+    'Fence allocated from the shared maintenance_queue_lease_token_seq; never reset with queue rows';
 
 -- ---------------------------------------------------------------------------
 -- Consolidated V4000003__vector_maintenance.sql
@@ -1465,6 +1566,68 @@ $vector_metadata_security$;
 -- permanent.
 --
 -- No automatic worker is implemented by this migration.
+
+-- The fences attach to the native index catalog relations and require them to
+-- be owned by table_info's owner. A migration may run as a superuser after
+-- table_info was transferred to an application role, so transfer relations
+-- that the installer still owns before the preflight below. Any other foreign
+-- owner is still rejected.
+do $index_catalog_ownership$
+declare
+    metadata_schema name := pg_catalog.current_schema();
+    native_owner oid;
+    native_owner_name name;
+    installer_superuser boolean;
+    object_name text;
+    object_owner oid;
+    object_owner_superuser boolean;
+begin
+    select c.relowner, r.rolname into strict native_owner, native_owner_name
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      join pg_catalog.pg_roles r on r.oid = c.relowner
+     where n.nspname = metadata_schema
+       and c.relname = 'table_info'
+       and c.relkind = 'r'
+       and c.relpersistence = 'p';
+
+    select r.rolsuper into strict installer_superuser
+      from pg_catalog.pg_roles r
+     where r.rolname = current_user;
+    if current_user <> native_owner_name and not installer_superuser then
+        raise exception using errcode = '42501',
+            message = 'index catalog relations must be installed by the table_info owner or a superuser';
+    end if;
+
+    execute pg_catalog.format(
+        'lock table %I.index_shard, %I.index_commit, %I.index_lease in access exclusive mode',
+        metadata_schema, metadata_schema, metadata_schema);
+
+    foreach object_name in array array['index_shard', 'index_commit', 'index_lease'] loop
+        select c.relowner, r.rolsuper into object_owner, object_owner_superuser
+          from pg_catalog.pg_class c
+          join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+          join pg_catalog.pg_roles r on r.oid = c.relowner
+         where n.nspname = metadata_schema
+           and c.relname = object_name
+           and c.relkind = 'r'
+           and c.relpersistence = 'p';
+        if not found then
+            raise exception 'missing or invalid index catalog relation %.%', metadata_schema, object_name;
+        end if;
+        if object_owner <> native_owner then
+            if not (installer_superuser and object_owner_superuser) then
+                raise exception using errcode = '42501',
+                    message = pg_catalog.format(
+                        'untrusted owner for index catalog relation %I.%I',
+                        metadata_schema, object_name);
+            end if;
+            execute pg_catalog.format('alter table %I.%I owner to %I',
+                                      metadata_schema, object_name, native_owner_name);
+        end if;
+    end loop;
+end;
+$index_catalog_ownership$;
 
 do $vector_gc_registry$
 declare
@@ -2516,3 +2679,99 @@ create trigger vector_gc_partition_drop_retire
 revoke all on function public.vector_gc_drop_matches(text, text, text) from public;
 revoke all on function public.vector_gc_table_drop_guard() from public;
 revoke all on function public.vector_gc_partition_drop_guard() from public;
+
+-- Partition DDL runs in the caller's session, while the automatic text queue
+-- is owner-only.  This SECURITY DEFINER trigger removes the dropped
+-- partition's queue row in the same transaction, so a tenant can drop its own
+-- partition without queue privileges and a later partition with the same
+-- description cannot inherit a completed watermark.  A purge that removes
+-- only an old partition version keeps the row while another version is still
+-- live; only the final version clears the target.
+create or replace function public.text_maintenance_queue_partition_drop_guard()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog, public, pg_temp
+as $text_maintenance_queue_partition_drop_guard$
+begin
+    if pg_catalog.to_regclass('public.text_maintenance_queue') is not null then
+        delete from public.text_maintenance_queue
+         where table_id = old.table_id
+           and partition_desc = old.partition_desc
+           and not exists (
+               select 1
+                 from public.partition_info
+                where table_id = old.table_id
+                  and partition_desc = old.partition_desc
+           );
+    end if;
+    return old;
+end;
+$text_maintenance_queue_partition_drop_guard$;
+
+drop trigger if exists text_maintenance_queue_partition_drop on public.partition_info;
+create trigger text_maintenance_queue_partition_drop
+    after delete on public.partition_info
+    for each row execute function public.text_maintenance_queue_partition_drop_guard();
+
+revoke all on function public.text_maintenance_queue_partition_drop_guard() from public;
+
+-- The queue and the SECURITY DEFINER trigger that deletes from it must both
+-- belong to the table_info owner even when a superuser installed the migration.
+do $text_maintenance_queue_owner$
+declare
+    metadata_schema name := pg_catalog.current_schema();
+    native_owner oid;
+    native_owner_name name;
+    installer_superuser boolean;
+    object_owner oid;
+    object_owner_superuser boolean;
+begin
+    select c.relowner, r.rolname into strict native_owner, native_owner_name
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      join pg_catalog.pg_roles r on r.oid = c.relowner
+     where n.nspname = metadata_schema
+       and c.relname = 'table_info'
+       and c.relkind = 'r'
+       and c.relpersistence = 'p';
+
+    select r.rolsuper into strict installer_superuser
+      from pg_catalog.pg_roles r
+     where r.rolname = current_user;
+    if current_user <> native_owner_name and not installer_superuser then
+        raise exception using errcode = '42501',
+            message = 'text maintenance queue must be installed by the table_info owner or a superuser';
+    end if;
+
+    execute pg_catalog.format(
+        'lock table %I.text_maintenance_queue in access exclusive mode',
+        metadata_schema);
+    select c.relowner, r.rolsuper into object_owner, object_owner_superuser
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      join pg_catalog.pg_roles r on r.oid = c.relowner
+     where n.nspname = metadata_schema
+       and c.relname = 'text_maintenance_queue'
+       and c.relkind = 'r'
+       and c.relpersistence = 'p';
+    if not found then
+        raise exception 'missing or invalid text maintenance queue %.%', metadata_schema, 'text_maintenance_queue';
+    end if;
+    if object_owner <> native_owner then
+        if not (installer_superuser and object_owner_superuser) then
+            raise exception using errcode = '42501',
+                message = pg_catalog.format(
+                    'untrusted owner for text maintenance queue %I.%I',
+                    metadata_schema, 'text_maintenance_queue');
+        end if;
+        execute pg_catalog.format('alter table %I.text_maintenance_queue owner to %I',
+                                  metadata_schema, native_owner_name);
+    end if;
+    if current_user <> native_owner_name then
+        execute pg_catalog.format(
+            'alter function %I.text_maintenance_queue_partition_drop_guard() owner to %I',
+            metadata_schema, native_owner_name);
+    end if;
+end;
+$text_maintenance_queue_owner$;

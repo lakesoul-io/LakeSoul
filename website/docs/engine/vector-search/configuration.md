@@ -55,8 +55,9 @@ durable maintenance queue. The worker combines catch-up, bounded same-generation
 ratio-based retraining, automatic retired-object GC, and deferred text-index catch-up in one process.
 No table property is required to turn it on.
 
-Set `index_maintenance=off` on a table to opt it out of automatic maintenance. Text indexes remain
-`inline` by default; `index_maintenance=deferred` defers both text and vector work to the unified
+Leaving `index_maintenance` unset or setting it to `deferred` allows automatic unified maintenance
+for both text and vector indexes; `off` is the only opt-out. Text and vector index maintenance is
+never performed inline by a writer: both are deferred to the unified `lakesoul index_maintenance`
 worker. `table.build_vector_index()` / `table.rebuild_vector_index()` remain one-shot build entry
 points for operations and tests. All public Python vector build entry points publish a verified
 source proof: `build_vector_index()`, a full-table `rebuild_vector_index()`, and a partition-scoped
@@ -66,6 +67,9 @@ whose partition snapshot advanced. Only direct low-level shard-builder calls wit
 table id remain coverage-only. Without a worker, queries fall back to an exact scan (or an
 index+exact hybrid for covered files); results stay correct but lose the index speedup. In RBAC deployments the worker and explicit builds must connect as the metadata table
 owner or a `BYPASSRLS` service role; see [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+The unified worker also performs automatic text catch-up, which requires the metadata table
+owner (or an equivalent owner role) because `public.text_maintenance_queue` is owner-only; a
+`BYPASSRLS`-only service role can publish vector metadata but cannot consume that queue.
 
 All drift thresholds are ratios; they do not change with dataset size.
 
@@ -132,7 +136,7 @@ were removed before vector search shipped; they are rejected rather than transla
 | Property | How it is used |
 |---|---|
 | `vector_index_columns` | Declares vector indexes. This alone enables automatic background maintenance. |
-| `index_maintenance` | `inline` (default for text), `deferred` (text and vector work left to the unified worker), or `off` (no automatic maintenance). |
+| `index_maintenance` | `deferred` (or unset, equivalent): automatic text and vector maintenance is left to the unified worker; `off`: no automatic maintenance. |
 | `vector_index_available` | Derived marker: starts `false`, set `true` when the worker or an explicit build publishes a verified proof. |
 
 ### Worker and explicit maintenance
@@ -271,7 +275,7 @@ In multi-node deployments, the visibility of drop / rebuild / a new epoch is aff
 |---|---|---|
 | `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` | `300` | TTL (seconds) of the reader lease for an interactive single query; the native batch read lease is fixed at a 120-second TTL with a 30-second renewal |
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | takes the session setting (10) | Process-level override of the candidate multiplier per bucket in exact mode |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | Text-index write-path GC cadence; vector index writes build nothing and vector reclamation uses the registry/paged GC instead |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | Text-index build GC cadence; vector index writes build nothing and vector reclamation uses the registry/paged GC instead |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | off | When set, prints per-bucket timings (troubleshooting) |
 | `LAKESOUL_VECTOR_QUERY_TRACE` | off | When set, prints `clusters / block_reads / candidates / lazy_loads` per query and the native batch fallback reason |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | on | Set to `0` to disable the query snapshot cache; after a write/rebuild it is recommended to disable it or reopen the session when reusing an old session |
@@ -319,4 +323,4 @@ There is no separate payload directory (the exact path no longer generates whole
 | cache configuration has no effect | set after `import lakesoul` | restart the process and set it before import |
 | vector L2 or PK index has no effect | index disk cache disabled | set `LAKESOUL_INDEX_SSD_BYTES` to a positive size |
 | low recall | `nprobe` / `total_bits` too small | increase the parameters or rebuild the index |
-| slow writes | every small batch triggers a **text** index build (vector indexes are off the write path) | set `auto_build_vector_index=False` for text and build once after batching; vector indexes are left to the worker |
+| slow writes | explicit text/vector index builds run synchronously in the caller's session (normal writes only commit data) | keep writes on the commit-only path; remove inline `build_text_index()`/`build_vector_index()` calls and let the deferred `lakesoul index_maintenance` worker catch up |
