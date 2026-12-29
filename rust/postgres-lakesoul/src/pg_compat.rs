@@ -169,6 +169,10 @@ pub fn register_pg_catalog_shims(
     // built-in resolvable, so drop it first.
     context.deregister_udf("to_char");
     context.register_udf(ScalarUDF::from(PgToChar));
+    // PostgreSQL gives an aggregate to the query whose columns it reads.
+    context.add_analyzer_rule(Arc::new(
+        postgres_pgcompat_visitors::OuterReferenceAggregates,
+    ));
 }
 
 /// `parse_ident` with whitespace around an unquoted component separator

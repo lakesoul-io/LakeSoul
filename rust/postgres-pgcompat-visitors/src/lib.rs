@@ -11,6 +11,13 @@
 //! server crate changes.  Every public entry point is a plain synchronous
 //! function whose signature never exposes a visitor type, so callers do not
 //! re-monomorphise the visitor chain.
+//!
+//! [`OuterReferenceAggregates`] is the exception: aggregate ownership depends on
+//! the columns of every enclosing query, so it rewrites the resolved logical plan.
+
+mod outer_aggregate;
+
+pub use outer_aggregate::OuterReferenceAggregates;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
