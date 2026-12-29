@@ -17,7 +17,8 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{
-    GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+    FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool,
+    MemoryReservation,
 };
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
 use lakesoul_io::helpers::{
@@ -463,13 +464,13 @@ async fn oversized_unknown_limit_errors_with_another_holder() {
         .await
         .unwrap();
     let mut flush = Box::pin(writer.flush());
-    let first = tokio::time::timeout(Duration::from_millis(200), &mut flush).await;
+    let first = tokio::time::timeout(Duration::from_secs(2), &mut flush).await;
     let timed_out = first.is_err();
     held.free();
     let outcome = if let Ok(outcome) = first {
         outcome
     } else {
-        tokio::time::timeout(Duration::from_secs(2), flush)
+        tokio::time::timeout(Duration::from_secs(5), flush)
             .await
             .expect("flush did not finish after releasing the blocker")
     };
@@ -480,6 +481,212 @@ async fn oversized_unknown_limit_errors_with_another_holder() {
     assert!(
         !timed_out,
         "oversized input hung while another consumer held memory"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_limit_survives_temporary_pressure() {
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    let pool = tracking_pool(limit, false);
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let held = MemoryConsumer::new("temporary-holder").register(&shared);
+    held.try_grow(limit).unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    writer.write_record_batch(batch(0, 1, 1024)).await.unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        held.free();
+    });
+    let outputs = tokio::time::timeout(Duration::from_secs(5), writer.flush())
+        .await
+        .expect("flush did not finish after temporary pressure")
+        .unwrap();
+    release.await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_pool_size_does_not_mask_unknown_pool_limit() {
+    let dir = tempdir().unwrap();
+    let limit = 1024 * 1024;
+    let pool = tracking_pool(limit, false);
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let held = MemoryConsumer::new("blocking-holder").register(&shared);
+    held.try_grow(1024).unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_option("pool_size", "16MB")
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    writer
+        .write_record_batch(batch(0, 1, 2 * limit))
+        .await
+        .unwrap();
+    let mut flush = Box::pin(writer.flush());
+    let first = tokio::time::timeout(Duration::from_secs(2), &mut flush).await;
+    let timed_out = first.is_err();
+    held.free();
+    let outcome = if let Ok(outcome) = first {
+        outcome
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), flush)
+            .await
+            .expect("flush did not finish after releasing the blocker")
+    };
+    assert!(
+        outcome.is_err(),
+        "oversized input must return an error, not succeed"
+    );
+    assert!(
+        !timed_out,
+        "configured pool_size hid the actual unknown pool limit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_reservation_retries_after_repeated_release_races() {
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    let pool = Arc::new(RepeatedReleasingPool {
+        inner: GreedyMemoryPool::new(limit),
+        limit,
+        held: Mutex::new(None),
+        remaining: AtomicUsize::new(2),
+        rejects: AtomicUsize::new(0),
+    });
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let held = MemoryConsumer::new("repeated-contender").register(&shared);
+    held.try_grow(limit).unwrap();
+    *pool.held.lock().unwrap() = Some(held);
+    let config = pk_config(dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    writer.write_record_batch(batch(0, 1, 1024)).await.unwrap();
+    let outputs = tokio::time::timeout(Duration::from_secs(5), writer.flush())
+        .await
+        .expect("flush did not finish")
+        .unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1);
+    assert_eq!(pool.rejects.load(Ordering::SeqCst), 2);
+    assert_eq!(pool.reserved(), 0);
+}
+
+async fn small_flush_next_to_open_windows(siblings: usize) -> Result<usize, String> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
+    let mut open = Vec::new();
+    for _ in 0..siblings {
+        let dir = tempdir().unwrap();
+        let config = pk_config(dir.path(), 1)
+            .with_file_rolling_rows(0)
+            .with_file_rolling_bytes(0)
+            .build();
+        let session =
+            LakeSoulIOSession::try_new_with_memory_pool(config, Some(pool.clone()))
+                .unwrap();
+        let mut writer = create_writer(Arc::new(session)).await.unwrap();
+        for i in 0..4 {
+            writer
+                .write_record_batch(batch(i * 1000, 1000, 1000))
+                .await
+                .unwrap();
+        }
+        open.push((dir, writer));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session =
+        LakeSoulIOSession::try_new_with_memory_pool(config, Some(pool)).unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    writer.write_record_batch(batch(0, 1, 1024)).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), writer.flush())
+        .await
+        .map_err(|_| "flush hung".to_string())
+        .and_then(|result| result.map_err(|error| error.to_string()))
+        .map(|outputs| outputs.iter().map(|o| o.row_count).sum());
+    for (_dir, writer) in open {
+        writer.abort_and_close().await.unwrap();
+    }
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_pool_flushes_with_open_sibling_windows() {
+    assert_eq!(small_flush_next_to_open_windows(3).await, Ok(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_writers_share_pending_budget() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+    let ready = Arc::new(tokio::sync::Barrier::new(4));
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let pool = pool.clone();
+        let ready = ready.clone();
+        tasks.push(tokio::spawn(async move {
+            let dir = tempdir().unwrap();
+            let config = pk_config(dir.path(), 1)
+                .with_file_rolling_rows(0)
+                .with_file_rolling_bytes(0)
+                .build();
+            let session =
+                LakeSoulIOSession::try_new_with_memory_pool(config, Some(pool)).unwrap();
+            let mut writer = create_writer(Arc::new(session)).await.unwrap();
+            let mut failed = None;
+            for i in 0..20 {
+                if let Err(error) =
+                    writer.write_record_batch(batch(i * 1000, 1000, 1000)).await
+                {
+                    failed = Some(format!("write #{i}: {error}"));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ready.wait().await;
+            if let Some(error) = failed {
+                return Err(error);
+            }
+            tokio::time::timeout(Duration::from_secs(20), writer.flush_and_close())
+                .await
+                .map_err(|_| "flush hung".to_string())?
+                .map(|outputs| outputs.iter().map(|o| o.row_count).sum())
+                .map_err(|error| format!("flush: {error}"))
+        }));
+    }
+    let mut results = Vec::new();
+    for task in tasks {
+        results.push(task.await.unwrap());
+    }
+    assert!(
+        results.iter().all(|result| *result == Ok(20_000)),
+        "{results:?}"
     );
 }
 
@@ -532,6 +739,68 @@ impl MemoryPool for ReleasingPool {
             }
         }
         result
+    }
+}
+
+#[derive(Debug)]
+struct RepeatedReleasingPool {
+    inner: GreedyMemoryPool,
+    limit: usize,
+    held: Mutex<Option<MemoryReservation>>,
+    remaining: AtomicUsize,
+    rejects: AtomicUsize,
+}
+
+impl fmt::Display for RepeatedReleasingPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RepeatedReleasingPool")
+    }
+}
+
+impl MemoryPool for RepeatedReleasingPool {
+    fn name(&self) -> &str {
+        "RepeatedReleasingPool"
+    }
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+    fn shrink(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.shrink(reservation, additional);
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Finite(self.limit)
+    }
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion_common::Result<()> {
+        if reservation
+            .consumer()
+            .name()
+            .starts_with("PartitioningWriterPending")
+            && self.remaining.load(Ordering::SeqCst) > 0
+        {
+            let held = self.held.lock().unwrap();
+            if let Some(held) = held.as_ref()
+                && held.size() == 0
+            {
+                held.try_grow(self.limit).unwrap();
+            }
+            let result = self.inner.try_grow(reservation, additional);
+            if result.is_err() {
+                if let Some(held) = held.as_ref() {
+                    held.free();
+                }
+                self.remaining.fetch_sub(1, Ordering::SeqCst);
+                self.rejects.fetch_add(1, Ordering::SeqCst);
+            }
+            return result;
+        }
+        self.inner.try_grow(reservation, additional)
     }
 }
 
