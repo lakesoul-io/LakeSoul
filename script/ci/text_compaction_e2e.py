@@ -8,7 +8,7 @@ Uses the existing production roles:
     in `--once` mode.
 No benchmark-only compaction hook and no new maintenance worker is used.
 
-The companion :mod:`text_compaction_concurrent_e2e` scenario is the CI
+The companion :mod:`unified_index_maintenance_concurrent_e2e` scenario is the CI
 regression for the r37 connection lifecycle fix.  Run either from the
 repository root with the Python package on ``PYTHONPATH``::
 

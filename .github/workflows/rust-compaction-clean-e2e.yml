@@ -19,6 +19,7 @@ on:
       - "rust/lakesoul-metadata/**"
       - "rust/lakesoul-metadata-proto/**"
       - "rust/lakesoul-observability/**"
+      - "rust/lakesoul-text/**"
       - "rust/lakesoul-vector/**"
       - "rust/lakesoul-worker/**"
       - "rust/lakesoul/**"
@@ -29,7 +30,11 @@ on:
       - "python/src/**"
       - "script/ci/rust_compaction_clean_e2e.py"
       - "script/ci/compaction_clean_e2e.py"
+      - "script/ci/text_compaction_e2e.py"
+      - "script/ci/unified_index_maintenance_concurrent_e2e.py"
+      - "script/ci/vector_compaction_e2e.py"
       - "script/meta_init.sql"
+      - "script/meta_cleanup.sql"
       - "script/meta_init_for_local_test.sh"
       - "script/metadata_migrate.py"
       - "script/metadata-migrations/**"
@@ -49,6 +54,7 @@ on:
       - "rust/lakesoul-metadata/**"
       - "rust/lakesoul-metadata-proto/**"
       - "rust/lakesoul-observability/**"
+      - "rust/lakesoul-text/**"
       - "rust/lakesoul-vector/**"
       - "rust/lakesoul-worker/**"
       - "rust/lakesoul/**"
@@ -59,7 +65,11 @@ on:
       - "python/src/**"
       - "script/ci/rust_compaction_clean_e2e.py"
       - "script/ci/compaction_clean_e2e.py"
+      - "script/ci/text_compaction_e2e.py"
+      - "script/ci/unified_index_maintenance_concurrent_e2e.py"
+      - "script/ci/vector_compaction_e2e.py"
       - "script/meta_init.sql"
+      - "script/meta_cleanup.sql"
       - "script/meta_init_for_local_test.sh"
       - "script/metadata_migrate.py"
       - "script/metadata-migrations/**"
@@ -173,12 +183,12 @@ jobs:
           sudo apt-get install -y lld
           command -v ld.lld >/dev/null || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
 
-      # rust-ci is the only writer of host-testfast-v2. This job restores the
+      # rust-ci is the only writer of host-testfast-v3. This job restores the
       # same superset; its Python extension is built separately below.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> rust/target"
-          shared-key: "host-testfast-v2"
+          shared-key: "host-testfast-v3"
           save-if: false
 
       - name: Init PG
@@ -188,19 +198,19 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v6
 
-      # Compile the same package/feature graph as rust-ci so a v2 cache hit
-      # reuses every shared artifact. This also produces the `lakesoul` binary
-      # the e2e runs.
+      # Compile the same package/feature graph as rust-ci so a host-testfast-v3
+      # cache hit reuses every shared artifact. This also produces the `lakesoul`
+      # binary the e2e runs.
       - uses: ./.github/actions/build-host-testfast-superset
 
       - name: Build Python extension
         run: |
           # Add the extension to the same package/feature graph as the superset.
           # --lib --bins --tests keeps the target set identical, so cargo only
-          # compiles the cdylib. The e2e uses the catalog bindings; native
-          # session coverage lives in python-ci. Without ci-unify, lakesoul and
-          # lakesoul-console's default jemalloc is not unified into the
-          # extension.
+          # compiles the cdylib. The cleanup e2e uses the catalog bindings; the
+          # later text/vector e2e build their own session-enabled extension.
+          # Without ci-unify, lakesoul and lakesoul-console's default jemalloc
+          # is not unified into this extension.
           read -r -a test_args <<< "$TEST_ARGS"
           cargo build --profile test-fast "${test_args[@]}" -p lakesoul-python \
             --lib --bins --tests --jobs 4
@@ -225,10 +235,62 @@ jobs:
         run: |
           PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/rust_compaction_clean_e2e.py
 
+      - name: Build session-enabled Python extension
+        run: |
+          # The text/vector e2e query through catalog.session(), so they need
+          # a ci-unify extension. Build it after the cleanup e2e so that test
+          # keeps its existing catalog-only extension. Do not add ci-unify to
+          # the shared TEST_ARGS build: lakesoul/lakesoul-console default
+          # jemalloc would then be unified into this cdylib.
+          cargo build --profile test-fast -p lakesoul-python \
+            --features ci-unify,lakesoul-datafusion/ivm --lib --jobs 4
+
+          PY_LIB="$(find rust/target/test-fast -maxdepth 1 -name 'liblakesoul_python.so' -print -quit)"
+          test -n "$PY_LIB"
+          cp "$PY_LIB" python/src/lakesoul/_lib.abi3.so
+
+      - name: Run text compaction e2e
+        env:
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/text-compaction-e2e
+          E2E_RESET_META: "1"
+          RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+        run: |
+          PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/text_compaction_e2e.py all
+
+      - name: Run concurrent unified maintenance e2e
+        env:
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/unified-index-maintenance-concurrent-e2e
+          E2E_RESET_META: "1"
+          E2E_UNIFIED_GLOBAL: "1"
+          E2E_UNIFIED_POOL_SIZE: "6"
+          LAKESOUL_PG_POOL_SIZE: "6"
+          E2E_HOLD_SECONDS: "12"
+          RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+        run: |
+          PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/unified_index_maintenance_concurrent_e2e.py
+
+      - name: Run vector compaction e2e
+        env:
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/vector-compaction-e2e
+          E2E_RESET_META: "1"
+          RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+        run: |
+          PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/vector_compaction_e2e.py all
+
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: rust-compaction-clean-e2e-logs
-          path: ${{ runner.temp }}/rust-compaction-clean-e2e
+          path: |
+            ${{ runner.temp }}/rust-compaction-clean-e2e
+            ${{ runner.temp }}/text-compaction-e2e
+            ${{ runner.temp }}/unified-index-maintenance-concurrent-e2e
+            ${{ runner.temp }}/vector-compaction-e2e
           if-no-files-found: ignore

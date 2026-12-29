@@ -5,14 +5,11 @@
 """S3 end-to-end vector search (opt-in integration test).
 
 Writes, indexes and searches a table on an S3-compatible store through the
-catalog-level IO configuration.  It is skipped unless a test endpoint and
-bucket are configured, so ordinary CI runs stay local:
+catalog-level IO configuration.  It is skipped unless ``LAKESOUL_S3_TEST=1``,
+and it uses the same local RustFS/MinIO endpoint, bucket and credentials as
+the other S3 tests::
 
-    LAKESOUL_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
-    LAKESOUL_TEST_S3_BUCKET=lakesoul-vec-cache \
-    LAKESOUL_TEST_S3_ACCESS_KEY=minioadmin \
-    LAKESOUL_TEST_S3_SECRET_KEY=minioadmin \
-    pytest python/tests/vector/test_s3_vector_search.py
+    LAKESOUL_S3_TEST=1 pytest python/tests/vector/test_s3_vector_search.py
 
 The regression it guards: ``LakeSoulCatalog.from_env(object_store_options=...,
 warehouse_prefix=...)`` used to configure only writes.  The catalog's query
@@ -32,16 +29,17 @@ import pytest
 
 from lakesoul import LakeSoulCatalog
 
-ENDPOINT = os.environ.get("LAKESOUL_TEST_S3_ENDPOINT")
-BUCKET = os.environ.get("LAKESOUL_TEST_S3_BUCKET")
-ACCESS = os.environ.get("LAKESOUL_TEST_S3_ACCESS_KEY", "minioadmin")
-SECRET = os.environ.get("LAKESOUL_TEST_S3_SECRET_KEY", "minioadmin")
+ENDPOINT = "http://localhost:9000"
+BUCKET = "lakesoul-test-bucket"
+ACCESS = "rustfsadmin"
+SECRET = "rustfsadmin"
+REGION = "us-east-1"
 DIM = 16
 ROWS = 300
 
 pytestmark = pytest.mark.skipif(
-    not (ENDPOINT and BUCKET),
-    reason="set LAKESOUL_TEST_S3_ENDPOINT/LAKESOUL_TEST_S3_BUCKET to run the S3 search test",
+    os.environ.get("LAKESOUL_S3_TEST") != "1",
+    reason="set LAKESOUL_S3_TEST=1 to enable S3 tests",
 )
 
 
@@ -52,7 +50,7 @@ def _catalog() -> LakeSoulCatalog:
         "fs.s3a.access.key": ACCESS,
         "fs.s3a.secret.key": SECRET,
         "fs.s3a.path.style.access": "true",
-        "fs.s3a.region": os.environ.get("LAKESOUL_TEST_S3_REGION", "us-east-1"),
+        "fs.s3a.region": REGION,
     }
     return LakeSoulCatalog.from_env(
         namespace="default",

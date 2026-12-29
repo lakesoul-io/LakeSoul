@@ -11,17 +11,12 @@ ordered scan and DataFusion SQL (``text_match``/``text_score``) agree on exact
 results and global BM25 scores.  Updates and deletes then follow the same
 path and must stay exact.
 
-The test is skipped unless a test endpoint and bucket are configured, so
-ordinary CI runs stay local::
+The test is skipped unless ``LAKESOUL_S3_TEST=1``, and it uses the same local
+RustFS/MinIO endpoint, bucket and credentials as the other S3 tests::
 
-    LAKESOUL_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \\
-    LAKESOUL_TEST_S3_BUCKET=lakesoul-text-bm25-bench \\
-    LAKESOUL_TEST_S3_ACCESS_KEY=minioadmin \\
-    LAKESOUL_TEST_S3_SECRET_KEY=minioadmin \\
-    pytest python/tests/text/test_s3_text_search.py
+    LAKESOUL_S3_TEST=1 pytest python/tests/text/test_s3_text_search.py
 
-``LAKESOUL_TEST_S3_PREFIX`` (default ``pytest-text-s3``) scopes the objects
-written by a run; each test still uses a unique path below it.
+Each test still writes below a unique path under ``pytest-text-s3``.
 """
 
 from __future__ import annotations
@@ -37,21 +32,16 @@ import pytest
 from lakesoul import LakeSoulCatalog
 
 NAMESPACE = "default"
-ENDPOINT = os.environ.get("LAKESOUL_TEST_S3_ENDPOINT")
-BUCKET = os.environ.get("LAKESOUL_TEST_S3_BUCKET")
-# Fallback defaults match the local MinIO used by the other S3 tests; CI
-# exports RustFS credentials (the env values always win over these defaults).
-ACCESS = os.environ.get("LAKESOUL_TEST_S3_ACCESS_KEY", "minioadmin")
-SECRET = os.environ.get("LAKESOUL_TEST_S3_SECRET_KEY", "minioadmin")
-REGION = os.environ.get("LAKESOUL_TEST_S3_REGION", "us-east-1")
-PREFIX_ROOT = os.environ.get("LAKESOUL_TEST_S3_PREFIX", "pytest-text-s3").strip("/")
+ENDPOINT = "http://localhost:9000"
+BUCKET = "lakesoul-test-bucket"
+ACCESS = "rustfsadmin"
+SECRET = "rustfsadmin"
+REGION = "us-east-1"
+PREFIX_ROOT = "pytest-text-s3"
 
 pytestmark = pytest.mark.skipif(
-    not (ENDPOINT and BUCKET),
-    reason=(
-        "set LAKESOUL_TEST_S3_ENDPOINT/LAKESOUL_TEST_S3_BUCKET to run the "
-        "S3 text search test"
-    ),
+    os.environ.get("LAKESOUL_S3_TEST") != "1",
+    reason="set LAKESOUL_S3_TEST=1 to enable S3 tests",
 )
 
 
