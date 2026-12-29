@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release Helm chart
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "helmchart-v*"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Validate chart version tag
+        if: startsWith(github.ref, 'refs/tags/helmchart-v')
+        run: |
+          set -euo pipefail
+          version="$(helm show chart helm/lakesoul | awk '/^version:[[:space:]]*/ {print $2; exit}')"
+          expected="helmchart-v${version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Chart.yaml version ${version} (expected ${expected})" >&2
+            exit 1
+          fi
+
+      - name: Lint chart
+        run: |
+          helm lint helm/lakesoul
+          helm lint helm/lakesoul -f helm/lakesoul/values-dev.yaml
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run chart-releaser
+        uses: helm/chart-releaser-action@v1.7.0
+        with:
+          charts_dir: helm
+          oci_registry_url: oci://ghcr.io/${{ github.repository_owner }}/charts
+          skip_release: true
+        env:
+          CR_TOKEN: "${{ secrets.GITHUB_TOKEN }}"

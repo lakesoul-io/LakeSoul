@@ -21,10 +21,11 @@ configuration, and all chart values. A minimal install looks like:
 helm install lakesoul helm/lakesoul \
   --namespace lakesoul --create-namespace \
   --set metadata.existingSecret=lakesoul-metadata \
-  --set warehouse.existingSecret=lakesoul-warehouse \
-  --set image.repository=<registry>/lakesoul-k8s \
-  --set image.tag=<tag>
+  --set warehouse.existingSecret=lakesoul-warehouse
 ```
+
+The chart defaults to image `ghcr.io/lakesoul-io/lakesoul:latest`; override
+`image.repository` / `image.tag` for another build.
 
 The single-node/kind evaluation values are available in
 [`lakesoul/values-dev.yaml`](lakesoul/values-dev.yaml).
@@ -72,3 +73,34 @@ helm template lakesoul helm/lakesoul \
 ```
 
 The Helm lint workflow is `.github/workflows/helm-lint.yml`.
+
+## Releasing a chart
+
+The workflow `.github/workflows/helm-release.yml` publishes the chart with
+[`helm/chart-releaser-action`](https://github.com/marketplace/actions/helm-chart-releaser):
+
+- Manual: run the `Release Helm chart` workflow; the version comes from
+  `helm/lakesoul/Chart.yaml`.
+- Tag: push a tag named `helmchart-v<Chart.yaml version>` (for example
+  `helmchart-v0.1.0`). A tag whose suffix does not match `Chart.yaml` fails
+  validation.
+
+The workflow lints the chart, packages it with `helm/chart-releaser-action`, and
+pushes the packaged chart as an OCI artifact to GHCR:
+
+```text
+oci://ghcr.io/lakesoul-io/charts/lakesoul-pg
+```
+
+It does not create a GitHub Release or update GitHub Pages (`skip_release:
+true`). The version in the OCI artifact comes from `helm/lakesoul/Chart.yaml`.
+The workflow needs `packages: write` for GHCR; make the resulting GHCR package
+public in the repository package settings if anonymous pulls are required.
+
+Example:
+
+```bash
+helm install lakesoul \
+  oci://ghcr.io/lakesoul-io/charts/lakesoul-pg \
+  --version 0.1.0
+```
