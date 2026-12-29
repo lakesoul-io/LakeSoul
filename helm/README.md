@@ -57,8 +57,8 @@ validate larger profiles on the target nodes.
 
 Global queue policy (`worker.admission.queueSize` / `waitTimeoutSecs`) and
 partial `worker.overrides` are documented in
-[`lakesoul/README.md`](lakesoul/README.md) and the PostgreSQL operations
-guide at [`website/docs/engine/postgres/operations.md`](../website/docs/engine/postgres/operations.md).
+[`lakesoul/README.md`](lakesoul/README.md) and the PostgreSQL Helm deployment
+guide at [`website/docs/engine/postgres/helm.md`](../website/docs/engine/postgres/helm.md).
 
 ## Validation
 
