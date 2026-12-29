@@ -2514,3 +2514,39 @@ create trigger vector_gc_partition_drop_retire
 revoke all on function public.vector_gc_drop_matches(text, text, text) from public;
 revoke all on function public.vector_gc_table_drop_guard() from public;
 revoke all on function public.vector_gc_partition_drop_guard() from public;
+
+-- Partition DDL runs in the caller's session, while the automatic text queue
+-- is owner-only.  This SECURITY DEFINER trigger removes the dropped
+-- partition's queue row in the same transaction, so a tenant can drop its own
+-- partition without queue privileges and a later partition with the same
+-- description cannot inherit a completed watermark.  A purge that removes
+-- only an old partition version keeps the row while another version is still
+-- live; only the final version clears the target.
+create or replace function public.text_maintenance_queue_partition_drop_guard()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog, public, pg_temp
+as $text_maintenance_queue_partition_drop_guard$
+begin
+    if pg_catalog.to_regclass('public.text_maintenance_queue') is not null then
+        delete from public.text_maintenance_queue
+         where table_id = old.table_id
+           and partition_desc = old.partition_desc
+           and not exists (
+               select 1
+                 from public.partition_info
+                where table_id = old.table_id
+                  and partition_desc = old.partition_desc
+           );
+    end if;
+    return old;
+end;
+$text_maintenance_queue_partition_drop_guard$;
+
+drop trigger if exists text_maintenance_queue_partition_drop on public.partition_info;
+create trigger text_maintenance_queue_partition_drop
+    after delete on public.partition_info
+    for each row execute function public.text_maintenance_queue_partition_drop_guard();
+
+revoke all on function public.text_maintenance_queue_partition_drop_guard() from public;

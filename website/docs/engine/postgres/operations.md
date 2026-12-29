@@ -155,7 +155,7 @@ count limits and leaves worker memory monitoring enabled.
 The Helm chart provides `workerProfiles` presets selected by `worker.profile`:
 
 ```bash
-helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm upgrade --install lakesoul helm/lakesoul \
   --set worker.profile=4c8g
 ```
 
@@ -179,7 +179,7 @@ emitted, preserving the worker defaults (`256`/`60`) and existing
 `extraEnv`/`extraArgs` configuration:
 
 ```bash
-helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm upgrade --install lakesoul helm/lakesoul \
   --set worker.profile=4c8g \
   --set worker.admission.queueSize=256 \
   --set worker.admission.waitTimeoutSecs=120
@@ -190,7 +190,7 @@ override map is deep-merged over the selected profile and global admission
 settings (or explicit `worker.*` fallback) and validated before rendering:
 
 ```bash
-helm upgrade --install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm upgrade --install lakesoul helm/lakesoul \
   --set worker.profile=4c8g \
   --set worker.overrides.admission.softMaxActiveTasks=20
 ```

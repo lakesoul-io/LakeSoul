@@ -47,7 +47,7 @@ kubectl -n lakesoul create secret generic lakesoul-warehouse \
 Then:
 
 ```bash
-helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm install lakesoul helm/lakesoul \
   --namespace lakesoul --create-namespace \
   --set metadata.existingSecret=lakesoul-metadata \
   --set warehouse.existingSecret=lakesoul-warehouse \
@@ -68,9 +68,9 @@ psql "postgresql://postgres@127.0.0.1:5432/default"
 warehouse PVC, one worker, and the subscription runner:
 
 ```bash
-helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm install lakesoul helm/lakesoul \
   --namespace lakesoul --create-namespace \
-  -f rust/postgres-lakesoul/helm/lakesoul-pg/values-dev.yaml \
+  -f helm/lakesoul/values-dev.yaml \
   --set image.repository=<registry>/lakesoul-k8s \
   --set image.tag=<tag>
 ```
@@ -85,7 +85,7 @@ Set `worker.profile` to switch resources, runtime threads, execution budgets,
 and task-admission limits together:
 
 ```bash
-helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm install lakesoul helm/lakesoul \
   --set worker.profile=4c8g
 ```
 
@@ -111,7 +111,7 @@ chart emits no admission CLI flags, preserving the worker defaults
 (`queueSize=256`, `waitTimeoutSecs=60`) and existing `extraEnv`/`extraArgs`:
 
 ```bash
-helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm install lakesoul helm/lakesoul \
   --set worker.profile=4c8g \
   --set worker.admission.queueSize=256 \
   --set worker.admission.waitTimeoutSecs=120
@@ -123,7 +123,7 @@ settings (or over explicit `worker.*` fields when `worker.profile` is empty)
 and validated before rendering, including the soft/hard relation:
 
 ```bash
-helm install lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm install lakesoul helm/lakesoul \
   --set worker.profile=4c8g \
   --set worker.overrides.admission.softMaxActiveTasks=20
 ```
@@ -217,8 +217,8 @@ the data-page cache; keyed lookups still use the index disk cache unless
 ## Lint and test
 
 ```bash
-helm lint rust/postgres-lakesoul/helm/lakesoul-pg
-helm template lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+helm lint helm/lakesoul
+helm template lakesoul helm/lakesoul \
   --set metadata.url=jdbc:postgresql://metadata:5432/lakesoul \
   --set metadata.username=lakesoul --set metadata.password=secret \
   --set warehouse.s3.endpoint=https://s3.example.com \
