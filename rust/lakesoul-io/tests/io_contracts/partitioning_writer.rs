@@ -92,9 +92,112 @@ async fn small_pool_bucket_sorts_complete() {
     assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 160_000);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_windows_are_bounded_by_memory_pool_before_eof() {
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    let config = pk_config(dir.path(), 8)
+        .with_option("pool_size", "16MB")
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let pool = Arc::new(TrackingPool {
+        inner: GreedyMemoryPool::new(limit),
+        limit,
+        consumers: Mutex::new(Vec::new()),
+        peak: AtomicUsize::new(0),
+    });
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    for i in 0..80 {
+        writer
+            .write_record_batch(batch(i * 1000, 1000, 1000))
+            .await
+            .unwrap();
+    }
+    let consumers = pool.consumers.lock().unwrap().clone();
+    assert!(
+        consumers
+            .iter()
+            .any(|name| name.contains("PartitioningWriterPending")),
+        "pending windows bypassed the caller pool: {consumers:?}"
+    );
+    assert!(
+        pool.peak.load(Ordering::Relaxed) > 0,
+        "pending windows were not reserved from the memory pool before EOF"
+    );
+    assert!(pool.reserved() <= limit);
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 80_000);
+    assert!(
+        outputs.len() > 8,
+        "pending windows should flush before EOF when rolling is disabled: {} files",
+        outputs.len()
+    );
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "pending reservations leaked after flush"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_windows_respect_external_pool_without_pool_size_option() {
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    let config = pk_config(dir.path(), 8)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let pool = Arc::new(TrackingPool {
+        inner: GreedyMemoryPool::new(limit),
+        limit,
+        consumers: Mutex::new(Vec::new()),
+        peak: AtomicUsize::new(0),
+    });
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    for i in 0..40 {
+        writer
+            .write_record_batch(batch(i * 1000, 1000, 1000))
+            .await
+            .unwrap();
+    }
+    assert!(pool.peak.load(Ordering::Relaxed) > 0);
+    assert!(pool.reserved() <= limit);
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 40_000);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flush_resets_buffered_size() {
+    let dir = tempdir().unwrap();
+    let config = pk_config(dir.path(), 2)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let mut writer = create_writer_with_io_config(config).await.unwrap();
+    writer.write_record_batch(batch(0, 100, 64)).await.unwrap();
+    assert!(writer.buffered_size() > 0);
+    let outputs = writer.flush().await.unwrap();
+    assert_eq!(writer.buffered_size(), 0);
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 100);
+    writer.close().await.unwrap();
+}
+
 #[derive(Debug)]
 struct TrackingPool {
     inner: GreedyMemoryPool,
+    limit: usize,
     consumers: Mutex<Vec<String>>,
     peak: AtomicUsize,
 }
@@ -141,7 +244,7 @@ impl MemoryPool for TrackingPool {
         self.inner.reserved()
     }
     fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
-        datafusion_execution::memory_pool::MemoryLimit::Finite(1024 * 1024 * 1024)
+        datafusion_execution::memory_pool::MemoryLimit::Finite(self.limit)
     }
 }
 
@@ -153,6 +256,7 @@ async fn sorts_use_caller_supplied_memory_pool() {
         .build();
     let pool = Arc::new(TrackingPool {
         inner: GreedyMemoryPool::new(1024 * 1024 * 1024),
+        limit: 1024 * 1024 * 1024,
         consumers: Mutex::new(Vec::new()),
         peak: AtomicUsize::new(0),
     });

@@ -27,7 +27,8 @@ use arrow::row::{RowConverter, SortField};
 use arrow_schema::SortOptions;
 use datafusion_common::DataFusionError;
 use datafusion_execution::{
-    SendableRecordBatchStream, TaskContext, memory_pool::MemoryLimit,
+    SendableRecordBatchStream, TaskContext,
+    memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation},
 };
 use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalSortExpr, expressions::Column,
@@ -47,6 +48,7 @@ use tokio::{
     sync::{
         Notify, Semaphore,
         mpsc::{Receiver, Sender, channel},
+        watch,
     },
     task::JoinHandle,
 };
@@ -162,14 +164,26 @@ struct BucketWriterParams {
     /// Ordering inside one bucket: range, primary keys, aux sort columns.
     sort_columns: Vec<(String, SortOptions)>,
     rolling_rows: usize,
-    rolling_bytes: u64,
+    /// Effective byte limit for one bucket window: the smaller of the
+    /// configured rolling threshold and the bucket's share of the pool.
+    byte_limit: Option<u64>,
+    /// Total pool limit, if finite, used to reject single chunks that can
+    /// never fit.
+    pool_limit: Option<usize>,
     physical_format: PhysicalFormat,
     bucket_count: usize,
     bucket_columns: Vec<String>,
     stable_sort: bool,
+    /// Shared memory pool used by both pending bucket windows and sorts.
+    memory_pool: Arc<dyn MemoryPool>,
     /// Limits concurrent bucket sorts and writes so small shared memory pools
     /// can still hold one spilling sort's merge workspace.
     sort_gate: Arc<Semaphore>,
+    /// Requests every bucket worker to flush its pending window when another
+    /// bucket cannot reserve memory from the shared pool.
+    flush_requests: watch::Sender<u64>,
+    /// Advances whenever a bucket finishes a flush, waking memory waiters.
+    flush_completions: watch::Sender<u64>,
     /// Published before the input channel closes so a dropped or aborted
     /// writer discards queued batches instead of flushing them on EOF.
     cancel: Arc<Cancellation>,
@@ -225,20 +239,25 @@ impl PartitioningAsyncWriter {
     }
 }
 
-fn sort_concurrency(io_session: &LakeSoulIOSession, bucket_count: usize) -> usize {
-    let bucket_count = bucket_count.max(1);
-    let limit = match io_session
+fn pool_memory_limit(io_session: &LakeSoulIOSession) -> Option<usize> {
+    let pool_limit = match io_session
         .task_ctx()
         .runtime_env()
         .memory_pool
         .memory_limit()
     {
         MemoryLimit::Finite(bytes) => Some(bytes),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => {
-            io_session.io_config().pool_size()
-        }
+        MemoryLimit::Infinite | MemoryLimit::Unknown => None,
     };
-    match limit {
+    match (pool_limit, io_session.io_config().pool_size()) {
+        (Some(pool), Some(configured)) => Some(pool.min(configured)),
+        (pool, configured) => pool.or(configured),
+    }
+}
+
+fn sort_concurrency(io_session: &LakeSoulIOSession, bucket_count: usize) -> usize {
+    let bucket_count = bucket_count.max(1);
+    match pool_memory_limit(io_session) {
         Some(bytes) if bytes > 0 => (bytes / MIN_SORT_CONCURRENCY_BYTES)
             .max(1)
             .min(bucket_count),
@@ -340,7 +359,28 @@ fn build_params(
     writer_io_config.target_schema = IOSchema(uniform_schema(writer_schema.clone()));
     let io_config_builder = LakeSoulIOConfigBuilder::from(writer_io_config.clone());
     let (rolling_rows, rolling_bytes) = rolling_settings(&io_config);
+    let memory_pool = io_session.task_ctx().memory_pool().clone();
+    let pool_limit = pool_memory_limit(io_session);
+    let sort_reserve = io_session
+        .config()
+        .options()
+        .execution
+        .sort_spill_reservation_bytes;
+    // Leave the sorter's merge reserve and a quarter of the remaining pool
+    // for sort input/merge, so pending windows cannot starve a bucket sort.
+    let pending_budget = pool_limit.map(|limit| {
+        let available = limit.saturating_sub(sort_reserve) as u128;
+        ((available * 3 / 4) / bucket_count.max(1) as u128).max(1) as u64
+    });
+    let byte_limit = match (rolling_bytes > 0, pending_budget) {
+        (true, Some(budget)) => Some(rolling_bytes.min(budget)),
+        (true, None) => Some(rolling_bytes),
+        (false, Some(budget)) => Some(budget),
+        (false, None) => None,
+    };
     let sort_gate = Arc::new(Semaphore::new(sort_concurrency(io_session, bucket_count)));
+    let (flush_requests, _) = watch::channel(0u64);
+    let (flush_completions, _) = watch::channel(0u64);
     Ok(BucketWriterParams {
         sort_schema,
         writer_schema,
@@ -351,12 +391,16 @@ fn build_params(
         data_projection,
         sort_columns,
         rolling_rows,
-        rolling_bytes,
+        byte_limit,
+        pool_limit,
         physical_format,
         bucket_count,
         bucket_columns,
         stable_sort,
+        memory_pool,
         sort_gate,
+        flush_requests,
+        flush_completions,
         cancel,
     })
 }
@@ -578,22 +622,180 @@ async fn route_batch(
     Ok(())
 }
 
+struct BucketWindow {
+    batches: Vec<RecordBatch>,
+    rows: usize,
+    bytes: u64,
+    reservation: MemoryReservation,
+}
+
+impl BucketWindow {
+    fn new(pool: &Arc<dyn MemoryPool>, bucket: usize) -> Self {
+        let reservation =
+            MemoryConsumer::new(format!("PartitioningWriterPending[{bucket}]"))
+                .register(pool);
+        Self {
+            batches: Vec::new(),
+            rows: 0,
+            bytes: 0,
+            reservation,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    fn try_reserve(&self, bytes: u64) -> bool {
+        usize::try_from(bytes).is_ok_and(|bytes| self.reservation.try_grow(bytes).is_ok())
+    }
+
+    fn push(&mut self, batch: RecordBatch, rows: usize, bytes: u64) {
+        self.batches.push(batch);
+        self.rows += rows;
+        self.bytes += bytes;
+    }
+
+    fn take(&mut self) -> Vec<RecordBatch> {
+        self.reservation.free();
+        self.rows = 0;
+        self.bytes = 0;
+        std::mem::take(&mut self.batches)
+    }
+}
+
+struct BucketState {
+    bucket: usize,
+    window: BucketWindow,
+    outputs: Vec<FlushOutput>,
+    metrics: Vec<Arc<Metric>>,
+    range_splitter: RangeSplitter,
+    flush_completions: watch::Receiver<u64>,
+}
+
+impl BucketState {
+    fn try_new(bucket: usize, params: &BucketWriterParams) -> Result<Self> {
+        let range_splitter = RangeSplitter::try_new(
+            &params.writer_schema,
+            params.range_partitions.as_slice(),
+        )?;
+        Ok(Self {
+            bucket,
+            window: BucketWindow::new(&params.memory_pool, bucket),
+            outputs: Vec::new(),
+            metrics: Vec::new(),
+            range_splitter,
+            flush_completions: params.flush_completions.subscribe(),
+        })
+    }
+
+    async fn flush(
+        &mut self,
+        params: &BucketWriterParams,
+        io_session: &Arc<LakeSoulIOSession>,
+    ) -> Result<()> {
+        if self.window.is_empty() {
+            return Ok(());
+        }
+        let result = flush_window(
+            self.bucket,
+            &mut self.window,
+            params,
+            io_session,
+            &mut self.range_splitter,
+        )
+        .await;
+        params
+            .flush_completions
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        let (window_outputs, window_metrics) = result?;
+        self.outputs.extend(window_outputs);
+        self.metrics.extend(window_metrics);
+        Ok(())
+    }
+
+    async fn reserve(
+        &mut self,
+        bytes: u64,
+        params: &BucketWriterParams,
+        io_session: &Arc<LakeSoulIOSession>,
+    ) -> Result<()> {
+        loop {
+            if self.window.try_reserve(bytes) {
+                return Ok(());
+            }
+            if !self.window.is_empty() {
+                self.flush(params, io_session).await?;
+                continue;
+            }
+            if let Some(limit) = params.pool_limit
+                && usize::try_from(bytes).is_ok_and(|bytes| bytes > limit)
+            {
+                bail!(
+                    "partitioning writer chunk of {bytes} bytes exceeds memory pool limit {limit}"
+                );
+            }
+            // Nothing is pending in this bucket; ask other buckets to release
+            // their windows and wait for a flush or external memory to free up.
+            params
+                .flush_requests
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+            tokio::select! {
+                changed = self.flush_completions.changed() => {
+                    if changed.is_err() {
+                        bail!("partitioning writer flush notifications closed");
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
+    async fn push(
+        &mut self,
+        batch: RecordBatch,
+        bytes: u64,
+        params: &BucketWriterParams,
+        io_session: &Arc<LakeSoulIOSession>,
+    ) -> Result<()> {
+        let rows = batch.num_rows();
+        if !self.window.is_empty()
+            && window_full(params, self.window.rows, self.window.bytes, rows, bytes)
+        {
+            self.flush(params, io_session).await?;
+        }
+        self.reserve(bytes, params, io_session).await?;
+        self.window.push(batch, rows, bytes);
+        if window_full(params, self.window.rows, self.window.bytes, 0, 0) {
+            self.flush(params, io_session).await?;
+        }
+        Ok(())
+    }
+}
+
 async fn bucket_worker(
     bucket: usize,
     mut input: Receiver<std::result::Result<RecordBatch, DataFusionError>>,
     params: Arc<BucketWriterParams>,
     io_session: Arc<LakeSoulIOSession>,
 ) -> Result<WriterOutcome> {
-    let mut pending = Vec::new();
-    let mut pending_rows = 0usize;
-    let mut pending_bytes = 0u64;
-    let mut outputs = Vec::new();
-    let mut metrics = Vec::new();
-    let mut range_splitter = RangeSplitter::try_new(
-        &params.writer_schema,
-        params.range_partitions.as_slice(),
-    )?;
-    while let Some(item) = input.recv().await {
+    let mut state = BucketState::try_new(bucket, &params)?;
+    let mut flush_requests = params.flush_requests.subscribe();
+    loop {
+        let item = tokio::select! {
+            biased;
+            changed = flush_requests.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                state.flush(&params, &io_session).await?;
+                continue;
+            }
+            item = input.recv() => item,
+        };
+        let Some(item) = item else {
+            break;
+        };
         let batch = match item {
             Ok(batch) => batch,
             Err(error) => return Err(report!("bucket {bucket} input: {error}")),
@@ -604,94 +806,23 @@ async fn bucket_worker(
         let bytes = get_batch_memory_size(&batch)? as u64;
         let chunk_rows = bucket_chunk_rows(&params, &batch, bytes);
         if chunk_rows >= batch.num_rows() {
-            if window_full(
-                &params,
-                pending_rows,
-                pending_bytes,
-                batch.num_rows(),
-                bytes,
-            ) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
-            pending_rows += batch.num_rows();
-            pending_bytes += bytes;
-            pending.push(batch);
-            if window_full(&params, pending_rows, pending_bytes, 0, 0) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
+            state.push(batch, bytes, &params, &io_session).await?;
             continue;
         }
-
         let mut offset = 0;
         while offset < batch.num_rows() {
             let length = chunk_rows.min(batch.num_rows() - offset);
             let slice = batch.slice(offset, length);
             let slice_bytes = get_batch_memory_size(&slice)? as u64;
-            if window_full(&params, pending_rows, pending_bytes, length, slice_bytes) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
-            pending_rows += length;
-            pending_bytes += slice_bytes;
-            pending.push(slice);
+            state.push(slice, slice_bytes, &params, &io_session).await?;
             offset += length;
-            if window_full(&params, pending_rows, pending_bytes, 0, 0) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
         }
     }
-
-    if !pending.is_empty() {
-        let (window_outputs, window_metrics) =
-            flush_window(bucket, pending, &params, &io_session, &mut range_splitter)
-                .await?;
-        outputs.extend(window_outputs);
-        metrics.extend(window_metrics);
-    }
-    Ok(WriterOutcome { outputs, metrics })
+    state.flush(&params, &io_session).await?;
+    Ok(WriterOutcome {
+        outputs: state.outputs,
+        metrics: state.metrics,
+    })
 }
 
 fn window_full(
@@ -702,8 +833,9 @@ fn window_full(
     add_bytes: u64,
 ) -> bool {
     (params.rolling_rows > 0 && rows.saturating_add(add_rows) >= params.rolling_rows)
-        || (params.rolling_bytes > 0
-            && bytes.saturating_add(add_bytes) >= params.rolling_bytes)
+        || params
+            .byte_limit
+            .is_some_and(|limit| bytes.saturating_add(add_bytes) >= limit)
 }
 
 fn bucket_chunk_rows(
@@ -716,8 +848,10 @@ fn bucket_chunk_rows(
     if params.rolling_rows > 0 {
         limit = limit.min(params.rolling_rows);
     }
-    if params.rolling_bytes > 0 && rows > 0 {
-        let rows_by_bytes = ((params.rolling_bytes as u128).saturating_mul(rows as u128)
+    if let Some(byte_limit) = params.byte_limit
+        && rows > 0
+    {
+        let rows_by_bytes = ((byte_limit as u128).saturating_mul(rows as u128)
             / bytes.max(1) as u128)
             .max(1) as usize;
         limit = limit.min(rows_by_bytes);
@@ -789,12 +923,12 @@ impl RangeSplitter {
 
 async fn flush_window(
     bucket: usize,
-    batches: Vec<RecordBatch>,
+    window: &mut BucketWindow,
     params: &BucketWriterParams,
     io_session: &Arc<LakeSoulIOSession>,
     range_splitter: &mut RangeSplitter,
 ) -> Result<(Vec<FlushOutput>, Vec<Arc<Metric>>)> {
-    if batches.is_empty() {
+    if window.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
     let _sort_slot = params
@@ -802,6 +936,7 @@ async fn flush_window(
         .acquire()
         .await
         .map_err(|error| report!("acquire bucket sort slot: {error}"))?;
+    let batches = window.take();
     let mut writers: HashMap<String, SendableWriter> = HashMap::new();
     let mut metrics = Vec::new();
     let result: Result<()> = async {
@@ -1139,7 +1274,7 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         self.sender.take();
         let span = tracing::info_span!("partitioning writer flush");
         let _guard = span.enter();
-        match task.join().await {
+        let result = match task.join().await {
             Ok(Ok(outcome)) => {
                 self.metrics = MetricsSet::new();
                 for metric in outcome.metrics {
@@ -1150,7 +1285,9 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
             }
             Ok(Err(error)) => Err(error),
             Err(error) => Err(report!("partitioning writer task failed: {error}")),
-        }
+        };
+        self.buffered_size = 0;
+        result
     }
 
     async fn abort(&mut self) -> Result<()> {
@@ -1161,11 +1298,13 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         // router can observe EOF and flush pending rows before the flag is set.
         self.cancel.cancel();
         self.sender.take();
-        match task.join().await {
+        let result = match task.join().await {
             Ok(Ok(_)) | Ok(Err(_)) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
             Err(error) => Err(report!("partitioning writer task failed: {error}")),
-        }
+        };
+        self.buffered_size = 0;
+        result
     }
 
     async fn close(self: Box<Self>) -> Result<()> {
