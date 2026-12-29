@@ -226,6 +226,15 @@ jobs:
           export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
           cd python
           .venv/bin/python -m pytest tests/embodied/test_daft_ray.py -s
+      - name: pytest (Daft Ray text index build)
+        env:
+          LAKESOUL_SOURCE_DIR: ${{ github.workspace }}
+          LAKESOUL_DAFT_RAY_TEST: "1"
+          PYTHONPATH: ${{ github.workspace }}/python/src
+        run: |
+          export LD_LIBRARY_PATH="$JAVA_HOME/lib/server:${LD_LIBRARY_PATH:-}"
+          cd python
+          .venv/bin/python -m pytest tests/text/test_daft_index_build_ray.py -s
 
   publish:
     runs-on: ubuntu-24.04

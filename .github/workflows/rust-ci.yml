@@ -9,6 +9,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust-ci.yml"
+      - ".github/actions/**"
     branches:
       - "main"
   pull_request:
@@ -17,6 +18,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/rust-ci.yml"
+      - ".github/actions/**"
     branches:
       - "main"
       - "release/**"

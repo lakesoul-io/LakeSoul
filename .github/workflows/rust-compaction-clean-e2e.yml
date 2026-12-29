@@ -8,6 +8,7 @@ on:
   push:
     paths:
       - ".github/workflows/rust-compaction-clean-e2e.yml"
+      - ".github/actions/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -43,6 +44,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/rust-compaction-clean-e2e.yml"
+      - ".github/actions/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
