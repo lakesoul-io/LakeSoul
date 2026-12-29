@@ -3266,15 +3266,14 @@ mod lookup_source_cache_tests {
         });
     }
 
-    /// Deleted index-cache mappings still present in this process.
-    fn deleted_cache_mappings(dir: &Path) -> usize {
+    /// Mappings of `path` still present in this process.
+    #[cfg(target_os = "linux")]
+    fn mapped_path_count(path: &Path) -> usize {
         std::fs::read_to_string("/proc/self/maps")
             .map(|maps| {
-                let needle = dir.to_string_lossy();
+                let needle = path.to_string_lossy();
                 maps.lines()
-                    .filter(|line| {
-                        line.contains(needle.as_ref()) && line.contains("(deleted)")
-                    })
+                    .filter(|line| line.contains(needle.as_ref()))
                     .count()
             })
             .unwrap_or(0)
@@ -3599,15 +3598,18 @@ mod lookup_source_cache_tests {
 
         // The unpublished template still holds the old unlinked mapping;
         // dropping it must release that mapping while the replacement stays.
-        assert!(
-            deleted_cache_mappings(&cache_dir()) > 0,
-            "the stale template should still map the unlinked index inode"
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            mapped_path_count(&path_a),
+            2,
+            "the stale and replacement templates should both map the index path"
         );
         drop(template_ab);
+        #[cfg(target_os = "linux")]
         assert_eq!(
-            deleted_cache_mappings(&cache_dir()),
-            0,
-            "the unlinked index inode must not remain mapped"
+            mapped_path_count(&path_a),
+            1,
+            "only the replacement index mapping should remain"
         );
         let (source, _) = table
             .open_lookup_source(&group_a, &columns, &types, pool)
