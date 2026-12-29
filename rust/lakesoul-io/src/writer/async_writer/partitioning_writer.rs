@@ -626,6 +626,8 @@ struct BucketWindow {
     batches: Vec<RecordBatch>,
     rows: usize,
     bytes: u64,
+    /// Cumulative uncharged bytes retained by disproportionate slices.
+    retained_excess: usize,
     reservation: MemoryReservation,
 }
 
@@ -638,6 +640,7 @@ impl BucketWindow {
             batches: Vec::new(),
             rows: 0,
             bytes: 0,
+            retained_excess: 0,
             reservation,
         }
     }
@@ -655,42 +658,65 @@ impl BucketWindow {
         self.reservation.try_grow(bytes)
     }
 
-    fn push(&mut self, batch: RecordBatch, rows: usize, bytes: u64) {
+    fn push(
+        &mut self,
+        batch: RecordBatch,
+        rows: usize,
+        bytes: u64,
+        retained_excess: usize,
+    ) {
         self.batches.push(batch);
         self.rows += rows;
         self.bytes += bytes;
+        self.retained_excess += retained_excess;
     }
 
     fn take(&mut self) -> Vec<RecordBatch> {
         self.reservation.free();
         self.rows = 0;
         self.bytes = 0;
+        self.retained_excess = 0;
         std::mem::take(&mut self.batches)
     }
 }
 
-/// A zero-copy Arrow slice keeps the whole source buffer alive. Compact small
-/// slices whose backing buffers would pin substantially more memory than the
-/// pending window reserves for them.
-fn compact_batch_if_needed(batch: RecordBatch) -> Result<RecordBatch> {
-    let rows = batch.num_rows();
-    if rows == 0 {
-        return Ok(batch);
-    }
-    let logical = get_batch_memory_size(&batch)?;
-    let retained: usize = batch
+/// Maximum cumulative backing-buffer excess one pending window may retain
+/// without compacting the incoming batch.
+const MAX_PENDING_RETAINED_EXCESS: usize = 32 * 1024;
+/// Maximum wait without progress for a pool whose capacity is unknown.
+const UNKNOWN_LIMIT_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn batch_buffer_memory_size(batch: &RecordBatch) -> usize {
+    batch
         .columns()
         .iter()
         .map(|array| array.get_buffer_memory_size())
-        .sum();
-    let threshold = logical
-        .saturating_mul(2)
-        .max(logical.saturating_add(64 * 1024));
-    if retained <= threshold {
-        return Ok(batch);
+        .sum()
+}
+
+/// A zero-copy Arrow slice keeps the whole source buffer alive. Compact slices
+/// whose backing buffers would pin substantially more memory than the pending
+/// window reserves for them, bounding the cumulative uncharged excess.
+fn compact_batch_if_needed(
+    batch: RecordBatch,
+    accumulated_excess: usize,
+) -> Result<(RecordBatch, usize)> {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return Ok((batch, 0));
+    }
+    let logical = get_batch_memory_size(&batch)?;
+    let retained = batch_buffer_memory_size(&batch);
+    if retained <= logical.saturating_mul(2) {
+        return Ok((batch, 0));
+    }
+    let excess = retained - logical;
+    let remaining = MAX_PENDING_RETAINED_EXCESS.saturating_sub(accumulated_excess);
+    if excess <= remaining {
+        return Ok((batch, excess));
     }
     let Ok(rows) = u32::try_from(rows) else {
-        return Ok(batch);
+        return Ok((batch, excess));
     };
     let indices = arrow::array::UInt32Array::from_iter_values(0..rows);
     let columns = batch
@@ -701,8 +727,16 @@ fn compact_batch_if_needed(batch: RecordBatch) -> Result<RecordBatch> {
                 .map_err(|error| report!("compact partitioning writer slice: {error}"))
         })
         .collect::<std::result::Result<Vec<_>, Report>>()?;
-    RecordBatch::try_new(batch.schema(), columns)
-        .map_err(|error| report!("compact partitioning writer slice: {error}"))
+    let compacted = RecordBatch::try_new(batch.schema(), columns)
+        .map_err(|error| report!("compact partitioning writer slice: {error}"))?;
+    let compacted_logical = get_batch_memory_size(&compacted)?;
+    let compacted_retained = batch_buffer_memory_size(&compacted);
+    let compacted_excess = if compacted_retained > compacted_logical.saturating_mul(2) {
+        compacted_retained - compacted_logical
+    } else {
+        0
+    };
+    Ok((compacted, compacted_excess))
 }
 
 struct BucketState {
@@ -761,12 +795,14 @@ impl BucketState {
         params: &BucketWriterParams,
         io_session: &Arc<LakeSoulIOSession>,
     ) -> Result<()> {
+        let mut unknown_wait_started = None;
         loop {
             match self.window.try_reserve(bytes) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     if !self.window.is_empty() {
                         self.flush(params, io_session).await?;
+                        unknown_wait_started = None;
                         continue;
                     }
                     if let Some(limit) = params.pool_limit
@@ -777,9 +813,28 @@ impl BucketState {
                         );
                     }
                     if params.memory_pool.reserved() == 0 {
-                        return Err(report!(
-                            "partitioning writer failed to reserve {bytes} bytes of pending memory: {error}"
-                        ));
+                        // The pool may have become empty between our failed
+                        // allocation and this check. Retry once before treating
+                        // the rejection as permanent.
+                        match self.window.try_reserve(bytes) {
+                            Ok(()) => return Ok(()),
+                            Err(retry_error) => {
+                                if params.memory_pool.reserved() == 0 {
+                                    return Err(report!(
+                                        "partitioning writer failed to reserve {bytes} bytes of pending memory: {retry_error}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if params.pool_limit.is_none() {
+                        let started = *unknown_wait_started
+                            .get_or_insert_with(std::time::Instant::now);
+                        if started.elapsed() >= UNKNOWN_LIMIT_WAIT {
+                            return Err(report!(
+                                "partitioning writer could not reserve {bytes} bytes from a memory pool with an unknown limit within {UNKNOWN_LIMIT_WAIT:?}: {error}"
+                            ));
+                        }
                     }
                     // Nothing is pending in this bucket; ask other buckets to
                     // release their windows and wait for a flush or external
@@ -806,7 +861,8 @@ impl BucketState {
         params: &BucketWriterParams,
         io_session: &Arc<LakeSoulIOSession>,
     ) -> Result<()> {
-        let batch = compact_batch_if_needed(batch)?;
+        let (batch, retained_excess) =
+            compact_batch_if_needed(batch, self.window.retained_excess)?;
         let bytes = get_batch_memory_size(&batch)? as u64;
         let rows = batch.num_rows();
         if !self.window.is_empty()
@@ -815,7 +871,7 @@ impl BucketState {
             self.flush(params, io_session).await?;
         }
         self.reserve(bytes, params, io_session).await?;
-        self.window.push(batch, rows, bytes);
+        self.window.push(batch, rows, bytes, retained_excess);
         if window_full(params, self.window.rows, self.window.bytes, 0, 0) {
             self.flush(params, io_session).await?;
         }

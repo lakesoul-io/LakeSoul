@@ -334,6 +334,207 @@ async fn pending_internal_tail_slice_is_compacted() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_reservation_retries_after_release_racing_rejection() {
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    let pool = Arc::new(ReleasingPool {
+        inner: GreedyMemoryPool::new(limit),
+        limit,
+        held: Mutex::new(None),
+        rejects: AtomicUsize::new(0),
+    });
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let held = MemoryConsumer::new("release-on-rejection").register(&shared);
+    held.try_grow(limit).unwrap();
+    *pool.held.lock().unwrap() = Some(held);
+    let config = pk_config(dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = Arc::new(
+        LakeSoulIOSession::try_new_with_memory_pool(
+            config,
+            Some(pool.clone() as Arc<dyn MemoryPool>),
+        )
+        .unwrap(),
+    );
+    let mut writer = create_writer(session).await.unwrap();
+    writer.write_record_batch(batch(0, 1, 1024)).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), writer.flush())
+        .await
+        .expect("flush did not finish");
+    assert_eq!(pool.rejects.load(Ordering::SeqCst), 1);
+    assert_eq!(pool.reserved(), 0);
+
+    // The same reservation succeeds immediately once the other consumer releases.
+    let retry_dir = tempdir().unwrap();
+    let config = pk_config(retry_dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let retry_session = Arc::new(
+        LakeSoulIOSession::try_new_with_memory_pool(
+            config,
+            Some(pool.clone() as Arc<dyn MemoryPool>),
+        )
+        .unwrap(),
+    );
+    let mut retry = create_writer(retry_session).await.unwrap();
+    retry.write_record_batch(batch(0, 1, 1024)).await.unwrap();
+    let outputs = tokio::time::timeout(Duration::from_secs(2), retry.flush())
+        .await
+        .expect("retry did not finish")
+        .expect("same reservation should succeed after the other consumer released");
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1);
+    assert!(
+        outcome.is_ok(),
+        "temporary pressure released after failed reservation should allow flush, got {outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_window_slack_is_bounded_across_many_slices() {
+    const SLICES: usize = 512;
+    const PARENT_ROWS: usize = 64;
+    const ROW_WIDTH: usize = 1024;
+    const PARENT_BYTES: usize = PARENT_ROWS * ROW_WIDTH;
+
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    let pool = tracking_pool(limit, true);
+    let config = pk_config(dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    let mut markers = Vec::with_capacity(SLICES);
+    for i in 0..SLICES {
+        let (source, marker) = watched_batch(i as i64, PARENT_ROWS, ROW_WIDTH);
+        markers.push(marker);
+        writer.write_record_batch(source.slice(0, 1)).await.unwrap();
+    }
+    writer.write_record_batch(batch(99999, 1, 1)).await.unwrap();
+    wait_for_pending_reservations(&pool, SLICES + 1).await;
+    let live_parents = markers
+        .iter()
+        .filter(|marker| marker.strong_count() > 0)
+        .count();
+    let retained = live_parents * PARENT_BYTES;
+    let reserved = pool.reserved();
+    let outputs = writer.flush_and_close().await.unwrap();
+    assert_eq!(
+        outputs.iter().map(|o| o.row_count).sum::<usize>(),
+        SLICES + 1
+    );
+    assert!(markers.iter().all(|marker| marker.strong_count() == 0));
+    assert_eq!(pool.reserved(), 0);
+    assert!(
+        retained <= reserved,
+        "pending slices retain {retained} bytes for {reserved} bytes reserved"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_unknown_limit_errors_with_another_holder() {
+    let dir = tempdir().unwrap();
+    let limit = 1024 * 1024;
+    let pool = tracking_pool(limit, false);
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let held = MemoryConsumer::new("blocking-holder").register(&shared);
+    held.try_grow(1024).unwrap();
+    let config = pk_config(dir.path(), 1)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0)
+        .build();
+    let session = LakeSoulIOSession::try_new_with_memory_pool(
+        config,
+        Some(pool.clone() as Arc<dyn MemoryPool>),
+    )
+    .unwrap();
+    let mut writer = create_writer(Arc::new(session)).await.unwrap();
+    writer
+        .write_record_batch(batch(0, 1, 2 * limit))
+        .await
+        .unwrap();
+    let mut flush = Box::pin(writer.flush());
+    let first = tokio::time::timeout(Duration::from_millis(200), &mut flush).await;
+    let timed_out = first.is_err();
+    held.free();
+    let outcome = if let Ok(outcome) = first {
+        outcome
+    } else {
+        tokio::time::timeout(Duration::from_secs(2), flush)
+            .await
+            .expect("flush did not finish after releasing the blocker")
+    };
+    assert!(
+        outcome.is_err(),
+        "oversized input must return an error, not succeed"
+    );
+    assert!(
+        !timed_out,
+        "oversized input hung while another consumer held memory"
+    );
+}
+
+#[derive(Debug)]
+struct ReleasingPool {
+    inner: GreedyMemoryPool,
+    limit: usize,
+    held: Mutex<Option<MemoryReservation>>,
+    rejects: AtomicUsize,
+}
+
+impl fmt::Display for ReleasingPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ReleasingPool")
+    }
+}
+
+impl MemoryPool for ReleasingPool {
+    fn name(&self) -> &str {
+        "ReleasingPool"
+    }
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+    fn shrink(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.shrink(reservation, additional);
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Finite(self.limit)
+    }
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion_common::Result<()> {
+        let result = self.inner.try_grow(reservation, additional);
+        if result.is_err()
+            && reservation
+                .consumer()
+                .name()
+                .starts_with("PartitioningWriterPending")
+        {
+            self.rejects.fetch_add(1, Ordering::SeqCst);
+            let held = self.held.lock().unwrap().take();
+            if let Some(held) = held {
+                held.free();
+            }
+        }
+        result
+    }
+}
+
 #[derive(Debug)]
 struct TrackingPool {
     inner: GreedyMemoryPool,
