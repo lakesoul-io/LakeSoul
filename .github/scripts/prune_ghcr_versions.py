@@ -65,8 +65,7 @@ def list_versions(api_url, owner, package, token):
                     last_error = (status, body)
                     break
                 raise RuntimeError(
-                    f"listing package versions failed ({status}): "
-                    f"{error_message(body)}"
+                    f"listing package versions failed ({status}): {error_message(body)}"
                 )
             payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, list):
@@ -188,7 +187,7 @@ def main(argv=None):
             to_delete = dev_versions
             to_keep = []
         else:
-            to_delete = dev_versions[:-args.keep]
+            to_delete = dev_versions[: -args.keep]
             to_keep = dev_versions[-args.keep :]
 
         print(
@@ -198,8 +197,7 @@ def main(argv=None):
         )
         for version in to_keep:
             print(
-                f"keep version {version.get('id')}: "
-                f"{', '.join(version_tags(version))}"
+                f"keep version {version.get('id')}: {', '.join(version_tags(version))}"
             )
 
         for version in to_delete:
