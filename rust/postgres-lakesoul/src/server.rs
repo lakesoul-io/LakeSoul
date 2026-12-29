@@ -206,6 +206,9 @@ fn rewrite_special_statements(sql: &str, ivm_enabled: bool) -> PgWireResult<Stri
     // psql's `\d` policy query is replaced by the compatibility parser's
     // blacklist; rewrite it to a projection the planner can run.
     let sql = crate::catalog_compat::rewrite(&sql).unwrap_or(sql);
+    // sqlparser refuses `((SELECT ...) UNION ...)` in an expression.
+    let sql =
+        postgres_pgcompat_visitors::rewrite_scalar_set_operations(&sql).unwrap_or(sql);
     // PostgreSQL materializes a multi-referenced CTE; DataFusion inlines it
     // unless asked, which would evaluate the body once per reference. IVM
     // analyzes the original statement shape, so its INSERTs stay untouched.

@@ -24,6 +24,10 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
+mod scalar_set_operation;
+
+pub use scalar_set_operation::rewrite_scalar_set_operations;
+
 /// Name the column of `generate_series(...) x` after its alias, as PostgreSQL
 /// does.
 ///
