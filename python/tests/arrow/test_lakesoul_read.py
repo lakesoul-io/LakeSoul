@@ -237,21 +237,26 @@ def test_duckdb_compatibility():
     assert len(results) == 20000
 
 
+def _fetch_duckdb_table(conn) -> pa.Table:
+    # DuckDB 1.4 lacks to_arrow_table(); 2.0 removed fetch_arrow_table().
+    if hasattr(conn, "to_arrow_table"):
+        return conn.to_arrow_table()
+    return conn.fetch_arrow_table()
+
+
 def test_duckdb_compatibility_with_filter_and_projections():
     import duckdb
 
     conn = duckdb.connect()
     _lds = _dataset("part")
-    results = conn.execute("select * from _lds where p_size = 50").arrow().read_all()
+    results = _fetch_duckdb_table(conn.execute("select * from _lds where p_size = 50"))
     assert len(results) == 392
 
     results = conn.sql("select * from _lds where p_size = 50").arrow().read_all()
     assert len(results) == 392
 
-    results = (
+    results = _fetch_duckdb_table(
         conn.execute("select p_size,p_name from _lds where p_size = 50")
-        .arrow()
-        .read_all()
     )
     assert len(results) == 392
     expected = ["p_size", "p_name"]
@@ -277,10 +282,8 @@ def test_duckdb_compatibility_with_filter_and_projections():
     assert actual == expected
     assert len(results.columns) == 2
 
-    results = (
+    results = _fetch_duckdb_table(
         conn.execute("select p_name,p_size from _lds where p_size = 50")
-        .arrow()
-        .read_all()
     )
     assert len(results) == 392
     expected = ["p_name", "p_size"]
@@ -290,7 +293,7 @@ def test_duckdb_compatibility_with_filter_and_projections():
 
     with pytest.raises(BinderException) as _:
         # no such field
-        results = conn.execute("select not_existed from _lds").arrow().read_all()
+        conn.execute("select not_existed from _lds")
 
 
 def test_normal_lakesoul_table():
