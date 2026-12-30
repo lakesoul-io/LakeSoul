@@ -31,7 +31,7 @@ case "$engine" in
         test -f "$jar"
         curl --fail --location --retry 3 \
             --output "$work_dir/spark.tgz" \
-            "https://dlcdn.apache.org/spark/spark-3.5.8/spark-3.5.8-bin-hadoop3.tgz"
+            "https://archive.apache.org/dist/spark/spark-3.5.8/spark-3.5.8-bin-hadoop3.tgz"
         tar -C "$work_dir" -xzf "$work_dir/spark.tgz"
         cat > "$work_dir/smoke.scala" <<'SCALA'
 Class.forName("com.dmetasoul.lakesoul.sql.LakeSoulSparkSessionExtension")
@@ -47,7 +47,7 @@ SCALA
         test -f "$jar"
         curl --fail --location --retry 3 \
             --output "$work_dir/flink.tgz" \
-            "https://dlcdn.apache.org/flink/flink-1.20.0/flink-1.20.0-bin-scala_2.12.tgz"
+            "https://archive.apache.org/dist/flink/flink-1.20.0/flink-1.20.0-bin-scala_2.12.tgz"
         tar -C "$work_dir" -xzf "$work_dir/flink.tgz"
         cat > "$work_dir/smoke.sql" <<SQL
 SET 'execution.runtime-mode' = 'batch';
