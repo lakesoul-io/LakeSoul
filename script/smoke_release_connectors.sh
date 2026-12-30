@@ -86,8 +86,8 @@ discovery-server.enabled=true
 discovery.uri=http://127.0.0.1:18080
 PROPERTIES
         cat > "$presto_home/etc/node.properties" <<PROPERTIES
-node.environment=lakesoul-release-smoke
-node.id=lakesoul-release-smoke
+node.environment=test
+node.id=ffffffff-ffff-ffff-ffff-ffffffffffff
 node.data-dir=${work_dir}/presto-data
 PROPERTIES
         cat > "$presto_home/etc/jvm.config" <<'JVM'
@@ -110,7 +110,7 @@ PROPERTIES
         "$presto_home/bin/launcher" run > "$work_dir/presto.log" 2>&1 &
         presto_pid=$!
         for _ in $(seq 1 60); do
-            if curl --fail --silent http://127.0.0.1:18080/v1/info >/dev/null; then
+            if curl --fail --silent http://127.0.0.1:18080/v1/info | grep -q '"starting":false'; then
                 break
             fi
             if ! kill -0 "$presto_pid" 2>/dev/null; then
@@ -119,7 +119,7 @@ PROPERTIES
             fi
             sleep 2
         done
-        curl --fail --silent http://127.0.0.1:18080/v1/info >/dev/null || {
+        curl --fail --silent http://127.0.0.1:18080/v1/info | grep -q '"starting":false' || {
             cat "$work_dir/presto.log" >&2
             exit 1
         }
