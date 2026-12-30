@@ -35,7 +35,29 @@ The benchmark is a self-contained Rust scenario runner
 > statements (CDC full rebuilds on every catch-up, per-shard-only ranking, and
 > the old test counts) describe that earlier revision. For T9 and the current
 > maintenance, ranking and compaction semantics, see the zh-Hans benchmark page
-> and the architecture/index-management pages.
+> and the architecture/index-management pages. T8 also predates the shared
+> L1/L2 text cache work: the cache layer, 2Q fill and read-only `SplitBundle`
+> are described in [Architecture and cache](architecture.md#5-caching), and the
+> T8 QPS/latency numbers are a pre-cache baseline. The 2026-12-29
+> [T10 cache-phase measurement](#t10--2026-12-cache-phase-qps-and-hit-rates-minio-four-entries)
+> covers the real MinIO four-entry path with L1=500MiB/L2=2GiB and records
+> L1/L2 hit rates; its five-dataset matrix and the 2026-12-30 SciFact-only
+> recheck (T10-3) are kept as **historical cache-build results**. On 2026-12-30
+> the final code was re-measured on **all five datasets** with a cache-size sweep;
+> see [T10-6](#t10-6--2026-12-30-final-code-five-dataset-cache-size-measurement).
+> T10-6 supersedes T10-3 and the old-build T10 tables for current behavior.
+>
+> **Phase 1 granular cache (2026-12-30):** T10-6 below is the pre-Phase-1
+> single-split cache baseline. Phase 1 multi-split writing, per-split L1/L2
+> caching and P/S/U placement were measured on the T10 datasets (SciFact 1
+> split, TREC-COVID/T2Retrieval 2, MS MARCO 12, mMARCO-zh 13); the results and
+> caveats are summarized in
+> [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions).
+> Those measurements cover the native, SQL and `pg_endpoint` entries on the
+> non-CDC shared tables. ES/CDC multi-split optimization is deferred; the ES
+> benchmark table uses CDC and therefore remains single-split. Within the
+> T10-6 sections below, "final code" means the final single-split cache code
+> before Phase 1.
 
 ## What the benchmark answers
 
@@ -49,6 +71,8 @@ The benchmark is a self-contained Rust scenario runner
 | **T6** | End-to-end DataFusion SQL | What do insert throughput and `text_match` + `text_score` query latency look like through the SQL path? |
 | **T7** | End-to-end ES gateway | What do bulk write and `_search` look like over the Elasticsearch-compatible HTTP API? |
 | **T8** | End-to-end retest (Python scan / DataFusion SQL) | After writing through the Python SDK and building indexes, what are the real end-to-end latency, QPS, build/RSS and consistency of Python ordered scan and DataFusion SQL? Old engine-level numbers are kept as an appendix. |
+| **T10** | Cache phase (MinIO, four entries) | With L1=500MiB and L2=2GiB both enabled, what are the cache-off/cold-L2/warm-L2 QPS, p50 and L1/L2 hit rates across Python native / DataFusion SQL / `pg_endpoint` / ES gateway on five real MinIO datasets? Historical matrix: see T10-6 for final code. |
+| **T10-6** | Final cache-size sweep (MinIO, four entries) | On the final code, how do L1 budgets of 1MiB–2GiB and L2 budgets of 0–2GiB affect QPS, the cacheable boundary and per-query parity across all five T10 datasets? |
 
 ## Test environment
 
@@ -474,6 +498,305 @@ Kept only to compare `lakesoul-text` engine-level optimizations; these numbers a
 
 The engine-level implementation and ablation (per-document `delete_term` made MS MARCO build 98.10 → 123.56 s and peak RSS 5,318 → 15,475 MiB; multi-segment was rejected, etc.) remain in `/home/zhibin/text_benchmarks/OPTIMIZED_RESULTS.md`; every latency and build number there is crate-level, not the end-to-end scope above.
 
+### T10 — 2026-12 cache phase: QPS and hit rates (MinIO, four entries)
+
+> **Scope (historical):** T10 measured the shared L1/L2 cache on an **initial
+> single-split** text index using the five real BEIR datasets; table data and
+> `.split` objects lived in real MinIO. Each dataset was loaded fully and an
+> explicit single-split `build_text_index()` was built (no CDC/compaction/wide
+> score projection). Four entries (Python native ordered scan, DataFusion SQL,
+> `pg_endpoint`, ES gateway `_search`) ran cache off / cold L2 / warm L2 (two
+> restarts) and recorded QPS, p50 and L1/L2 hit rates. Absolute QPS is not
+> comparable to T8/T9 because the build path, cache state, query sampling and ES
+> data-file count differ. The zh-Hans T10 section has the complete per-entry p50,
+> hit/parity and cleanup tables.
+>
+> **Historical status:** the old-build T10 tables below and the T10-3 SciFact
+> recheck were measured before the final cache-admission and protection changes
+> (strict 2Q, per-split half-budget, L1 single-entry hard limit, uncached-loader
+> bypass, PK-locator predicate sparsity fallback). They are retained for
+> traceability and must not be read as current-code behavior. On 2026-12-30 the
+> final code was re-run on all five datasets with a cache-size sweep; see
+> **T10-6** below for current results.
+
+**Configuration:** L1 = 500MiB (`LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES`, shared Moka
+pool), L2 = 2GiB (`LAKESOUL_INDEX_SSD_BYTES`, shared `IndexDiskCache`), both
+enabled; `off` = `LAKESOUL_CACHE=0`; `cold` = fresh L2 directory; `warm1`/`warm2`
+= fresh process on the same L2 directory. In the historical T10 build, cold runs
+deferred L2 fill to a later access and an over-L1 shard started the fill on its
+first search miss; the current code uses strict 2Q (second logical search
+access), a per-split half-budget, an L1 single-entry hard limit and the
+uncached-loader bypass (see T10-6 and the cache-design page). Warmup is 20 queries for
+native/SQL/PG and 5 for ES; native/SQL/PG time an ID-only top-100 pass, while ES `_search`
+includes HTTP, candidate fetch/verify and `_source.source_id` and is not the same
+workload. ES uses 20 sampled queries on T2Retrieval and the 8.8M datasets. After
+each dataset both tables are dropped, the MinIO dataset prefix is deleted and
+the local L2 directory is removed (verified zero objects remaining).
+
+| Dataset | Entry | Off QPS | Cold-L2 QPS | Warm-L2 QPS | L1 hit rate | Warm L2 hits/misses |
+|---|---|---:|---:|---:|---:|---:|
+| SciFact | native | 114.33 | 159.23 | 155.54 | 99.69% | 2/0 |
+| SciFact | SQL | 72.33 | 130.61 | 134.03 | 99.84% | 2/0 |
+| SciFact | PG | 74.90 | 120.47 | 119.04 | 99.84% | 2/0 |
+| SciFact | ES | 13.76 | 15.44 | 15.48 | 99.84% | 2/0 |
+| TREC-COVID | native | 21.00 | 64.92 | 64.80 | 98.57% | 2/0 |
+| TREC-COVID | SQL | 11.95 | 60.97 | 61.08 | 99.29% | 2/0 |
+| TREC-COVID | PG | 11.70 | 57.68 | 58.48 | 99.29% | 2/0 |
+| TREC-COVID | ES | 4.53 | 3.31 | 3.30 | 99.09% | 2/0 |
+| T2Retrieval | native | 13.80 | 134.65 | 134.77 | 99.17% | 2/0 |
+| T2Retrieval | SQL | 6.94 | 111.49 | 116.37 | 99.58% | 2/0 |
+| T2Retrieval | PG | 6.83 | 106.52 | 108.31 | 99.58% | 2/0 |
+| T2Retrieval | ES | 1.41 | 1.26 | 1.26 | 98.00% | 2/0 |
+| MS MARCO | native | 1.32 | 28.64 | 28.28 | 97.62% | 2/0 |
+| MS MARCO | SQL | 0.67 | 27.54 | 27.84 | 98.81% | 2/0 |
+| MS MARCO | PG | 0.64 | 26.69 | 27.06 | 98.81% | 2/0 |
+| MS MARCO | ES | 0.46 | 0.90 | 0.90 | 97.33% | 2/0 |
+| mMARCO-zh | native | 1.21 | 40.17 | 40.89 | 97.62% | 2/0 |
+| mMARCO-zh | SQL | 0.61 | 38.55 | 39.50 | 98.81% | 2/0 |
+| mMARCO-zh | PG | 0.59 | 36.99 | 38.17 | 98.81% | 2/0 |
+| mMARCO-zh | ES | 0.43 | 0.84 | 0.86 | 97.33% | 2/0 |
+
+Across all five datasets and cache-on runs, the totals are L1 12,286 hits / 74 misses (99.40%) and L2 48 hits / 26 misses (64.86%; a mix of cold first-access misses and warm-restart hits; warm restarts alone are 100%).
+
+Key observations:
+
+- **Warm-restart L2 hit rate is 100% (historical T10 build)** for every
+  entry/dataset (2/0 across two fresh processes); cold L2 misses on the first
+  access by design and L2 fill was deferred to the 2Q path (the old build also
+  started the fill on the first search miss for an over-L1 shard). Aggregate L2
+  hit rate across cold+warm runs is therefore a mix (about 63–67%), not a single
+  efficiency number. Current-code behavior and results are in T10-6.
+- **L1 hit rate is high in this workload and must be read with its scope
+  (historical T10 build)**: each worker process loads one 1-bucket shard once
+  and then runs 50–300 queries; L1 therefore reaches ~97–99.8%, and each
+  process makes only 1–3 L2 accesses. It does not represent many-shard,
+  high-churn or many-restart production traffic.
+- **For native/SQL/PG, cache-on is a large gain (historical T10 build)**: 8.8M
+  QPS goes from 1.32/0.67/0.64 (off) to 28.6/27.8/27.1 (warm), about 21–42×
+  (mMARCO-zh: 1.21/0.61/0.59 to 40.9/39.5/38.2, about 34–65×);
+  SciFact/TREC-COVID/T2Retrieval gain 1.4–16.8×. `off` disables every disk tier
+  and each query re-reads the `.split` from MinIO, so these numbers are a true
+  no-cache baseline and are not comparable to the old T9 split-materialization
+  baseline.
+- **ES is not helped proportionally**: its `_search` cost is dominated by
+  candidate fetch/verification; text L1/L2 only covers the retrieval/lease
+  segment. T10 ran before the lazy lease provider, so lease acquisition was
+  still on every query path then; in the current code the SQL executor, ES
+  gateway and Python/Daft text paths acquire a text read lease only on an L1
+  miss (L1 hits acquire none; vector commits keep pinned checked read leases).
+  TREC-COVID/T2Retrieval ES were slightly slower with cache on because
+  `LAKESOUL_CACHE=0` also disables other disk tiers; SciFact/MS MARCO/mMARCO-zh ES
+  improved (13.76→15.48, 0.46→0.90 and 0.43→0.86 QPS). ES QPS is not comparable to the
+  ID-only entries.
+- **Native 2Q fill bug found and fixed**: the first SciFact run showed native
+  warm L2 misses (leftover `.tmp`) while SQL warm hit L2. Python native scans
+  use a per-query tokio runtime, which cancelled the `tokio::spawn` fill task;
+  the fill now runs on `lakesoul_io::session::GLOBAL_RUNTIME`, after which native
+  warm L2 hit rate is 100%. T10 was rerun after the fix.
+- **L1=500MiB is smaller than an 8.8M single split (historical T10 build)**:
+  MS MARCO's split is ~656.7 MiB (~688.6 MB) and mMARCO-zh's is ~721.3 MiB
+  (~756.4 MB); old T10 cold start saw 3 L1 misses (and L2 1 hit/2 misses) before
+  settling, while warm start hit with a ~5 KB mmap-backed entry. At T10 time
+  Moka was not a hard per-entry cap and could briefly retain an over-budget
+  entry; that old code also started 2Q fill on the first search miss. The
+  current code never inserts an entry above the L1 budget, uses strict 2Q, and
+  reopens a small mmap-backed entry after a successful fill. T10-6 re-ran both
+  8.8M datasets on the final code, including a cacheable default configuration
+  and an uncacheable `L1=500MiB/L2=0` configuration; see T10-6 for current
+  numbers.
+- **Parity and cleanup**: native/SQL/PG were 100% order-identical across cache
+  modes and with each other; ES cache modes were 100% identical to each other
+  (ES vs native ordering differs because of the gateway's BM25 formula/IDF and
+  candidate set, as noted in T9). Every dataset cleanup verified zero MinIO
+  objects and dropped both tables; the old T8/r38/pytest MinIO leftovers
+  (12.4 GiB) were cleared before T10. The final-code SciFact re-check repeated
+  the parity and cleanup checks (see T10-3). T10-6 checked per-query parity for
+  every cache configuration against each entry's off baseline; see T10-6.
+
+#### T10-3 — 2026-12-30 final-code SciFact re-check (historical; superseded by T10-6)
+
+This intermediate SciFact-only recheck (second-round cache changes: per-kind L1
+and text L2/fill metrics, Python/Daft lazy text leases, cross-process fill lock,
+and one-per-process full CRC verification of mapped L2 files on first open) was
+run before the strict-2Q admission, per-split half-budget limit, L1 single-entry
+hard limit, uncached-loader bypass and PK-locator sparse fallback. It is
+retained for traceability and superseded by T10-6 for current behavior. Scope
+matched T10: one initial single split, L1=500MiB / L2=2GiB, 300 queries, 20
+warmup (5 for ES), off / cold / warm1 / warm2. At that stage `trec-covid`,
+`t2retrieval`, `msmarco-passage` and `mmarco-zh` were **not** re-run.
+
+| Entry | Off QPS / p50 | Cold-L2 QPS / p50 | Warm1 QPS / p50 | Warm2 QPS / p50 |
+|---|---:|---:|---:|---:|
+| native | 115.38 / 8.55 ms | 204.68 / 4.76 ms | 200.61 / 4.86 ms | 203.16 / 4.82 ms |
+| SQL | 68.36 / 14.53 ms | 133.67 / 7.37 ms | 132.61 / 7.41 ms | 129.81 / 7.42 ms |
+| PG | 63.62 / 15.55 ms | 119.29 / 8.24 ms | 120.30 / 8.20 ms | 119.54 / 8.28 ms |
+| ES | 13.32 / 75.01 ms | 14.79 / 67.38 ms | 15.35 / 64.98 ms | 15.54 / 64.32 ms |
+
+- **Hit rates (cache-on, four entries combined):** L1 6,614 hits / 16 misses
+  (6,614/6,630 = 99.76%); L2 12 hits / 4 misses (75%). Cold runs show one L2
+  miss per entry followed by a fill and one L2 hit after the heap-backed L1
+  entry is invalidated; warm1 and warm2 each hit L2 4/4 (100%).
+- **Consistency:** for each entry, off/cold/warm1/warm2 are 300/300
+  exact-order and 300/300 set-equal. native/SQL/PG agree 300/300 exact-order
+  and set-equal; ES vs native remains 49/300 set-equal (0/300 exact-order), the
+  known gateway BM25/IDF and candidate-set difference noted in T9 and unchanged
+  from the old SciFact result.
+- **Run and cleanup:** total elapsed 132.9 s; both tables were dropped, the
+  MinIO table prefixes were removed (S3 objects 4→0), and the local L2 cache
+  directory was deleted.
+- **Scope (historical):** only SciFact was measured at this intermediate stage;
+  the five-dataset table and the 8.8M L1-over-budget observations above remain
+  old-build results. T10-6 later re-ran all five datasets on the final code.
+
+#### T10-6 — 2026-12-30 final-code five-dataset cache-size measurement
+
+On 2026-12-30 the final code was measured on all five T10 datasets
+(`scifact`, `trec-covid`, `t2retrieval`, `msmarco-passage`, `mmarco-zh`) across
+an L1/L2 cache-size sweep. Runs were strictly serial: one dataset, one
+configuration and one entry/worker process at a time, with no benchmark running
+in parallel. Each dataset had one initial single-split index built with
+`build_text_index()` (and one ES table); the sweep changed only the L1/L2
+budgets. L1 is set with `LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES` (the shared Moka
+cluster/L1 pool) and L2 with `LAKESOUL_INDEX_SSD_BYTES` (the shared
+`IndexDiskCache`); the default configuration is L1=500MiB / L2=2GiB.
+
+The query workload and entry definitions follow T10: real MinIO, four entries
+(Python native ordered scan, DataFusion SQL, `pg_endpoint`, ES gateway
+`_search`), query counts SciFact 300, TREC-COVID 50, T2Retrieval 100,
+MS MARCO 50 and mMARCO-zh 50. ES uses 20 sampled queries on T2Retrieval,
+MS MARCO and mMARCO-zh. Warmup is 20 queries for native/SQL/PG and 5 for ES.
+`off` is `LAKESOUL_CACHE=0` (all disk tiers disabled; every query re-reads the
+`.split` from MinIO); `cold` starts from an empty L2 directory; `warm1` is a
+fresh worker process on the same L2 directory. Cold runs wait for the
+asynchronous 2Q fill to settle after warmup before timing. `off` was repeated 3
+times on SciFact/TREC-COVID/T2Retrieval and once on MS MARCO/mMARCO-zh (median
+of repeats); every other configuration runs once per mode.
+
+**Configuration coverage**
+
+| Datasets | Configurations | Modes |
+|---|---|---|
+| SciFact, TREC-COVID, T2Retrieval | 11: `off`; L1/L2 = 1MiB/2GiB, 16MiB/2GiB, 500MiB/2GiB, 2GiB/2GiB, 500MiB/0, 500MiB/1MiB, 500MiB/8MiB, 500MiB/256MiB, 2GiB/0, 1MiB/1MiB | `off` ×3; L2>0 configurations `cold`+`warm1`; L2=0 configurations `cold` only |
+| MS MARCO, mMARCO-zh | 6: `off`; L1/L2 = 1MiB/2GiB, 500MiB/2GiB, 2GiB/2GiB, 2GiB/0, 500MiB/0 | `off` ×1; L2=2GiB configurations `cold`+`warm1`; L2=0 configurations `cold` only |
+
+The matrix covers L1 sizes 1MiB/16MiB/500MiB/2GiB and L2 sizes
+0/1MiB/8MiB/256MiB/2GiB. The 8.8M datasets were **not** run across all 11
+configurations: their single splits are 656.7MiB and 721.3MiB, so L2 sizes whose
+half-budget cannot hold a split are covered by the three smaller datasets. On
+the 8.8M datasets the sweep runs representative cacheable configurations plus
+one uncacheable configuration (`L1=500MiB/L2=0`) to verify no regression.
+
+Initial split sizes in this sweep:
+
+| Dataset | Documents | Initial split |
+|---|---:|---:|
+| SciFact | 5,183 | 1.4MiB |
+| TREC-COVID | 171,332 | 27.7MiB |
+| T2Retrieval | 118,605 | 57.0MiB |
+| MS MARCO | 8,841,823 | 656.7MiB |
+| mMARCO-zh | 8,841,823 | 721.3MiB |
+
+**Default configuration (L1=500MiB / L2=2GiB)**
+
+| Dataset | Entry | Off QPS / p50 | Cold-L2 QPS / p50 (× off) | Warm1 QPS / p50 (× off) |
+|---|---|---:|---:|---:|
+| SciFact | native | 120.72 / 8.14 ms | 200.86 / 4.85 ms (1.66×) | 199.80 / 4.81 ms (1.66×) |
+| SciFact | SQL | 71.18 / 13.92 ms | 134.46 / 7.35 ms (1.89×) | 131.32 / 7.37 ms (1.84×) |
+| SciFact | PG | 66.30 / 14.83 ms | 120.40 / 8.20 ms (1.82×) | 118.63 / 8.28 ms (1.79×) |
+| SciFact | ES | 13.53 / 73.92 ms | 14.91 / 66.95 ms (1.10×) | 14.79 / 67.58 ms (1.09×) |
+| TREC-COVID | native | 30.85 / 31.57 ms | 71.63 / 13.01 ms (2.32×) | 72.15 / 12.99 ms (2.34×) |
+| TREC-COVID | SQL | 18.49 / 53.19 ms | 58.84 / 15.56 ms (3.18×) | 61.17 / 15.42 ms (3.31×) |
+| TREC-COVID | PG | 11.56 / 85.73 ms | 57.63 / 16.46 ms (4.99×) | 58.20 / 16.27 ms (5.04×) |
+| TREC-COVID | ES | 4.44 / 225.59 ms | 6.69 / 149.11 ms (1.51×) | 6.58 / 150.34 ms (1.48×) |
+| T2Retrieval | native | 13.33 / 74.77 ms | 167.03 / 5.82 ms (12.54×) | 167.70 / 5.83 ms (12.59×) |
+| T2Retrieval | SQL | 6.63 / 150.57 ms | 117.30 / 8.36 ms (17.69×) | 112.93 / 8.70 ms (17.03×) |
+| T2Retrieval | PG | 6.69 / 149.10 ms | 105.67 / 9.33 ms (15.80×) | 108.16 / 9.05 ms (16.17×) |
+| T2Retrieval | ES | 1.40 / 668.05 ms | 1.76 / 505.17 ms (1.26×) | 1.76 / 504.05 ms (1.26×) |
+| MS MARCO | native | 1.27 / 777.06 ms | 29.73 / 28.67 ms (23.43×) | 29.77 / 28.63 ms (23.46×) |
+| MS MARCO | SQL | 0.65 / 1527.14 ms | 27.69 / 31.17 ms (42.85×) | 27.85 / 30.98 ms (43.10×) |
+| MS MARCO | PG | 0.64 / 1541.54 ms | 26.85 / 32.44 ms (41.72×) | 26.34 / 32.16 ms (40.93×) |
+| MS MARCO | ES | 0.45 / 2230.30 ms | 1.44 / 683.84 ms (3.22×) | 1.45 / 699.25 ms (3.24×) |
+| mMARCO-zh | native | 1.20 / 824.57 ms | 43.68 / 18.71 ms (36.43×) | 43.91 / 18.66 ms (36.62×) |
+| mMARCO-zh | SQL | 0.61 / 1638.32 ms | 39.10 / 21.40 ms (64.40×) | 39.77 / 21.10 ms (65.50×) |
+| mMARCO-zh | PG | 0.61 / 1634.08 ms | 37.57 / 22.30 ms (62.00×) | 38.05 / 22.53 ms (62.79×) |
+| mMARCO-zh | ES | 0.42 / 2372.76 ms | 1.36 / 727.81 ms (3.25×) | 1.37 / 731.23 ms (3.28×) |
+
+**Cacheable-configuration range** (min–max across cacheable configurations):
+
+| Dataset | Configs | Native | SQL | PG | ES | ES at default |
+|---|---:|---:|---:|---:|---:|---:|
+| SciFact | 11 | 1.64–1.70× | 1.82–1.90× | 1.76–1.82× | 1.08–1.10× | 1.10× |
+| TREC-COVID | 11 | 2.27–2.35× | 3.18–3.34× | 4.78–5.04× | 1.46–1.51× | 1.51× |
+| T2Retrieval | 11 | 12.20–12.64× | 16.30–17.81× | 15.45–16.17× | 1.24–1.27× | 1.26× |
+| MS MARCO | 6 | 22.94–23.53× | 40.72–43.10× | 40.93–41.78× | 3.20–3.33× | 3.22× |
+| mMARCO-zh | 6 | 35.81–36.69× | 55.06–65.50× | 62.00–63.12× | 3.19–3.29× | 3.25× |
+
+All cacheable configurations improved every entry. Best ID-only (native/SQL/PG)
+accelerations are SciFact 1.70–1.90×, TREC-COVID 2.35–5.04×, T2Retrieval
+12.64–17.81×, MS MARCO 23.53–43.10× and mMARCO-zh 36.69–65.50×.
+
+**Uncacheable boundary.** Configurations where neither tier can retain a split
+(L1 below `sum(split.file_size)` and no split within the L2 half-budget) were at
+off speed within run/query noise:
+
+| Dataset | Uncacheable configuration | Ratio vs off |
+|---|---|---:|
+| SciFact | `L1=1MiB/L2=1MiB` | 0.95–1.00× |
+| TREC-COVID | `L1=1MiB/L2=1MiB` | 0.98–1.01× |
+| T2Retrieval | `L1=1MiB/L2=1MiB` | 0.99–1.02× |
+| MS MARCO | `L1=500MiB/L2=0` | 1.04× |
+| mMARCO-zh | `L1=500MiB/L2=0` | 1.02–1.03× |
+
+Overall these runs were 0.95–1.04× of off. No acceleration is claimed for
+them, and they are not a rollback guard. The cache only helps when L1 can hold
+the shard's heap form, or when L2 can hold at least one split and the filled
+entry becomes small enough for L1. At the default budget the 8.8M splits are
+cacheable through L2: their heap form exceeds L1=500MiB, but 656.7/721.3MiB fits
+the 1GiB half-budget, and after the fill the reopened mmap-backed entry fits L1.
+
+**ES regression root cause fixed.** In the 2026-12-29 T10 matrix, ES regressed
+with L2 enabled on TREC-COVID (4.53→3.30 QPS, 0.73×) and T2Retrieval
+(1.41→1.26, 0.89×). This was not caused by the text cache itself:
+`LAKESOUL_INDEX_SSD_BYTES > 0` also enables the PK locator, and the ES gateway's
+candidate row fetch (`pk IN (...)` predicate executed by DataFusion) used the
+locator's random row-id take on medium/large tables, touching many row chunks
+and running slower than a sequential scan. The final predicate sparsity rule
+keeps point lookups (`key_count < 16`) on the indexed path, uses the indexed
+take for `key_count >= 16` only when `query_rows >= key_count * 100_000`, and
+keeps the secondary-index path at `4,096 rows/key`. This is a generic rows/keys
+rule, not ES-specific, and is independent of the data-file format (Vortex and
+Parquet follow the same rule). With the fallback, every cacheable T10-6 ES run
+improves over off; at the default budget ES reaches 1.10× (SciFact), 1.51×
+(TREC-COVID), 1.26× (T2Retrieval), 3.22× (MS MARCO) and 3.25× (mMARCO-zh). ES
+still pays HTTP, DataFusion candidate fetch and verification, so its gains
+remain smaller than the ID-only entries.
+
+**Parity.** For every entry, every cache configuration and mode matched that
+entry's `off` results query-by-query: 100% exact-order and 100% set-equal —
+SciFact 300/300, TREC-COVID 50/50, T2Retrieval 100/100 (ES 20/20), MS MARCO
+50/50 (ES 20/20), mMARCO-zh 50/50 (ES 20/20). ES-vs-native ordering still
+differs (gateway BM25/IDF and candidate set, as noted in T9); T10-6 checks each
+entry against its own off baseline.
+
+**Fixed query overhead caps small/medium datasets.** Even with a perfect cache,
+fixed per-query work limits small/medium speedups: TREC-COVID native cached p50
+is ~13.0ms vs off 31.6ms (an upper bound of about 2.4×), and SciFact native off
+8.14ms vs cached 4.81ms (~1.7×). 10×+ gains appear where off pays a repeated
+whole-split read/open (T2Retrieval, MS MARCO, mMARCO-zh); ES has additional
+fixed HTTP/candidate-verification cost. Default-config hit behavior: warm1 had
+one L1 miss per entry served by L2 (4/4 L2 hits per dataset, no L2 misses), and
+cold runs had the expected L2 misses before the 2Q fill (plus, on 8.8M, extra
+L1 misses until the fill makes the mmap-backed entry fit L1).
+
+**Scope and limits.** T10-6 is the final-code five-dataset measurement; T10-3
+and the old-build T10 tables are historical cache-build results. The workload is
+one bucket, one process and sequential queries per entry: there are no
+concurrent writes/maintenance, no multi-process shared L2 and no high-churn or
+many-shard runs. 8.8M coverage is partial as described above (6 configurations,
+one off repeat, small L2 sizes covered on smaller datasets). L1 hit rates are
+high by construction and absolute QPS is not comparable across entries (ES
+includes HTTP and candidate fetch/verification) or to T8/T9.
+
 ## What the benchmark found
 
 Two engine bugs surfaced while running the full matrix; both are fixed in
@@ -530,6 +853,19 @@ the same series as this page:
   0.6269/0.4399 to **0.6611/0.5702**, matching bm25s/Tantivy/Lucene; the
   remaining ~0.005/0.011 gap to bm25s/Lucene on T2Retrieval/mMARCO comes from
   jieba implementation differences.
+- **Shared text cache (T10-6, final code).** With L1=500MiB and L2=2GiB both
+  enabled, native/SQL/PG QPS rises greatly on real MinIO data: default-budget
+  speedups are 1.66–1.89× on SciFact, 2.32–5.04× on TREC-COVID, 12.54–17.69× on
+  T2Retrieval, 23.43–43.10× on MS MARCO and 36.43–65.50× on mMARCO-zh; best
+  cacheable configurations reach 1.70–1.90×, 2.35–5.04×, 12.64–17.81×,
+  23.53–43.10× and 36.69–65.50×. ES improves on every cacheable configuration
+  (default 1.10×/1.51×/1.26×/3.22×/3.25×), with the old L2-on regression fixed
+  by the PK-locator predicate sparsity fallback; ES still pays candidate
+  fetch/verification and remains smaller than ID-only gains. When neither L1
+  nor the L2 half-budget can hold a split, cache-on matches off speed
+  (0.95–1.04×); cache gains require a tier that can retain the shard. T10-6
+  re-ran all five datasets on the final code; old T10/T10-3 numbers are
+  historical cache-build results.
 
 ## Reproducing
 

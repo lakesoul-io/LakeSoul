@@ -10,6 +10,7 @@
 //! opaque [`ResolvedIndex`](crate::index::commit::ResolvedIndex) transport).
 
 pub mod builder;
+pub mod cache_plan;
 pub mod reader;
 pub mod search;
 pub mod verify;

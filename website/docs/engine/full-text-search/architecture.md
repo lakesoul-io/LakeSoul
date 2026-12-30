@@ -13,9 +13,10 @@ SPDX-License-Identifier: Apache-2.0
 
 This page explains LakeSoul full-text search for users and integrators: layers,
 split layout, build/search flows, exact verification, upsert/compaction, and
-in-process/local caches. See [API reference](api.md) for interfaces,
-[Configuration](configuration.md) for parameters, and [Quickstart](quickstart.md)
-for the short path.
+in-process/local caches. See [Cache design](cache-design.md) for the cache
+rationale and invariants, [API reference](api.md) for interfaces,
+[Configuration](configuration.md) for parameters, and
+[Quickstart](quickstart.md) for the short path.
 
 ## 1. Layers
 
@@ -89,8 +90,19 @@ LSTX | format_version | Tantivy files... | footer JSON | footer_len (u32 LE)
 - Payload: `meta.json` and segment files (terms, postings, fast fields, field
   norms, etc.).
 - Footer: `num_docs` and `{name, offset, len, crc32}` per file.
-- On read, magic, version, size, and every file CRC are checked before the files
-  are materialized to local cache and opened.
+- Build computes and records each file's CRC while streaming the bundle; the
+  first download from object storage checks file size, magic, version and every
+  file CRC. On an L2 hit, the read path checks magic, version, footer bounds and
+  file offsets, then opens the read-only `SplitBundle` directly — **the split is
+  never unpacked into a directory**. A local L2 cache file wraps the same LSTX
+  payload in a keyed `LSXC` container (magic, version, key length, payload length
+  and the full cache key); an L2 hit validates that header, key, payload length
+  and file length. Cached payloads up to 1 MiB are read into the heap and their
+  per-file CRCs are verified on every hit. Larger mapped payloads are verified
+  once per process on the first open of an unchanged cache file (fingerprint:
+  path, length and mtime; a rewritten file is verified again); later loads in the
+  same process skip the full CRC scan. The low-level `SplitBundle`/`BundleDirectory`
+  API can still verify each mapped file lazily on its first access.
 
 Fixed split schema:
 
@@ -179,7 +191,7 @@ Key points:
 SQL / scan / Daft
   │
   ├─ parse text_index_columns and the current catalog commit
-  ├─ read or load splits (SplitCache → local files → Tantivy Index)
+  ├─ read or load splits (L1 hit: no lease; L1 miss: lease at resolved commit → L2/L3 → SplitBundle → Tantivy Index)
   ├─ PreparedTextIndex: cached searcher snapshot + PK column per segment
   ├─ per split: analyze query → TopDocs (BM25) → materialize primary keys
   ├─ merge candidates by primary key (keep highest score)
@@ -214,7 +226,9 @@ SQL / scan / Daft
   `text_score` is projectable. See [SQL reference](sql-reference.md).
 - **ES-compatible gateway**: reuses the text index and verification through an
   Elasticsearch-style `_search`, uses live BM25 statistics for candidate
-  retrieval and corpus-wide rescoring, and scans uncovered tail files itself;
+  retrieval and corpus-wide rescoring, computes each shard's live statistics
+  once and passes them into the search collector so the same postings are not
+  scanned twice, and scans uncovered tail files itself;
   see [gateway docs](../../connectors/elasticsearch-gateway.md).
 
 ### 4.2 Exact verification
@@ -277,55 +291,321 @@ large-set p50 latency. Today:
 - `PreparedTextIndex` fixes an `IndexReader`/`Searcher` snapshot at open and
   caches a `Column<u64>` per segment.
 - The hit loop only reads the primary key by `DocId`.
-- The production `CachedTextShard` stores prepared splits.
+- The production `CachedTextShard` stores prepared splits; multi-split shards
+  load splits in parallel (L2 hit, L3 download, or Tantivy open in parallel),
+  with mutation chains loaded concurrently with splits; a single split stays
+  inline with no extra scheduling. Cold starts (new process or first open of an
+  uncached split) do not get this benefit. An L1 hit serves the prepared splits
+  without reopening them or acquiring a read lease; an L1 miss acquires the
+  lease for the exact resolved commit inside the cache loader.
 - The `search_index` compatibility entry opens the columns once per query.
 
 ## 5. Caching
 
-There are two layers: an **in-process shard cache** and a **local split-file
-cache**; object storage remains the source of truth.
+Text and vector share LakeSoul's unified index cache; object storage remains the
+source of truth. The cache has two layers, an **in-process L1** and a **local
+disk L2**. Caches affect latency only: they do not participate in coverage
+proofs, mutation chains, CDC visibility, or lease correctness, and there is no
+query-result cache.
 
-### 5.1 In-process shard cache
+### 5.1 In-process shard cache (L1)
 
-- Implementation: `lakesoul-io/src/index/cache.rs` (Moka LRU with byte budget).
-- Key: `(kind, store identity, index_prefix)`; value records the resolved
-  `commit_id`.
-- Value: `CachedTextShard { commit_id, indexes, prepared, bytes }`; queries for
-  the same commit reuse open Tantivy indexes and prepared readers/PK columns.
-- Invalidation: resolving a new commit (delta/rebuild) stops hitting the old
-  entry; new queries load the new splits.
-- Capacity: uses the unified adaptive index cache budget. `LAKESOUL_CACHE=0`
-  disables the in-process index cache (and unified disk cache tiers); unset keeps
-  the default budget enabled.
-- Observe `lakesoul_index_cache_hits_total`, `_misses_total`, and
-  `_evictions_total`.
+> **Phase 1 multi-split cache (2026-12-30).** Ordered non-CDC builds now rotate
+> splits at `LAKESOUL_TEXT_SPLIT_TARGET_BYTES` (default 64MiB; `0` disables).
+> The L1 text value described below is now a small **shard view** (split
+> descriptors, P/S/U placement, mutation chain and statistics caches) plus
+> **one keyed entry per split**; the per-split preparation, accounting, 2Q fill
+> and hard-limit rules below apply to those split entries. L1/L2 placement is
+> determined by the deterministic P/S/U planner; multi-split queries search
+> splits concurrently. See
+> [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions)
+> for the placement rules, measurements and boundaries.
 
-### 5.2 Local split-file cache (`SplitCache`)
+- Implementation: the process-wide Moka cache in
+  `lakesoul-io/src/index/cache.rs` (TinyLFU admission + LRU eviction, byte
+  budget); text and vector use the same cache, with no text-specific cache
+  instance.
+- Key: keyed L1 text entries use `(kind, StoreCacheNamespace::token(),
+  normalized index_prefix, subkey)`, with trailing `/` trimmed; the **shard
+  view** subkey is `v:<commit_id>` and each **per-split entry** subkey is
+  `s:<commit_id>:<split_id>`. `token()` is process-local (a process nonce plus
+  the store id) and is used only for L1, so entries never cross processes; the
+  L2 key uses the separate cross-process `disk_identity()` instead. Each entry
+  also records the `commit_id` it was resolved at.
+- Value: the shard **view** holds the commit id, split descriptors, P/S/U
+  placement, mutation chain, split count and the bounded statistics caches;
+  each **split entry** holds the prepared reader/PK columns, prepared heap
+  accounting and pending L2 fill for that one split. There is no
+  public `bytes` field; `heap_bytes` is private and used for L1 accounting.
+  Queries for the same commit reuse open Tantivy indexes, prepared readers/PK
+  columns, the mutation chain and inclusive/live statistics keyed by query
+  terms.
+- Admission and concurrency: Moka `try_get_with` is no longer used for shard
+  loads. Loaders run under a per-key sharded async lock plus a global
+  invalidation `RwLock`: the same commit loads once and waiters reuse the entry;
+  different commits never join each other; an older-commit query that loses the
+  cache race serves its own loader result without writing, evicting or replacing
+  the newer entry; a newer commit inserts and replaces the old entry; a loader
+  error belongs only to its own query and is not propagated to other commits'
+  waiters. `invalidate`/`invalidate_scoped_commit` take the write guard, wait for
+  in-flight loads, then remove entries, so a load cannot resurrect an invalidated
+  shard; the scoped variant removes only the exact commit and normalizes the
+  prefix.
+- Memory accounting: L1 charges process-private heap only. Each prepared reader
+  is charged an estimate (`size_of::<PreparedTextIndex>()` + 4 KiB base + 1 KiB
+  per segment); the mutation chain adds `estimated_heap_bytes()`; and each
+  shard reserves a fixed 128 KiB for its bounded statistics caches. Payload
+  bytes follow the bundle's backing via `SplitBundle::heap_payload_bytes()`:
+  an in-memory L3 bundle, an L2 hit with a small (≤1 MiB) heap-read payload,
+  and a larger L2 payload that fell back to a heap read (mapping cap exhausted
+  or `mmap` failed) all add their actual heap payload bytes; an L2 hit that
+  successfully mmaps its payload adds no payload bytes and charges only the
+  prepared-reader estimate (mmap file pages belong to the OS page cache). After
+  all cacheable splits are filled to L2, the heap-backed entry is invalidated
+  and the next query reopens a cache-backed entry; large mmap-backed payloads
+  then take much less L1, while heap-read payloads (≤1 MiB or mapping fallback)
+  remain charged.
+- Single-entry hard limit: before inserting, `get_or_load` /
+  `get_or_load_scoped` compare an entry's `memory_bytes()` with the L1 budget. An
+  entry larger than the whole budget is still served to the current query, but
+  it is never inserted; every access is a miss that reloads, and a warning logs
+  that the shard exceeds the cache budget and reloads on every query. The rule
+  applies to text and vector entries in the shared L1. Like vector's cluster
+  cache (a cluster above its L1 cluster-cache budget is served without caching)
+  and the L2 rule that a segment above 1/4 of the budget is not cached, it keeps
+  one huge shard from evicting resident entries or inflating the nominal L1
+  budget; mapping/address-space use stays separately bounded by the
+  4096-mapping cap. A text shard that is too large in heap form can fit after an
+  L2 fill, when it reopens mmap-backed and reports much smaller private heap.
+  The 2Q admission table is external to the entry (§5.2), so an L2-eligible
+  oversized shard can still fill on its second logical search access.
+- Statistics cache: inclusive/live `CorpusStats` and `live_df` use bounded Moka
+  caches (64/256 entries) with per-key single-flight inside each shard snapshot;
+  `live_base` is a separate `Moka(1)` single-flight. Errors stay `Arc<TextError>`
+  instead of being stringified; queries with more than 32 terms bypass the
+  statistics caches; `live_stats_for_terms_excluding` is not cached.
+  Statistics, search and `contains_any_ids` run on a bounded blocking pool;
+  poisoned process-local mutexes recover.
+- Capacity: uses the unified adaptive index cache budget (~40% of machine/cgroup
+  memory clamped to 1–32 GiB; the shared cluster/loaded-shard pool is ~90% of
+  it), which can also be overridden by the existing expert variable
+  `LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES` (shared with vector, not text-specific).
+  `LAKESOUL_CACHE=0` disables both L1 and L2; unset enables the default budget.
+  L1 has no per-kind fixed quota; text and vector fairly compete by frequency in
+  the same Moka pool.
+- Leases: the SQL executor, ES gateway and Python/Daft text path no longer
+  pre-fetch text leases in `reader_config` or probe `is_loaded_scoped`; they pass
+  an `IndexLeaseProvider` to the IO layer
+  (`LakeSoulIOConfig::with_index_lease_provider`) and explicitly to
+  global/hybrid statistics, membership checks, gateway search/statistics and
+  Python's `shard_live_stats_leased`. The cache loader calls the provider only on
+  an L1 miss, leases the exact resolved commit (`acquire_lease_at`) and holds the
+  lease for the load. L1 hits never acquire a lease; an L1 miss acquires one even
+  when L2 then hits, so mutation-chain or L3 fallback reads keep read protection.
+  Python/Daft resolve text commits with `resolve_text_index_shards` (no lease) and
+  lazy-lease a miss through `CatalogTextLeaseProvider`; `_sync_reader`/`_one_reader`
+  pass the provider via `with_index_lease_provider`, and `_text_global_stats` no
+  longer pre-fetches text leases. Vector commits keep their pinned checked read
+  leases. A pure-text scan still uses a per-call runtime; the text lease drops
+  inside the cache loader (release is fire-and-forget on the current runtime, with
+  the lease TTL as fallback). The maintenance builder's base open passes no
+  provider and takes no lease.
+- Observe L1 with the global `lakesoul_index_cache_{hits,misses,evictions}_total`
+  counters plus the per-kind
+  `lakesoul_index_cache_{hits,misses,evictions}_by_kind_total{kind="text|vector|unknown"}`
+  counters (kind parsed from the first key segment; unrecognized/legacy keys count
+  as `unknown`). L1 has no namespace dimension and no per-kind quota.
+  `LAKESOUL_VECTOR_SEARCH_PROFILE` can still print shared index-cache L1 hit/miss
+  logs and text-split L2 hit/miss logs (with cached bytes and the shared budget);
+  text L2/fill counters are described in §5.2.
 
-- Path: `{root}/{sanitized_index_prefix}/{split_id}/`.
-- Default root: `LAKESOUL_TEXT_SPLIT_CACHE_DIR`, otherwise
-  `lakesoul_text_split_cache` under the system temp directory.
-- First open: read `{split_id}.split` from object storage, verify file size,
-  header, footer, and every file CRC, unpack to a staging directory, and
-  atomically rename into place.
-- Later opens: if `meta.json` exists, reuse the materialized directory with
-  `Index::open_in_dir` (mmap-backed).
-- Each new split has a random `split_id`; updates never overwrite old cache
-  directories. Reclaim old directories according to your deployment policy.
+### 5.2 Local split-file cache (shared `IndexDiskCache`)
 
-The open cost is download + unpack + verify + Tantivy open. Query-time access
-does not hit object storage unless a new `SplitCache::open` or in-process cache
-miss occurs. After a process restart, the first query re-materializes the split
-or reopens an existing local directory and must prepare its reader again.
+- Root: `<LAKESOUL_CACHE_PATH>/index-cache`; text uses the `text` namespace and
+  shares the same `IndexDiskCache` global instance, `LAKESOUL_INDEX_SSD_BYTES`
+  (default 1 GiB, 0 disables) byte budget and global LRU with vector `segments`
+  and the PK locator `pk`. `_text_index` objects bypass the data-page
+  `ReadThroughCache` (like vector segments) so splits are not duplicated in the
+  page cache.
+- Unit and key: one `.split` object = one cache file. The key is
+  `disk_identity + '\0' + full object path` (`prefix/filename`, including the
+  split UUID); `disk_identity()` is `v1|<backend identity>` for registered
+  backends, `LakeSoulS3Store` or a canonical `LocalFileSystem` root, and
+  `v1|mem:<process token>` for opaque stores. The cache key no longer hashes a
+  raw Display/Debug string of the store.
+  `IndexDiskCache::path_for("text", key, "split")` hashes the full key with
+  64-bit FNV-1a to `text/<hash>.split`; the header binds the full key,
+  so a path collision is treated as a miss. There is no separate
+  `LAKESOUL_TEXT_SPLIT_CACHE_DIR` directory anymore; setting the old variable is
+  warned about once and ignored.
+- Container and open: the cache file is a keyed container —
+  `LSXC magic (4) + version (4) + key_len (4) + payload_len (8) + key + LSTX
+  payload` (20-byte fixed header). An L2 hit validates magic, version, key,
+  payload length and file length before opening the read-only
+  `lakesoul_text::SplitBundle` (`OwnedBytes` zero-copy slices) — **no directory
+  unpacking**. Payloads at most 1 MiB are read into the heap and their per-file
+  CRC32s are verified on every hit; larger payloads are memmapped under a
+  process-wide cap of
+  4096 live mappings (if the cap is exhausted or `mmap` fails, the payload is
+  read into the heap and CRC-verified). For a mapped payload, the production L2
+  path verifies all file CRCs once per process on the first open of an unchanged
+  cache file and remembers a `(path, len, mtime)` fingerprint (bounded to 4096
+  entries); later loads of the unchanged file in the same process skip the full
+  scan and mark the bundle verified, while a rewritten file (new fingerprint) is
+  verified again. A verification failure goes through the open-time corrupt path
+  (`invalidate` + L3 fallback), so a bad file is not left in L1. The low-level
+  `SplitBundle`/`BundleDirectory` API still verifies each mapped file lazily on
+  first access. A `CacheKeyMismatch` leaves the other key's file in place and
+  falls back to L3, while a corrupt header/size/structure, open-time CRC failure
+  or Tantivy open failure invalidates the file.
+  A split above the current per-split half-budget limit
+  (`LAKESOUL_INDEX_SSD_BYTES / 2`) skips the L2 lookup at the split level: the
+  loader does not open or validate a cache file, does not count an L2 miss and
+  does not invalidate an older over-limit file. That file is left in place
+  (subject only to normal LRU/startup cleanup) and is not served; if the budget
+  later grows and the file is still valid for its key, a later lookup can reuse
+  it. After validation an eligible file is lazily adopted into the shared LRU.
+- Fill (L1-level 2Q): only logical search accesses count — `search_resolved_shard*`,
+  `search_request` and gateway search; metadata/statistics probes
+  (`shard_has_mutation`, `shard_live_stats`, `shard_contains_any_ids`,
+  `open_cached_shard`) do not. The admission counter is a bounded process-local
+  table keyed by `(namespace token, prefix, commit_id, split_id)` (4096 entries);
+  clearing it only forgets 2Q history. The first access to an L2-placed split
+  reads L3, opens an in-memory bundle and keeps it as a pending fill without
+  writing disk; only a second logical search access to that split triggers the asynchronous fill
+  (strict 2Q: an entry larger than the L1 budget is no exception). A split is
+  eligible only when the cache is enabled and its cache file length
+  (`20 + key.len() + split.file_size`) is at most half the shared L2 budget
+  (`LAKESOUL_INDEX_SSD_BYTES / 2`); over-limit splits are never queued and
+  the planner only admits L2 splits under the same 1/2 rule. This mirrors the
+  vector rule (one quarter per segment): the half-budget rule is applied per
+  split, keeping one large hot split cacheable while leaving room for other
+  splits or vector entries; split rotation is controlled separately by
+  `LAKESOUL_TEXT_SPLIT_TARGET_BYTES` (not a cache-capacity setting). The fill writes a
+  temp file + fsync + atomic rename and the query does not wait. In-process
+  fills are deduplicated per split path and capped at 2 concurrent fills, and
+  run on the process-wide runtime so a caller such as the Python native scan
+  dropping its per-query runtime cannot cancel them. Cross-process fills are
+  coordinated by a
+  sibling `<hash>.lock.tmp` file created with `create_new` (O_CREAT|O_EXCL) and
+  removed by an RAII guard; a lock whose mtime is at least 10 minutes old is
+  treated as stale and taken over once. Under the lock, an existing valid cache
+  file for this exact key is fully `verify_checksums`-checked and reused without
+  rewriting; a valid file for another key (path collision) is preserved and
+  reported as busy; a corrupt file at our key is atomically replaced. Outcome
+  semantics: `written` (new file written and admitted to the L2 LRU),
+  `existing` (a valid file for this key already existed, was fully verified and
+  is reused without rewriting and admitted to the L2 LRU), `retry` (transient
+  I/O/write/semaphore failure; pending kept), `busy` (another process holds the
+  lock or the path belongs to another key; pending kept, logged at debug),
+  `dedup` (the same split is already being filled in this process; pending
+  kept), `fatal` (fill-task join failure; pending dropped) and `rejected`
+  (`IndexDiskCache` did not admit the written file, e.g. the shared budget
+  shrank or the cache was disabled between admission and insert; pending
+  dropped). Fill attempts are observed via
+  `lakesoul_text_cache_fill_total{outcome="written|existing|retry|busy|fatal|rejected|dedup"}`
+  and only a successful `written` fill that is admitted to the L2 LRU increments
+  `lakesoul_text_cache_fill_bytes_total`; L2 lookups are observed via
+  `lakesoul_text_split_cache_hits_total` and `_misses_total`. Once a split is
+  filled, only that split's heap-backed L1 entry is invalidated; the next query
+  reopens it from L2. Large mmap-backed payloads then take much less
+  L1, while ≤1 MiB heap-read or mmap-fallback payloads remain charged. A split
+  whose cache file exceeds half the shared L2 budget is never queued and stays
+  opened from memory.
+- Uncacheable shards take the direct loader: the P/S/U planner returns bypass
+  when it can cover no split or less than one eighth of the shard's bytes
+  (for example when every split exceeds the L2 half-budget and L1 cannot pin
+  any). The loader then skips the L1 get/insert and 2Q admission path and calls
+  the same direct loader as cache-off (`load_uncached`); each ineligible split
+  also skips its L2 lookup at the split level (no file open/validation and no L2
+  miss count), and lease acquisition is unchanged. Cache-on therefore does not
+  add overhead for a bypass verdict. Partial coverage is different: splits
+  pinned in L1 or placed in L2 save their L3 reads while only U splits are read
+  from L3 on every query. A shard whose heap form exceeds L1 can still benefit
+  when L2 holds some or all splits and fills reopen them mmap-backed with much
+  smaller heap. In the pre-Phase-1 single-split layout, a ~688 MB MS MARCO
+  split at L1=500MiB/L2=2GiB reopened at ~133 KiB heap; in Phase 1 the same
+  corpus is split into 12 parts, so L2=2GiB covers all of them and
+  L1=500MiB/L2=0 pins eight while leaving four U (a partial speed-up instead of
+  cache-off speed; see [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions)).
+- Validation and recovery: the first download checks `file_size`, header, footer
+  and every file CRC; an L2-hit read checks the keyed container plus
+  header/footer/bounds and the small/large/mapped CRC rules above, and fill
+  reuse of an existing file verifies all checksums first; a corrupt
+  header/size/structure, open-time CRC failure or Tantivy-open failure is
+  invalidated and falls back to L3 (other I/O failures fall back without
+  deleting). After a restart, entries are lazily adopted on first access.
+  `IndexDiskCache::global()` no longer scans the whole directory synchronously;
+  it starts a one-shot background cleanup thread that removes only `.tmp`
+  (including leftover `.lock.tmp` fill locks) and zero-length files older than
+  one hour and, if the total exceeds the budget, evicts untracked files by mtime
+  while skipping tracked entries. It then adopts every remaining visible file into the
+  LRU in mtime order (when `used + size > capacity` the oldest tracked entries
+  are evicted and unlinked outside the lock), so `used_bytes()` reflects the
+  tracked disk footprint and later fills evict old files instead of letting the
+  directory grow toward 2× capacity. Directory creation and LRU/invalidate
+  unlinks happen outside the cache state lock with a re-check before unlink, so
+  a file re-inserted concurrently is not deleted.
+- Capacity and reclaim: shared byte LRU; a single split whose cache file exceeds
+  half the shared budget is not cached; eviction only unlinks the file, while
+  open fds/mmaps/Arcs remain valid on Unix; capacity accounting is per process
+  after restart and is not shared across processes; startup cleanup/adoption is
+  per process, so
+  processes do not coordinate their budgets and a cleanup concurrent with
+  queries has an extreme window where an evicted file is re-downloaded later.
+  Old split files are reclaimed by the LRU without depending on object-store GC.
+  Mappings are bounded to 4096 live entries per process and eviction only unlinks
+  files, so L2 mappings and eviction do not exhaust the process address space.
+  L1 has the corresponding single-entry hard limit: an entry above the L1 budget
+  is served without being inserted, keeping a huge shard from evicting resident
+  entries or inflating the nominal budget (see §5.1).
+- Lower read/write amplification: no unpacked directories; one-shot shards do not
+  write L2 (2Q); hot shards are written once; the build path does not copy cache
+  files by default.
 
-### 5.3 Cache, leases, and GC
+### 5.3 Caches, leases, and GC
 
 - Before deleting old generations, catalog GC checks read leases and the
-  `gc_grace_seconds` window so objects in active queries are not removed.
-- A local `SplitCache` may retain old split files, but queries depend only on the
-  current resolved catalog commit.
+  `gc_grace_seconds` window so objects being read by active queries are not
+  removed. For text, the SQL executor, ES gateway and Python/Daft lease providers
+  pin the exact resolved commit inside the cache loader on an L1 miss; an L1 hit
+  does not touch object storage and acquires no lease. Python/Daft no longer
+  pre-fetch text leases; vector commits keep their pinned checked leases. The
+  maintenance builder's base open takes none. If the exact resolved commit no
+  longer exists (for example it was already collected), `acquire_lease_at`
+  returns no lease and the loader proceeds.
+- L2 cache files are local copies of object-store objects and do not participate
+  in object-store GC decisions; deleting old generations from object storage
+  affects neither persisted L2 copies nor queries with open mmaps; the shared
+  LRU reclaims L2 files.
 - After compaction (rebuild) creates a new generation, old splits remain until
   readers release their leases and the grace period expires.
+- Besides the post-build shard GC amortized by `LAKESOUL_INDEX_GC_EVERY`,
+  unified maintenance runs a table-level text GC sweep every 300 seconds in
+  long-running mode and on every `--once` round; tables with
+  `index_maintenance=off` or `gc_enabled=false` are skipped. Candidate tables
+  come from metadata and shards are enumerated from the index catalog, so a
+  table with no active data files is still swept; a single-shard failure is
+  logged and the sweep continues; active data files are never touched.
+- A dropped table has no catalog rows left, so leftover objects may remain and
+  need object-store lifecycle rules or manual cleanup.
+
+### 5.4 Hybrid retrieval reservation
+
+- The text SQL executor batches per-bucket index-commit resolution into one
+  `resolve_cached_many` call; text and vector use the same `StoreCacheNamespace`
+  abstraction, L1/L2 cache boundaries and lazy lease-provider boundary, so hybrid
+  queries can reuse the two kinds' independent prepared caches.
+- `lakesoul-io/src/index/snapshot.rs` defines a `RetrievalSnapshot` /
+  `RetrievalSnapshotKey` boundary with `get`/`put`/`invalidate_table`/
+  `invalidate_prefix`/`clear`, keyed by table identity, snapshot token and store
+  identity. It clamps the snapshot TTL to 60 s, bounds snapshots to 2 per table
+  and 8 globally, provides `ensure_valid` (expiry plus lease validity), and
+  drops evicted/invalidated snapshots and their leases outside the cache lock.
+  **It is not wired into the hybrid query plan and has no production caller**;
+  existing vector/text queries still resolve and lease their indexes
+  independently. The full hybrid plan, shared table snapshot resolution and
+  candidate-union re-read remain future work.
 
 ## 6. Upsert, compaction and live statistics
 
@@ -381,6 +661,70 @@ or reopens an existing local directory and must prepare its reader again.
 - **Format independence**: `.split` is self-contained and uses only the generic
   `object_store` interface; text indexes do not require Parquet or Vortex data or
   a particular object-store implementation such as MinIO.
+- **Cold start and cache**: a process restart loses L1 and the first query must
+  prepare readers again; if L2 survives, it only needs keyed-container
+  validation plus mmap/open rather than download/unpack. An L1 miss takes a read
+  lease (even when L2 then hits); an L3 miss pays one download and a deferred 2Q
+  async fill on the second search access to that L2-placed split (strict 2Q: an entry
+  above the L1 budget is not filled on its first access). An entry above the L1
+  budget is also never inserted into L1; it serves the current query and reloads
+  on every access unless a later L2 fill makes the reopened mmap-backed entry
+  small enough to fit. If the P/S/U planner covers no split or less than one
+  eighth of the shard's bytes, the loader takes the uncached path and runs at cache-off speed with unchanged
+  lease semantics. `LAKESOUL_CACHE=0`
+  disables both L1 and L2. L1 (TinyLFU/LRU) and the L2 shared byte LRU compete
+  fairly with no per-kind fixed quota; text cold traffic does not displace vector hot entries by
+  fixed priority, but if both hot sets exceed the shared budget, increase the
+  budget or split processes. Current commit admission also keeps an older-commit
+  query from evicting a newer cached entry.
+- **Cache boundaries**: filter-only pending buckets still exact-scan the whole
+  bucket; explicit-syntax cross-shard global statistics are not implemented;
+  L1/L2 have no per-kind quotas and share their pools; L2 capacity accounting is
+  per process, so multiple processes sharing a cache directory do not share
+  accounting. Cross-process fill coordination uses a sibling `.lock.tmp` file
+  (O_EXCL, 10-minute stale takeover) so only one process writes an L2 file and an
+  existing valid file is reused; cold misses can still download the same split
+  once per process, stale-lock takeover is racy (a brief double write is possible,
+  with unique temp names and atomic rename), and per-process LRU accounting is
+  still not shared. Startup
+  cleanup adopts this process's visible files into the LRU, so a restart does not
+  leave the directory growing toward 2× the budget, but processes do not
+  coordinate eviction and a cleanup running concurrently with queries has an
+  extreme re-download window. Large mapped L2 files are CRC-verified once per
+  process on the first open of an unchanged file (fingerprint: path+length+mtime);
+  later loads skip the rescan, and a file tampered with after verification while
+  keeping the same length and mtime is not re-detected. The low-level
+  `SplitBundle` API verifies mapped files lazily per file on first access.
+  Statistics caches are reserved at a fixed 128 KiB per shard; L1 metrics have a
+  per-kind dimension (text/vector/unknown) but no namespace dimension.
+  Python/Daft use the lazy text lease provider (vector commits keep pinned checked
+  leases) and the maintenance builder's base open takes no lease; the
+  `RetrievalSnapshot` boundary is not wired. L1 enforces a hard single-entry
+  limit: when one split's in-memory entry exceeds the L1 budget (for example an
+  8.8M single split of ~657–721 MiB with L1=500MiB), the entry serves the current
+  query but is never inserted, so it reloads on every access and logs a warning
+  instead of evicting resident entries or inflating the nominal budget. A
+  successful 2Q fill lets the next query reopen a small mmap-backed entry (for
+  example ~133 KiB heap for a ~688 MB split at L1=500MiB/L2=2GiB) that can enter
+  L1; if neither L1 nor the L2 half-budget can retain a split, the loader takes
+  the uncached path and runs at cache-off speed with unchanged lease semantics.
+  Size L1 for the hot shard or split shards. Re-measure on your own data size,
+  concurrency and query shapes before production rollout.
+- **PK locator and ES candidate verification**: `LAKESOUL_INDEX_SSD_BYTES > 0`
+  also enables the PK locator in the same shared L2 pool. The ES gateway's
+  candidate row fetch is still a DataFusion `pk IN (...)` filter; when the cache
+  is enabled that predicate can use the PK locator's random row-id take, which on
+  medium/large tables touches many row chunks and can be slower than a sequential
+  scan. The locator's predicate path (`pk_locator.rs::try_build_key_inputs`)
+  therefore keeps point lookups on the indexed path when `key_count < 16`, and
+  for `key_count >= 16` uses the indexed take only when
+  `query_rows >= key_count * 100_000`; otherwise it falls back to the regular
+  scan. The secondary-index candidate path keeps a lower `4,096 rows/key`
+  threshold, and lazy work units restore the query-wide row estimate via
+  `unit_count`. This is a generic rows/keys rule, not ES-specific logic, and it
+  is independent of the data-file format (Vortex and Parquet follow the same
+  rule; the cache itself does not depend on either). The fallback prevents the
+  cache-on path from being slower than a sequential scan on medium/large tables.
 - **Data correctness**: the index is derived data; data files, commits,
   snapshots, MOR/CDC, and time travel semantics are not changed by text indexes.
 
@@ -405,4 +749,22 @@ It separates two measurement levels:
   residual predicate/projection issues, and Python scan materialization rather
   than BM25 scoring inside the engine.
 
-See T8 for the complete tables, sampling, and known limitations.
+These T8 numbers were measured before the shared L1/L2 text cache work; §5
+describes the cache layer that postdates them. The 2026-12-29 five-dataset T10
+cache phase (and the 2026-12-30 SciFact-only recheck, T10-3) are historical
+cache-build results, kept in [Benchmarks](benchmarks.md) for traceability. On
+2026-12-30 the pre-Phase-1 code was re-run on all five datasets with an L1/L2
+cache-size sweep (T10-6): with the default L1=500MiB / L2=2GiB, native/SQL/PG
+speedups are SciFact 1.66–1.89×, TREC-COVID 2.32–5.04×, T2Retrieval
+12.54–17.69×, MS MARCO 23.43–43.10× and mMARCO-zh 36.43–65.50×; every cacheable
+configuration improves every entry, and when neither L1 nor the L2 half-budget
+can hold a split, cache-on matches off speed (0.95–1.04×). ES improves on every
+cacheable configuration after the PK-locator predicate sparsity fallback, but
+still pays candidate fetch/verification. T10-6 is the pre-Phase-1 single-split
+baseline; Phase 1 multi-split measurements (64MiB target) are summarized in
+[Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions)
+(for example MS MARCO native 53–54 QPS at L2=2GiB and 54.3 at L2=1GiB). See
+[Benchmarks T10-6](benchmarks.md#t10-6--2026-12-30-final-code-five-dataset-cache-size-measurement)
+for the full method, tables and limits. See T8 for the complete tables, sampling
+and known limitations; T9 (dataset-scale CDC retest) is documented on the
+zh-Hans benchmark page and in [Index management](index-management.md).

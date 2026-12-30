@@ -90,10 +90,22 @@ when `rebuild=False`. See [PostgreSQL index DDL](../postgres/index-ddl.md) for
   immutable `.split` bundle; maintenance appends delta splits for newly covered
   files and existing splits are never modified in place.
 - A query reads all splits of the resolved catalog commit, merges candidates by
-  primary key, and verifies them against current row text. `SplitCache`
-  materializes splits into local cache; the in-process cache reuses prepared
+  primary key, and verifies them against current row text. Text and vector share
+  one in-process Moka shard cache (L1, TinyLFU admission) and the shared
+  `IndexDiskCache` (L2, `<LAKESOUL_CACHE_PATH>/index-cache` with the `text`
+  namespace). An L2 hit validates the keyed `LSXC` cache file (full key, payload
+  length and file length) and opens it through the read-only `SplitBundle`
+  without unpacking; payloads up to 1 MiB are heap-read with per-file CRC
+  verification on every hit, while mapped payloads are CRC-verified once per
+  process on the first open of an unchanged cache file (fingerprint:
+  path+length+mtime; a rewritten file is verified again), and a verification
+  failure invalidates the file and falls back to L3. The low-level `SplitBundle`
+  API can still verify mapped files lazily per file on first access. L1 reuses prepared
   reader snapshots and primary-key fast-field columns rather than reopening the
-  column per hit.
+  column per hit. SQL, the ES gateway and Python/Daft pass a lazy
+  `IndexLeaseProvider`, so an L1 hit skips lease acquisition while an L1 miss
+  leases the exact resolved commit in the cache loader (vector commits keep
+  pinned checked leases; the maintenance builder's base open takes none).
 - CDC tables use incremental maintenance when the base proof is valid: the
   worker appends a `cdc_delta` split for newly covered files and records every
   touched primary key (including tombstones and empty text) in the commit's
@@ -142,7 +154,24 @@ when `rebuild=False`. See [PostgreSQL index DDL](../postgres/index-ddl.md) for
   statistics by default (inclusive merge for clean multi-split, local statistics
   for a single clean split); the ES gateway uses live statistics for candidate
   retrieval and corpus-wide rescoring. Explicit Tantivy syntax keeps per-shard
-  local statistics.
+  local statistics. The cache phase adds bounded inclusive/live statistics
+  caches (Moka LRU + per-key single-flight; `live_base` is a separate
+  `Moka(1)` single-flight; errors stay `Arc<TextError>`; queries with more than
+  32 terms are not cached) to each shard snapshot, but query-wide/cross-shard
+  live statistics still depend on the query terms; the T9 8.84M live-statistics
+  costs are a pre-cache baseline. T10 separately measured initial single-split
+  cache behavior on MinIO (not CDC post-live-statistics); its 2026-12-29 matrix
+  and the 2026-12-30 SciFact-only recheck (T10-3) are historical cache-build
+  results. On 2026-12-30 the pre-Phase-1 code was re-run on all five datasets in
+  T10-6: with default L1=500MiB/L2=2GiB, native/SQL/PG gains are SciFact
+  1.66–1.89×, TREC-COVID 2.32–5.04×, T2Retrieval 12.54–17.69×, MS MARCO
+  23.43–43.10× and mMARCO-zh 36.43–65.50×; ES gains on every cacheable
+  configuration (1.08–3.33×; default cold-L2 1.10–3.25×); uncacheable
+  configurations run at 0.95–1.04× of off. Phase 1 multi-split measurements
+  (64MiB target) are summarized in
+  [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions).
+  See
+  [Benchmarks T10-6](benchmarks.md#t10-6--2026-12-30-final-code-five-dataset-cache-size-measurement).
 - Text GC sweeps run on every `--once` round and periodically in long-running
   mode, skipping tables with `index_maintenance=off` or `gc_enabled=false`.
   Candidate tables come from metadata and their shard prefixes from the index
@@ -152,8 +181,40 @@ when `rebuild=False`. See [PostgreSQL index DDL](../postgres/index-ddl.md) for
   lifecycle rules or manual cleanup. A per-shard GC failure is logged and does
   not stop the sweep.
 - A new index commit switches queries to the new split set; in-flight queries
-  keep their resolved snapshot. The first open after a process restart pays
-  download/unpack and reader preparation once if the local cache is absent.
+  keep their resolved snapshot; commit admission keeps an older-commit query
+  from evicting a newer cached L1 entry. A process restart loses L1 and the
+  first query prepares readers again; if the shared L2
+  (`<LAKESOUL_CACHE_PATH>/index-cache` `text` namespace) still holds the split,
+  it only needs keyed-container validation plus mmap/open without unpacking. An
+  L1 miss takes a read lease (even if L2 then hits); an L3 miss pays one
+  download plus a deferred 2Q async fill on the shard's second logical search
+  access (strict 2Q; no L1-budget exception; after all cacheable splits are filled
+  the next query reloads a cache-backed entry). L1 has a hard single-entry
+  limit: an entry above the L1 budget serves the current query but is not
+  inserted (with a warning), so it reloads on every access; after a successful
+  L2 fill the reopened mmap-backed entry is much smaller (for example a ~688 MB
+  split at L1=500MiB/L2=2GiB becomes ~133 KiB heap) and can fit. When no split
+  fits the L2 half-budget and the shard's minimum heap footprint exceeds L1, the
+  loader bypasses the cache, skips L2 lookup per split, and runs at cache-off
+  speed with the same lease semantics. A split is cacheable only if its cache file length
+  (`20 + key.len() + split.file_size`) is at most half `LAKESOUL_INDEX_SSD_BYTES`;
+  over-limit splits are never written, and an existing file above the current
+  half-budget limit is left in place but not served (an ineligible split skips
+  its L2 lookup; no file open, validation or L2 miss count). L2 shares
+  `LAKESOUL_INDEX_SSD_BYTES` and the global LRU with vector/PK and has no
+  per-kind fixed quota; L2 capacity, in-process fill deduplication and startup
+  cleanup/adoption are per process (restarts do not leave the directory growing
+  toward 2× the budget, but concurrent cleanup and queries have an extreme
+  re-download window). Cross-process fills coordinate through a sibling
+  `<hash>.lock.tmp` file (O_EXCL, 10-minute stale takeover, existing valid file
+  reused; cold misses can still download once per process, and stale takeover can
+  briefly double-write with unique temp names and atomic rename). Mapped L2 files
+  are CRC-verified once per process on the first open of an unchanged file
+  (fingerprint: path+length+mtime); later loads skip the rescan and a file
+  tampered with after verification while keeping length and mtime is not
+  re-detected. Mappings are capped at 4096 per process and eviction only unlinks
+  files, so L2 mappings and eviction do not exhaust the address space.
+  `LAKESOUL_CACHE=0` disables L1 and L2.
 - The builder streams merge-on-read rows into Tantivy. Strictly increasing unique
   primary keys skip per-document `delete_term`; when order is not proven or keys
   repeat, it falls back to the upsert path where the last occurrence wins.

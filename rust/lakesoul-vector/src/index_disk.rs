@@ -18,15 +18,20 @@
 //! such mappings can subscribe to eviction notifications to drop their handles
 //! and let the unlinked storage be reclaimed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use uuid::Uuid;
 
 pub const SEGMENTS_NAMESPACE: &str = "segments";
 pub const PK_NAMESPACE: &str = "pk";
+
+/// Leftover `.tmp` files younger than this are assumed to be in-flight writes
+/// (possibly from another process sharing the cache directory).
+const TMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 struct Entry {
     size: u64,
@@ -51,6 +56,15 @@ struct State {
     namespace_eviction_epochs: HashMap<String, u64>,
 }
 
+/// Result of one LRU mutation: whether the entry was accepted, the paths that
+/// should be unlinked after releasing the cache lock, and the tracked entries
+/// whose removal increments the eviction epoch / notifies listeners.
+struct InsertOutcome {
+    accepted: bool,
+    unlink: Vec<PathBuf>,
+    evicted: Vec<PathBuf>,
+}
+
 pub struct IndexDiskCache {
     state: Mutex<State>,
 }
@@ -61,10 +75,7 @@ impl IndexDiskCache {
             None
         } else {
             match std::fs::create_dir_all(&root) {
-                Ok(()) => {
-                    prune_root(&root, capacity);
-                    Some(root)
-                }
+                Ok(()) => Some(root),
                 Err(_) => None,
             }
         };
@@ -119,11 +130,17 @@ impl IndexDiskCache {
         self.len() == 0
     }
 
-    fn namespace_dir(state: &mut State, namespace: &str) -> Option<PathBuf> {
-        if let Some(dir) = state.dirs.get(namespace) {
-            return Some(dir.clone());
+    /// Return the directory of one namespace, creating it outside the state
+    /// lock so a slow filesystem never blocks LRU lookups/inserts.
+    fn namespace_dir(&self, namespace: &str) -> Option<PathBuf> {
+        let (root, cached) = {
+            let state = self.state.lock();
+            (state.root.clone(), state.dirs.get(namespace).cloned())
+        };
+        let root = root?;
+        if let Some(dir) = cached {
+            return Some(dir);
         }
-        let root = state.root.as_ref()?;
         let dir = root.join(namespace);
         if let Err(error) = std::fs::create_dir_all(&dir) {
             tracing::debug!(
@@ -132,39 +149,29 @@ impl IndexDiskCache {
             );
             return None;
         }
-        state.dirs.insert(namespace.to_string(), dir.clone());
-        Some(dir)
+        let mut state = self.state.lock();
+        Some(
+            state
+                .dirs
+                .entry(namespace.to_string())
+                .or_insert(dir)
+                .clone(),
+        )
     }
 
     /// Stable path for one immutable cache entry.
-    fn path_for_state(
-        state: &mut State,
-        namespace: &str,
-        key: &str,
-        extension: &str,
-    ) -> Option<PathBuf> {
-        let dir = Self::namespace_dir(state, namespace)?;
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in key.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        Some(dir.join(format!("{hash:016x}.{extension}")))
-    }
-
     pub fn path_for(
         &self,
         namespace: &str,
         key: &str,
         extension: &str,
     ) -> Option<PathBuf> {
-        let mut state = self.state.lock();
-        Self::path_for_state(&mut state, namespace, key, extension)
+        let dir = self.namespace_dir(namespace)?;
+        Some(dir.join(format!("{:016x}.{extension}", fnv1a(key))))
     }
 
     pub fn temporary_path(&self, namespace: &str) -> Option<PathBuf> {
-        let mut state = self.state.lock();
-        let dir = Self::namespace_dir(&mut state, namespace)?;
+        let dir = self.namespace_dir(namespace)?;
         Some(dir.join(format!("{}.tmp", Uuid::new_v4())))
     }
 
@@ -223,7 +230,7 @@ impl IndexDiskCache {
             return None;
         }
         let size = meta.len();
-        let (inserted, evicted) = {
+        let outcome = {
             let mut state = self.state.lock();
             if let Some(entry) = state.entries.get(path) {
                 let size = entry.size;
@@ -232,38 +239,41 @@ impl IndexDiskCache {
             }
             Self::insert_locked(&mut state, path.to_path_buf(), size)
         };
-        notify_evicted(&evicted);
-        inserted.then_some(size)
+        self.unlink_untracked_paths(&outcome.unlink);
+        self.notify_evicted_paths(outcome.evicted);
+        outcome.accepted.then_some(size)
     }
 
     /// Insert or refresh a complete file that already exists at `path`.
     /// Returns false when the entry is not cacheable (disabled, empty, or
     /// larger than the whole budget).
     pub fn insert(&self, path: PathBuf, size: u64) -> bool {
-        let (inserted, evicted) = {
+        let outcome = {
             let mut state = self.state.lock();
             Self::insert_locked(&mut state, path, size)
         };
-        notify_evicted(&evicted);
-        inserted
+        self.unlink_untracked_paths(&outcome.unlink);
+        self.notify_evicted_paths(outcome.evicted);
+        outcome.accepted
     }
 
-    fn insert_locked(
-        state: &mut State,
-        path: PathBuf,
-        size: u64,
-    ) -> (bool, Vec<PathBuf>) {
+    /// Update the LRU under the state lock and return the paths to unlink and
+    /// the tracked entries whose removal must bump eviction epochs.
+    fn insert_locked(state: &mut State, path: PathBuf, size: u64) -> InsertOutcome {
         if state.capacity == 0 || size == 0 || size > state.capacity {
             let old = state.entries.remove(&path);
+            let mut evicted = Vec::new();
             if let Some(old) = &old {
                 state.used = state.used.saturating_sub(old.size);
                 state.order.remove(&old.tick);
+                evicted.push(path.clone());
             }
-            let _ = std::fs::remove_file(&path);
-            let evicted: Vec<PathBuf> =
-                old.is_some().then_some(path).into_iter().collect();
             bump_eviction_epochs(state, &evicted);
-            return (false, evicted);
+            return InsertOutcome {
+                accepted: false,
+                unlink: vec![path],
+                evicted,
+            };
         }
         if let Some(old) = state.entries.remove(&path) {
             state.used = state.used.saturating_sub(old.size);
@@ -276,7 +286,6 @@ impl IndexDiskCache {
             };
             if let Some(old) = state.entries.remove(&oldest) {
                 state.used = state.used.saturating_sub(old.size);
-                let _ = std::fs::remove_file(&oldest);
                 evicted.push(oldest);
             }
         }
@@ -285,32 +294,73 @@ impl IndexDiskCache {
         state.used = state.used.saturating_add(size);
         state.order.insert(tick, path);
         bump_eviction_epochs(state, &evicted);
-        (true, evicted)
+        InsertOutcome {
+            accepted: true,
+            unlink: evicted.clone(),
+            evicted,
+        }
     }
 
     /// Forget an entry and unlink its backing file.
     pub fn invalidate(&self, path: &Path) -> Option<u64> {
-        let (old, changed) = {
+        let (old, removed) = {
             let mut state = self.state.lock();
             let old = state.entries.remove(path);
             if let Some(old) = &old {
                 state.used = state.used.saturating_sub(old.size);
                 state.order.remove(&old.tick);
-            }
-            let unlinked = std::fs::remove_file(path).is_ok();
-            let changed = old.is_some() || unlinked;
-            if changed {
                 bump_eviction_epochs(
                     &mut state,
                     std::slice::from_ref(&path.to_path_buf()),
                 );
             }
-            (old, changed)
+            let removed = old.is_some();
+            (old, removed)
         };
-        if changed {
-            notify_evicted(&[path.to_path_buf()]);
+        let unlinked = self.unlink_untracked(path);
+        if removed || unlinked {
+            if !removed && unlinked {
+                self.bump_eviction_epoch(path);
+            }
+            if !self.is_resident(path) {
+                notify_evicted(&[path.to_path_buf()]);
+            }
         }
         old.map(|entry| entry.size)
+    }
+
+    /// Unlink paths retired by the LRU without holding the state lock.
+    ///
+    /// A path is checked against the live entries again immediately before the
+    /// unlink: if another thread re-inserted the same path while this thread
+    /// was waiting to unlink it, the fresh file must be kept.
+    fn unlink_untracked_paths(&self, paths: &[PathBuf]) {
+        for path in paths {
+            self.unlink_untracked(path);
+        }
+    }
+
+    fn unlink_untracked(&self, path: &Path) -> bool {
+        {
+            let state = self.state.lock();
+            if state.entries.contains_key(path) {
+                return false;
+            }
+        }
+        std::fs::remove_file(path).is_ok()
+    }
+
+    fn bump_eviction_epoch(&self, path: &Path) {
+        let mut state = self.state.lock();
+        bump_eviction_epochs(&mut state, std::slice::from_ref(&path.to_path_buf()));
+    }
+
+    fn notify_evicted_paths(&self, paths: Vec<PathBuf>) {
+        let evicted: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| !self.is_resident(path))
+            .collect();
+        notify_evicted(&evicted);
     }
 }
 
@@ -388,10 +438,14 @@ pub fn global() -> &'static Arc<IndexDiskCache> {
     static GLOBAL: OnceLock<Arc<IndexDiskCache>> = OnceLock::new();
     GLOBAL.get_or_init(|| {
         let config = crate::cache_config::config();
-        Arc::new(IndexDiskCache::new(
+        let cache = Arc::new(IndexDiskCache::new(
             config.index_disk_bytes() as u64,
             PathBuf::from(config.index_ssd_path()),
-        ))
+        ));
+        // Never scan the whole cache directory synchronously on the first
+        // query; leave cleanup to a detached background thread.
+        cache.spawn_background_cleanup();
+        cache
     })
 }
 
@@ -400,29 +454,121 @@ pub fn enabled() -> bool {
     crate::cache_config::config().index_disk_bytes() > 0
 }
 
-/// Delete files under `root` until their total size fits `capacity`, and
-/// discard leftover temporary files from interrupted writes.
-fn prune_root(root: &Path, capacity: u64) {
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total = 0u64;
-    collect_files(root, &mut files, &mut total);
-    if total > capacity {
-        files.sort_by_key(|(_, _, modified)| *modified);
-        for (path, size, _) in files {
+impl IndexDiskCache {
+    /// Start the one-shot startup cleanup on a detached background thread.
+    ///
+    /// Only the global cache spawns it; a custom `IndexDiskCache::new` used by
+    /// tests/embedded callers stays lightweight and can invoke `cleanup`
+    /// explicitly.
+    fn spawn_background_cleanup(self: &Arc<Self>) {
+        if self.capacity() == 0 {
+            return;
+        }
+        let cache = Arc::clone(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("lakesoul-index-cache-cleanup".to_string())
+            .spawn(move || cache.cleanup())
+        {
+            tracing::debug!("failed to spawn index cache cleanup thread: {error}");
+        }
+    }
+
+    /// Remove stale temporary files and over-budget untracked cache files.
+    ///
+    /// Filesystem work runs without the state lock.  Tracked entries are
+    /// snapshotted first and checked again immediately before each unlink so a
+    /// concurrent insert is not deleted.  Only `.tmp` files older than
+    /// `TMP_MAX_AGE` are removed, so an in-flight write in this or another
+    /// process survives.
+    fn cleanup(&self) {
+        let (root, capacity, tracked) = {
+            let state = self.state.lock();
+            let Some(root) = state.root.clone() else {
+                return;
+            };
+            let tracked: HashSet<PathBuf> = state.entries.keys().cloned().collect();
+            (root, state.capacity, tracked)
+        };
+        if capacity == 0 {
+            return;
+        }
+
+        let mut files = Vec::new();
+        collect_cleanup_files(&root, &mut files);
+        let now = SystemTime::now();
+        let mut candidates = Vec::new();
+        let mut total = 0u64;
+        for (path, size, modified) in files {
+            if path.extension().is_some_and(|ext| ext == "tmp") {
+                if is_older_than(modified, now, TMP_MAX_AGE) {
+                    self.unlink_untracked(&path);
+                }
+                continue;
+            }
+            if size == 0 {
+                if is_older_than(modified, now, TMP_MAX_AGE) {
+                    self.unlink_untracked(&path);
+                }
+                continue;
+            }
+            total = total.saturating_add(size);
+            candidates.push((path, size, modified));
+        }
+        candidates.sort_by_key(|(_, _, modified)| *modified);
+        for (path, size, _) in &candidates {
             if total <= capacity {
                 break;
             }
-            let _ = std::fs::remove_file(&path);
-            total = total.saturating_sub(size);
+            if tracked.contains(path) {
+                continue;
+            }
+            // Re-check against the live LRU right before unlinking; a path
+            // inserted while the scan was running must be kept.
+            let still_untracked = {
+                let state = self.state.lock();
+                !state.entries.contains_key(path)
+            };
+            if !still_untracked {
+                continue;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                total = total.saturating_sub(*size);
+            }
+        }
+
+        // The budget fit, or only a subset of untracked files was deleted, can
+        // leave untracked files on disk.  Adopt every remaining untracked file
+        // into the LRU in mtime order so `used_bytes()` reflects the real disk
+        // footprint and later inserts evict these old files under the shared
+        // budget instead of growing the directory towards 2x capacity.
+        for (path, _, _) in &candidates {
+            let already_tracked = {
+                let state = self.state.lock();
+                state.entries.contains_key(path)
+            };
+            if already_tracked {
+                continue;
+            }
+            // `adopt` re-checks `entries` under the lock, records the current
+            // on-disk size, evicts the LRU (oldest tracked entries first) when
+            // `used + size > capacity`, and unlinks victims outside the lock.
+            // A path that disappeared or was evicted earlier in this loop is
+            // simply skipped.
+            let _ = self.adopt(path);
         }
     }
 }
 
-fn collect_files(
-    dir: &Path,
-    files: &mut Vec<(PathBuf, u64, std::time::SystemTime)>,
-    total: &mut u64,
-) {
+fn fnv1a(key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn collect_cleanup_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -432,28 +578,23 @@ fn collect_files(
         };
         let path = entry.path();
         if file_type.is_dir() {
-            collect_files(&path, files, total);
+            collect_cleanup_files(&path, files);
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
-        if path.extension().is_some_and(|ext| ext == "tmp") {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        let size = meta.len();
-        if size == 0 {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        *total = total.saturating_add(size);
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        files.push((path, size, modified));
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        files.push((path, meta.len(), modified));
     }
+}
+
+fn is_older_than(modified: SystemTime, now: SystemTime, age: Duration) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|elapsed| elapsed >= age)
 }
 
 #[cfg(test)]
@@ -599,5 +740,164 @@ mod tests {
         assert!(!cache.enabled());
         assert!(cache.path_for(SEGMENTS_NAMESPACE, "key", "seg").is_none());
         assert!(cache.temporary_path(PK_NAMESPACE).is_none());
+    }
+
+    fn set_old_mtime(path: &Path, age_seconds: u64) {
+        let modified = SystemTime::now() - Duration::from_secs(age_seconds);
+        std::fs::File::open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_old_tmp_and_over_budget_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(20, dir.path().to_path_buf());
+
+        let tracked = cache
+            .path_for(SEGMENTS_NAMESPACE, "tracked", "seg")
+            .unwrap();
+        std::fs::write(&tracked, [1u8; 10]).unwrap();
+        assert!(cache.insert(tracked.clone(), 10));
+        set_old_mtime(&tracked, 10 * 3600);
+
+        let oldest_untracked = cache
+            .path_for(SEGMENTS_NAMESPACE, "old-untracked", "seg")
+            .unwrap();
+        std::fs::write(&oldest_untracked, [2u8; 10]).unwrap();
+        set_old_mtime(&oldest_untracked, 3 * 3600);
+
+        let newer_untracked = cache
+            .path_for(SEGMENTS_NAMESPACE, "newer-untracked", "seg")
+            .unwrap();
+        std::fs::write(&newer_untracked, [3u8; 10]).unwrap();
+        set_old_mtime(&newer_untracked, 2 * 3600);
+
+        let old_tmp = cache.temporary_path(SEGMENTS_NAMESPACE).unwrap();
+        std::fs::write(&old_tmp, b"stale").unwrap();
+        set_old_mtime(&old_tmp, 2 * 3600);
+        let fresh_tmp = cache.temporary_path(SEGMENTS_NAMESPACE).unwrap();
+        std::fs::write(&fresh_tmp, b"in-flight").unwrap();
+
+        cache.cleanup();
+
+        assert!(tracked.exists(), "tracked entries must survive cleanup");
+        assert!(!oldest_untracked.exists());
+        assert!(newer_untracked.exists());
+        assert!(!old_tmp.exists(), "stale tmp files must be removed");
+        assert!(
+            fresh_tmp.exists(),
+            "fresh tmp files may be in-flight writes"
+        );
+        assert_eq!(
+            cache.used_bytes(),
+            20,
+            "surviving untracked files must be adopted into the LRU budget"
+        );
+        assert!(cache.lookup(&tracked).is_some());
+        assert!(cache.lookup(&newer_untracked).is_some());
+    }
+
+    #[test]
+    fn cleanup_adopts_remaining_files_and_insert_evicts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(40, dir.path().to_path_buf());
+        let mut preexisting = Vec::new();
+        for (index, age_hours) in [4u64, 3, 2].into_iter().enumerate() {
+            let path = cache
+                .path_for(SEGMENTS_NAMESPACE, &format!("old-{index}"), "seg")
+                .unwrap();
+            std::fs::write(&path, [index as u8; 10]).unwrap();
+            set_old_mtime(&path, age_hours * 3600);
+            preexisting.push(path);
+        }
+
+        // Total pre-existing size (30) fits the capacity (40); cleanup must
+        // still adopt them so the next insert cannot push the directory to
+        // nearly twice the budget.
+        cache.cleanup();
+        assert_eq!(cache.used_bytes(), 30);
+        assert_eq!(cache.len(), 3);
+
+        let new_path = cache.path_for(SEGMENTS_NAMESPACE, "new", "seg").unwrap();
+        std::fs::write(&new_path, [9u8; 20]).unwrap();
+        assert!(cache.insert(new_path.clone(), 20));
+        assert_eq!(cache.used_bytes(), 40);
+        assert!(
+            !preexisting[0].exists(),
+            "the oldest adopted file must be the first LRU victim"
+        );
+        assert!(preexisting[1].exists());
+        assert!(preexisting[2].exists());
+        assert!(cache.lookup(&preexisting[1]).is_some());
+        assert!(cache.lookup(&preexisting[2]).is_some());
+        assert!(cache.lookup(&new_path).is_some());
+    }
+
+    #[test]
+    fn unlink_helper_skips_tracked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(20, dir.path().to_path_buf());
+        let tracked = cache
+            .path_for(SEGMENTS_NAMESPACE, "tracked", "seg")
+            .unwrap();
+        std::fs::write(&tracked, [1u8; 10]).unwrap();
+        assert!(cache.insert(tracked.clone(), 10));
+        cache.unlink_untracked(&tracked);
+        assert!(tracked.exists());
+
+        let untracked = cache
+            .path_for(SEGMENTS_NAMESPACE, "untracked", "seg")
+            .unwrap();
+        std::fs::write(&untracked, [2u8; 10]).unwrap();
+        cache.unlink_untracked(&untracked);
+        assert!(!untracked.exists());
+    }
+
+    #[test]
+    fn background_cleanup_removes_old_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(IndexDiskCache::new(100, dir.path().to_path_buf()));
+        let old_tmp = cache.temporary_path(SEGMENTS_NAMESPACE).unwrap();
+        std::fs::write(&old_tmp, b"stale").unwrap();
+        set_old_mtime(&old_tmp, 2 * 3600);
+        cache.spawn_background_cleanup();
+        for _ in 0..200 {
+            if !old_tmp.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !old_tmp.exists(),
+            "background cleanup did not remove stale tmp"
+        );
+    }
+
+    #[test]
+    fn concurrent_inserts_keep_used_bytes_within_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(IndexDiskCache::new(64, dir.path().to_path_buf()));
+        let mut threads = Vec::new();
+        for thread_index in 0..8u8 {
+            let cache = Arc::clone(&cache);
+            threads.push(std::thread::spawn(move || {
+                for index in 0..40u32 {
+                    let key = format!("k-{thread_index}-{index}");
+                    let path = cache.path_for(SEGMENTS_NAMESPACE, &key, "seg").unwrap();
+                    std::fs::write(&path, [thread_index; 10]).unwrap();
+                    assert!(cache.insert(path.clone(), 10));
+                    let _ = cache.lookup(&path);
+                    if index % 7 == 0 {
+                        let _ = cache.invalidate(&path);
+                    }
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(cache.used_bytes() <= 64);
     }
 }

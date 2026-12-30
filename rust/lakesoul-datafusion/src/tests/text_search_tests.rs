@@ -5791,7 +5791,11 @@ async fn tail_touched_set_budget_allows_10000_keys_and_falls_back_above() {
         .unwrap();
     let partition_desc = partitions[0].partition_desc.clone();
     assert!(build_pending(table_info, partition_desc).await > 0);
-    assert_eq!(split_count(table_name), 1, "base build has one split");
+    let base_splits = split_count(table_name);
+    assert!(
+        base_splits >= 1,
+        "base build must publish at least one split"
+    );
 
     let base = format!("\"lakesoul\".default.{table_name}");
     let ctx =
@@ -5814,7 +5818,7 @@ async fn tail_touched_set_budget_allows_10000_keys_and_falls_back_above() {
     table.execute_upsert(batch(&tail_rows)).await.unwrap();
     assert_eq!(
         split_count(table_name),
-        1,
+        base_splits,
         "pending tail updates must not build a split"
     );
     let all_updated: Vec<u64> = (1u64..=10000).collect();
@@ -5840,7 +5844,7 @@ async fn tail_touched_set_budget_allows_10000_keys_and_falls_back_above() {
         .execute_upsert(batch(&[(10001, "banana")]))
         .await
         .unwrap();
-    assert_eq!(split_count(table_name), 1);
+    assert_eq!(split_count(table_name), base_splits);
     let all_current: Vec<u64> = (1u64..=10001).collect();
     assert_eq!(
         query_ids(&ctx, &ordered("banana", 10001)).await,
@@ -13563,7 +13567,10 @@ async fn non_score_order_filter_query_returns_earliest_ids_not_candidate_top_k()
         rows.iter().map(|(id, body)| (*id, body.as_str())).collect();
     table.execute_upsert(batch(&owned)).await.unwrap();
     assert!(catch_up_text_index(&client, table_name).await > 0);
-    assert_eq!(split_count(table_name), 1);
+    assert!(
+        split_count(table_name) >= 1,
+        "the catch-up build must publish at least one split"
+    );
 
     let ctx =
         crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();

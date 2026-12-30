@@ -17,7 +17,7 @@ lakesoul-text/src/
 ├── config.rs       # TextIndexConfig — column, tokenizer, with_positions, stored
 ├── tokenizer.rs    # jieba analyzer registration + supported tokenizer names
 ├── schema.rs       # TextSchema — __lakesoul_pk (u64) + fixed "text" field
-├── split.rs        # split bundle encode/decode, write_split, SplitCache
+├── split.rs        # split bundle encode/decode, write_split, SplitBundle
 ├── search.rs       # search_index / search_splits / merge_hits, TextHit
 ├── verify.rs       # matching_ids / matching_scores — exact re-verification
 └── error.rs        # TextError / Result
@@ -55,10 +55,18 @@ LSTX | format_version | tantivy files... | footer JSON | footer_len (u32 LE)
 - `LSTX` magic + format version, followed by every Tantivy file;
 - the JSON footer stores `num_docs` (live documents, see compaction) and, per
   file, `{name, offset, len, crc32}`;
-- readers verify the magic, the format version and every CRC, then materialize
-  the files into the local [`SplitCache`] (`$LAKESOUL_TEXT_SPLIT_CACHE_DIR` or
-  the system temp directory) and open them read-only. Splits are immutable, so a
-  materialized directory is reused across queries.
+- The first L3 download, small (≤1 MiB) L2 cache payloads, and reuse of an
+  existing L2 cache file by a fill all verify the magic, the format version and
+  every file CRC. The production L2 path verifies a mapped (mmap-backed) cache
+  file once per process on its first open, keyed by `(path, len, mtime)`; later
+  loads of the unchanged file in the same process skip the full scan, and a
+  rewritten file is verified again. The low-level `SplitBundle`/`BundleDirectory`
+  API can verify each mapped file lazily on its first access
+  (`verify_checksums()` checks and marks all files; `mark_checksums_verified()`
+  records an earlier full check). Bundles are opened directly through a
+  read-only Tantivy `Directory` (`SplitBundle`) backed by the shared LakeSoul
+  index disk cache or an in-memory copy. Splits are immutable; no directory
+  extraction is required.
 
 `write_split()` force-merges the Tantivy segments into one before packaging, so
 opening a split touches a single segment.

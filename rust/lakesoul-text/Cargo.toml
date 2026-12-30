@@ -29,6 +29,8 @@ uuid = { workspace = true }
 
 # temp dirs and logging
 tempfile = { workspace = true }
+memmap2 = "0.9"
+stable_deref_trait = "1.2"
 tracing = { workspace = true }
 
 # error

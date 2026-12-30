@@ -8,13 +8,34 @@
 use std::sync::Arc;
 
 use lakesoul_text::{
-    PreparedTextIndex, SplitCache, TextError, TextIndexConfig, TextSplitMode,
+    PreparedTextIndex, SplitBundle, TextError, TextIndexConfig, TextSplitMode,
     TextSplitWriter, search_index, search_splits, write_split,
 };
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 
 const BUDGET: usize = 32 * 1024 * 1024;
+
+async fn open_split(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    entry: &lakesoul_text::TextSplitEntry,
+) -> lakesoul_text::tantivy::Index {
+    let object = object_store::path::Path::from(format!("{prefix}/{}", entry.filename));
+    let bytes = store
+        .get(&object)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    SplitBundle::from_bytes(bytes)
+        .unwrap()
+        .open_index()
+        .unwrap()
+}
 
 fn config() -> TextIndexConfig {
     TextIndexConfig {
@@ -53,9 +74,7 @@ async fn build_upload_materialize_and_search_english() {
     assert!(entry.file_size > 0);
     assert!(entry.filename.ends_with(".split"));
 
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
-    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let index = open_split(&store, prefix, &entry).await;
 
     let hits = search_index(&index, "old man sea", 3).unwrap();
     assert_eq!(hits[0].id, 1, "top hit should be the old man");
@@ -63,8 +82,8 @@ async fn build_upload_materialize_and_search_english() {
     let hits = search_index(&index, "systems programming", 3).unwrap();
     assert_eq!(hits[0].id, 3);
 
-    // The materialized directory is reused on the next open.
-    let reopened = cache.open(&store, prefix, &entry).await.unwrap();
+    // Reopening from the immutable bundle works.
+    let reopened = open_split(&store, prefix, &entry).await;
     assert_eq!(search_index(&reopened, "fox", 1).unwrap()[0].id, 2);
 
     // Stray syntax characters in user text are dropped leniently, and valid
@@ -84,9 +103,7 @@ async fn chinese_text_is_segmented_by_jieba() {
         .await
         .unwrap();
 
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
-    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let index = open_split(&store, prefix, &entry).await;
 
     let hits = search_index(&index, "机器学习", 3).unwrap();
     assert_eq!(hits[0].id, 10);
@@ -107,11 +124,9 @@ async fn multiple_splits_merge_into_a_global_top_k() {
         .await
         .unwrap();
 
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
     let indexes = vec![
-        cache.open(&store, prefix, &english).await.unwrap(),
-        cache.open(&store, prefix, &chinese).await.unwrap(),
+        open_split(&store, prefix, &english).await,
+        open_split(&store, prefix, &chinese).await,
     ];
 
     // "old" only appears in the English split, "机器学习" only in the Chinese
@@ -145,9 +160,7 @@ async fn large_batches_are_merged_into_a_single_segment() {
         .unwrap();
     assert_eq!(entry.num_docs, docs.len() as u64);
 
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
-    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let index = open_split(&store, prefix, &entry).await;
     assert_eq!(
         index.searchable_segment_ids().unwrap().len(),
         1,
@@ -176,9 +189,7 @@ async fn duplicate_primary_keys_keep_the_last_document() {
         .unwrap();
     assert_eq!(entry.num_docs, 2, "superseded documents must be deleted");
 
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
-    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let index = open_split(&store, prefix, &entry).await;
 
     assert!(search_index(&index, "apple", 10).unwrap().is_empty());
     assert!(search_index(&index, "cherry", 10).unwrap().is_empty());
@@ -215,9 +226,7 @@ async fn prepared_index_matches_compatibility_search() {
     let entry = write_split(&store, prefix, &config(), &english_docs(), BUDGET)
         .await
         .unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
-    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let index = open_split(&store, prefix, &entry).await;
 
     let prepared = PreparedTextIndex::open(&index).unwrap();
     assert_eq!(prepared.num_segments(), 1);
@@ -263,9 +272,7 @@ async fn sorted_unique_input_does_not_emit_delete_tombstones() {
     let entry = write_split(&store, prefix, &config(), &english_docs(), BUDGET)
         .await
         .unwrap();
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
-    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let index = open_split(&store, prefix, &entry).await;
     let segments = index.searchable_segment_metas().unwrap();
     assert_eq!(segments.len(), 1);
     assert!(
@@ -293,9 +300,7 @@ async fn chinese_sentence_query_is_matched_by_terms() {
         .await
         .unwrap();
 
-    let cache_dir = tempfile::tempdir().unwrap();
-    let cache = SplitCache::new(cache_dir.path());
-    let index = cache.open(&store, prefix, &entry).await.unwrap();
+    let index = open_split(&store, prefix, &entry).await;
 
     let hits = search_index(&index, "蜂巢取快递验证码摁错怎么办", 10).unwrap();
     assert_eq!(hits.first().map(|hit| hit.id), Some(1));
@@ -310,4 +315,48 @@ async fn chinese_sentence_query_is_matched_by_terms() {
     );
     let hits = search_index(&index, "机器学习 AND 向量检索", 10).unwrap();
     assert_eq!(hits.first().map(|hit| hit.id), Some(2));
+}
+
+#[tokio::test]
+async fn cache_file_roundtrips_real_split_and_rejects_wrong_key() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let prefix = "table/_text_index/body/-5/1";
+    let entry = write_split(&store, prefix, &config(), &english_docs(), BUDGET)
+        .await
+        .unwrap();
+    let object = object_store::path::Path::from(format!("{prefix}/{}", entry.filename));
+    let bytes = store
+        .get(&object)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    let bundle = SplitBundle::from_bytes(bytes).unwrap();
+    let key = format!("store-a\0{prefix}/{}", entry.filename);
+    let payload_len = bundle.as_bytes().len() as u64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.cache");
+    let written = bundle.write_cache_file(&path, &key).unwrap();
+    assert_eq!(written, SplitBundle::cache_file_len(&key, payload_len));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        written,
+        "write_cache_file must return the exact cache file length"
+    );
+
+    let opened = SplitBundle::from_cache_file(&path, &key, payload_len).unwrap();
+    assert_eq!(opened.as_bytes(), bundle.as_bytes());
+    let index = opened.open_index().unwrap();
+    let hits = search_index(&index, "old man sea", 3).unwrap();
+    assert_eq!(hits[0].id, 1);
+
+    let error =
+        SplitBundle::from_cache_file(&path, "other-store", payload_len).unwrap_err();
+    assert!(
+        matches!(&error, TextError::CacheKeyMismatch),
+        "unexpected error: {error}"
+    );
 }

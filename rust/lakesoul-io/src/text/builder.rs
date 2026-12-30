@@ -5,10 +5,12 @@
 //! Shard text index builder.
 //!
 //! Reads a shard's data files through the shared framework reader and writes
-//! one Tantivy split per build.  Splits are immutable and additive: a
-//! rebuild from the shard's full file list produces the replacement
-//! generation, an incremental build appends a split for the newly written
-//! files.
+//! one or more immutable Tantivy splits per build.  Ordered streaming builds
+//! rotate parts by a target bundle size and publish them as one build group;
+//! unordered fallback and CDC delta builds stay single-split.  Splits are
+//! immutable and additive: a rebuild from the shard's full file list produces
+//! the replacement generation, an incremental build appends a split for the
+//! newly written files.
 
 use futures::StreamExt;
 use futures::future::LocalBoxFuture;
@@ -23,11 +25,12 @@ use lakesoul_text::{
     text_mutation_incremental_ready, write_split,
 };
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use object_store::path::Path as ObjectPath;
 use rootcause::report;
 use tracing::{info, warn};
 
 use crate::Result;
-use crate::index::cache::store_identity;
 use crate::index::commit::ResolvedIndex;
 use crate::index::prefix::shard_index_prefix;
 use crate::index::reader::{read_shard_batches_with_cdc, stream_shard_batches_with_cdc};
@@ -41,8 +44,8 @@ pub struct TextBuildOutcome {
     pub index_prefix: String,
     /// Serialized [`TextIndexConfig`], stored as the catalog header.
     pub header: Vec<u8>,
-    /// New splits only: the delta split of an incremental build, or the
-    /// replacement splits of a rebuild.
+    /// New splits only: the ordered parts of a build group, the delta split of
+    /// an incremental build, or the replacement splits of a rebuild.
     pub new_splits: Vec<TextSplitEntry>,
     /// Primary keys whose older indexed copies must be invalidated by the
     /// commit mutation chain.  For a CDC delta this includes delete tombstones
@@ -61,10 +64,106 @@ impl TextBuildOutcome {
     }
 }
 
+/// Default target bundle size of one immutable text split.
+const DEFAULT_SPLIT_TARGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Environment variable overriding the target size of one immutable split.
+const ENV_TEXT_SPLIT_TARGET_BYTES: &str = "LAKESOUL_TEXT_SPLIT_TARGET_BYTES";
+/// The initial raw-text budget is this percentage of the target.  Raw text is
+/// normally larger than the finished bundle, and every finished split
+/// recalibrates the next budget from the observed ratio.
+const INITIAL_RAW_BUDGET_PERCENT: u64 = 150;
+/// Upper bound of a recalibrated raw budget, as a multiple of the target.
+const MAX_RAW_BUDGET_MULTIPLIER: u64 = 4;
+/// A finished split larger than this multiple of the target is logged; the
+/// next split's budget is lowered by the normal recalibration.
+const LARGE_SPLIT_MULTIPLIER: u64 = 2;
+
+/// Parse a byte size such as `67108864`, `64MiB` or `64m`.
+fn parse_byte_size(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let digits_len = text
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(text.len());
+    if digits_len == 0 {
+        return None;
+    }
+    let amount: u64 = text[..digits_len].parse().ok()?;
+    let unit = text[digits_len..].trim().to_ascii_lowercase();
+    let multiplier: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    amount.checked_mul(multiplier)
+}
+
+/// Create the strictly increasing split writer shared by every build path.
+fn new_strict_split_writer(config: &TextIndexConfig) -> Result<TextSplitWriter> {
+    TextSplitWriter::new(
+        config,
+        DEFAULT_WRITER_MEMORY_BUDGET,
+        TextSplitMode::StrictlyIncreasing,
+    )
+    .map_err(|error| report!("failed to create text split writer: {error}"))
+}
+
+/// Best-effort removal of split bundles uploaded earlier in an aborted build.
+///
+/// A failed ordered attempt falls back to a fresh single-split build; leaving
+/// the already uploaded parts behind would keep orphan `.split` objects until
+/// the GC grace window expires.
+async fn delete_uploaded_splits(
+    store: &Arc<dyn ObjectStore>,
+    index_prefix: &str,
+    splits: &[TextSplitEntry],
+) {
+    for split in splits {
+        let object_path = ObjectPath::from(format!(
+            "{}/{}",
+            index_prefix.trim_end_matches('/'),
+            split.filename
+        ));
+        if let Err(error) = store.delete(&object_path).await {
+            warn!(
+                index_prefix,
+                split_id = %split.split_id,
+                filename = %split.filename,
+                "failed to delete uploaded text split after an aborted build: {error}"
+            );
+        }
+    }
+}
+
+/// Write the build-group fields shared by every split of one build.
+///
+/// `keep_key_bounds` is false for unordered fallback builds, CDC deltas and
+/// empty splits: those do not have ordered indexed key bounds.
+fn stamp_build_group(
+    splits: &mut [TextSplitEntry],
+    build_id: &str,
+    keep_key_bounds: bool,
+) {
+    let part_count = splits.len() as u32;
+    for (part_index, split) in splits.iter_mut().enumerate() {
+        split.build_id = build_id.to_string();
+        split.part_index = part_index as u32;
+        split.part_count = part_count;
+        if !keep_key_bounds {
+            split.key_min = None;
+            split.key_max = None;
+        }
+    }
+}
+
 /// Result of one attempt at the streaming, ordered build path.
 enum StreamingAttempt {
-    /// A split was built and uploaded.
-    Built(TextSplitEntry),
+    /// One or more splits were built and uploaded.
+    Built(Vec<TextSplitEntry>),
     /// The input contained no indexable document.
     Empty,
     /// A primary key was not strictly greater than the previous one; the
@@ -93,6 +192,10 @@ pub struct TextShardIndexBuilder {
     /// Set by a maintenance heartbeat when its claim is lost; the build checks
     /// it between batches so a superseded worker stops instead of publishing.
     cancelled: Option<Arc<AtomicBool>>,
+    /// Target size of one immutable split for ordered streaming builds.  `None`
+    /// reads `LAKESOUL_TEXT_SPLIT_TARGET_BYTES`, defaulting to 64 MiB; `0`
+    /// disables multi-split rotation.
+    split_target_bytes: Option<u64>,
 }
 
 impl TextShardIndexBuilder {
@@ -114,6 +217,7 @@ impl TextShardIndexBuilder {
             base: None,
             cdc_column: None,
             cancelled: None,
+            split_target_bytes: None,
         }
     }
 
@@ -121,6 +225,36 @@ impl TextShardIndexBuilder {
     pub fn with_cancellation(mut self, cancelled: Arc<AtomicBool>) -> Self {
         self.cancelled = Some(cancelled);
         self
+    }
+
+    /// Override the target bundle size of one split for ordered builds.
+    ///
+    /// `0` disables multi-split rotation.  Without this override the build
+    /// reads `LAKESOUL_TEXT_SPLIT_TARGET_BYTES` (plain bytes or a
+    /// `KiB`/`MiB`/`GiB` suffix), defaulting to 64 MiB.
+    pub fn with_split_target_bytes(mut self, bytes: u64) -> Self {
+        self.split_target_bytes = Some(bytes);
+        self
+    }
+
+    /// Effective split target for this build.
+    fn resolve_split_target_bytes(&self) -> u64 {
+        if let Some(bytes) = self.split_target_bytes {
+            return bytes;
+        }
+        match std::env::var(ENV_TEXT_SPLIT_TARGET_BYTES) {
+            Ok(raw) => match parse_byte_size(&raw) {
+                Some(bytes) => bytes,
+                None => {
+                    warn!(
+                        value = %raw,
+                        "invalid LAKESOUL_TEXT_SPLIT_TARGET_BYTES; using the default 64MiB"
+                    );
+                    DEFAULT_SPLIT_TARGET_BYTES
+                }
+            },
+            Err(_) => DEFAULT_SPLIT_TARGET_BYTES,
+        }
     }
 
     fn ensure_not_cancelled(&self) -> Result<()> {
@@ -169,7 +303,7 @@ impl TextShardIndexBuilder {
             })
     }
 
-    /// Read the shard files and build one split from the current rows.
+    /// Read the shard files and build one or more splits from the current rows.
     ///
     /// The caller decides the file set: all active files for a fresh build
     /// or a rebuild, only the newly written files for an incremental build.
@@ -181,8 +315,9 @@ impl TextShardIndexBuilder {
 
     async fn build_impl(self) -> Result<TextBuildOutcome> {
         self.ensure_not_cancelled()?;
+        let build_id = uuid::Uuid::new_v4().simple().to_string();
         if self.base.is_some() && self.cdc_column.is_some() {
-            return self.build_cdc_delta().await;
+            return self.build_cdc_delta(&build_id).await;
         }
         let index_prefix = self.index_prefix();
         let header = serde_json::to_vec(&self.config).map_err(|error| {
@@ -219,9 +354,16 @@ impl TextShardIndexBuilder {
         let base_allows_mutation = match &self.base {
             Some(base) => match base.segments_as::<TextSplitEntry>() {
                 Ok(splits) if base.mutation_head.is_some() => {
+                    // Every part of a multi-split build group records the same
+                    // complete data-file set; pass the deduplicated union as
+                    // active files so the group-aware proof does not reject
+                    // the repeated file names.
+                    let mut seen = std::collections::HashSet::new();
                     let covered: Vec<String> = splits
                         .iter()
-                        .flat_map(|split| split.data_files.iter().cloned())
+                        .flat_map(|split| split.data_files.iter())
+                        .filter(|file| seen.insert(file.as_str()))
+                        .cloned()
                         .collect();
                     text_mutation_incremental_ready(
                         &splits,
@@ -239,8 +381,7 @@ impl TextShardIndexBuilder {
         };
         let mut base_membership: Option<Arc<CachedTextShard>> = None;
         if clean_chain && let Some(base) = &self.base {
-            let identity = store_identity(&self.store, Some(&self.object_store_options));
-            match open_cached_shard(&identity, &self.store, base).await {
+            match open_cached_shard(&self.store, base).await {
                 Ok(shard) => base_membership = Some(shard),
                 Err(error) => {
                     warn!(
@@ -253,7 +394,7 @@ impl TextShardIndexBuilder {
             }
         }
         let mut delta_keys: Vec<u64> = Vec::new();
-        let mut split = match self
+        let (mut splits, ordered_build) = match self
             .build_sorted_streaming(
                 &index_prefix,
                 base_membership.as_deref(),
@@ -262,10 +403,10 @@ impl TextShardIndexBuilder {
             )
             .await?
         {
-            StreamingAttempt::Built(split) => split,
+            StreamingAttempt::Built(splits) => (splits, true),
             StreamingAttempt::Empty => {
                 match self.build_empty_split(&index_prefix).await? {
-                    Some(split) => split,
+                    Some(split) => (vec![split], false),
                     None => {
                         return Ok(TextBuildOutcome {
                             index_prefix,
@@ -289,7 +430,7 @@ impl TextShardIndexBuilder {
                 let (documents, documents_keys) = self.read_documents().await?;
                 self.ensure_not_cancelled()?;
                 delta_keys = documents_keys;
-                if documents.is_empty() {
+                let split = if documents.is_empty() {
                     match self.build_empty_split(&index_prefix).await? {
                         Some(split) => split,
                         None => {
@@ -315,7 +456,8 @@ impl TextShardIndexBuilder {
                             "failed to write text index split at '{index_prefix}': {error}"
                         )
                     })?
-                }
+                };
+                (vec![split], false)
             }
         };
         // A non-CDC delta that failed the clean-chain proof (an existing key
@@ -334,23 +476,39 @@ impl TextShardIndexBuilder {
             } else {
                 Vec::new()
             };
-        // Coverage bookkeeping: the split indexes exactly these data files.
-        split.data_files = self.file_paths.clone();
-        split.cdc_visibility_complete = self.cdc_column.is_some();
-        split.cdc_delta = false;
-        split.cdc_change_column = self.cdc_column.clone();
-        split.clean_chain = clean_chain;
+        // A cancellation that arrived while a split was being uploaded must
+        // not leave its objects behind.  An aborted streaming attempt already
+        // cleaned up the parts it finished before returning.
+        if let Err(error) = self.ensure_not_cancelled() {
+            delete_uploaded_splits(&self.store, &index_prefix, &splits).await;
+            return Err(error);
+        }
+        // Coverage bookkeeping: every part of the build indexes exactly these
+        // data files, and all parts share one build group.
+        stamp_build_group(&mut splits, &build_id, ordered_build);
+        let mut total_docs = 0u64;
+        let mut total_bytes = 0u64;
+        for split in &mut splits {
+            split.data_files = self.file_paths.clone();
+            split.cdc_visibility_complete = self.cdc_column.is_some();
+            split.cdc_delta = false;
+            split.cdc_change_column = self.cdc_column.clone();
+            split.clean_chain = clean_chain;
+            total_docs += split.num_docs;
+            total_bytes += split.file_size;
+        }
         info!(
             index_prefix,
-            docs = split.num_docs,
-            bytes = split.file_size,
+            splits = splits.len(),
+            docs = total_docs,
+            bytes = total_bytes,
             mutation_keys = mutation_keys.len(),
-            "text index split built"
+            "text index splits built"
         );
         Ok(TextBuildOutcome {
             index_prefix,
             header,
-            new_splits: vec![split],
+            new_splits: splits,
             mutation_keys,
         })
     }
@@ -363,7 +521,7 @@ impl TextShardIndexBuilder {
     /// earlier splits.  Documents are built only from rows that survive CDC
     /// delete filtering.  Delete-only or empty-text deltas still publish an
     /// empty split so the commit's file coverage stays exact.
-    async fn build_cdc_delta(self) -> Result<TextBuildOutcome> {
+    async fn build_cdc_delta(self, build_id: &str) -> Result<TextBuildOutcome> {
         self.ensure_not_cancelled()?;
         let index_prefix = self.index_prefix();
         let header = serde_json::to_vec(&self.config).map_err(|error| {
@@ -408,7 +566,7 @@ impl TextShardIndexBuilder {
                 &self.config.column_name,
             )?);
         }
-        let mut split = if documents.is_empty() {
+        let split = if documents.is_empty() {
             match self.build_empty_split(&index_prefix).await? {
                 Some(split) => split,
                 None => {
@@ -435,13 +593,25 @@ impl TextShardIndexBuilder {
                 )
             })?
         };
+        // A CDC delta is always a singleton build group: its rows may be out
+        // of order and include delete tombstones, so it has no ordered indexed
+        // key bounds.
+        let mut splits = vec![split];
+        stamp_build_group(&mut splits, build_id, false);
+        let part_count = splits.len();
+        let split = &mut splits[0];
         split.data_files = self.file_paths.clone();
         split.cdc_visibility_complete = false;
         split.cdc_delta = true;
         split.cdc_change_column = Some(cdc_column);
         split.clean_chain = false;
+        if let Err(error) = self.ensure_not_cancelled() {
+            delete_uploaded_splits(&self.store, &index_prefix, &splits).await;
+            return Err(error);
+        }
         info!(
             index_prefix,
+            splits = part_count,
             docs = split.num_docs,
             bytes = split.file_size,
             mutation_keys = mutation_keys.len(),
@@ -450,7 +620,7 @@ impl TextShardIndexBuilder {
         Ok(TextBuildOutcome {
             index_prefix,
             header,
-            new_splits: vec![split],
+            new_splits: splits,
             mutation_keys: mutation_keys.into_iter().collect(),
         })
     }
@@ -474,12 +644,7 @@ impl TextShardIndexBuilder {
         if self.file_paths.is_empty() {
             return Ok(None);
         }
-        let writer = TextSplitWriter::new(
-            &self.config,
-            DEFAULT_WRITER_MEMORY_BUDGET,
-            TextSplitMode::StrictlyIncreasing,
-        )
-        .map_err(|error| report!("failed to create text split writer: {error}"))?;
+        let writer = new_strict_split_writer(&self.config)?;
         let split = writer
             .finish(&self.store, index_prefix)
             .await
@@ -491,15 +656,16 @@ impl TextShardIndexBuilder {
         Ok(Some(split))
     }
 
-    /// Stream the shard's merge-on-read output into a split.
+    /// Stream the shard's merge-on-read output into one or more splits.
     ///
     /// The common path for a shard is a primary-key-ordered merge, which lets
     /// the writer skip per-document deletes and never materialise the whole
     /// shard's strings. The first non-increasing key aborts this attempt and
     /// asks the caller to use the general upsert path, so arbitrary row order
-    /// and duplicate keys keep their original semantics. The source is read
-    /// through LakeSoul's reader, not by depending on a storage format in the
-    /// text-index crate.
+    /// and duplicate keys keep their original semantics. Splits uploaded before
+    /// the abort are removed best-effort so the fallback build does not leave
+    /// orphan objects behind. The source is read through LakeSoul's reader, not
+    /// by depending on a storage format in the text-index crate.
     async fn build_sorted_streaming(
         &self,
         index_prefix: &str,
@@ -508,15 +674,69 @@ impl TextShardIndexBuilder {
         mutation_keys: &mut Vec<u64>,
     ) -> Result<StreamingAttempt> {
         self.ensure_not_cancelled()?;
+        let mut finished = Vec::new();
+        let result = self
+            .stream_sorted_splits(
+                index_prefix,
+                base_membership,
+                clean_chain,
+                mutation_keys,
+                &mut finished,
+            )
+            .await;
+        match result {
+            Ok(attempt @ StreamingAttempt::Built(_)) => Ok(attempt),
+            Ok(StreamingAttempt::Empty) => {
+                delete_uploaded_splits(&self.store, index_prefix, &finished).await;
+                Ok(StreamingAttempt::Empty)
+            }
+            Ok(StreamingAttempt::NotSorted) => {
+                delete_uploaded_splits(&self.store, index_prefix, &finished).await;
+                Ok(StreamingAttempt::NotSorted)
+            }
+            Err(error) => {
+                delete_uploaded_splits(&self.store, index_prefix, &finished).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Ordered streaming implementation backing [`Self::build_sorted_streaming`].
+    ///
+    /// Splits finished before an abort are collected in `finished` so the
+    /// caller can delete the uploaded objects when the attempt fails or falls
+    /// back to the unordered path.
+    async fn stream_sorted_splits(
+        &self,
+        index_prefix: &str,
+        base_membership: Option<&CachedTextShard>,
+        clean_chain: &mut bool,
+        mutation_keys: &mut Vec<u64>,
+        finished: &mut Vec<TextSplitEntry>,
+    ) -> Result<StreamingAttempt> {
         let trace_build = std::env::var_os("LAKESOUL_TEXT_BUILD_TRACE").is_some();
+        // Phase 1 limits multi-split rotation to non-CDC ordered builds: CDC
+        // snapshots and deltas keep a single split so the CDC proofs only see
+        // the singleton shape.
+        let split_target = if self.cdc_column.is_none() {
+            self.resolve_split_target_bytes()
+        } else {
+            0
+        };
+        let rotate = split_target > 0;
+        let max_raw_budget = split_target
+            .saturating_mul(MAX_RAW_BUDGET_MULTIPLIER)
+            .max(1);
+        let mut raw_budget = if rotate {
+            ((split_target as u128 * INITIAL_RAW_BUDGET_PERCENT as u128) / 100)
+                .min(u64::MAX as u128) as u64
+        } else {
+            u64::MAX
+        }
+        .max(1);
         let t_writer = std::time::Instant::now();
-        let mut writer = TextSplitWriter::new(
-            &self.config,
-            DEFAULT_WRITER_MEMORY_BUDGET,
-            TextSplitMode::StrictlyIncreasing,
-        )
-        .map_err(|error| report!("failed to create text split writer: {error}"))?;
-        let writer_new_ms = t_writer.elapsed().as_secs_f64() * 1000.0;
+        let mut writer = new_strict_split_writer(&self.config)?;
+        let mut writer_new_ms = t_writer.elapsed().as_secs_f64() * 1000.0;
         let cdc_column = self.cdc_column.clone();
         let filter_deletes = cdc_column.is_some();
         let mut stream = Box::pin(stream_shard_batches_with_cdc(
@@ -529,6 +749,15 @@ impl TextShardIndexBuilder {
             filter_deletes,
         ));
         let mut last_clean_id: Option<u64> = None;
+        // The last primary key actually added to the index, across every split
+        // of this build group.  A writer only enforces strict order inside its
+        // own split, so a new split must not accept a key at or below the
+        // previous split's maximum.
+        let mut last_added_id: Option<u64> = None;
+        let mut raw_bytes = 0u64;
+        let mut current_key_min: Option<u64> = None;
+        let mut current_key_max: Option<u64> = None;
+        let mut finish_ms = 0.0;
         let t_loop = std::time::Instant::now();
         let mut first_batch_ms = 0.0;
         let mut first_batch = true;
@@ -594,22 +823,115 @@ impl TextShardIndexBuilder {
                         report!("failed to extract text documents: {error}")
                     })?;
             for (id, text) in documents {
-                match writer.add_document(id, &text) {
-                    Ok(()) => {}
-                    Err(TextError::NonIncreasingKey { .. }) => {
-                        return Ok(StreamingAttempt::NotSorted);
+                if let Some(previous) = last_added_id
+                    && id <= previous
+                {
+                    // The key would break strict order across the split
+                    // boundary; abort before the new writer accepts it.  The
+                    // outer layer removes the already uploaded parts.
+                    return Ok(StreamingAttempt::NotSorted);
+                }
+                if let Err(error) = writer.add_document(id, &text) {
+                    match error {
+                        TextError::NonIncreasingKey { .. } => {
+                            return Ok(StreamingAttempt::NotSorted);
+                        }
+                        error => {
+                            return Err(report!(
+                                "failed to add document to text split at '{index_prefix}': {error}"
+                            ));
+                        }
                     }
-                    Err(error) => {
-                        return Err(report!(
-                            "failed to add document to text split at '{index_prefix}': {error}"
-                        ));
+                }
+                last_added_id = Some(id);
+                if current_key_min.is_none() {
+                    current_key_min = Some(id);
+                }
+                current_key_max = Some(id);
+                raw_bytes = raw_bytes.saturating_add(text.len() as u64);
+                if rotate && raw_bytes >= raw_budget {
+                    // Rotate on a document boundary so one batch can never
+                    // grow a split past its target.
+                    let t_finish = std::time::Instant::now();
+                    let mut split = writer
+                        .finish(&self.store, index_prefix)
+                        .await
+                        .map_err(|error| {
+                            report!(
+                                "failed to finish text index split at '{index_prefix}': {error}"
+                            )
+                        })?;
+                    finish_ms += t_finish.elapsed().as_secs_f64() * 1000.0;
+                    split.key_min = current_key_min.take();
+                    split.key_max = current_key_max.take();
+                    let split_bytes = split.file_size;
+                    if split_target > 0
+                        && split_bytes
+                            > split_target.saturating_mul(LARGE_SPLIT_MULTIPLIER)
+                    {
+                        warn!(
+                            index_prefix,
+                            part_index = finished.len(),
+                            docs = split.num_docs,
+                            bytes = split_bytes,
+                            target_bytes = split_target,
+                            "text split exceeded the target size; lowering the raw budget for the next split"
+                        );
                     }
+                    finished.push(split);
+                    // Recalibrate the raw-text budget from the actual bundle
+                    // size: well-compressed splits get a larger raw budget and
+                    // oversized splits a smaller one.
+                    raw_budget = if split_bytes > 0 {
+                        let calibrated = ((split_target as u128 * raw_bytes as u128)
+                            / split_bytes as u128)
+                            .min(u64::MAX as u128)
+                            as u64;
+                        calibrated.clamp(1, max_raw_budget)
+                    } else {
+                        max_raw_budget
+                    };
+                    raw_bytes = 0;
+                    let t_writer = std::time::Instant::now();
+                    writer = new_strict_split_writer(&self.config)?;
+                    writer_new_ms += t_writer.elapsed().as_secs_f64() * 1000.0;
                 }
             }
             add_ms += t_add.elapsed().as_secs_f64() * 1000.0;
         }
         let loop_ms = t_loop.elapsed().as_secs_f64() * 1000.0;
-        if writer.num_documents() == 0 {
+        // Finish the last partial split.  A rotation creates a fresh empty
+        // writer, so an empty writer here means the last boundary coincided
+        // with the end of the stream and must not publish an empty trailing
+        // split.
+        if writer.num_documents() > 0 {
+            self.ensure_not_cancelled()?;
+            let t_finish = std::time::Instant::now();
+            let mut split = writer.finish(&self.store, index_prefix).await.map_err(
+                |error| {
+                    report!(
+                        "failed to finish text index split at '{index_prefix}': {error}"
+                    )
+                },
+            )?;
+            finish_ms += t_finish.elapsed().as_secs_f64() * 1000.0;
+            split.key_min = current_key_min.take();
+            split.key_max = current_key_max.take();
+            if split_target > 0
+                && split.file_size > split_target.saturating_mul(LARGE_SPLIT_MULTIPLIER)
+            {
+                warn!(
+                    index_prefix,
+                    part_index = finished.len(),
+                    docs = split.num_docs,
+                    bytes = split.file_size,
+                    target_bytes = split_target,
+                    "text split exceeded the target size"
+                );
+            }
+            finished.push(split);
+        }
+        if finished.is_empty() {
             if trace_build {
                 eprintln!(
                     "builder_stream prefix={} files={} batches={} writer_new_ms={:.3} first_batch_ms={:.3} loop_ms={:.3} add_ms={:.3} docs=0",
@@ -624,17 +946,11 @@ impl TextShardIndexBuilder {
             }
             return Ok(StreamingAttempt::Empty);
         }
-        self.ensure_not_cancelled()?;
-        let t_finish = std::time::Instant::now();
-        let split = writer
-            .finish(&self.store, index_prefix)
-            .await
-            .map_err(|error| {
-                report!("failed to finish text index split at '{index_prefix}': {error}")
-            })?;
         if trace_build {
+            let docs: u64 = finished.iter().map(|split| split.num_docs).sum();
+            let bytes: u64 = finished.iter().map(|split| split.file_size).sum();
             eprintln!(
-                "builder_stream prefix={} files={} batches={} writer_new_ms={:.3} first_batch_ms={:.3} loop_ms={:.3} add_ms={:.3} finish_ms={:.3} docs={} bytes={}",
+                "builder_stream prefix={} files={} batches={} writer_new_ms={:.3} first_batch_ms={:.3} loop_ms={:.3} add_ms={:.3} finish_ms={:.3} splits={} docs={} bytes={}",
                 index_prefix,
                 self.file_paths.len(),
                 batches,
@@ -642,12 +958,13 @@ impl TextShardIndexBuilder {
                 first_batch_ms,
                 loop_ms,
                 add_ms,
-                t_finish.elapsed().as_secs_f64() * 1000.0,
-                split.num_docs,
-                split.file_size
+                finish_ms,
+                finished.len(),
+                docs,
+                bytes
             );
         }
-        Ok(StreamingAttempt::Built(split))
+        Ok(StreamingAttempt::Built(std::mem::take(finished)))
     }
 
     /// Read every document and every raw primary key in one pass.
@@ -688,5 +1005,22 @@ impl TextShardIndexBuilder {
             )?);
         }
         Ok((documents, keys))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_byte_size;
+
+    #[test]
+    fn parses_byte_size_with_optional_unit_suffix() {
+        assert_eq!(parse_byte_size("67108864"), Some(67108864));
+        assert_eq!(parse_byte_size("64MiB"), Some(64 * 1024 * 1024));
+        assert_eq!(parse_byte_size(" 8 mib "), Some(8 * 1024 * 1024));
+        assert_eq!(parse_byte_size("1GiB"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("0"), Some(0));
+        assert_eq!(parse_byte_size(""), None);
+        assert_eq!(parse_byte_size("MiB"), None);
+        assert_eq!(parse_byte_size("64XB"), None);
     }
 }

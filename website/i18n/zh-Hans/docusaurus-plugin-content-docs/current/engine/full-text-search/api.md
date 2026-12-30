@@ -22,7 +22,7 @@ SPDX-License-Identifier: Apache-2.0
 | Daft | `lakesoul.daft.text_search(table_or_scan, query, ...)` | 惰性 DataFrame，返回全局 top-k 并按分数排序 |
 | SQL | `text_match(column, query)`、`text_score(column, query)` | DataFusion / PostgreSQL 端点查询 |
 | ES 兼容网关 | `POST/GET /{index}/_search` | Elasticsearch 兼容 HTTP 入口，见[网关文档](../../connectors/elasticsearch-gateway.md) |
-| Rust crate | `lakesoul-text` 的构建、缓存和检索 API；`lakesoul-io` 的 shard builder | 可独立于 LakeSoul IO/metadata 构建和查询 `.split` |
+| Rust crate | `lakesoul-text` 的构建、bundle 打开和检索 API；`lakesoul-io` 的 shard builder 与共享缓存集成 | 可独立于 LakeSoul IO/metadata 构建和查询 `.split` |
 
 ## 2. Python SDK
 
@@ -252,17 +252,28 @@ let entry = writer.finish(&store, "table/_text_index/body/-5/0").await?;
 ### 5.2 打开缓存与查询
 
 ```rust
-use lakesoul_text::{PreparedTextIndex, SplitCache};
+use lakesoul_text::{PreparedTextIndex, SplitBundle};
 
-let cache = SplitCache::from_env();
-let index = cache.open(&store, prefix, &entry).await?;
+// 低层 API：从对象存储读取到的 .split 字节或本地缓存文件直接打开
+let bundle = SplitBundle::from_bytes(split_bytes)?; // 或 SplitBundle::from_file(&cached_path)?
+bundle.verify_checksums()?;
+let index = bundle.open_index()?;
+
+// 生产 L2 路径：打开共享 IndexDiskCache 写入的 keyed 缓存容器
+// （LSXC header + LSTX payload），先校验完整 key。
+let bundle = SplitBundle::from_cache_file(&cached_path, &cache_key, payload_len)?;
+let index = bundle.open_index()?;
 
 // 一次打开，多次查询；reader snapshot 和主键列会复用
 let prepared = PreparedTextIndex::open(&index)?;
 let hits = prepared.search("quick fox", 10)?;
 ```
 
-- `SplitCache::open(&store, index_prefix, entry)`：如果本地缓存不存在，则从对象存储下载、校验 CRC 并解包到 `LAKESOUL_TEXT_SPLIT_CACHE_DIR`（默认系统临时目录）后 `Index::open_in_dir`。
+- `SplitBundle::from_bytes` / `SplitBundle::from_file`：解析 LSTX header/footer，提供只读 Tantivy `Directory`，通过 `OwnedBytes` 零拷贝切片打开索引；不把 split 解包成目录。footer 解析校验文件区间有序且不重叠、文件名校验和 `meta.json` 存在。`verify_checksums()` 校验每个文件的 CRC32；`mark_checksums_verified()` 在调用方已在本进程验证过相同内容时跳过重扫并标记；`heap_payload_bytes()` 返回 bundle 当前在堆上持有的 payload 字节（mmap-backed 时为 0），供 shard cache 做 L1 记账。通过 `BundleDirectory` 读取映射文件时，未标记的 bundle 会在每个文件首次访问时懒校验该文件 CRC。
+- `SplitBundle::from_cache_file(path, expected_key, expected_payload_len)`：打开 keyed `LSXC` 本地缓存容器（magic、版本、key 长度、payload 长度、完整 key，后接 LSTX payload），校验 header、key、payload 长度与文件长度。header 合法但 key 不匹配时返回 `TextError::CacheKeyMismatch`（调用方不得当作损坏或删除文件）；header/长度损坏返回 `TextError::Invalid`。payload ≤1 MiB 堆读并校验每文件 CRC；更大 payload 在进程级 4096 个 live mapping 上限内 mmap（超限或 mmap 失败回退堆读并校验）；映射数量始终有界且淘汰只 unlink 文件，因此 L2 映射/淘汰不会耗尽进程地址空间。低层打开映射 payload 时由 `BundleDirectory` 按文件首次访问懒校验。生产 L2 路径（`open_split_cached`）在进程内首次打开某个未变化的映射缓存文件时全量 `verify_checksums` 并记录 `(path, len, mtime)` 指纹，之后同进程重载未变化文件跳过重扫并 `mark_checksums_verified`，文件重写会重新校验；校验失败走 `invalidate` + L3 回退。
+- 生产查询路径不直接把对象存储字节交给 `SplitBundle`：`lakesoul-io` 通过共享的 `IndexDiskCache` 管理 L2（`<LAKESOUL_CACHE_PATH>/index-cache` 的 `text` namespace，预算 `LAKESOUL_INDEX_SSD_BYTES`，与 vector/PK 共用）；key 由 store 的 `disk_identity()` 与完整对象路径组成，L2 命中用 `SplitBundle::from_cache_file` 打开。进程内 L1 的文本缓存由一个小型 shard view（split 描述、P/S/U 放置、mutation 链与统计缓存）加每个 split 一个 keyed entry 组成，key 使用进程内的 `StoreCacheNamespace::token()` 和 view/split subkey，不是 L2 的 disk identity。单 split 缓存文件长度（`20 + key.len() + split.file_size`）需 ≤ `LAKESOUL_INDEX_SSD_BYTES` 的一半才可缓存（vector segment 用 1/4）；不具备资格的 split 在 split 层跳过 L2 lookup（不打开/校验文件、不记 L2 miss）；旧文件超过当前一半上限时留在原处但不被 serve。L1 对单 entry 有硬上限：`memory_bytes()` 超过 L1 预算的 entry 仍服务当前查询，但不会插入，因此每次访问都会重载（并记录 warning）。当 P/S/U 规划器覆盖不到任何 split 或覆盖不足 shard 字节的 1/8（例如所有 split 都超过 L2 半预算且 L1 也无法固定任何 split）时，text loader 会跳过共享缓存、直接调用与 cache-off 相同的 loader；租约语义不变。Partial 覆盖固定/放置已覆盖 split，只有 U split 每次读 L3；Phase 1 的有序构建默认按 64MiB 目标切分（`LAKESOUL_TEXT_SPLIT_TARGET_BYTES`）。
+- L2 填充采用 L1 级 2Q，且只统计逻辑 search 访问：首次访问某个 L2-placed split 时从对象存储读取并保留 pending bundle，该 split 第二次逻辑 search 访问才异步写本地缓存（严格 2Q：entry 超过 L1 budget 也不在首次访问填充；临时文件 + fsync + 原子 rename；进程内同 split 去重，并发上限 2）。跨进程 fill 用 cache_path 旁 `<hash>.lock.tmp` 锁协调（`create_new`/O_EXCL，RAII Drop 删除，mtime ≥10 分钟视为 stale 并只接管一次）；拿锁后已有本 key 有效文件则先全量 `verify_checksums` 再复用（不重写），属于其他 key 的有效文件保留并返回 `busy`，损坏文件原子替换。`Busy`/`Retry`/`dedup` 保留 pending 供下次 search 访问重试，`Fatal`/`Rejected` 不保留（`Rejected` 例如共享预算已不足或缓存被关闭）。fill 结果由 `lakesoul_text_cache_fill_total{outcome="written|existing|retry|busy|fatal|rejected|dedup"}` 观测，仅 `written` 且成功进入 L2 LRU 才累加 `lakesoul_text_cache_fill_bytes_total`；L2 命中/未命中由 `lakesoul_text_split_cache_hits_total` / `_misses_total` 观测。某个 split 填充成功后只丢弃该 split 的 heap-backed L1 entry，下一次查询从 L2 重新打开该 split（大文件 mmap，小文件堆读）。`SplitCache` 和 `LAKESOUL_TEXT_SPLIT_CACHE_DIR` 已移除（旧变量 warn-once 忽略）。
+- 读租约按需获取：`LakeSoulIOConfig::with_index_lease_provider` 把 `IndexLeaseProvider` 交给缓存 loader；loader 只在 L1 miss 时按精确 resolved commit 调 `acquire_lease_at` 并持有到 load 完成。L1 命中不取租约；L1 miss 即使随后命中 L2 也会取租约。SQL 执行器、ES 网关与 Python/Daft 使用该 provider；Python/Daft 用 `resolve_text_index_shards` 解析文本 commit（不取租约），经 `CatalogTextLeaseProvider` 在 L1 miss 时懒取租约，统计路径使用 `shard_live_stats_leased`，`_text_global_stats` 不再预取文本租约；向量路径保持 pinned checked read lease。纯文本扫描的 reader 仍使用每次调用创建的 runtime，文本租约在缓存 loader 内 drop（释放在当前 runtime 上 fire-and-forget，无 runtime 时由 TTL 兜底）。维护构建器 base open 不传 provider。
 - `PreparedTextIndex::open(&index)`：固定 searcher snapshot，按 segment 缓存主键 fast-field 列；`search`/`search_with(query, top_k, analyzer)` 复用这些资源。
 - `search_index(&index, query, top_k)` 与 `search_index_with(..., analyzer)`：一次性查询兼容入口；内部不再在命中循环里重开主键列。
 - `search_splits(&indexes, query, top_k_per_split, top_k)`：逐 split 查询后调用 `merge_hits`，按主键保留最高分并排序。
@@ -289,7 +300,8 @@ let hits = prepared.search("quick fox", 10)?;
 - 没有专用快路径的情形：无 `text_match` 的 `text_score` 查询、`ORDER BY` 非 `text_score`、带额外残余谓词（在 `LIMIT` 前求值）、仅过滤且 pending bucket、`LIMIT + OFFSET > 10,000`、SQL 分区查询、Python payload 投影；这些走精确扫描/校验，见[文本 SQL 参考](sql-reference.md)。
 - Python 有序 scan 的 index-only 仅限 PK/分数窄投影与覆盖证明；payload 投影回退校验；带前缀证明与 touched-key 排除的 pending-tail 混合与宽投影 top-k 物化目前只在 SQL executor 实现（ES 网关另有尾部扫描+整体校验路径）。Python 有序 scan 不扫描未覆盖的活动文件，索引未追平时请等待维护追平或改用 SQL。Daft 同样是候选+校验路径，不走 pending-tail/宽投影快路径。
 - 快路径 tie 截断顺序不保证与全量精确排序相同；set/tie-aware/recall 与 nDCG 保持一致。
-- 冷启动（未缓存 split/首次打开）无快路径收益；`SplitCache` 无硬上限/淘汰，需监控磁盘；`LAKESOUL_CACHE=0` 会关闭进程内 prepared reader 缓存。
+- 冷启动（未缓存 split/首次打开）无快路径收益；L1 进程重启后丢失，共享 L2 若仍保留只需 keyed container 校验 + open（首次 L2 miss 仍需下载，并在第二次访问该 split 时异步填充；超过 L1 budget 也没有例外）。L1 对单 entry 有硬上限——超过 L1 预算的 entry 只服务当前查询、不会插入，因此每次访问都重载而不会挤掉已驻留 entry；只有当 P/S/U 规划器覆盖不到任何 split 或覆盖不足 shard 字节的 1/8 时，loader 才走 uncached 路径，与 cache-off 同速；Partial 覆盖固定/放置已覆盖 split，只有 U split 每次读 L3。Phase 1 默认按 64MiB 切分有序构建；MS MARCO 的 12 个 split 在 L1=500MiB/L2=2GiB、L2=1GiB 下可全部覆盖，L1=500MiB/L2=0 固定 8 个、留下 4 个 U（部分加速）。T10-6（Phase 1 之前的缓存大小扫描）测得默认配置下 native/SQL/PG 提升 SciFact 1.66–1.89×、TREC-COVID 2.32–5.04×、T2Retrieval 12.54–17.69×、MS MARCO 23.43–43.10×、mMARCO-zh 36.43–65.50×，ES 在所有可缓存配置上均提升（1.08–3.33×；默认冷 L2 1.10–3.25×），在 Phase 1 之前基线中不可缓存配置为 off 的 0.95–1.04×；详见 [Benchmarks T10-6](benchmarks.md#t10-6-最终代码五数据集缓存大小实测2026-12-30)。Phase 1 多 split 实测见[缓存设计 §9.3](cache-design.md#93-缓存粒度与后续方向)（MS MARCO native L2=2GiB 53–54 QPS、L2=1GiB 54.3、L1=500MiB/L2=0 6.4）。`LAKESOUL_CACHE=0` 会同时关闭 L1 与 L2；L1/L2 与 vector 共用预算，没有 per-kind 固定配额。旧 commit 查询不会驱逐已缓存的新 entry，invalidate 会等待 in-flight load。当前限制：>1 MiB 映射 L2 文件在进程内首次打开未变化文件时全量校验一次 CRC（按 path+len+mtime 指纹，之后同进程重载不重扫；验证后被外部篡改且保持长度/mtime 不会再次发现），直接 `SplitBundle` API 仍可在文件首次访问时懒校验；大文件映射数量受每进程 4096 上限约束且淘汰只 unlink，不会耗尽进程地址空间；`RetrievalSnapshot` 边界未接入 hybrid 查询计划；L1 指标已按 kind 拆分（text/vector/unknown）但无 namespace 维度；Python/Daft 使用文本懒租约（向量保持 pinned checked lease），维护构建器 base open 不取租约；L2 容量与进程内 fill 去重按进程计算，跨进程 fill 用 `.lock.tmp` 协调（冷 miss 时多进程仍可能各下载一次，stale 接管存在 TOCTOU、最坏短暂双写但临时文件名唯一且原子 rename，LRU 计量仍不共享）。启动清理会把可见旧文件 adopt 进本进程 LRU 并删除超过 1 小时的 `.tmp`（含残留 `.lock.tmp`），避免重启后目录增长到约 2× 预算，但清理与查询并发时极端窗口可能重新下载。
+- ES 网关候选校验通过 DataFusion 的 `pk IN (...)` predicate 回表。`LAKESOUL_INDEX_SSD_BYTES > 0`（同时启用共享 L2 池中的 PK locator）时，predicate 查找在 `key_count < 16` 时保持点查走索引路径，`key_count >= 16` 时仅当 `query_rows >= key_count * 100_000` 才使用 indexed take，否则回退 regular scan。这是通用的行数/键数规则，与 ES 和数据文件格式（Vortex/Parquet）无关；详见[缓存设计 §5.5](cache-design.md#55-pk-locator共享-l2与稀疏度回退)。
 - `with_positions=false` 时短语查询不可用；`stored=false` 时索引不返回原文。
 - 生产 SQL 的延迟取决于查询形状：健康快路径可跳过逐候选回表、只物化 top-k；回退/legacy/filter-only pending 仍需 merge-on-read、精确校验与多 bucket 合并。绝对延迟应与[性能基准](benchmarks.md)中的历史 T8 与 T9 复测区分口径。
 - 并行维护/GC 的内部诊断变量 `LAKESOUL_TEXT_MAINT_JOBS`、`LAKESOUL_TEXT_MAINT_TRACE` 不属于稳定 API；默认并行度由 shard 数自动决定（≤4→2，>4→3）。T9 的五数据集复测验证了普通查询的追平/compaction 一致性与端到端延迟量级，但并发/混合负载、真实云 S3 与跨机网络仍未验证。

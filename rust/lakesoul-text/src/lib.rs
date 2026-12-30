@@ -35,8 +35,8 @@ pub use search::{
     search_splits,
 };
 pub use split::{
-    DEFAULT_WRITER_MEMORY_BUDGET, ENV_SPLIT_CACHE_DIR, SPLIT_FORMAT_VERSION, SplitCache,
-    TextSplitEntry, TextSplitMode, TextSplitWriter, drift_exceeds_threshold,
+    DEFAULT_WRITER_MEMORY_BUDGET, SPLIT_FORMAT_VERSION, SplitBundle, TextSplitEntry,
+    TextSplitMode, TextSplitWriter, cache_file_len, drift_exceeds_threshold,
     splits_cover_exactly_for, splits_form_clean_chain, text_cdc_incremental_ready,
     text_index_only_cover, text_mutation_incremental_ready, write_split,
 };

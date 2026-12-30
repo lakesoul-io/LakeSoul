@@ -54,8 +54,8 @@ use lakesoul_io::config::{
     OPTION_KEY_TEXT_SEARCH_VERIFY,
 };
 use lakesoul_io::execution_trace::instrument_record_batch_stream;
-use lakesoul_io::index::IndexLease;
 use lakesoul_io::index::commit::ResolvedIndex;
+use lakesoul_io::index::{IndexLease, IndexLeaseProvider};
 use lakesoul_io::reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader};
 use lakesoul_io::text::verify::TEXT_SCORE_FIELD;
 use lakesoul_metadata::index_catalog::IndexCatalog;
@@ -69,6 +69,40 @@ use super::vector_search_exec::{
 };
 use crate::udf::text_search_marker::TextSearchRequest;
 
+/// Lazily leases the exact resolved text commit before a cache loader reads
+/// object storage.  The lease is held only for that load; cache hits never
+/// call this provider.
+struct CatalogTextLeaseProvider {
+    catalog: IndexCatalog<TextSplitEntry>,
+    ttl: std::time::Duration,
+    owner: String,
+}
+
+impl IndexLeaseProvider for CatalogTextLeaseProvider {
+    fn acquire<'a>(
+        &'a self,
+        index_prefix: &'a str,
+        commit_id: i64,
+        _generation: u64,
+        _version: u64,
+    ) -> futures::future::BoxFuture<'a, lakesoul_io::Result<Option<Arc<IndexLease>>>>
+    {
+        Box::pin(async move {
+            let handle = self
+                .catalog
+                .acquire_lease_at(index_prefix, commit_id, self.ttl, &self.owner)
+                .await
+                .map_err(|error| {
+                    rootcause::report!(
+                        "failed to lease text index at '{}': {error}",
+                        index_prefix
+                    )
+                })?;
+            Ok(handle.map(|handle| Arc::new(IndexLease::new(handle))))
+        })
+    }
+}
+
 /// Per-bucket reader configuration plus whether the bucket's index is usable.
 ///
 /// `index_usable = false` means the bucket must be read by a regular
@@ -77,6 +111,10 @@ use crate::udf::text_search_marker::TextSearchRequest;
 /// or the caller forced an exact scan.  For score-ordered queries one unusable
 /// bucket sends the whole query through the exact BM25 fallback so corpus
 /// statistics and ranking stay global.
+/// Resolved view of one text index shard, optionally pre-resolved in a batch.
+type ResolvedTextView =
+    Option<Arc<lakesoul_metadata::index_catalog::IndexCommitView<TextSplitEntry>>>;
+
 struct ReaderConfig {
     config: LakeSoulIOConfig,
     index_usable: bool,
@@ -205,7 +243,7 @@ pub struct LakeSoulTextSearchExec {
     config: TextIndexConfig,
     /// Text search parameters.
     text_search: TextSearchRequest,
-    /// Catalog used to resolve index commits and hold reader leases.
+    /// Catalog used to resolve index commits and lazily lease cache misses.
     catalog: IndexCatalog<TextSplitEntry>,
     /// Runtime metrics.
     metrics: ExecutionPlanMetricsSet,
@@ -250,6 +288,15 @@ impl LakeSoulTextSearchExec {
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             )),
+        })
+    }
+
+    /// Lazily leases the exact commit a text cache loader is about to read.
+    fn lease_provider(&self) -> Arc<dyn IndexLeaseProvider> {
+        Arc::new(CatalogTextLeaseProvider {
+            catalog: self.catalog.clone(),
+            ttl: lease_ttl(),
+            owner: lease_owner(),
         })
     }
 
@@ -298,18 +345,16 @@ impl LakeSoulTextSearchExec {
         let options = configs[0].object_store_options().clone().into_inner();
         let store = crate::index::store_for_files(&first_file, &options)
             .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
-        let identity = lakesoul_io::index::cache::store_identity(
-            &store,
-            Some(configs[0].object_store_options()),
-        );
         // A single mutation-backed bucket needs live statistics too: its
         // inclusive split statistics still count stale CDC documents and
         // would rank differently from exact live BM25.  Mutation-free
         // single-bucket queries keep their existing local-stats fast path.
         if configs.len() == 1 {
             let resolved = &configs[0].resolved_index_shards_slice()[0];
-            let has_mutation = lakesoul_io::text::search::shard_has_mutation(
-                &identity, &store, resolved,
+            let has_mutation = lakesoul_io::text::search::shard_has_mutation_leased(
+                &store,
+                resolved,
+                Some(self.lease_provider()),
             )
             .await
             .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
@@ -322,10 +367,14 @@ impl LakeSoulTextSearchExec {
         // readers.  Clean shards return inclusive statistics, which equal the
         // live corpus because their proof excludes stale documents; CDC
         // mutation-backed shards exclude stale documents through the chain.
+        let lease_provider = self.lease_provider();
         let lookups = configs.iter().flat_map(|config| {
             config.resolved_index_shards_slice().iter().map(|resolved| {
-                lakesoul_io::text::search::shard_live_stats_with_identity(
-                    &identity, &store, resolved, &terms,
+                lakesoul_io::text::search::shard_live_stats_leased(
+                    &store,
+                    resolved,
+                    &terms,
+                    Some(Arc::clone(&lease_provider)),
                 )
             })
         });
@@ -347,24 +396,61 @@ impl LakeSoulTextSearchExec {
         })
     }
 
+    fn index_prefixes_for_files(
+        &self,
+        files: &[PartitionedFile],
+        force_scan: bool,
+    ) -> Vec<(String, u32)> {
+        if force_scan {
+            return Vec::new();
+        }
+        let file_uris: Vec<String> = files
+            .iter()
+            .map(|f| file_uri(&self.object_store_url, &f.object_meta.location))
+            .collect();
+        let Some(first) = file_uris.first() else {
+            return Vec::new();
+        };
+        let table_prefix = derive_prefix(first);
+        lakesoul_io::index::prefix::derive_index_prefixes(
+            &file_uris,
+            &table_prefix,
+            IndexKind::Text,
+            &self.config.column_name,
+        )
+    }
+
     /// Build the reader configuration for every bucket.
-    ///
-    /// Earlier configs may hold index leases; on error they are dropped with
-    /// the process-wide runtime entered so release tasks survive this
-    /// DataFusion session.
     fn build_reader_configs(
         &self,
         force_scan: bool,
         allow_prefix_tail: bool,
         hybrid_participant: bool,
     ) -> DFResult<Vec<ReaderConfig>> {
-        // Resolve every bucket's index commit and lease concurrently.  With
-        // one bucket per hash shard this is the difference between N metadata
-        // round trips in series (the dominant many-shard query setup cost)
-        // and one round trip; the per-bucket readers already run on scoped
-        // threads afterwards.
+        let mut prefixes = Vec::new();
+        for group in &self.file_groups {
+            for (prefix, _) in self.index_prefixes_for_files(group, force_scan) {
+                if !prefixes.contains(&prefix) {
+                    prefixes.push(prefix);
+                }
+            }
+        }
+        // Resolve all bucket index commits in one catalog round trip, then
+        // build reader configs concurrently.  Text read leases are acquired
+        // lazily by the cache loader only on a miss.
         let results = tokio::task::block_in_place(|| {
             lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
+                let resolved_views =
+                    self.catalog.resolve_cached_many(&prefixes).await.map_err(
+                        |error| {
+                            DataFusionError::External(
+                                rootcause::report!(
+                                    "failed to resolve text index commits: {error}"
+                                )
+                                .into_boxed_error(),
+                            )
+                        },
+                    )?;
                 let lookups = self.file_groups.iter().zip(&self.partition_values).map(
                     |(group, values)| {
                         self.reader_config(
@@ -375,12 +461,13 @@ impl LakeSoulTextSearchExec {
                             hybrid_participant,
                             None,
                             None,
+                            Some(&resolved_views),
                         )
                     },
                 );
-                futures::future::join_all(lookups).await
+                Ok::<_, DataFusionError>(futures::future::join_all(lookups).await)
             })
-        });
+        })?;
         let mut configs = Vec::with_capacity(results.len());
         let mut first_error = None;
         for result in results {
@@ -392,36 +479,26 @@ impl LakeSoulTextSearchExec {
             }
         }
         if let Some(error) = first_error {
-            // Release leases acquired by the successful lookups with the
-            // process-wide runtime entered, as the sequential path did.
-            let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
             drop(configs);
             return Err(error);
         }
         Ok(configs)
     }
 
-    /// Store and store identity used to validate prefix membership and to
-    /// load prefix statistics for the append-only hybrid (live when the
-    /// prefix carries a mutation chain, inclusive otherwise).  The
-    /// build config supplies the final object-store options (including the
-    /// default path-style setting), so this identity matches the one the
-    /// bucket readers use for their shard cache.
+    /// Store used to validate prefix membership and to load prefix
+    /// statistics for the append-only hybrid.  The shard cache derives its
+    /// namespace from the store itself, so no separate identity is threaded
+    /// through the query path.
     fn hybrid_store(
         &self,
         config: &LakeSoulIOConfig,
-    ) -> DFResult<(Arc<dyn object_store::ObjectStore>, String)> {
+    ) -> DFResult<Arc<dyn object_store::ObjectStore>> {
         let first_file = config.files_slice().first().cloned().ok_or_else(|| {
             DataFusionError::Internal("empty text-search file group".into())
         })?;
         let options = config.object_store_options().clone().into_inner();
-        let store = crate::index::store_for_files(&first_file, &options)
-            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
-        let identity = lakesoul_io::index::cache::store_identity(
-            &store,
-            Some(config.object_store_options()),
-        );
-        Ok((store, identity))
+        crate::index::store_for_files(&first_file, &options)
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))
     }
 
     /// Read an append-only prefix+tail query: prefix candidates from each
@@ -512,6 +589,7 @@ impl LakeSoulTextSearchExec {
                             false,
                             None,
                             None,
+                            None,
                         )
                         .await?;
                     tail_configs.push(Some(tail_config.config));
@@ -544,6 +622,7 @@ impl LakeSoulTextSearchExec {
                             true,
                             false,
                             false,
+                            None,
                             None,
                             None,
                         )
@@ -739,7 +818,7 @@ impl LakeSoulTextSearchExec {
                     "prefix-tail hybrid has no reader configuration".to_string(),
                 )
             })?;
-        let (store, identity) = self.hybrid_store(store_config)?;
+        let store = self.hybrid_store(store_config)?;
         // Tail touched-set: a tail upsert may update a prefix row, so its
         // primary key must be excluded inside the prefix collector before
         // top-k truncation; the exact tail scan supplies the current version.
@@ -758,6 +837,7 @@ impl LakeSoulTextSearchExec {
         let mut touched_exclusions: Vec<Option<Vec<u64>>> = vec![None; bucket_count];
         let mut touched_buckets = 0usize;
         let mut touched_keys = 0usize;
+        let lease_provider = self.lease_provider();
         for (index, (shard, rows)) in shards.iter().zip(&tail_rows).enumerate() {
             let ids: Vec<u64> = if cdc_tail {
                 let mut seen = std::collections::BTreeSet::new();
@@ -770,8 +850,11 @@ impl LakeSoulTextSearchExec {
             if ids.is_empty() {
                 continue;
             }
-            let found = match lakesoul_io::text::search::shard_contains_any_ids(
-                &identity, &store, shard, &ids,
+            let found = match lakesoul_io::text::search::shard_contains_any_ids_leased(
+                &store,
+                shard,
+                &ids,
+                Some(Arc::clone(&lease_provider)),
             )
             .await
             {
@@ -817,14 +900,21 @@ impl LakeSoulTextSearchExec {
                 Some(ids) => {
                     let excluded: std::collections::HashSet<u64> =
                         ids.iter().copied().collect();
-                    lakesoul_io::text::search::shard_live_stats_excluding_with_identity(
-                        &identity, &store, shard, &terms, &excluded,
+                    lakesoul_io::text::search::shard_live_stats_excluding_leased(
+                        &store,
+                        shard,
+                        &terms,
+                        &excluded,
+                        Some(Arc::clone(&lease_provider)),
                     )
                     .await
                 }
                 None => {
-                    lakesoul_io::text::search::shard_live_stats_with_identity(
-                        &identity, &store, shard, &terms,
+                    lakesoul_io::text::search::shard_live_stats_leased(
+                        &store,
+                        shard,
+                        &terms,
+                        Some(Arc::clone(&lease_provider)),
                     )
                     .await
                 }
@@ -1018,7 +1108,7 @@ impl LakeSoulTextSearchExec {
             {
                 return Ok(None);
             }
-            // Reuse the already-resolved shard, files, leases and text
+            // Reuse the already-resolved shard, files and text
             // options from the wide config: only the reader schema and the
             // index-only switches differ.  This avoids resolving the index
             // and leasing it a second time for the same query.
@@ -1224,6 +1314,7 @@ impl LakeSoulTextSearchExec {
                     false,
                     Some(vec![pk_filter.clone()]),
                     materialization_schema.as_ref(),
+                    None,
                 ))
             }) {
                 Ok(config) => config.config,
@@ -1297,6 +1388,7 @@ impl LakeSoulTextSearchExec {
         hybrid_participant: bool,
         extra_filters: Option<Vec<Expr>>,
         materialization_schema: Option<&SchemaRef>,
+        resolved_views: Option<&HashMap<String, ResolvedTextView>>,
     ) -> DFResult<ReaderConfig> {
         let file_uris = files
             .iter()
@@ -1306,19 +1398,8 @@ impl LakeSoulTextSearchExec {
             DataFusionError::Internal("empty text-search file group".into())
         })?;
 
-        let table_prefix = derive_prefix(&first);
-        let index_prefixes = if force_scan {
-            Vec::new()
-        } else {
-            lakesoul_io::index::prefix::derive_index_prefixes(
-                &file_uris,
-                &table_prefix,
-                IndexKind::Text,
-                &self.config.column_name,
-            )
-        };
+        let index_prefixes = self.index_prefixes_for_files(files, force_scan);
         let mut resolved_shards = Vec::with_capacity(index_prefixes.len());
-        let mut leases = Vec::with_capacity(index_prefixes.len());
         // When the query asks only for the primary key and/or the internal
         // score, use the same narrowed reader schema for every bucket so
         // index-only and verified buckets produce concat-compatible batches.
@@ -1356,8 +1437,10 @@ impl LakeSoulTextSearchExec {
         // below, so narrowing here changes no rows.
         let mut prefix_reader_files: Option<Vec<String>> = None;
         for (index_prefix, _bucket) in index_prefixes {
-            let view =
-                self.catalog
+            let view = match resolved_views.and_then(|views| views.get(&index_prefix)) {
+                Some(view) => view.clone(),
+                None => self
+                    .catalog
                     .resolve_cached(&index_prefix)
                     .await
                     .map_err(|error| {
@@ -1369,7 +1452,9 @@ impl LakeSoulTextSearchExec {
                             )
                             .into_boxed_error(),
                         )
-                    })?;
+                    })?
+                    .map(Arc::new),
+            };
             let Some(view) = view else {
                 index_only_eligible = false;
                 // A shard without a commit is not usable as an index.  Score
@@ -1617,31 +1702,6 @@ impl LakeSoulTextSearchExec {
                     );
                 index_only_eligible = (exact_cover && no_mutations) || mutation_cover;
             }
-            if !lakesoul_io::index::cache::is_loaded(
-                IndexKind::Text,
-                index_prefix.trim_end_matches('/'),
-                view.commit_id,
-            )
-            .await
-            {
-                let lease = self
-                    .catalog
-                    .acquire_lease(&index_prefix, lease_ttl(), &lease_owner())
-                    .await
-                    .map_err(|error| {
-                        DataFusionError::External(
-                            rootcause::report!(
-                                "failed to lease text index at '{}': {}",
-                                index_prefix,
-                                error
-                            )
-                            .into_boxed_error(),
-                        )
-                    })?;
-                if let Some(handle) = lease {
-                    leases.push(Arc::new(IndexLease::new(handle)));
-                }
-            }
             let segments = serde_json::to_value(&view.segments).map_err(|error| {
                 DataFusionError::External(
                     rootcause::report!(
@@ -1657,9 +1717,9 @@ impl LakeSoulTextSearchExec {
                 commit_id: view.commit_id,
                 generation: view.generation,
                 version: view.version,
-                header: view.header,
+                header: view.header.clone(),
                 segments,
-                mutation_head: view.mutation_head,
+                mutation_head: view.mutation_head.clone(),
                 mutation_records: view.mutation_records,
             };
             if let Some((tail_files, clean_prefix)) = prefix_tail_files {
@@ -1812,7 +1872,7 @@ impl LakeSoulTextSearchExec {
         }
         builder = builder
             .with_resolved_index_shards(resolved_shards)
-            .with_index_leases(leases);
+            .with_index_lease_provider(self.lease_provider());
         if use_index {
             builder = builder
                 .with_option(
@@ -2189,17 +2249,17 @@ impl ExecutionPlan for LakeSoulTextSearchExec {
             needs_scores && configs.iter().any(|config| !config.index_usable);
         let configs: Vec<LakeSoulIOConfig> = if exact_score_fallback {
             {
-                // Releasing a partial index configuration drops its leases;
-                // run that release on the process-wide runtime.
+                // Drop the partial index configuration with the process-wide
+                // runtime entered.
                 let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
                 drop(configs);
             }
             let mut scan_configs = Vec::with_capacity(self.file_groups.len());
             for (group, values) in self.file_groups.iter().zip(&self.partition_values) {
                 let config = match tokio::task::block_in_place(|| {
-                    lakesoul_io::session::GLOBAL_RUNTIME.block_on(
-                        self.reader_config(group, values, true, false, false, None, None),
-                    )
+                    lakesoul_io::session::GLOBAL_RUNTIME.block_on(self.reader_config(
+                        group, values, true, false, false, None, None, None,
+                    ))
                 }) {
                     Ok(config) => config.config,
                     Err(error) => {
@@ -2371,7 +2431,7 @@ fn read_buckets(
 
 /// Read every visible row of one bucket through the native reader.
 ///
-/// Dropping the reader (and its text index leases) happens with the
+/// Dropping the reader (and any lazily acquired text index lease release) happens with the
 /// process-wide runtime entered: the DataFusion session runtime may shut down
 /// before fire-and-forget lease releases run, leaving lease rows behind until
 /// TTL expiry.
@@ -3062,6 +3122,7 @@ mod tests {
             birth_version: 0,
             cdc_change_column: None,
             clean_chain: false,
+            ..Default::default()
         }
     }
 

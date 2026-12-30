@@ -371,10 +371,12 @@ pub fn register_s3_object_store_with_cache(
     // cache size in bytes, default to 1GB
     // NOTE: all read-through stores share one process-wide stats instance so
     // that the cache metrics (reads/misses/bytes) aggregate correctly.
-    // Vector index segments are immutable, read once per cold shard and never
-    // revisited: caching them adds a HEAD plus a page-sized local write per
-    // object.  Serve them straight from the inner store; data files keep the
-    // read-through cache.
+    // Index objects (vector segments and text splits) are immutable, read once
+    // per cold shard and never revisited: caching them in the data-page cache
+    // adds a HEAD plus a page-sized local write per object and duplicates the
+    // dedicated shared index disk cache (`index-cache/<namespace>`).  Serve
+    // them straight from the inner store; data files keep the read-through
+    // cache.
     let cache_s3_store: Arc<dyn ObjectStore> = Arc::new(
         ReadThroughCache::new_with_stats(
             Arc::clone(&s3_store),
@@ -383,6 +385,9 @@ pub fn register_s3_object_store_with_cache(
         )
         .with_bypass_paths(vec![
             lakesoul_common::index::IndexKind::Vector
+                .directory()
+                .to_string(),
+            lakesoul_common::index::IndexKind::Text
                 .directory()
                 .to_string(),
         ]),

@@ -518,13 +518,13 @@ impl<S: CatalogSegment> IndexCatalog<S> {
         &self,
         index_prefixes: &[String],
     ) -> Result<HashMap<String, Option<Arc<IndexCommitView<S>>>>> {
-        self.core.ensure_tables().await?;
-        let kind = self.core.kind;
         let mut result: HashMap<String, Option<Arc<IndexCommitView<S>>>> =
             HashMap::with_capacity(index_prefixes.len());
         if index_prefixes.is_empty() {
             return Ok(result);
         }
+        self.core.ensure_tables().await?;
+        let kind = self.core.kind;
         let prefixes: Vec<String> = index_prefixes.to_vec();
         let guard = self.core.client.lock().await.clone();
         // A left join keeps one row per requested prefix, so a shard without
@@ -1031,6 +1031,86 @@ impl<S: CatalogSegment> IndexCatalog<S> {
             lease_id,
             generation: commit.generation,
             version: commit.version,
+            released: false,
+        }))
+    }
+
+    /// Acquire a reader lease for an already resolved commit.
+    ///
+    /// Unlike [`acquire_lease`](Self::acquire_lease), which leases whatever
+    /// commit is current when the lease is taken, this pins the exact commit
+    /// the caller resolved.  Text cache loaders use it so a commit advancing
+    /// between resolution and lease acquisition cannot leave the splits they
+    /// are about to read outside the lease.
+    pub async fn acquire_lease_at(
+        &self,
+        index_prefix: &str,
+        commit_id: i64,
+        ttl: Duration,
+        owner: &str,
+    ) -> Result<Option<LeaseHandle>> {
+        self.core.ensure_tables().await?;
+        let kind = self.core.kind;
+        let guard = self.core.client.lock().await.clone();
+        let mut conn = guard.get(QueryType::RW).await?;
+        let tx = conn.transaction().await?;
+        if kind == IndexKind::Vector {
+            // Keep vector legacy-lease acquisition serialized with retirement,
+            // matching `acquire_lease`.
+            read_lease::lock_index_prefix(&tx, kind, index_prefix).await?;
+        }
+        let Some(shard_id) = tx
+            .query_opt(
+                "select shard_id from index_shard \
+                 where kind = $1 and index_prefix = $2",
+                &[&kind.as_str(), &index_prefix],
+            )
+            .await?
+            .map(|row| row.get::<_, i64>(0))
+        else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let Some((generation, version)) = tx
+            .query_opt(
+                "select generation, version from index_commit \
+                 where shard_id = $1 and commit_id = $2",
+                &[&shard_id, &commit_id],
+            )
+            .await?
+            .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
+        else {
+            // The resolved commit no longer exists (e.g. GC already
+            // collected it); the caller has no lease to take.
+            tx.commit().await?;
+            return Ok(None);
+        };
+        tx.execute(
+            "delete from index_lease where shard_id = $1 and expires_at <= now()",
+            &[&shard_id],
+        )
+        .await?;
+        let lease_id = Uuid::new_v4();
+        tx.execute(
+            "insert into index_lease \
+             (lease_id, shard_id, generation, version, owner, expires_at) \
+             values ($1, $2, $3, $4, $5, now() + make_interval(secs => $6))",
+            &[
+                &lease_id,
+                &shard_id,
+                &generation,
+                &version,
+                &owner,
+                &ttl.as_secs_f64(),
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(LeaseHandle {
+            core: self.core.clone(),
+            lease_id,
+            generation: generation as u64,
+            version: version as u64,
             released: false,
         }))
     }

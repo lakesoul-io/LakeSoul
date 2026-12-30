@@ -159,6 +159,40 @@ const BULK_LOOKUP_MIN_KEYS: usize = 64;
 /// [`min_index_rows_per_unit`], which keeps the decision query-wide.
 pub const MIN_INDEX_ROWS: u64 = 4_096;
 
+/// Dense key lists fall back to the regular scan.
+///
+/// The indexed path pays a random row-index take per touched file segment;
+/// once the candidate keys reach into most of the file's row chunks, that
+/// take costs more than a sequential scan of the same bytes.  For small key
+/// sets (point lookups) the indexed path still wins, and for very large
+/// tables a dense key set remains sparse relative to the file.  Only
+/// candidates with at least [`LOOKUP_DENSITY_MIN_KEYS`] keys use this
+/// heuristic; smaller sets keep the point-lookup fast path.
+const LOOKUP_DENSITY_MIN_KEYS: usize = 16;
+/// Minimum visible rows per candidate key before the indexed path is used for
+/// a dense lookup.  This is independent of the data-file format: both Vortex
+/// and Parquet pay a similar random-take premium, while a sequential scan is
+/// linear in the file size.
+///
+/// Predicate lookups (`pk IN (...)`, which is also how the ES gateway fetches
+/// its verification candidates) have a much lower break-even point: the
+/// candidates are spread across the file and the take path touches most row
+/// chunks even for a few dozen keys.  Secondary-index candidate sets keep the
+/// older, lower threshold because they arrive as already-ranked row keys.
+const MIN_PREDICATE_LOOKUP_ROWS_PER_KEY: u64 = 100_000;
+const MIN_INDEX_LOOKUP_ROWS_PER_KEY: u64 = 4_096;
+
+/// Whether a candidate set is sparse enough that the indexed row take should
+/// beat a regular scan of the same files.
+fn lookup_density_permits(
+    query_rows: u64,
+    key_count: usize,
+    min_rows_per_key: u64,
+) -> bool {
+    key_count < LOOKUP_DENSITY_MIN_KEYS
+        || query_rows >= (key_count as u64).saturating_mul(min_rows_per_key)
+}
+
 /// The row threshold a single work unit applies to keep the decision
 /// query-wide.
 ///
@@ -2783,6 +2817,7 @@ pub async fn try_build_key_inputs(
         encoded.len(),
         io_config.bulk_pk_lookup(),
         min_index_rows,
+        MIN_PREDICATE_LOOKUP_ROWS_PER_KEY,
         primary_keys,
     )
     .await
@@ -2852,6 +2887,7 @@ pub async fn try_build_key_inputs_encoded(
         // The index path flattens every file of the query before it looks
         // anything up, so its threshold stays query-wide.
         MIN_INDEX_ROWS,
+        MIN_INDEX_LOOKUP_ROWS_PER_KEY,
         primary_keys,
     )
     .await
@@ -2880,6 +2916,7 @@ async fn build_key_inputs(
     key_count: usize,
     bulk: bool,
     min_index_rows: u64,
+    min_rows_per_key: u64,
     primary_keys: &[String],
 ) -> DFResult<Option<Vec<MergeInput>>> {
     let profile = std::env::var("LAKESOUL_PK_PROFILE").is_ok();
@@ -2900,6 +2937,7 @@ async fn build_key_inputs(
     // caller whose `configs` cover only one work unit passes the share that
     // unit has to hold, so neither a single small upsert file nor the many
     // small files IVM writes per append disable the index.
+    let density_guard = key_count >= LOOKUP_DENSITY_MIN_KEYS;
     let mut total_rows: u64 = 0;
     let mut session: Option<VortexSession> = None;
     for MergeScanInput { config, .. } in configs {
@@ -2925,12 +2963,35 @@ async fn build_key_inputs(
             _ => return Ok(None),
         };
         total_rows = total_rows.saturating_add(rows);
-        if total_rows >= min_index_rows {
+        // A dense lookup needs the whole query's row count for its density
+        // decision; a small point lookup can stop as soon as the row
+        // threshold is met.
+        if !density_guard && total_rows >= min_index_rows {
             break;
         }
     }
     if total_rows < min_index_rows {
         return Ok(None);
+    }
+    if density_guard {
+        // `configs` may be one lazy work unit of a larger scan.  Recover the
+        // query-wide row estimate from the per-unit row threshold so the
+        // density decision does not depend on how the scan was partitioned.
+        let unit_count = if min_index_rows == 0 {
+            1
+        } else {
+            MIN_INDEX_ROWS.div_ceil(min_index_rows).max(1)
+        };
+        let query_rows = total_rows.saturating_mul(unit_count);
+        if !lookup_density_permits(query_rows, key_count, min_rows_per_key) {
+            if profile {
+                eprintln!(
+                    "pk_locator: scan preferred keys={} rows={} units={}",
+                    key_count, query_rows, unit_count
+                );
+            }
+            return Ok(None);
+        }
     }
     let memory_pool = state.runtime_env().memory_pool.clone();
 
@@ -3185,6 +3246,7 @@ impl ExecutionPlan for PkLookupExec {
             )
             .await
             .map_err(locator_error)?;
+            let load_ms = t_total.elapsed().as_secs_f64() * 1000.0;
             let Some(entry) = entry else {
                 // The locator cannot run for this file: execute its regular
                 // scan instead of silently returning no rows.
@@ -3218,6 +3280,7 @@ impl ExecutionPlan for PkLookupExec {
                 bulk,
                 &row_reservation,
             )?;
+            let lookup_ms = t_total.elapsed().as_secs_f64() * 1000.0;
             if indices.is_empty() {
                 return;
             }
@@ -3377,11 +3440,15 @@ impl ExecutionPlan for PkLookupExec {
             }
             drop(row_reservation);
             if profile {
+                let total = t_total.elapsed();
                 eprintln!(
-                    "pk_locator: file={} rows={} total={:?}",
+                    "pk_locator: file={} rows={} total={:?} load_ms={:.1} lookup_ms={:.1} take_ms={:.1}",
                     location,
                     row_count,
-                    t_total.elapsed()
+                    total,
+                    load_ms,
+                    lookup_ms - load_ms,
+                    total.as_secs_f64() * 1000.0 - lookup_ms
                 );
             }
         };
@@ -6192,6 +6259,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dense_key_lists_fall_back_to_scan_and_sparse_ones_stay_indexed() {
+        let predicate = super::MIN_PREDICATE_LOOKUP_ROWS_PER_KEY;
+        let index = super::MIN_INDEX_LOOKUP_ROWS_PER_KEY;
+        // A 1,000-key predicate list is dense enough to scan even on the 8.8M
+        // datasets; the indexed take touches most row chunks there too.
+        assert!(!super::lookup_density_permits(171_332, 1_000, predicate));
+        assert!(!super::lookup_density_permits(118_605, 1_000, predicate));
+        assert!(!super::lookup_density_permits(5_183, 1_000, predicate));
+        assert!(!super::lookup_density_permits(171_332, 100, predicate));
+        assert!(!super::lookup_density_permits(8_841_823, 1_000, predicate));
+        // A small predicate list on the 8.8M dataset remains sparse.
+        assert!(super::lookup_density_permits(8_841_823, 16, predicate));
+        // Point lookups keep the indexed path regardless of table size.
+        assert!(super::lookup_density_permits(5_183, 1, predicate));
+        assert!(super::lookup_density_permits(171_332, 1, predicate));
+        // Tiny key sets below the guard threshold stay indexed.
+        assert!(super::lookup_density_permits(100, 15, predicate));
+        // Secondary-index candidate sets keep the lower break-even threshold.
+        assert!(super::lookup_density_permits(8_841_823, 1_000, index));
+        assert!(!super::lookup_density_permits(171_332, 1_000, index));
+    }
+
+    #[tokio::test]
+    async fn dense_predicate_lookup_falls_back_to_scan() {
+        enable_locator_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<i64> = (0..10_000).collect();
+        let meta = write_ids_parquet(dir.path(), "rows.parquet", &ids);
+        let pool =
+            Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)) as Arc<dyn MemoryPool>;
+        let (state, store_url) = locator_session(dir.path(), Arc::clone(&pool));
+        let schema = locator_schema();
+        let io = LakeSoulIOConfig::builder()
+            .with_primary_keys(vec!["id".to_string()])
+            .build();
+
+        // 16 keys over 10,000 rows is denser than the scan/index break-even,
+        // so the locator declines and the caller uses the regular scan.
+        let dense = super::try_build_key_inputs(
+            &state,
+            &io,
+            &[locator_config(
+                store_url.clone(),
+                Arc::clone(&schema),
+                meta.clone(),
+            )],
+            &id_constraint(ids[..16].iter().copied()),
+            super::MIN_INDEX_ROWS,
+        )
+        .await
+        .unwrap();
+        assert!(dense.is_none(), "a dense key list must fall back to scan");
+
+        // A point lookup on the same file still takes the indexed path.
+        let point = super::try_build_key_inputs(
+            &state,
+            &io,
+            &[locator_config(store_url, schema, meta)],
+            &id_constraint([1]),
+            super::MIN_INDEX_ROWS,
+        )
+        .await
+        .unwrap();
+        assert!(point.is_some(), "a point lookup stays indexed");
+    }
+
     #[tokio::test]
     async fn a_unit_smaller_than_the_query_threshold_still_takes_the_lookup() {
         enable_locator_cache();
@@ -6261,7 +6395,7 @@ mod tests {
             &state,
             &io,
             &[config],
-            &id_constraint(ids),
+            &id_constraint([1]),
             super::MIN_INDEX_ROWS,
         )
         .await

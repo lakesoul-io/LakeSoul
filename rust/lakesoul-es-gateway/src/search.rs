@@ -35,18 +35,21 @@ use futures::StreamExt;
 use lakesoul_common::IndexKind;
 use lakesoul_common::index::pending_shard_files;
 use lakesoul_io::index::Candidate;
-use lakesoul_io::index::IndexLease;
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::shard_index_prefix;
 use lakesoul_io::index::reader::{read_shard_batches, read_shard_batches_with_cdc};
+use lakesoul_io::index::{IndexLease, IndexLeaseProvider};
 use lakesoul_io::text::reader::{collect_pk_ids, collect_text_values};
 use lakesoul_io::text::search::{
-    search_resolved_shard_with_excluded, shard_live_stats, shard_live_stats_excluding,
+    search_resolved_shard_filtered, shard_live_stats_excluding_leased,
+    shard_live_stats_leased,
 };
 use lakesoul_io::vector::reader::extract_vector_batch;
 use lakesoul_io::vector::search::search_resolved_shard as search_vector_shard;
-use lakesoul_metadata::index_catalog::{IndexCommitView, VectorSegmentEntry};
+use lakesoul_metadata::index_catalog::{
+    IndexCatalog, IndexCommitView, VectorSegmentEntry,
+};
 use lakesoul_text::{
     CorpusStats, TextIndexConfig, TextSplitEntry, bm25_scores_with_terms, is_plain_query,
     matching_ids_with, matching_scores_with, query_terms, stats_for_rows, token_spans,
@@ -2411,9 +2414,16 @@ async fn collect_candidates(
     };
     let shards = groups.len();
     let concurrency = shards.clamp(1, SHARD_CONCURRENCY);
+    let lease_provider: Arc<dyn IndexLeaseProvider> =
+        Arc::new(CatalogTextLeaseProvider {
+            catalog: catalog.clone(),
+            ttl: lease_ttl(),
+            owner: lease_owner(),
+        });
     let outcomes: Vec<Result<TextShardOutcome, EsError>> = futures::stream::iter(groups)
         .map(|(prefix, shard_files)| {
             let store = Arc::clone(&store);
+            let lease_provider = Arc::clone(&lease_provider);
             let catalog = &catalog;
             let query = query.as_str();
             let fallback_config = fallback_config.clone();
@@ -2459,31 +2469,10 @@ async fn collect_candidates(
                 let tail_ms = tail_started.elapsed().as_secs_f64() * 1000.0;
                 let excluded = (!tail_ids.is_empty()).then_some(tail_ids);
                 let lease_started = Instant::now();
-                let mut lease = None;
+                let lease = None;
                 let mut hits = Vec::new();
                 let mut search_ms = 0.0;
                 if let Some(view) = &view {
-                    if !lakesoul_io::index::cache::is_loaded(
-                        IndexKind::Text,
-                        &prefix,
-                        view.commit_id,
-                    )
-                    .await
-                    {
-                        match catalog
-                            .acquire_lease(&prefix, lease_ttl(), &lease_owner())
-                            .await
-                        {
-                            Ok(Some(handle)) => lease = Some(IndexLease::new(handle)),
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::warn!(
-                                    index = %prefix,
-                                    "failed to lease text index: {error}"
-                                );
-                            }
-                        }
-                    }
                     let resolved = ResolvedIndex {
                         kind: IndexKind::Text,
                         index_prefix: prefix.clone(),
@@ -2496,35 +2485,56 @@ async fn collect_candidates(
                         mutation_head: view.mutation_head.clone(),
                         mutation_records: view.mutation_records,
                     };
-                    let search_started = Instant::now();
-                    hits = search_resolved_shard_with_excluded(
-                        &store,
-                        &resolved,
-                        query,
-                        top_k,
-                        analyzer,
-                        excluded.as_ref(),
-                    )
-                    .await
-                    .map_err(crate::error::internal)?;
-                    search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
+                    // Compute live shard statistics once and supply them to
+                    // the search collector; otherwise the collector computes
+                    // the same exclusion-aware statistics a second time.
+                    let mut shard_stats = None;
                     if !terms.is_empty() {
                         let lookup = match excluded.as_ref() {
                             Some(excluded) => {
-                                shard_live_stats_excluding(
-                                    &store, &resolved, &terms, excluded,
+                                shard_live_stats_excluding_leased(
+                                    &store,
+                                    &resolved,
+                                    &terms,
+                                    excluded,
+                                    Some(Arc::clone(&lease_provider)),
                                 )
                                 .await
                             }
-                            None => shard_live_stats(&store, &resolved, &terms).await,
+                            None => {
+                                shard_live_stats_leased(
+                                    &store,
+                                    &resolved,
+                                    &terms,
+                                    Some(Arc::clone(&lease_provider)),
+                                )
+                                .await
+                            }
                         };
                         match lookup {
-                            Ok(shard) => stats.merge(shard),
+                            Ok(shard) => shard_stats = Some(shard),
                             Err(error) => tracing::warn!(
                                 index = %prefix,
                                 "failed to collect text statistics: {error}"
                             ),
                         }
+                    }
+                    let search_started = Instant::now();
+                    hits = search_resolved_shard_filtered(
+                        &store,
+                        &resolved,
+                        query,
+                        top_k,
+                        analyzer,
+                        shard_stats.as_ref(),
+                        excluded.as_ref(),
+                        Some(Arc::clone(&lease_provider)),
+                    )
+                    .await
+                    .map_err(crate::error::internal)?;
+                    search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(shard_stats) = shard_stats {
+                        stats.merge(shard_stats);
                     }
                 }
                 let lease_ms = lease_started.elapsed().as_secs_f64() * 1000.0;
@@ -3115,6 +3125,39 @@ fn lease_ttl() -> Duration {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(300);
     Duration::from_secs(seconds)
+}
+
+/// Lazily leases the exact resolved text commit before a cache loader reads
+/// object storage; cache hits never acquire a lease.
+struct CatalogTextLeaseProvider {
+    catalog: IndexCatalog<TextSplitEntry>,
+    ttl: Duration,
+    owner: String,
+}
+
+impl IndexLeaseProvider for CatalogTextLeaseProvider {
+    fn acquire<'a>(
+        &'a self,
+        index_prefix: &'a str,
+        commit_id: i64,
+        _generation: u64,
+        _version: u64,
+    ) -> futures::future::BoxFuture<'a, lakesoul_io::Result<Option<Arc<IndexLease>>>>
+    {
+        Box::pin(async move {
+            let handle = self
+                .catalog
+                .acquire_lease_at(index_prefix, commit_id, self.ttl, &self.owner)
+                .await
+                .map_err(|error| {
+                    rootcause::report!(
+                        "failed to lease text index at '{}': {error}",
+                        index_prefix
+                    )
+                })?;
+            Ok(handle.map(|handle| Arc::new(IndexLease::new(handle))))
+        })
+    }
 }
 
 fn lease_owner() -> String {

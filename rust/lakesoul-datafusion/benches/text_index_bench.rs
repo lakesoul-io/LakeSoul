@@ -1641,8 +1641,22 @@ async fn update_index(
 }
 
 fn clear_split_cache() {
-    let cache = lakesoul_text::SplitCache::from_env();
-    let _ = fs::remove_dir_all(cache.root());
+    let root = std::env::var("LAKESOUL_CACHE_PATH")
+        .unwrap_or_else(|_| "lakesoul_cache_dir".to_string());
+    // Remove the files but keep the `text` namespace directory itself: the
+    // process-wide IndexDiskCache caches namespace directory paths, so a
+    // deleted directory would make subsequent cache writes fail.
+    let dir = std::path::Path::new(&root).join("index-cache").join("text");
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 async fn measure_search(
