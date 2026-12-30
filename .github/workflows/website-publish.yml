@@ -44,22 +44,22 @@ jobs:
       - name: Check out the requested ref
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
           fetch-depth: 0
-      - name: Validate release tag
-        if: github.event_name != 'workflow_dispatch'
-        env:
-          RELEASE_TAG: ${{ inputs.ref }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "$(git rev-parse HEAD)" = "$(git rev-list -n 1 "$RELEASE_TAG")"
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
           cache-dependency-path: website/package-lock.json
           cache: npm
+      - name: Install website dependencies
+        working-directory: website
+        run: npm ci --omit-lockfile-registry-resolved true
+      - name: Validate release tag before deployment
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ inputs.ref }}
+        run: bash script/check_release_ref.sh
       - name: Configure deployment key
         uses: webfactory/ssh-agent@6b2f2c5354ff41f1edbbf7a17ea9b6178c89be9f # v0.5.0
         with:
@@ -71,5 +71,4 @@ jobs:
         run: |
           git config --global user.email "actions@github.com"
           git config --global user.name "gh-actions"
-          npm ci --omit-lockfile-registry-resolved true
           npm run deploy

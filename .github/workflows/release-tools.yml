@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release tools
+on:
+  pull_request:
+    branches: [main, "release/**"]
+    paths:
+      - ".github/workflows/**"
+      - "script/**"
+      - "**/Cargo.toml"
+      - "**/pom.xml"
+      - "python/pyproject.toml"
+      - "python/uv.lock"
+      - "website/docusaurus.config.js"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: python3 -m unittest discover -s script/tests -p 'test_release*.py'
