@@ -7,8 +7,8 @@
 //! partitions.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -18,7 +18,7 @@ use bytes::Bytes;
 use datafusion_common::ScalarValue;
 use datafusion_execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool,
-    MemoryReservation,
+    MemoryReservation, UnboundedMemoryPool,
 };
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
 use lakesoul_io::helpers::{
@@ -562,37 +562,40 @@ async fn configured_pool_size_does_not_mask_unknown_pool_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_reservation_retries_after_repeated_release_races() {
-    let dir = tempdir().unwrap();
-    let limit = 16 * 1024 * 1024;
-    let pool = Arc::new(RepeatedReleasingPool {
-        inner: GreedyMemoryPool::new(limit),
-        limit,
-        held: Mutex::new(None),
-        remaining: AtomicUsize::new(2),
-        rejects: AtomicUsize::new(0),
-    });
-    let shared: Arc<dyn MemoryPool> = pool.clone();
-    let held = MemoryConsumer::new("repeated-contender").register(&shared);
-    held.try_grow(limit).unwrap();
-    *pool.held.lock().unwrap() = Some(held);
-    let config = pk_config(dir.path(), 1)
-        .with_file_rolling_rows(0)
-        .with_file_rolling_bytes(0)
-        .build();
-    let session = LakeSoulIOSession::try_new_with_memory_pool(
-        config,
-        Some(pool.clone() as Arc<dyn MemoryPool>),
-    )
-    .unwrap();
-    let mut writer = create_writer(Arc::new(session)).await.unwrap();
-    writer.write_record_batch(batch(0, 1, 1024)).await.unwrap();
-    let outputs = tokio::time::timeout(Duration::from_secs(5), writer.flush())
-        .await
-        .expect("flush did not finish")
+    for (report_limit, races) in [(true, 4usize), (false, 4usize)] {
+        let dir = tempdir().unwrap();
+        let limit = 16 * 1024 * 1024;
+        let pool = Arc::new(RepeatedReleasingPool {
+            inner: GreedyMemoryPool::new(limit),
+            limit,
+            report_limit,
+            held: Mutex::new(None),
+            remaining: AtomicUsize::new(races),
+            rejects: AtomicUsize::new(0),
+        });
+        let shared: Arc<dyn MemoryPool> = pool.clone();
+        let held = MemoryConsumer::new("repeated-contender").register(&shared);
+        held.try_grow(limit).unwrap();
+        *pool.held.lock().unwrap() = Some(held);
+        let config = pk_config(dir.path(), 1)
+            .with_file_rolling_rows(0)
+            .with_file_rolling_bytes(0)
+            .build();
+        let session = LakeSoulIOSession::try_new_with_memory_pool(
+            config,
+            Some(pool.clone() as Arc<dyn MemoryPool>),
+        )
         .unwrap();
-    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1);
-    assert_eq!(pool.rejects.load(Ordering::SeqCst), 2);
-    assert_eq!(pool.reserved(), 0);
+        let mut writer = create_writer(Arc::new(session)).await.unwrap();
+        writer.write_record_batch(batch(0, 1, 1024)).await.unwrap();
+        let outputs = tokio::time::timeout(Duration::from_secs(5), writer.flush())
+            .await
+            .expect("flush did not finish")
+            .unwrap();
+        assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1);
+        assert_eq!(pool.rejects.load(Ordering::SeqCst), races);
+        assert_eq!(pool.reserved(), 0);
+    }
 }
 
 async fn small_flush_next_to_open_windows(siblings: usize) -> Result<usize, String> {
@@ -746,6 +749,7 @@ impl MemoryPool for ReleasingPool {
 struct RepeatedReleasingPool {
     inner: GreedyMemoryPool,
     limit: usize,
+    report_limit: bool,
     held: Mutex<Option<MemoryReservation>>,
     remaining: AtomicUsize,
     rejects: AtomicUsize,
@@ -771,7 +775,11 @@ impl MemoryPool for RepeatedReleasingPool {
         self.inner.reserved()
     }
     fn memory_limit(&self) -> MemoryLimit {
-        MemoryLimit::Finite(self.limit)
+        if self.report_limit {
+            MemoryLimit::Finite(self.limit)
+        } else {
+            MemoryLimit::Unknown
+        }
     }
     fn try_grow(
         &self,
@@ -1268,4 +1276,377 @@ async fn per_bucket_rolling_windows_are_independent() {
         .collect();
     buckets.sort_unstable();
     assert_eq!(buckets, vec![0, 1], "outputs: {outputs:?}");
+}
+
+#[derive(Debug)]
+struct RejectCountingPool {
+    inner: GreedyMemoryPool,
+    limit: usize,
+    rejects: AtomicUsize,
+}
+
+impl fmt::Display for RejectCountingPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RejectCountingPool")
+    }
+}
+
+impl MemoryPool for RejectCountingPool {
+    fn name(&self) -> &str {
+        "RejectCountingPool"
+    }
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+    fn shrink(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.shrink(reservation, additional);
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Finite(self.limit)
+    }
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion_common::Result<()> {
+        let result = self.inner.try_grow(reservation, additional);
+        if result.is_err()
+            && reservation
+                .consumer()
+                .name()
+                .starts_with("PartitioningWriterPending")
+        {
+            self.rejects.fetch_add(1, Ordering::SeqCst);
+        }
+        result
+    }
+}
+
+#[derive(Debug)]
+struct SortBlockingPool {
+    inner: Arc<dyn MemoryPool>,
+    limit: Option<usize>,
+    armed: AtomicBool,
+    blocked: AtomicBool,
+    released: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl SortBlockingPool {
+    fn new(inner: Arc<dyn MemoryPool>, limit: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            limit,
+            armed: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
+            released: Mutex::new(false),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    async fn wait_blocked(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.blocked.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("sorter never blocked");
+    }
+}
+
+impl fmt::Display for SortBlockingPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SortBlockingPool")
+    }
+}
+
+impl MemoryPool for SortBlockingPool {
+    fn name(&self) -> &str {
+        "SortBlockingPool"
+    }
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+    }
+    fn shrink(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.shrink(reservation, additional);
+    }
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        match self.limit {
+            Some(limit) => MemoryLimit::Finite(limit),
+            None => self.inner.memory_limit(),
+        }
+    }
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion_common::Result<()> {
+        let result = self.inner.try_grow(reservation, additional);
+        if result.is_ok()
+            && reservation.consumer().name().starts_with("ExternalSorter[")
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            self.blocked.store(true, Ordering::SeqCst);
+            tokio::task::block_in_place(|| {
+                let guard = self.released.lock().unwrap();
+                let _ = self
+                    .wake
+                    .wait_timeout_while(guard, Duration::from_secs(30), |done| !*done)
+                    .unwrap();
+            });
+        }
+        result
+    }
+}
+
+async fn open_shared_writer(
+    pool: &Arc<dyn MemoryPool>,
+    dir: &tempfile::TempDir,
+    buckets: usize,
+    pool_size: Option<&str>,
+) -> lakesoul_io::writer::SendableWriter {
+    let mut config = pk_config(dir.path(), buckets)
+        .with_file_rolling_rows(0)
+        .with_file_rolling_bytes(0);
+    if let Some(pool_size) = pool_size {
+        config = config.with_option("pool_size", pool_size);
+    }
+    let session =
+        LakeSoulIOSession::try_new_with_memory_pool(config.build(), Some(pool.clone()))
+            .unwrap();
+    create_writer(Arc::new(session)).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn shared_pool_allows_parallel_one_bucket_sorts() {
+    for (label, inner, limit) in [
+        (
+            "finite",
+            Arc::new(FairSpillPool::new(1024 * 1024 * 1024)) as Arc<dyn MemoryPool>,
+            Some(1024 * 1024 * 1024),
+        ),
+        (
+            "unbounded",
+            Arc::new(UnboundedMemoryPool::default()) as Arc<dyn MemoryPool>,
+            None,
+        ),
+    ] {
+        let pool = SortBlockingPool::new(inner, limit);
+        let dyn_pool: Arc<dyn MemoryPool> = pool.clone();
+        pool.armed.store(true, Ordering::SeqCst);
+        let dir_a = tempdir().unwrap();
+        let mut writer_a = open_shared_writer(&dyn_pool, &dir_a, 1, None).await;
+        writer_a
+            .write_record_batch(batch(0, 100, 64))
+            .await
+            .unwrap();
+        let flush_a = tokio::spawn(async move {
+            let result = writer_a.flush().await;
+            (writer_a, result)
+        });
+        pool.wait_blocked().await;
+
+        let dir_b = tempdir().unwrap();
+        let mut writer_b = open_shared_writer(&dyn_pool, &dir_b, 1, None).await;
+        writer_b
+            .write_record_batch(batch(0, 100, 64))
+            .await
+            .unwrap();
+        let outputs_b = tokio::time::timeout(Duration::from_secs(3), writer_b.flush())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label}: sibling one-bucket writer was serialized")
+            })
+            .unwrap();
+        assert_eq!(
+            outputs_b.iter().map(|o| o.row_count).sum::<usize>(),
+            100,
+            "{label}"
+        );
+        pool.release();
+        let (writer_a, result_a) = flush_a.await.unwrap();
+        assert_eq!(
+            result_a.unwrap().iter().map(|o| o.row_count).sum::<usize>(),
+            100
+        );
+        writer_a.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_pool_size_options_do_not_collapse_shared_budget() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(256 * 1024 * 1024));
+    let dir_sibling_a = tempdir().unwrap();
+    let _sibling_a = open_shared_writer(&pool, &dir_sibling_a, 8, None).await;
+    let dir_sibling_b = tempdir().unwrap();
+    let _sibling_b = open_shared_writer(&pool, &dir_sibling_b, 8, Some("64MB")).await;
+    let dir_target = tempdir().unwrap();
+    let mut target = open_shared_writer(&pool, &dir_target, 8, None).await;
+    target.write_record_batch(batch(0, 400, 100)).await.unwrap();
+    let outputs = target.flush().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 400);
+    assert_eq!(
+        outputs.len(),
+        8,
+        "mixed pool_size options collapsed the shared pending budget"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_writer_does_not_fragment_sibling_files() {
+    let limit = 16 * 1024 * 1024;
+    let pool = Arc::new(RejectCountingPool {
+        inner: GreedyMemoryPool::new(limit),
+        limit,
+        rejects: AtomicUsize::new(0),
+    });
+    let shared: Arc<dyn MemoryPool> = pool.clone();
+    let held = MemoryConsumer::new("external").register(&shared);
+    held.try_grow(14 * 1024 * 1024).unwrap();
+
+    let dir_waiter = tempdir().unwrap();
+    let mut waiter = open_shared_writer(&shared, &dir_waiter, 1, Some("16MB")).await;
+    waiter
+        .write_record_batch(batch(0, 1, 3 * 1024 * 1024))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.rejects.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("waiter never contended for memory");
+
+    let dir_sibling = tempdir().unwrap();
+    let mut sibling = open_shared_writer(&shared, &dir_sibling, 1, Some("16MB")).await;
+    for i in 0..100 {
+        sibling
+            .write_record_batch(batch(i * 10, 10, 100))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let outputs = sibling.flush().await.unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 1000);
+    assert_eq!(
+        outputs.len(),
+        1,
+        "one blocked writer fragmented a sibling's files: {}",
+        outputs.len()
+    );
+
+    held.free();
+    let waiter_outputs = tokio::time::timeout(Duration::from_secs(5), waiter.flush())
+        .await
+        .expect("waiter did not finish after memory was released")
+        .unwrap();
+    assert_eq!(waiter_outputs.iter().map(|o| o.row_count).sum::<usize>(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_sort_keeps_pending_reservation() {
+    let limit = 64 * 1024 * 1024;
+    let pool = SortBlockingPool::new(Arc::new(FairSpillPool::new(limit)), Some(limit));
+    let dyn_pool: Arc<dyn MemoryPool> = pool.clone();
+    pool.armed.store(true, Ordering::SeqCst);
+
+    let dir_a = tempdir().unwrap();
+    let mut writer_a = open_shared_writer(&dyn_pool, &dir_a, 1, None).await;
+    writer_a
+        .write_record_batch(batch(0, 100, 64))
+        .await
+        .unwrap();
+    let flush_a = tokio::spawn(async move { writer_a.flush().await });
+    pool.wait_blocked().await;
+
+    let dir_b = tempdir().unwrap();
+    let mut writer_b = open_shared_writer(&dyn_pool, &dir_b, 1, None).await;
+    let payload_bytes = 16 * 1024 * 1024;
+    let (watched, marker) = watched_batch(0, payload_bytes / 1024, 1024);
+    writer_b.write_record_batch(watched).await.unwrap();
+    let mut flush_b = Box::pin(writer_b.flush());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        marker.strong_count() > 0,
+        "second flush should be queued behind the blocked sort"
+    );
+    assert!(
+        pool.reserved() >= payload_bytes,
+        "queued sort batches lost their pool reservation: reserved={} payload={}",
+        pool.reserved(),
+        payload_bytes
+    );
+    pool.release();
+    flush_a.await.unwrap().unwrap();
+    let outputs_b = tokio::time::timeout(Duration::from_secs(10), &mut flush_b)
+        .await
+        .expect("queued flush did not finish after sort released")
+        .unwrap();
+    assert_eq!(
+        outputs_b.iter().map(|o| o.row_count).sum::<usize>(),
+        payload_bytes / 1024
+    );
+    assert_eq!(marker.strong_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_batch_sort_reclaims_sibling_windows() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
+    let mut siblings = Vec::new();
+    for _ in 0..3 {
+        let dir = tempdir().unwrap();
+        let mut writer = open_shared_writer(&pool, &dir, 1, None).await;
+        for i in 0..4 {
+            writer
+                .write_record_batch(batch(i * 200, 200, 1000))
+                .await
+                .unwrap();
+        }
+        siblings.push((dir, writer));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while pool.reserved() < 2 * 1024 * 1024 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("sibling pending windows were not reserved");
+
+    let dir = tempdir().unwrap();
+    let mut target = open_shared_writer(&pool, &dir, 1, None).await;
+    target
+        .write_record_batch(batch(0, 2048, 1024))
+        .await
+        .unwrap();
+    let outputs = tokio::time::timeout(Duration::from_secs(10), target.flush())
+        .await
+        .expect("large batch sort did not reclaim sibling windows")
+        .unwrap();
+    assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 2048);
+    for (_dir, mut writer) in siblings {
+        let outputs = tokio::time::timeout(Duration::from_secs(10), writer.flush())
+            .await
+            .expect("sibling flush did not finish")
+            .unwrap();
+        assert_eq!(outputs.iter().map(|o| o.row_count).sum::<usize>(), 800);
+    }
 }
