@@ -20,7 +20,6 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import BinaryIO
 
 try:
     from . import release
@@ -48,11 +47,6 @@ class AssetError(RuntimeError):
     pass
 
 
-def _copy_stream(source: BinaryIO, destination: BinaryIO) -> None:
-    while chunk := source.read(1024 * 1024):
-        destination.write(chunk)
-
-
 def _source_archive(root: Path, destination: Path, version: str, commit: str) -> None:
     prefix = f"lakesoul-{version}-src/"
     process = subprocess.Popen(
@@ -67,7 +61,7 @@ def _source_archive(root: Path, destination: Path, version: str, commit: str) ->
             destination.open("wb") as raw,
             gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed,
         ):
-            _copy_stream(process.stdout, compressed)
+            shutil.copyfileobj(process.stdout, compressed, length=1024 * 1024)
         stderr = process.communicate()[1].decode("utf-8", errors="replace")
     except BaseException:
         process.kill()
@@ -204,6 +198,26 @@ def _download(url: str, destination: Path, retries: int, delay: float) -> None:
     raise AssetError(f"cannot download {url}: {error}")
 
 
+def central_files(root: Path, poms: tuple[str, ...]) -> list[Path]:
+    """Repository-relative paths to the payloads covered by Central verification."""
+    core = release.core_version(root)
+    if core.snapshot:
+        raise AssetError("Maven Central verification requires a final Core version")
+    artifact_ids = release.expected_artifact_ids(root)
+    paths = []
+    for pom in poms:
+        artifact_id = artifact_ids[pom]
+        relative = Path("com/dmetasoul") / artifact_id / core.maven
+        # The parent also attaches the javadoc and test JARs (root pom.xml).
+        suffixes = [".pom", "-javadoc.jar", "-tests.jar"]
+        if pom != "pom.xml":
+            suffixes.extend([".jar", "-sources.jar"])
+        for suffix in suffixes:
+            name = f"{artifact_id}-{core.maven}{suffix}"
+            paths.extend((relative / name, relative / f"{name}.asc"))
+    return paths
+
+
 def download_central(
     output: Path,
     root: Path = ROOT,
@@ -212,36 +226,17 @@ def download_central(
     retries: int = 12,
     delay: float = 30,
 ) -> None:
-    core = release.core_version(root)
-    if core.snapshot:
-        raise AssetError("Maven Central verification requires a final Core version")
-    version = core.maven
-    artifact_ids = release.expected_artifact_ids(root)
     output.mkdir(parents=True, exist_ok=True)
-    for pom in CENTRAL_POMS:
-        artifact_id = artifact_ids[pom]
-        relative = f"com/dmetasoul/{artifact_id}/{version}"
-        suffixes = [".pom", ".pom.asc"]
-        if pom != "pom.xml":
-            suffixes.extend(
-                [
-                    ".jar",
-                    ".jar.asc",
-                    "-sources.jar",
-                    "-sources.jar.asc",
-                    "-javadoc.jar",
-                    "-javadoc.jar.asc",
-                ]
-            )
-        for suffix in suffixes:
-            name = f"{artifact_id}-{version}{suffix}"
-            _download(
-                f"{base_url.rstrip('/')}/{relative}/{name}",
-                output / name,
-                retries,
-                delay,
-            )
+    for path in central_files(root, CENTRAL_POMS):
+        _download(
+            f"{base_url.rstrip('/')}/{path.as_posix()}",
+            output / path.name,
+            retries,
+            delay,
+        )
 
+    version = release.core_version(root).maven
+    artifact_ids = release.expected_artifact_ids(root)
     for pom in GA_CONNECTOR_POMS:
         name = f"{artifact_ids[pom]}-{version}.jar"
         with zipfile.ZipFile(output / name) as jar:

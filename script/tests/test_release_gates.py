@@ -166,6 +166,8 @@ class ReleaseArtifactGateTest(unittest.TestCase):
                 "-sources.jar.asc",
                 "-javadoc.jar",
                 "-javadoc.jar.asc",
+                "-tests.jar",
+                "-tests.jar.asc",
             ):
                 (coordinate / f"{artifact_id}-{version}{suffix}").write_bytes(
                     b"artifact"
@@ -179,7 +181,6 @@ class ReleaseArtifactGateTest(unittest.TestCase):
 
             with (
                 patch.object(release_assets, "CENTRAL_POMS", ("module/pom.xml",)),
-                patch.object(release_assets, "CONNECTOR_POMS", ("module/pom.xml",)),
                 patch.object(release_assets, "GA_CONNECTOR_POMS", ("module/pom.xml",)),
                 patch.object(
                     release_assets.release,

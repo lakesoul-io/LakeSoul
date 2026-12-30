@@ -45,9 +45,15 @@ jobs:
     name: Versions, coordinates, and policy
     runs-on: ubuntu-24.04
     steps:
+      - name: Reject updates and deletions of release tags
+        if: inputs.publish && (!github.event.created || github.event.deleted || github.event.forced)
+        run: |
+          echo 'Only a new tag can publish. Retry failed jobs on the original run.' >&2
+          exit 1
       - name: Check out release commit
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Set up JDK 11
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
@@ -69,22 +75,11 @@ jobs:
       - name: Validate production release gate
         if: inputs.publish
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            echo "Production publication requires a final vX.Y.Z tag, got '$RELEASE_TAG'" >&2
-            exit 1
-          fi
-
+          bash script/check_release_ref.sh
           python script/release.py check-tag "$RELEASE_TAG"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-list -n 1 "$RELEASE_TAG")" = "$GITHUB_SHA"
-
-          tag_ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")"
-          test "$(jq -r '.object.type' <<<"$tag_ref")" = "commit"
-          test "$(jq -r '.object.sha' <<<"$tag_ref")" = "$GITHUB_SHA"
 
           release_branch="release/${RELEASE_TAG#v}"
           git fetch --no-tags origin "$release_branch:refs/remotes/origin/$release_branch"
@@ -694,11 +689,18 @@ jobs:
         ports:
           - 5432:5432
     steps:
-      - name: Check out release tag
+      - name: Check out release commit
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
+      - name: Restore publication receipts from this run
+        if: github.run_attempt != '1'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: central-receipt-*
+          path: central-receipts
+          merge-multiple: true
       - name: Download Linux x86_64 native libraries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -722,14 +724,28 @@ jobs:
           gpg-passphrase: GPG_PASSPHRASE
           cache: maven
 
+      - name: Check Core publication state
+        id: core
+        run: python3 script/release_publish.py prepare core
       - name: Publish Core reactor except Presto
+        if: steps.core.outputs.deploy == 'true'
         env:
+          RELEASE_TAG: ${{ inputs.tag }}
           MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
           GPG_PASSPHRASE: ${{ secrets.MAVEN_SIGN_GPG_PASSPHRASE }}
-        run: >-
-          mvn -B deploy -pl "!:lakesoul-presto-0.296"
-          -Pcross-build,release-sign-artifacts -DskipTests
+        run: |
+          bash script/check_release_ref.sh
+          mvn -B deploy -pl "!:lakesoul-presto-0.296" \
+            -Pcross-build,release-sign-artifacts -DskipTests
+          python3 script/release_publish.py record core
+      - name: Save Core publication receipt
+        if: steps.core.outputs.deploy == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: central-receipt-core
+          path: central-receipts/core.json
+          if-no-files-found: error
       - name: Set up JDK 17 for Presto
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
@@ -738,14 +754,28 @@ jobs:
           # Keep the Maven Central and GPG passphrase servers written by the
           # previous setup-java step.
           overwrite-settings: false
+      - name: Check Presto publication state
+        id: presto
+        run: python3 script/release_publish.py prepare presto
       - name: Publish Presto
+        if: steps.presto.outputs.deploy == 'true'
         env:
+          RELEASE_TAG: ${{ inputs.tag }}
           MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
           GPG_PASSPHRASE: ${{ secrets.MAVEN_SIGN_GPG_PASSPHRASE }}
-        run: >-
-          mvn -B deploy -pl :lakesoul-presto-0.296
-          -Pcross-build,release-sign-artifacts -DskipTests
+        run: |
+          bash script/check_release_ref.sh
+          mvn -B deploy -pl :lakesoul-presto-0.296 \
+            -Pcross-build,release-sign-artifacts -DskipTests
+          python3 script/release_publish.py record presto
+      - name: Save Presto publication receipt
+        if: steps.presto.outputs.deploy == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: central-receipt-presto
+          path: central-receipts/presto.json
+          if-no-files-found: error
 
   verify-published-release:
     if: inputs.publish
@@ -766,10 +796,20 @@ jobs:
         ports:
           - 5432:5432
     steps:
-      - name: Check out release tag
+      - name: Check out release commit
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ github.sha }}
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: bash script/check_release_ref.sh
+      - name: Download publication receipts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: central-receipt-*
+          path: central-receipts
+          merge-multiple: true
       - name: Set up JDK 11 and release signing key
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
@@ -784,6 +824,8 @@ jobs:
           version=$(python -c "from pathlib import Path; from script.release import core_version; print(core_version(Path('.')).maven)")
           printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
           python script/release_assets.py download-central central-artifacts
+          python3 script/release_publish.py verify core
+          python3 script/release_publish.py verify presto
           for signature in central-artifacts/*.asc; do
             gpg --batch --verify "$signature" "${signature%.asc}"
           done
@@ -818,10 +860,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check out release tag
+      - name: Check out release commit
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ github.sha }}
       - name: Download immutable release assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -843,17 +885,21 @@ jobs:
             --passphrase-fd 0 --armor --detach-sign \
             --output release-assets/SHA256SUMS.asc release-assets/SHA256SUMS
           python script/release_assets.py verify release-assets --signature
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release unless already published
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          bash script/check_release_ref.sh
           version="${RELEASE_TAG#v}"
           notes="dev/release/release-${version}.md"
           test -f "$notes"
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-assets/* --clobber
-            gh release edit "$RELEASE_TAG" --title "LakeSoul $version" --notes-file "$notes" --latest
+          if state=$(gh release view "$RELEASE_TAG" --json isDraft,isPrerelease); then
+            jq -e '(.isDraft == false) and (.isPrerelease == false)' <<<"$state" >/dev/null || {
+              echo 'Existing release is not final; reconcile it before retrying.' >&2
+              exit 1
+            }
+            echo 'Existing release: verify against this run instead of overwriting assets.'
           else
             gh release create "$RELEASE_TAG" release-assets/* --verify-tag \
               --title "LakeSoul $version" --notes-file "$notes" --latest
@@ -865,6 +911,7 @@ jobs:
         run: |
           mkdir downloaded-release-assets
           gh release download "$RELEASE_TAG" --dir downloaded-release-assets
+          cmp release-assets/SHA256SUMS downloaded-release-assets/SHA256SUMS
           python script/release_assets.py verify downloaded-release-assets --signature
 
   publish-website:

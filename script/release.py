@@ -549,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     website_parser = subparsers.add_parser(
         "set-website-stable",
-        help="set the website stable version after Core publication",
+        help="set the website version to match the final Core version before tagging",
     )
     website_parser.add_argument("version")
     website_parser.add_argument(

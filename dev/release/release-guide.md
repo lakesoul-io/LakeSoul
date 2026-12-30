@@ -42,7 +42,11 @@ The Core version is a single unified version expressed in three forms:
 
 The Core development version is represented by `<revision>` in the root `pom.xml`. Core Rust manifests must map it to the equivalent Cargo SemVer. CI must verify that both sides are consistent; changing only one side is not allowed.
 
-The website version represents the latest published stable release, not the current development or tagged-but-unpublished version. The release branch and final Core tag keep the previous stable value. Only the website publication job may set it to `<X.Y.Z>`, after Core artifacts have been published and verified.
+`website/docusaurus.config.js` supplies `VAR::VERSION` in documentation examples and download URLs. On `main`, use the latest published stable Core version, not the development snapshot. In a release PR, set it to the final Core version **before tagging**. `check-tag` requires an exact match. Preparing that change does not publish the site.
+
+- **Website Build** checks changes under `website/` on `main` and relevant PRs; it does not deploy.
+- **Core Release** publishes the site from the release commit after the GitHub Release succeeds. It does not rewrite the version or update `LakeSoul/main`.
+- **Website Publication** can also deploy a branch, tag or commit manually (default `main`). Check the selected ref's version and download links first. Both deployment paths write generated pages to `lakesoul-io.github.io/main`, a separate repository.
 
 ### 2.2 Python
 
@@ -292,7 +296,7 @@ The release PR is the internal candidate and must include:
 - an upgrade guide;
 - documented rollback support and recovery procedures, including explicit points of no return and backup requirements;
 - a mapping between old and new Maven coordinates;
-- website release content. The release commit and tag retain the previous stable version; the website publication job updates its checked-out copy only after the official Core release succeeds.
+- website release content with `VERSION` set to the final Core version. Run `set-core`, then `set-website-stable`, then `check-tag` as shown in §11.
 
 The release PR runs the same reusable build workflow as the official release, with:
 
@@ -326,7 +330,9 @@ A release must not bypass a failing gate. A known issue that is genuinely unrela
 
 ### 8.4 Final Tag and Publication
 
-After the release PR is merged, the release manager creates a signed tag:
+Before tagging, check the production gate in `.github/workflows/release-build.yml`. It currently checks ancestry against the full version branch `release/X.Y.Z` and requires the remote ref to point directly to the commit. This differs from the minor branch and signed annotated tag policy in §7: an annotated tag points to a tag object and will be rejected. Resolve any policy mismatch **before** pushing; never replace a published tag to retry.
+
+The final Core tag name is:
 
 ```text
 v<X.Y.Z>
@@ -335,7 +341,7 @@ v<X.Y.Z>
 The tag workflow must:
 
 1. validate the tag format;
-2. verify that the tagged commit belongs to `release/<major>.<minor>`;
+2. verify that the tagged commit belongs to the release branch and pin publication to the triggering commit;
 3. verify that the Maven, Rust, and tag versions match exactly;
 4. reject `SNAPSHOT`, `dev`, and unexpected prerelease versions;
 5. rerun the release build and all release gates;
@@ -353,6 +359,13 @@ credentials only in production publication and verification jobs.
 
 Production publication may only be triggered by a final tag. `workflow_dispatch` may run a dry run or retry safe build steps, but it must not publish a production release from an arbitrary branch or commit.
 
+#### Recovering an interrupted Core publication
+
+1. Find the original **Core Release** run for the tag creation. Check its commit against the live tag. Stop if the ref moved, disappeared or cannot be verified. Do not push the tag again or start a new release from a branch.
+2. For a transient failure, use **Re-run failed jobs** on that run (`gh run rerun <run-id> --failed`). Successful jobs stay complete. If Maven succeeded and only a smoke test or site deployment failed, do not rerun Maven.
+3. Core and Presto deploy separately. After each successful deploy the workflow saves a run-scoped receipt with the commit and checksums of the installed Maven files. If the Maven job itself must rerun, it skips a completed group only after matching the receipt against Central. Wait for Central propagation if downloads are not yet available. Verification still checks signatures and runs the connector smoke tests.
+4. If Central already has a coordinate without a receipt (e.g. a runner died during upload), a checksum differs, or a GitHub Release is incomplete, stop. Reconcile the original run, Central deployment and signed assets with the release manager. Never overwrite an existing release or infer success from a version number. Use a new patch version if the published contents need to change.
+
 ### 8.5 Post-release Tasks
 
 1. Verify that all coordinates resolve from Maven Central.
@@ -360,7 +373,7 @@ Production publication may only be triggered by a final tag. `workflow_dispatch`
 3. Run at least one Spark, Flink, and Presto installation smoke test in a clean environment.
 4. Advance `release/<major>.<minor>` to `<X.Y.(Z+1)>-SNAPSHOT` / `<X.Y.(Z+1)>-dev.0`.
 5. Confirm that `main` is at `<major>.<minor+1>.0-SNAPSHOT` / `<major>.<minor+1>.0-dev.0`.
-6. Synchronize required release documentation and fixes back to `main`.
+6. Synchronize release documentation and fixes back to `main`. If this is the latest stable release, update `VERSION` in `website/docusaurus.config.js` on `main` and run `python script/release.py check`. This can accompany the next development bump if publication has already succeeded. Do not roll the site back for an older maintenance release.
 7. Announce the release, upgrade constraints, and known issues.
 
 ## 9. Patch Releases
@@ -406,10 +419,12 @@ Do not add another manually maintained root `VERSION` file. Implement a release 
 ```text
 python script/release.py check
 python script/release.py set-core <X.Y.Z>-SNAPSHOT
-python script/release.py set-core <X.Y.Z>
 python script/release.py set-python <X.Y.Z>.dev0
+
+# On the Core release branch, before creating the tag:
+python script/release.py set-core <X.Y.Z>
+python script/release.py set-website-stable <X.Y.Z>
 python script/release.py check-tag v<X.Y.Z>
-python script/release.py set-website-stable <X.Y.Z>  # publication job only
 ```
 
 The tool must:
@@ -417,7 +432,7 @@ The tool must:
 - synchronize Core Maven and Rust versions;
 - synchronize the Python PEP 440 and Cargo extension versions;
 - validate Maven artifact IDs and effective versions;
-- validate the website's latest stable version against the official release state;
+- reject a website version ahead of Core and require it to equal the final Core tag;
 - validate tag and version consistency;
 - reject unsupported version formats;
 - provide a `--check` mode for CI;

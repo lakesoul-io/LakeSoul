@@ -60,6 +60,10 @@ class ReleaseToolTest(unittest.TestCase):
             result = release.main(list(arguments), root=self.root)
         return result, stdout.getvalue(), stderr.getvalue()
 
+    def next_core_version(self) -> str:
+        current = release.core_version(self.root).version
+        return f"{current.major}.{current.minor + 1}.0"
+
     def test_repository_versions_are_synchronized(self) -> None:
         self.assertEqual([], release.validate(self.root))
 
@@ -146,33 +150,36 @@ class ReleaseToolTest(unittest.TestCase):
         )
 
     def test_set_core_synchronizes_development_versions_only(self) -> None:
-        result, stdout, stderr = self.run_main("set-core", "4.1.0-SNAPSHOT")
+        stable = release.website_version(self.root)
+        target = self.next_core_version()
+        result, stdout, stderr = self.run_main("set-core", f"{target}-SNAPSHOT")
 
         self.assertEqual(0, result, stderr)
         self.assertIn("Updating pom.xml", stdout)
         self.assertIn("Updating Cargo.toml", stdout)
-        self.assertEqual("4.1.0-SNAPSHOT", release.core_version(self.root).maven)
+        self.assertEqual(f"{target}-SNAPSHOT", release.core_version(self.root).maven)
         self.assertIn(
-            'version = "4.1.0-dev.0"',
+            f'version = "{target}-dev.0"',
             (self.root / "Cargo.toml").read_text(encoding="utf-8"),
         )
-        self.assertEqual("4.0.0", str(release.website_version(self.root)))
+        self.assertEqual(stable, release.website_version(self.root))
 
     def test_set_core_final_leaves_website_on_published_version(self) -> None:
-        result, _, stderr = self.run_main("set-core", "4.0.0")
+        stable = release.website_version(self.root)
+        target = self.next_core_version()
+        result, _, stderr = self.run_main("set-core", target)
 
         self.assertEqual(0, result, stderr)
-        self.assertEqual("4.0.0", release.core_version(self.root).maven)
+        self.assertEqual(target, release.core_version(self.root).maven)
         self.assertIn(
-            'version = "4.0.0"',
+            f'version = "{target}"',
             (self.root / "Cargo.toml").read_text(encoding="utf-8"),
         )
-        self.assertEqual("4.0.0", str(release.website_version(self.root)))
+        self.assertEqual(stable, release.website_version(self.root))
         self.assertEqual([], release.validate(self.root))
 
     def test_set_website_stable_requires_matching_final_core(self) -> None:
-        stable = release.website_version(self.root)
-        wrong = f"{stable.major + 1}.0.0"
+        wrong = self.next_core_version()
         result, _, stderr = self.run_main("set-website-stable", wrong)
         self.assertEqual(1, result)
         self.assertIn("requires matching final Core", stderr)
@@ -184,16 +191,18 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertEqual(str(core.version), str(release.website_version(self.root)))
 
     def test_set_python_maps_pep440_development_version_to_cargo(self) -> None:
-        result, _, stderr = self.run_main("set-python", "2.1.0.dev0")
+        current = release.python_version(self.root).version
+        target = f"{current.major}.{current.minor + 1}.0"
+        result, _, stderr = self.run_main("set-python", f"{target}.dev0")
 
         self.assertEqual(0, result, stderr)
-        self.assertEqual("2.1.0.dev0", release.python_version(self.root).python)
+        self.assertEqual(f"{target}.dev0", release.python_version(self.root).python)
         self.assertIn(
-            'version = "2.1.0-dev.0"',
+            f'version = "{target}-dev.0"',
             (self.root / "python/Cargo.toml").read_text(encoding="utf-8"),
         )
         self.assertIn(
-            'name = "lakesoul"\nversion = "2.1.0.dev0"',
+            f'name = "lakesoul"\nversion = "{target}.dev0"',
             (self.root / "python/uv.lock").read_text(encoding="utf-8"),
         )
         self.assertEqual([], release.validate(self.root))
@@ -219,7 +228,9 @@ class ReleaseToolTest(unittest.TestCase):
     def test_set_check_mode_reports_without_modifying(self) -> None:
         before = (self.root / "pom.xml").read_text(encoding="utf-8")
 
-        result, stdout, stderr = self.run_main("set-core", "4.1.0-SNAPSHOT", "--check")
+        result, stdout, stderr = self.run_main(
+            "set-core", f"{self.next_core_version()}-SNAPSHOT", "--check"
+        )
 
         self.assertEqual(1, result)
         self.assertIn("Would update pom.xml", stdout)
@@ -227,18 +238,30 @@ class ReleaseToolTest(unittest.TestCase):
         self.assertEqual(before, (self.root / "pom.xml").read_text(encoding="utf-8"))
 
     def test_core_and_python_tags_require_matching_final_versions(self) -> None:
-        self.assertEqual(0, self.run_main("set-core", "4.0.0")[0])
-        self.assertEqual(0, self.run_main("check-tag", "v4.0.0")[0])
-        self.assertEqual(0, self.run_main("set-python", "2.0.0")[0])
-        self.assertEqual(0, self.run_main("check-tag", "py-v2.0.0")[0])
+        core = self.next_core_version()
+        python = str(release.python_version(self.root).version)
+        self.assertEqual(0, self.run_main("set-core", core)[0])
+        self.assertEqual(0, self.run_main("set-website-stable", core)[0])
+        self.assertEqual(0, self.run_main("check-tag", f"v{core}")[0])
+        self.assertEqual(0, self.run_main("set-python", python)[0])
+        self.assertEqual(0, self.run_main("check-tag", f"py-v{python}")[0])
 
-    def test_tags_reject_development_and_unsupported_formats(self) -> None:
-        core = release.core_version(self.root)
-        wrong = f"v{core.version.major}.{core.version.minor + 1}.0"
-        result, _, stderr = self.run_main("check-tag", wrong)
+    def test_core_tag_rejects_snapshot(self) -> None:
+        core = self.next_core_version()
+        self.assertEqual(0, self.run_main("set-core", f"{core}-SNAPSHOT")[0])
+        result, _, stderr = self.run_main("check-tag", f"v{core}")
+        self.assertEqual(1, result)
+        self.assertIn("requires a final Core version", stderr)
+
+    def test_core_tag_rejects_mismatched_final_version(self) -> None:
+        core = self.next_core_version()
+        self.assertEqual(0, self.run_main("set-core", core)[0])
+        self.assertEqual(0, self.run_main("set-website-stable", core)[0])
+        result, _, stderr = self.run_main("check-tag", f"v{self.next_core_version()}")
         self.assertEqual(1, result)
         self.assertIn("does not match Core version", stderr)
 
+    def test_tag_rejects_unsupported_format(self) -> None:
         result, _, stderr = self.run_main("check-tag", "release-4.0.0")
         self.assertEqual(1, result)
         self.assertIn("unsupported tag", stderr)
@@ -256,7 +279,7 @@ class ReleaseToolTest(unittest.TestCase):
 
     def test_check_reports_website_version_ahead_of_core(self) -> None:
         stable = release.website_version(self.root)
-        ahead = f"{stable.major + 1}.0.0"
+        ahead = self.next_core_version()
         config = self.root / "website/docusaurus.config.js"
         config.write_text(
             config.read_text(encoding="utf-8").replace(
@@ -275,22 +298,10 @@ class ReleaseToolTest(unittest.TestCase):
         )
 
     def test_core_tag_requires_matching_website_version(self) -> None:
-        core = release.core_version(self.root)
-        tag = f"v{core.version}"
-        self.assertEqual(0, self.run_main("set-core", str(core.version))[0])
-        stable = release.website_version(self.root)
-        other = (
-            f"{stable.major}.{stable.minor - 1}.{stable.patch}"
-            if stable.minor > 0
-            else f"{stable.major - 1}.0.0"
-        )
-        config = self.root / "website/docusaurus.config.js"
-        config.write_text(
-            config.read_text(encoding="utf-8").replace(
-                f"VERSION: '{stable}'", f"VERSION: '{other}'", 1
-            ),
-            encoding="utf-8",
-        )
+        core = self.next_core_version()
+        tag = f"v{core}"
+        other = release.website_version(self.root)
+        self.assertEqual(0, self.run_main("set-core", core)[0])
 
         result, _, stderr = self.run_main("check-tag", tag)
 
