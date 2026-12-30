@@ -190,6 +190,9 @@ uv run maturin build --release
 - `execute_query`, `execute_query_scalar`, `execute_insert`, and `execute_update` are the async entry points for `DaoType` operations, used by both Rust and the JNI bridge.
 - Connection pooling via `bb8-postgres`; results cached with `cached` crate.
 - RBAC uses PostgreSQL row-level security (`meta_rbac_init.sql`).
+- Any metadata table/schema change in the `4.2.0` development cycle must add a
+  migration file at `script/metadata-migrations/V4000002__release_4_2_0.sql`
+  and keep `script/meta_init.sql` in sync for fresh installations.
 
 ### IO Layer (`rust/lakesoul-io`)
 - Implements vectorised **merge-on-read** for LSM-Tree style hash-partitioned tables.
