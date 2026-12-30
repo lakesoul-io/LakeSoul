@@ -127,3 +127,47 @@ from (select x::numeric as x from generate_series(1,10) x);
 7 6 10
 8 7 NULL
 9 8 NULL
+
+# upstream-sql: sql/window.sql:1920-1921
+# upstream-expected: expected/window.out:5202-5210
+query II rowsort
+SELECT i,SUM(v::smallint) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+  FROM (VALUES(1,1),(2,2),(3,NULL),(4,NULL)) t(i,v);
+----
+1 3
+2 2
+3 NULL
+4 NULL
+
+# upstream-sql: sql/window.sql:1923-1924
+# upstream-expected: expected/window.out:5212-5220
+query II rowsort
+SELECT i,SUM(v::int) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+  FROM (VALUES(1,1),(2,2),(3,NULL),(4,NULL)) t(i,v);
+----
+1 3
+2 2
+3 NULL
+4 NULL
+
+# upstream-sql: sql/window.sql:1941-1942
+# upstream-expected: expected/window.out:5271-5279
+query II rowsort
+SELECT i,COUNT(v) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+  FROM (VALUES(1,1),(2,2),(3,NULL),(4,NULL)) t(i,v);
+----
+1 2
+2 1
+3 0
+4 0
+
+# upstream-sql: sql/window.sql:1944-1945
+# upstream-expected: expected/window.out:5281-5289
+query II rowsort
+SELECT i,COUNT(*) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)
+  FROM (VALUES(1,1),(2,2),(3,NULL),(4,NULL)) t(i,v);
+----
+1 4
+2 3
+3 2
+4 1
