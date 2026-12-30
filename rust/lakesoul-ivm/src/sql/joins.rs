@@ -2119,8 +2119,12 @@ fn analyze_external_join(
     // The left primary keys are materialized by the layout itself; selecting
     // one does not widen the payloads.
     payloads.drop_carried_left(&left.primary_keys);
-    uniquify_wide_output_names(&mut payloads.output_columns, &join_keys);
-    check_wide_output_names(&payloads.output_columns, &join_keys)?;
+    // The external layout carries the left primary keys under their source
+    // names, so a right payload may not reuse any of them.
+    let mut reserved = join_keys.clone();
+    reserved.extend(left.primary_keys.iter().cloned());
+    uniquify_wide_output_names(&mut payloads.output_columns, &reserved);
+    check_wide_output_names(&payloads.output_columns, &reserved)?;
     let right_keys = if join_keys == right_keys {
         Vec::new()
     } else {
@@ -2329,8 +2333,14 @@ fn analyze_outer_join(
             "a {kind} needs at least one column from each side"
         )));
     }
+    // The lookup layout carries the left primary keys under their source
+    // names, so a right payload may not reuse any of them.
+    let mut reserved = key_names.clone();
+    if lookup {
+        reserved.extend(left.primary_keys.iter().cloned());
+    }
     let (left_value, right_value, output_columns, payload_names) =
-        compact_or_wide(payloads, &key_names, kind)?;
+        compact_or_wide(payloads, &reserved, kind)?;
     if lookup {
         // The right side is keyed by the join keys, so its keys are a
         // non-nullable primary key: a NULL left key never matches and the
@@ -3191,15 +3201,16 @@ fn compact_payload_names(
     }
 }
 
-/// Give same-named wide payloads distinct physical columns by side, keeping
-/// the first occurrence under its select name.  The mapping still resolves
-/// each projection field by its source side and column.
-fn uniquify_wide_output_names(
+/// Give wide payloads distinct physical columns, keeping the first available
+/// select name.  `reserved` names (join keys and separately carried keys) are
+/// already taken, so a payload whose name collides with one is renamed by
+/// side.  The mapping still resolves each projection field by its source side
+/// and column.
+pub(crate) fn uniquify_wide_output_names(
     output_columns: &mut [JoinOutputColumn],
     reserved: &[String],
 ) {
-    let reserved_names: HashSet<&str> = reserved.iter().map(String::as_str).collect();
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: HashSet<String> = reserved.iter().cloned().collect();
     for column in output_columns.iter_mut() {
         if used.insert(column.name.clone()) {
             continue;
@@ -3211,7 +3222,7 @@ fn uniquify_wide_output_names(
         let base = format!("__ivm_{side}_{}", column.name);
         let mut candidate = base.clone();
         let mut suffix = 1;
-        while used.contains(&candidate) || reserved_names.contains(candidate.as_str()) {
+        while used.contains(&candidate) {
             candidate = format!("{base}_{suffix}");
             suffix += 1;
         }
@@ -3220,12 +3231,12 @@ fn uniquify_wide_output_names(
     }
 }
 
-/// The wide output names must be unique and must not shadow the join keys.
-fn check_wide_output_names(
+/// The wide output names must be unique and must not shadow reserved names.
+pub(crate) fn check_wide_output_names(
     output_columns: &[JoinOutputColumn],
-    join_keys: &[String],
+    reserved: &[String],
 ) -> Result<()> {
-    let mut names = join_keys.to_vec();
+    let mut names = reserved.to_vec();
     for column in output_columns {
         if names.contains(&column.name) {
             return Err(unsupported(format!(
@@ -4139,6 +4150,49 @@ mod tests {
             panic!("expected a lookup join spec");
         };
         assert!(output_columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wide_lookup_reserves_carried_left_keys() {
+        // The left primary key `k` is carried outside the payload columns, so
+        // a right payload named `k` must be renamed even without an alias.
+        let left = source_table("a");
+        let mut right = source_table("b");
+        right.schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("bg", DataType::Utf8, false),
+            Field::new("w", DataType::Int64, false),
+        ]));
+        right.primary_keys = vec!["bg".to_string()];
+        let analyzed = analyze_multi(
+            "select a.k, a.v, b.k, b.w from a left join b on a.g = b.bg",
+            vec![left, right],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(
+            output_columns,
+            vec![
+                JoinOutputColumn {
+                    side: JoinSide::Left,
+                    column: "v".to_string(),
+                    name: "v".to_string(),
+                },
+                JoinOutputColumn {
+                    side: JoinSide::Right,
+                    column: "k".to_string(),
+                    name: "__ivm_right_k".to_string(),
+                },
+                JoinOutputColumn {
+                    side: JoinSide::Right,
+                    column: "w".to_string(),
+                    name: "w".to_string(),
+                },
+            ]
+        );
     }
 
     #[tokio::test]

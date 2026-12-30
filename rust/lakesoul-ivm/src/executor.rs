@@ -73,8 +73,9 @@ use crate::runtime::{
     wide_outer_join_view_schema_with_keys, window_columns_mv_schema_for_with_payload,
 };
 use crate::sql::{
-    AnalyzeRequest, DerivedSource, UnsupportedShape, analyze_select, definition_hash,
-    peel, plan_label,
+    AnalyzeRequest, DerivedSource, UnsupportedShape, analyze_select,
+    check_wide_output_names, definition_hash, peel, plan_label,
+    uniquify_wide_output_names,
 };
 use crate::table::{
     IvmTable, IvmTableOptions, create_ivm_table, internal_file_format,
@@ -422,7 +423,28 @@ fn plan_key(plan: &LogicalPlan) -> String {
 /// the compact shape is widened to one named output column per payload.  A
 /// payload the select list renamed keeps that name (the analyzer recorded it
 /// in `payload_names`), because the consuming plan references it.
-fn widen_derived_join(spec: &mut ViewSpec) {
+fn widen_derived_join(
+    spec: &mut ViewSpec,
+    tables: &HashMap<String, IvmTable>,
+) -> Result<()> {
+    let mut reserved = match spec {
+        ViewSpec::Join { join_keys, .. }
+        | ViewSpec::LookupJoin { join_keys, .. }
+        | ViewSpec::LeftJoin { join_keys, .. }
+        | ViewSpec::FullJoin { join_keys, .. } => join_keys.clone(),
+        ViewSpec::CrossJoin { .. } => Vec::new(),
+        _ => return Ok(()),
+    };
+    if let ViewSpec::LookupJoin { left_table_id, .. } = spec {
+        // The lookup layout carries the left primary keys outside the payload
+        // columns, under their source names.
+        reserved.extend(
+            find_table(tables, left_table_id)?
+                .primary_keys
+                .iter()
+                .cloned(),
+        );
+    }
     let (output_columns, left_value, right_value, payload_names) = match spec {
         ViewSpec::Join {
             output_columns,
@@ -459,10 +481,10 @@ fn widen_derived_join(spec: &mut ViewSpec) {
             payload_names,
             ..
         } => (output_columns, left_value, right_value, payload_names),
-        _ => return,
+        _ => return Ok(()),
     };
     if !output_columns.is_empty() {
-        return;
+        return Ok(());
     }
     let names = if payload_names.len() == 2 {
         (payload_names[0].clone(), payload_names[1].clone())
@@ -481,6 +503,9 @@ fn widen_derived_join(spec: &mut ViewSpec) {
             name: names.1,
         },
     ];
+    uniquify_wide_output_names(output_columns, &reserved);
+    check_wide_output_names(output_columns, &reserved)?;
+    Ok(())
 }
 
 /// Whether a table's primary key is exactly the lookup key set.
@@ -3797,7 +3822,7 @@ impl IvmSqlExecutor {
         // A compact join names its payloads left_value / right_value; the
         // derived view widens them to the subplan's column names so the
         // rewritten plan resolves its columns.
-        widen_derived_join(&mut spec);
+        widen_derived_join(&mut spec, tables)?;
         let mut adopt_state_from = None;
         if let Some(fused) = self
             .fuse_multi_lookup(&spec, tables, deferred, caches)
