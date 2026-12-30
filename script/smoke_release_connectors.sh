@@ -69,9 +69,10 @@ SQL
         curl --fail --location --retry 3 \
             --output "$work_dir/presto.tgz" \
             "https://maven-central-asia.storage-download.googleapis.com/maven2/com/facebook/presto/presto-server/0.296/presto-server-0.296.tar.gz"
+        # Presto 0.294+ publishes executable jars on GitHub Releases instead of Maven Central.
         curl --fail --location --retry 3 \
             --output "$work_dir/presto-cli" \
-            "https://maven-central-asia.storage-download.googleapis.com/maven2/com/facebook/presto/presto-cli/0.296/presto-cli-0.296-executable.jar"
+            "https://github.com/prestodb/presto/releases/download/0.296/presto-cli-0.296-executable.jar"
         chmod +x "$work_dir/presto-cli"
         tar -C "$work_dir" -xzf "$work_dir/presto.tgz"
         presto_home="$work_dir/presto-server-0.296"
