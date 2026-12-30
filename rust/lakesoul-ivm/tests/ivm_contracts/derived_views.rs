@@ -7267,6 +7267,172 @@ async fn compact_join_aliases_map_to_compact_state_columns() {
 }
 
 #[test_log::test(tokio::test)]
+async fn r4c_residual() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    for (variant, left_alias, right_alias) in
+        [("plain", "", ""), ("aliased", " AS lval", " AS sum_v")]
+    {
+        let a_name = format!("ivm_or2_a_{suffix}_{variant}");
+        let b_name = format!("ivm_or2_b_{suffix}_{variant}");
+        let mv_name = format!("ivm_or2_mv_{suffix}_{variant}");
+        let a = create_source(&runtime, &dir, &a_name).await;
+        let b_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("bg", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, true),
+            Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+        ]));
+        let b = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    b_name,
+                    table_path(&dir, &format!("or2_b_{variant}")),
+                    b_schema.clone(),
+                )
+                .with_primary_keys(vec!["k".to_string()])
+                .with_cdc_column(CHANGE_COLUMN),
+            )
+            .await
+            .unwrap();
+        let b_batch = |rows: &[(i64, &str, i64, &str)]| {
+            RecordBatch::try_new(
+                b_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.1))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.2))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.3))),
+                ],
+            )
+            .unwrap()
+        };
+        let mv_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("lval", DataType::Int64, true),
+            Field::new("sum_v", DataType::Int64, true),
+            Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+            Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+        ]));
+        let mv = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    mv_name,
+                    table_path(&dir, &format!("or2_mv_{variant}")),
+                    mv_schema,
+                )
+                .with_primary_keys(vec!["k".to_string()])
+                .with_allow_fallback(false),
+            )
+            .await
+            .unwrap();
+        let statement = format!(
+            "INSERT INTO {} SELECT a.k,a.v{left_alias},b.v{right_alias} FROM {} a JOIN {} b \
+             ON a.k=b.k AND a.v+b.v>70",
+            mv.table_name, a.table_name, b.table_name
+        );
+        let mv_rows = || async {
+            read_triples_i64(
+                runtime,
+                &[&mv],
+                &format!("select k,lval,sum_v from {} order by k", mv.table_name),
+            )
+            .await
+        };
+        let fresh_rows = || async {
+            read_triples_i64(
+                runtime,
+                &[&a, &b],
+                &format!(
+                    "select a.k,a.v,b.v from {} a JOIN {} b ON a.k=b.k \
+                     AND a.v+b.v>70 WHERE a.{CHANGE_COLUMN} <> 'delete' \
+                     AND b.{CHANGE_COLUMN} <> 'delete'",
+                    a.table_name, b.table_name
+                ),
+            )
+            .await
+        };
+        a.append_batch(
+            runtime.client(),
+            source_batch(&[
+                (1, "x", 10, "insert"),
+                (2, "z", 20, "insert"),
+                (3, "z", 30, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+        b.append_batch(
+            runtime.client(),
+            b_batch(&[
+                (1, "y", 50, "insert"),
+                (2, "y", 60, "insert"),
+                (3, "q", 70, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "bootstrap", "{variant}");
+        assert_eq!(mv_rows().await, vec![(2, 20, 60), (3, 30, 70)], "{variant}");
+        assert_eq!(mv_rows().await, fresh_rows().await, "{variant}");
+
+        // Lower a.v below the threshold, crossing it downwards.
+        a.append_batch(runtime.client(), source_batch(&[(2, "z", 5, "insert")]))
+            .await
+            .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "incremental", "{variant}");
+        assert_eq!(mv_rows().await, vec![(3, 30, 70)], "{variant}");
+        assert_eq!(mv_rows().await, fresh_rows().await, "{variant}");
+
+        // Lower b.v as well, leaving no matching row.
+        b.append_batch(runtime.client(), b_batch(&[(3, "q", 15, "insert")]))
+            .await
+            .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "incremental", "{variant}");
+        assert_eq!(mv_rows().await, Vec::new(), "{variant}");
+        assert_eq!(mv_rows().await, fresh_rows().await, "{variant}");
+
+        // New rows enter above the threshold.
+        a.append_batch(
+            runtime.client(),
+            source_batch(&[(2, "z", 20, "insert"), (4, "z", 40, "insert")]),
+        )
+        .await
+        .unwrap();
+        b.append_batch(
+            runtime.client(),
+            b_batch(&[(3, "q", 70, "insert"), (4, "q", 50, "insert")]),
+        )
+        .await
+        .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "incremental", "{variant}");
+        assert_eq!(
+            mv_rows().await,
+            vec![(2, 20, 60), (3, 30, 70), (4, 40, 50)],
+            "{variant}"
+        );
+        assert_eq!(mv_rows().await, fresh_rows().await, "{variant}");
+
+        // Deleting a right row crosses the threshold downwards again.
+        b.append_batch(runtime.client(), b_batch(&[(4, "q", 50, "delete")]))
+            .await
+            .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "incremental", "{variant}");
+        assert_eq!(mv_rows().await, vec![(2, 20, 60), (3, 30, 70)], "{variant}");
+        assert_eq!(mv_rows().await, fresh_rows().await, "{variant}");
+    }
+}
+
+#[test_log::test(tokio::test)]
 async fn inner_to_semi_left_payload_sharing_right_key_name() {
     let runtime = IvmRuntime::from_env().await.unwrap();
     runtime.init_schema().await.unwrap();
