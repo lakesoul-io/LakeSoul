@@ -8016,6 +8016,420 @@ async fn r4b_derived_lookup_same_carried_key() {
 }
 
 #[test_log::test(tokio::test)]
+async fn r4c_cross_join_same_named_payloads() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = create_source(&runtime, &dir, &format!("ivm_or2_a_{suffix}")).await;
+    let b_schema = Arc::new(Schema::new(vec![
+        Field::new("bk", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let b = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_or2_b_{suffix}"),
+                table_path(&dir, "or2_b"),
+                b_schema.clone(),
+            )
+            .with_primary_keys(vec!["bk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let b_batch = |rows: &[(i64, i64, &str)]| {
+        RecordBatch::try_new(
+            b_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+            ],
+        )
+        .unwrap()
+    };
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+        Field::new("n", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_or2_mv_{suffix}"),
+                table_path(&dir, "or2_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT 1 AS k,SUM(a.v + b.v) AS s,COUNT(*) AS n FROM {} a CROSS JOIN {} b",
+        mv.table_name, a.table_name, b.table_name
+    );
+    let rows = || async {
+        read_triples_i64(
+            runtime,
+            &[&mv],
+            &format!("select k,s,n from {} order by k", mv.table_name),
+        )
+        .await
+    };
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[
+            (1, "x", 10, "insert"),
+            (2, "z", 20, "insert"),
+            (3, "z", 30, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    b.append_batch(
+        runtime.client(),
+        b_batch(&[(1, 50, "insert"), (2, 60, "insert"), (3, 70, "insert")]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(rows().await, vec![(1, 720, 9)]);
+
+    b.append_batch(runtime.client(), b_batch(&[(2, 100, "update")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(rows().await, vec![(1, 840, 9)]);
+}
+
+#[test_log::test(tokio::test)]
+async fn r4c_having_avoids_incompatible_join_reuse() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    for (variant, join_kind) in [("full", "FULL JOIN"), ("inner", "JOIN")] {
+        let a =
+            create_source(runtime, &dir, &format!("ivm_or2_a_{suffix}_{variant}")).await;
+        let b_schema = Arc::new(Schema::new(vec![
+            Field::new("bk", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+        ]));
+        let b = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_or2_b_{suffix}_{variant}"),
+                    table_path(&dir, &format!("or2_b_{variant}")),
+                    b_schema.clone(),
+                )
+                .with_primary_keys(vec!["bk".to_string()])
+                .with_cdc_column(CHANGE_COLUMN),
+            )
+            .await
+            .unwrap();
+        let b_batch = |rows: &[(i64, i64, &str)]| {
+            RecordBatch::try_new(
+                b_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+                ],
+            )
+            .unwrap()
+        };
+        let mv_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+            Field::new("n", DataType::Int64, true),
+            Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+            Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+        ]));
+        let mv = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_or2_mv_{suffix}_{variant}"),
+                    table_path(&dir, &format!("or2_mv_{variant}")),
+                    mv_schema,
+                )
+                .with_primary_keys(vec!["k".to_string()])
+                .with_allow_fallback(false),
+            )
+            .await
+            .unwrap();
+        let statement = format!(
+            "INSERT INTO {} SELECT a.k,SUM(a.v + b.v) AS s,COUNT(*) AS n \
+             FROM {} a {join_kind} {} b ON a.k=b.bk GROUP BY a.k \
+             HAVING SUM(a.v + b.v) > (\
+               SELECT SUM(y.v) * 0.5 FROM {} x {join_kind} {} y ON x.k=y.bk\
+             )",
+            mv.table_name, a.table_name, b.table_name, a.table_name, b.table_name
+        );
+        let rows = || async {
+            read_triples_i64(
+                runtime,
+                &[&mv],
+                &format!("select k,s,n from {} order by k", mv.table_name),
+            )
+            .await
+        };
+        a.append_batch(
+            runtime.client(),
+            source_batch(&[
+                (1, "x", 10, "insert"),
+                (2, "z", 20, "insert"),
+                (3, "z", 30, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+        b.append_batch(
+            runtime.client(),
+            b_batch(&[(1, 50, "insert"), (2, 60, "insert"), (3, 70, "insert")]),
+        )
+        .await
+        .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "bootstrap", "{variant}");
+        assert_eq!(rows().await, vec![(3, 100, 1)], "{variant}");
+
+        b.append_batch(runtime.client(), b_batch(&[(2, 100, "update")]))
+            .await
+            .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "incremental", "{variant}");
+        assert_eq!(rows().await, vec![(2, 120, 1)], "{variant}");
+    }
+}
+
+#[test_log::test(tokio::test)]
+async fn r4b_derived_lookup_drops_sole_carried_key_payload() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let a = create_source(&runtime, &dir, &format!("ivm_or2_a_{suffix}")).await;
+    let b_schema = Arc::new(Schema::new(vec![
+        Field::new("bk", DataType::Int64, false),
+        Field::new("w", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let b = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_or2_b_{suffix}"),
+                table_path(&dir, "or2_b"),
+                b_schema.clone(),
+            )
+            .with_primary_keys(vec!["bk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let b_batch = |rows: &[(i64, i64, &str)]| {
+        RecordBatch::try_new(
+            b_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+            ],
+        )
+        .unwrap()
+    };
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("s", DataType::Int64, true),
+        Field::new("n", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_or2_mv_{suffix}"),
+                table_path(&dir, "or2_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["k".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT a.k,SUM(b.w) AS s,COUNT(*) AS n FROM {} a LEFT JOIN {} b ON a.v=b.bk GROUP BY a.k",
+        mv.table_name, a.table_name, b.table_name
+    );
+    let rows = || async {
+        read_triples_i64(
+            runtime,
+            &[&mv],
+            &format!("select k,s,n from {} order by k", mv.table_name),
+        )
+        .await
+    };
+    a.append_batch(
+        runtime.client(),
+        source_batch(&[
+            (1, "x", 10, "insert"),
+            (2, "z", 20, "insert"),
+            (3, "z", 30, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    b.append_batch(
+        runtime.client(),
+        b_batch(&[
+            (10, 100, "insert"),
+            (20, 200, "insert"),
+            (30, 300, "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(rows().await, vec![(1, 100, 1), (2, 200, 1), (3, 300, 1)]);
+    let step = runtime
+        .open_table(&format!("{}__ivm_step0", mv.table_name), &mv.namespace)
+        .await
+        .unwrap();
+    let names: Vec<&str> = step
+        .schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    assert!(names.contains(&"k"), "{names:?}");
+    assert!(
+        !names.contains(&"__ivm_left_k"),
+        "the carried primary key must not be stored twice: {names:?}"
+    );
+
+    b.append_batch(runtime.client(), b_batch(&[(20, 250, "update")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(rows().await, vec![(1, 100, 1), (2, 250, 1), (3, 300, 1)]);
+}
+
+#[test_log::test(tokio::test)]
+async fn r4c_pair_filter_rebinds_after_widening() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    for (variant, right_value) in [("same", "v"), ("renamed", "w")] {
+        let a =
+            create_source(runtime, &dir, &format!("ivm_or2_a_{suffix}_{variant}")).await;
+        let b_schema = Arc::new(Schema::new(vec![
+            Field::new("bk", DataType::Int64, false),
+            Field::new(right_value, DataType::Int64, false),
+            Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+        ]));
+        let b = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_or2_b_{suffix}_{variant}"),
+                    table_path(&dir, &format!("or2_b_{variant}")),
+                    b_schema.clone(),
+                )
+                .with_primary_keys(vec!["bk".to_string()])
+                .with_cdc_column(CHANGE_COLUMN),
+            )
+            .await
+            .unwrap();
+        let b_batch = |rows: &[(i64, i64, &str)]| {
+            RecordBatch::try_new(
+                b_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.1))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+                ],
+            )
+            .unwrap()
+        };
+        let mv_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+            Field::new("n", DataType::Int64, true),
+            Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+            Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+        ]));
+        let mv = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_or2_mv_{suffix}_{variant}"),
+                    table_path(&dir, &format!("or2_mv_{variant}")),
+                    mv_schema,
+                )
+                .with_primary_keys(vec!["k".to_string()])
+                .with_allow_fallback(false),
+            )
+            .await
+            .unwrap();
+        let statement = format!(
+            "INSERT INTO {} SELECT 1 AS k,SUM(a.v + b.{right_value}) AS s,COUNT(*) AS n \
+             FROM {} a JOIN {} b ON a.k=b.bk AND a.v < b.{right_value}",
+            mv.table_name, a.table_name, b.table_name
+        );
+        let rows = || async {
+            read_triples_i64(
+                runtime,
+                &[&mv],
+                &format!("select k,s,n from {} order by k", mv.table_name),
+            )
+            .await
+        };
+        a.append_batch(
+            runtime.client(),
+            source_batch(&[
+                (1, "x", 10, "insert"),
+                (2, "z", 20, "insert"),
+                (3, "z", 30, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+        b.append_batch(
+            runtime.client(),
+            b_batch(&[(1, 50, "insert"), (2, 60, "insert"), (3, 70, "insert")]),
+        )
+        .await
+        .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "bootstrap", "{variant}");
+        assert_eq!(rows().await, vec![(1, 240, 3)], "{variant}");
+
+        b.append_batch(runtime.client(), b_batch(&[(2, 5, "update")]))
+            .await
+            .unwrap();
+        let execution = executor.execute(&statement).await.unwrap();
+        assert_eq!(execution.action.label(), "incremental", "{variant}");
+        assert_eq!(rows().await, vec![(1, 160, 2)], "{variant}");
+    }
+}
+
+#[test_log::test(tokio::test)]
 async fn inner_to_semi_left_payload_sharing_right_key_name() {
     let runtime = IvmRuntime::from_env().await.unwrap();
     runtime.init_schema().await.unwrap();

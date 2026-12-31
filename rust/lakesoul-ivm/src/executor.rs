@@ -74,7 +74,7 @@ use crate::runtime::{
 };
 use crate::sql::{
     AnalyzeRequest, DerivedSource, UnsupportedShape, analyze_select,
-    check_wide_output_names, definition_hash, peel, plan_label,
+    bind_compact_pair_filter, check_wide_output_names, definition_hash, peel, plan_label,
     uniquify_wide_output_names,
 };
 use crate::table::{
@@ -129,6 +129,10 @@ struct CachedDerived {
     table: IvmTable,
     view_id: String,
     mapping: Vec<(String, String)>,
+    /// The materialized step's spec when cached under a spec key, so reuse
+    /// can check that its side/column bindings resolve fields to the same
+    /// physical columns instead of capturing another side's same-named one.
+    spec: Option<ViewSpec>,
 }
 
 /// The identity of a multi-aggregate shape that several derived steps can
@@ -505,6 +509,27 @@ fn widen_derived_join(
     ];
     uniquify_wide_output_names(output_columns, &reserved);
     check_wide_output_names(output_columns, &reserved)?;
+    match spec {
+        ViewSpec::Join {
+            output_columns,
+            pair_filter,
+            ..
+        }
+        | ViewSpec::CrossJoin {
+            output_columns,
+            pair_filter,
+            ..
+        } => {
+            if let Some(filter) = pair_filter.as_mut() {
+                *filter = bind_compact_pair_filter(
+                    filter,
+                    &output_columns[0],
+                    &output_columns[1],
+                );
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -1404,7 +1429,7 @@ fn join_output_mapping_fields(
                         // under their source column names.
                         Some(field.source.clone())
                     } else {
-                        Some(field.output.clone())
+                        None
                     }
                 }
             }
@@ -1429,10 +1454,7 @@ fn join_output_mapping_fields(
                 } else if output_columns.is_empty() {
                     Some("right_value".to_string())
                 } else {
-                    Some(
-                        find_output(JoinSide::Right, &field.source, &field.output)
-                            .unwrap_or_else(|| field.output.clone()),
-                    )
+                    find_output(JoinSide::Right, &field.source, &field.output)
                 }
             }
             None => {
@@ -1988,6 +2010,19 @@ fn derived_output_mapping(
             left_value,
             lookup,
             false,
+            subplan,
+        )?;
+        return Ok(DerivedOutputMapping::from_fields(fields));
+    }
+    if let ViewSpec::CrossJoin { output_columns, .. } = spec {
+        let fields = join_output_mapping_fields(
+            &[],
+            &[],
+            &JoinKeyExprs::default(),
+            output_columns,
+            "",
+            false,
+            true,
             subplan,
         )?;
         return Ok(DerivedOutputMapping::from_fields(fields));
@@ -3723,6 +3758,7 @@ impl IvmSqlExecutor {
                                     table: table.clone(),
                                     view_id: view_id.clone(),
                                     mapping: mapping.clone(),
+                                    spec: None,
                                 },
                             );
                             (table, view_id, mapping, true)
@@ -3849,15 +3885,31 @@ impl IvmSqlExecutor {
                 .and_then(|key| caches.derived.get(key).cloned())
         });
         if let Some(step) = cached {
-            let mapping = derived_output_mapping(&spec, subplan, tables)?.rename;
-            if mapping
-                .iter()
-                .all(|(_, column)| step.table.schema.field_with_name(column).is_ok())
+            let mapping = derived_output_mapping(&spec, subplan, tables)?;
+            // Structural reuse is only safe when the cached step's side and
+            // source bindings resolve every field to the same physical column
+            // this spec expects.  Otherwise a right payload could bind to a
+            // same-named column from the cached step's left side.
+            let compatible = match step.spec.as_ref() {
+                Some(step_spec) => {
+                    let cached_mapping =
+                        derived_output_mapping(step_spec, subplan, tables)?;
+                    cached_mapping.positional == mapping.positional
+                        && cached_mapping.rename == mapping.rename
+                }
+                None => true,
+            };
+            if compatible
+                && mapping
+                    .rename
+                    .iter()
+                    .all(|(_, column)| step.table.schema.field_with_name(column).is_ok())
             {
-                return Ok((step.table, step.view_id, mapping));
+                return Ok((step.table, step.view_id, mapping.rename));
             }
-            // The cached step does not expose this context's columns;
-            // fall through and materialize a dedicated one.
+            // The cached step does not expose these columns with compatible
+            // side/column bindings; fall through and materialize a dedicated
+            // one.
         }
         // The materialized columns must cover every subplan output field
         // (the replacement projection renames them back).
@@ -4017,6 +4069,7 @@ impl IvmSqlExecutor {
                 table: table.clone(),
                 view_id: view_id.clone(),
                 mapping: mapping.clone(),
+                spec: Some(spec.clone()),
             },
         );
         if let Some(key) = &dedup_key {
@@ -4024,6 +4077,7 @@ impl IvmSqlExecutor {
                 table: table.clone(),
                 view_id: view_id.clone(),
                 mapping: mapping.clone(),
+                spec: Some(spec.clone()),
             });
         }
         Ok((table, view_id, mapping))

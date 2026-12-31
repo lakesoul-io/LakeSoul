@@ -2125,6 +2125,17 @@ fn analyze_external_join(
     reserved.extend(left.primary_keys.iter().cloned());
     uniquify_wide_output_names(&mut payloads.output_columns, &reserved);
     check_wide_output_names(&payloads.output_columns, &reserved)?;
+    if let Some(column) = payloads
+        .output_columns
+        .iter()
+        .find(|column| column.name.starts_with("__ivm_"))
+    {
+        return Err(external_shape_error(format!(
+            "external join payload {} was renamed to {} because it collides with a \
+             carried key; add a distinct SQL alias",
+            column.column, column.name
+        )));
+    }
     let right_keys = if join_keys == right_keys {
         Vec::new()
     } else {
@@ -2514,6 +2525,44 @@ fn render_pair_conditions(
         parts.push(format!("left_value {} right_value", compare_op_sql(op),));
     }
     Ok(Some(parts.join(" AND ")))
+}
+
+/// Rebind a compact pair filter's `left_value` / `right_value` identifiers
+/// to the wide frame aliases after a derived step widens its payloads.
+pub(crate) fn bind_compact_pair_filter(
+    filter: &str,
+    left: &JoinOutputColumn,
+    right: &JoinOutputColumn,
+) -> String {
+    let left_alias = wide_pair_alias(left);
+    let right_alias = wide_pair_alias(right);
+    let mut out =
+        String::with_capacity(filter.len() + left_alias.len() + right_alias.len());
+    let mut index = 0;
+    while index < filter.len() {
+        let ch = filter[index..].chars().next().expect("index in bounds");
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = index;
+            index += ch.len_utf8();
+            while index < filter.len() {
+                let next = filter[index..].chars().next().expect("index in bounds");
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    index += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            match &filter[start..index] {
+                "left_value" => out.push_str(&left_alias),
+                "right_value" => out.push_str(&right_alias),
+                ident => out.push_str(ident),
+            }
+            continue;
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 /// Render non-equality pair conditions over a wide join's output columns,
@@ -2934,13 +2983,12 @@ struct JoinPayloads {
 }
 
 impl JoinPayloads {
-    /// Drop the left payloads the layout carries by itself (a lookup join
-    /// materializes the left primary keys), so a statement that selects them
-    /// stays compact. The drop keeps at least one left payload.
+    /// Drop the left payloads the layout carries by itself (a lookup or
+    /// external join materializes the left primary keys), so a statement that
+    /// selects them does not widen or duplicate them.  A sole carried key is
+    /// kept only when there is no other payload left to keep the output
+    /// non-empty.
     fn drop_carried_left(&mut self, carried: &[String]) {
-        if self.left_count < 2 {
-            return;
-        }
         let dropped = self
             .output_columns
             .iter()
@@ -2948,7 +2996,7 @@ impl JoinPayloads {
                 column.side == JoinSide::Left && carried.contains(&column.column)
             })
             .count();
-        if dropped == 0 {
+        if dropped == 0 || (dropped == self.left_count && self.right_count == 0) {
             return;
         }
         self.output_columns.retain(|column| {
@@ -4150,6 +4198,53 @@ mod tests {
             panic!("expected a lookup join spec");
         };
         assert!(output_columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wide_external_join_collision_reports_alias_diagnostic() {
+        for unique_keys in [Vec::new(), vec!["g".to_string()]] {
+            let left = source_table("f");
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, false),
+                Field::new("g", DataType::Utf8, false),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let external = crate::external::ExternalSourceSpec {
+                database: "default".to_string(),
+                name: "d".to_string(),
+                schema,
+                unique_keys: unique_keys.clone(),
+                kind: "test".to_string(),
+                fingerprint: "test".to_string(),
+            };
+            let right = external.ivm_table();
+            let ctx = SessionContext::new();
+            let left_mem = MemTable::try_new(left.schema.clone(), vec![vec![]]).unwrap();
+            let right_mem =
+                MemTable::try_new(right.schema.clone(), vec![vec![]]).unwrap();
+            ctx.register_table("f", Arc::new(left_mem)).unwrap();
+            ctx.register_table("d", Arc::new(right_mem)).unwrap();
+            let plan = ctx
+                .sql("select f.v, d.k from f left join d on f.g = d.g")
+                .await
+                .unwrap()
+                .logical_plan()
+                .clone();
+            let plan = crate::sql::normalize_quantified_comparisons(&plan).unwrap();
+            let plan = crate::sql::restore_set_operation_joins(&plan).unwrap();
+            let optimized = ctx.state().optimize(&plan).unwrap();
+            let tables =
+                HashMap::from([("f".to_string(), left), ("d".to_string(), right)]);
+            let mut request = request();
+            request
+                .external_sources
+                .insert(external.table_id(), external);
+            let error = analyze_select(&optimized, &tables, &request).unwrap_err();
+            assert!(
+                error.to_string().contains("add a distinct SQL alias"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]
