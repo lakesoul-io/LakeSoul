@@ -80,12 +80,19 @@ struct LookupSourceCache {
 }
 
 impl LookupSourceCache {
-    fn reset_if_generation_changed(&mut self, generation: u64) {
-        if self.generation != generation {
+    /// Advance the cache to `generation` when it is newer, dropping entries
+    /// from older configurations.  A stale generation is rejected without
+    /// touching the cache so an in-flight lookup cannot roll it back.
+    fn sync_generation(&mut self, generation: u64) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        if generation > self.generation {
             self.entries.clear();
             self.order.clear();
             self.generation = generation;
         }
+        true
     }
 
     fn get(
@@ -111,7 +118,9 @@ impl LookupSourceCache {
         generation: u64,
         eviction_epoch: u64,
     ) -> bool {
-        self.reset_if_generation_changed(generation);
+        if !self.sync_generation(generation) {
+            return false;
+        }
         let index_cache = lakesoul_vector::index_disk::global();
         if !index_cache.paths_resident_since(
             lakesoul_vector::index_disk::PK_NAMESPACE,
@@ -1964,8 +1973,9 @@ impl IvmTable {
             let mut cache = lookup_source_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.reset_if_generation_changed(generation);
-            if let Some((template, config)) = cache.get(&cache_key) {
+            if cache.sync_generation(generation)
+                && let Some((template, config)) = cache.get(&cache_key)
+            {
                 return Ok(Some((
                     template.instantiate(Arc::clone(&memory_pool)),
                     config,
@@ -3618,6 +3628,118 @@ mod lookup_source_cache_tests {
             .expect("replacement lookup source is usable");
         drop(source);
         assert!(lakesoul_vector::index_disk::global().is_resident(&path_a));
+        crate::config::install(crate::config::IvmRuntimeConfig::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lookup_template_cache_rejects_stale_generation_without_rollback() {
+        let _guard = CACHE_TEST_LOCK.lock().await;
+        enable_cache_env();
+        crate::config::install(crate::config::IvmRuntimeConfig::default());
+        let old_generation = crate::config::generation();
+        let dir = tempfile::tempdir().unwrap();
+        let table = test_table(dir.path());
+        let batch = RecordBatch::try_new(
+            table.schema.clone(),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])) as _,
+                Arc::new(arrow::array::Int64Array::from(vec![10, 20, 30])) as _,
+            ],
+        )
+        .unwrap();
+        let files = table.write_batch(batch).await.unwrap();
+        assert_eq!(files.len(), 1);
+        let group = PartitionFiles {
+            partition_desc: files[0].partition_desc.clone(),
+            files: files.iter().map(|file| file.path.clone()).collect(),
+            total_bytes: 0,
+        };
+        let columns = vec!["id".to_string()];
+        let types = vec![DataType::Int64];
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let _ = table
+            .open_lookup_source(&group, &columns, &types, Arc::clone(&pool))
+            .await
+            .unwrap()
+            .expect("lookup source opens");
+        let (old_key, old_template, old_config, old_paths, old_epoch) = {
+            let cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (key, cached) = cache
+                .entries
+                .iter()
+                .find(|(key, _)| key.contains(&table.table_id))
+                .expect("old template is cached");
+            (
+                key.clone(),
+                Arc::clone(&cached.template),
+                cached.config.clone(),
+                cached.index_paths.clone(),
+                lakesoul_vector::index_disk::global()
+                    .eviction_epoch(lakesoul_vector::index_disk::PK_NAMESPACE),
+            )
+        };
+
+        // Replacing the config advances the cache to a newer generation and
+        // installs a fresh template for the same lookup.
+        crate::config::install(config_with_endpoint("http://marker-b"));
+        let new_generation = crate::config::generation();
+        assert!(new_generation > old_generation);
+        let _ = table
+            .open_lookup_source(&group, &columns, &types, Arc::clone(&pool))
+            .await
+            .unwrap()
+            .expect("lookup source reopens under the new config");
+        let new_key = {
+            let cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(cache.generation, new_generation);
+            let key = cache
+                .entries
+                .keys()
+                .find(|key| key.contains(&table.table_id))
+                .expect("new template is cached")
+                .clone();
+            assert_ne!(key, old_key);
+            key
+        };
+
+        // A stale lookup/admission must neither clear the newer generation's
+        // entries nor move the cache generation backwards.
+        {
+            let mut cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(!cache.sync_generation(old_generation));
+            assert_eq!(cache.generation, new_generation);
+            assert!(cache.entries.contains_key(&new_key));
+        }
+        let admitted = {
+            let mut cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.admit(
+                old_key,
+                old_template,
+                old_config,
+                old_paths,
+                old_generation,
+                old_epoch,
+            )
+        };
+        assert!(
+            !admitted,
+            "a builder from an older generation must be rejected"
+        );
+        {
+            let cache = lookup_source_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(cache.generation, new_generation);
+            assert!(cache.entries.contains_key(&new_key));
+        }
         crate::config::install(crate::config::IvmRuntimeConfig::default());
     }
 }
