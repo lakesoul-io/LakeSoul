@@ -19,15 +19,14 @@ mod outer_aggregate;
 
 pub use outer_aggregate::OuterReferenceAggregates;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
     CteAsMaterialized, DataType as SqlDataType, Expr, Function, FunctionArg,
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident,
-    LimitClause, ObjectName, ObjectNamePart, Query, Select, SetExpr, Statement,
-    TableAliasColumnDef, TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor,
-    VisitorMut,
+    LimitClause, ObjectName, Query, Select, SetExpr, Statement, TableAliasColumnDef,
+    TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
 };
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
@@ -489,6 +488,9 @@ impl VisitorMut for SettingsTableVisitor {
 /// Marking those CTEs as `MATERIALIZED` restores single evaluation; DataFusion
 /// spills the buffered result when it exceeds the memory budget.
 ///
+/// Every `WITH` clause in the statement is considered. References are counted
+/// against the innermost visible CTE with the same canonical identifier, so
+/// quoted identifier case and nested name shadowing follow PostgreSQL rules.
 /// Explicit `MATERIALIZED` / `NOT MATERIALIZED`, recursive `WITH`, and queries
 /// that do not parse are left alone.
 pub fn rewrite_multi_use_ctes(sql: &str) -> Option<String> {
@@ -502,75 +504,187 @@ pub fn rewrite_multi_use_ctes(sql: &str) -> Option<String> {
     if statements.len() != 1 {
         return None;
     }
-    let query = match &mut statements[0] {
-        Statement::Query(query) => query,
-        Statement::Insert(insert) => insert.source.as_deref_mut()?,
-        _ => return None,
-    };
-    let with = query.with.as_ref()?;
-    if with.recursive {
-        return None;
-    }
-    let candidates: HashSet<String> = with
-        .cte_tables
-        .iter()
-        .filter(|cte| {
-            cte.materialized.is_none()
-                && cte.alias.name.quote_style.is_none()
-                && cte_body_is_expensive(&cte.query)
-        })
-        .map(|cte| cte.alias.name.value.to_ascii_lowercase())
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    {
-        let mut counter = CteReferenceCounter {
-            candidates: &candidates,
-            counts: &mut counts,
+    let selected = {
+        let query = match &statements[0] {
+            Statement::Query(query) => query.as_ref(),
+            Statement::Insert(insert) => insert.source.as_deref()?,
+            _ => return None,
         };
-        let _ = Visit::visit(&*query, &mut counter);
-    }
-    let selected: HashSet<String> = counts
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(name, _)| name)
-        .collect();
-    if selected.is_empty() {
-        return None;
-    }
-    let mut changed = false;
-    if let Some(with) = &mut query.with {
-        for cte in &mut with.cte_tables {
-            if cte.materialized.is_none()
-                && cte.alias.name.quote_style.is_none()
-                && selected.contains(&cte.alias.name.value.to_ascii_lowercase())
-            {
-                cte.materialized = Some(CteAsMaterialized::Materialized);
-                changed = true;
-            }
+        if query.with.as_ref().is_some_and(|with| with.recursive) {
+            return None;
         }
+        let mut counter = CteReferenceCounter::default();
+        let _ = Visit::visit(query, &mut counter);
+        let selected: HashSet<usize> = counter
+            .counts
+            .iter()
+            .enumerate()
+            .filter_map(|(id, count)| (*count > 1).then_some(id))
+            .collect();
+        if selected.is_empty() {
+            return None;
+        }
+        selected
+    };
+    let mut changed = false;
+    {
+        let query = match &mut statements[0] {
+            Statement::Query(query) => query.as_mut(),
+            Statement::Insert(insert) => insert.source.as_deref_mut()?,
+            _ => return None,
+        };
+        let mut materializer = CteMaterializer {
+            selected: &selected,
+            next_candidate: 0,
+            changed: &mut changed,
+        };
+        let _ = VisitMut::visit(query, &mut materializer);
     }
     changed.then(|| statements[0].to_string())
 }
 
-struct CteReferenceCounter<'a> {
-    candidates: &'a HashSet<String>,
-    counts: &'a mut HashMap<String, usize>,
+/// PostgreSQL folds unquoted identifiers to lower case and keeps quoted
+/// identifiers exact, so `"T"` and `t` are different CTE names.
+fn cte_ident_name(ident: &Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
+    }
 }
 
-impl Visitor for CteReferenceCounter<'_> {
+struct CteScopeEntry {
+    name: String,
+    candidate: Option<usize>,
+}
+
+struct CteScopeFrame {
+    entries: Vec<CteScopeEntry>,
+    cte_query_addrs: Vec<usize>,
+    recursive: bool,
+    /// Set when this query is the defining body of the parent frame's CTE at
+    /// this declaration position.
+    cte_body_index: Option<usize>,
+}
+
+#[derive(Default)]
+struct CteReferenceCounter {
+    frames: Vec<CteScopeFrame>,
+    counts: Vec<usize>,
+}
+
+impl CteReferenceCounter {
+    fn count_reference(&mut self, name: &str) {
+        let mut visible_prefix = None;
+        for index in (0..self.frames.len()).rev() {
+            let matched = {
+                let frame = &self.frames[index];
+                frame
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .find_map(|(position, entry)| {
+                        let visible = visible_prefix.is_none_or(|limit| position < limit);
+                        (visible && entry.name == name).then_some(entry.candidate)
+                    })
+            };
+            if let Some(candidate) = matched {
+                if let Some(id) = candidate {
+                    self.counts[id] += 1;
+                }
+                return;
+            }
+            if index > 0 {
+                visible_prefix = self.frames[index].cte_body_index.and_then(|position| {
+                    (!self.frames[index - 1].recursive).then_some(position)
+                });
+            }
+        }
+    }
+}
+
+impl Visitor for CteReferenceCounter {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        let cte_body_index = self.frames.last().and_then(|parent| {
+            parent
+                .cte_query_addrs
+                .iter()
+                .position(|addr| *addr == query as *const Query as usize)
+        });
+        let recursive = query.with.as_ref().is_some_and(|with| with.recursive);
+        let mut entries = Vec::new();
+        let mut cte_query_addrs = Vec::new();
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                cte_query_addrs.push(cte.query.as_ref() as *const Query as usize);
+                let candidate = if !recursive
+                    && cte.materialized.is_none()
+                    && cte_body_is_expensive(&cte.query)
+                {
+                    let id = self.counts.len();
+                    self.counts.push(0);
+                    Some(id)
+                } else {
+                    None
+                };
+                entries.push(CteScopeEntry {
+                    name: cte_ident_name(&cte.alias.name),
+                    candidate,
+                });
+            }
+        }
+        self.frames.push(CteScopeFrame {
+            entries,
+            cte_query_addrs,
+            recursive,
+            cte_body_index,
+        });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
+        self.frames.pop();
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        if relation.0.len() == 1
-            && let Some(ObjectNamePart::Identifier(ident)) = relation.0.first()
-            && ident.quote_style.is_none()
+        if let [part] = relation.0.as_slice()
+            && let Some(ident) = part.as_ident()
         {
-            let name = ident.value.to_ascii_lowercase();
-            if self.candidates.contains(&name) {
-                *self.counts.entry(name).or_default() += 1;
+            let name = cte_ident_name(ident);
+            self.count_reference(&name);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct CteMaterializer<'a> {
+    selected: &'a HashSet<usize>,
+    next_candidate: usize,
+    changed: &'a mut bool,
+}
+
+impl VisitorMut for CteMaterializer<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let Some(with) = query.with.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        let recursive = with.recursive;
+        for cte in &mut with.cte_tables {
+            if !recursive
+                && cte.materialized.is_none()
+                && cte_body_is_expensive(&cte.query)
+            {
+                let id = self.next_candidate;
+                self.next_candidate += 1;
+                if self.selected.contains(&id) {
+                    cte.materialized = Some(CteAsMaterialized::Materialized);
+                    *self.changed = true;
+                }
             }
         }
         ControlFlow::Continue(())
@@ -723,6 +837,160 @@ mod tests {
             rewritten.to_ascii_lowercase().contains("as materialized"),
             "{rewritten}"
         );
+        assert_eq!(
+            rewritten
+                .to_ascii_lowercase()
+                .matches("as materialized")
+                .count(),
+            1,
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn quoted_and_nested_multi_use_ctes_are_materialized() {
+        for sql in [
+            r#"WITH "t" AS (SELECT random() AS x)
+               SELECT a.x = b.x AS same FROM "t" a CROSS JOIN "t" b"#,
+            r#"WITH "T" AS (SELECT random() AS x)
+               SELECT a.x = b.x AS same FROM "T" a CROSS JOIN "T" b"#,
+            r#"WITH "t" AS (SELECT random() AS x)
+               SELECT a.x = b.x AS same FROM t a CROSS JOIN t b"#,
+            r#"SELECT * FROM (
+                 WITH t AS (SELECT random() AS x)
+                 SELECT a.x = b.x AS same FROM t a CROSS JOIN t b
+               ) s"#,
+        ] {
+            let rewritten = rewrite_multi_use_ctes(sql)
+                .unwrap_or_else(|| panic!("no rewrite: {sql}"));
+            assert_eq!(
+                rewritten
+                    .to_ascii_lowercase()
+                    .matches("as materialized")
+                    .count(),
+                1,
+                "{rewritten}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_cte_names_are_case_sensitive() {
+        for sql in [
+            r#"WITH "T" AS (SELECT random() AS x)
+               SELECT a.x = b.x FROM t a CROSS JOIN t b"#,
+            r#"WITH "T" AS (SELECT random() AS x)
+               SELECT a.x = b.x FROM "t" a CROSS JOIN "t" b"#,
+            r#"WITH t AS (SELECT random() AS x)
+               SELECT a.x = b.x FROM "T" a CROSS JOIN "T" b"#,
+        ] {
+            assert_eq!(rewrite_multi_use_ctes(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn nested_cte_shadowing_uses_the_innermost_scope() {
+        // The inner CTE body sees the outer CTE, not itself; each is used once.
+        let sql = r#"WITH t AS (SELECT random() AS x)
+                      SELECT * FROM (
+                        WITH t AS (SELECT x FROM t)
+                        SELECT * FROM t
+                      ) s"#;
+        assert_eq!(rewrite_multi_use_ctes(sql), None);
+
+        // Only the inner CTE is multi-use; the outer CTE has one reference.
+        let sql = r#"WITH t AS (SELECT random() AS x)
+                      SELECT * FROM t WHERE EXISTS (
+                        SELECT 1 FROM (
+                          WITH t AS (SELECT random() AS x)
+                          SELECT a.x = b.x FROM t a CROSS JOIN t b
+                        ) s
+                      )"#;
+        let rewritten = rewrite_multi_use_ctes(sql).expect("inner CTE rewrite");
+        assert_eq!(
+            rewritten
+                .to_ascii_lowercase()
+                .matches("as materialized")
+                .count(),
+            1,
+            "{rewritten}"
+        );
+
+        // The inner CTE body resolves its own name to the outer CTE, which
+        // makes the outer CTE multi-use while the inner CTE is used once.
+        let sql = r#"WITH t AS (SELECT random() AS x)
+                      SELECT * FROM t WHERE EXISTS (
+                        SELECT 1 FROM (
+                          WITH t AS (SELECT x FROM t)
+                          SELECT * FROM t
+                        ) s
+                      )"#;
+        let rewritten =
+            rewrite_multi_use_ctes(sql).expect("outer CTE is referenced twice");
+        assert!(
+            rewritten
+                .to_ascii_lowercase()
+                .starts_with("with t as materialized"),
+            "{rewritten}"
+        );
+        assert_eq!(
+            rewritten
+                .to_ascii_lowercase()
+                .matches("as materialized")
+                .count(),
+            1,
+            "{rewritten}"
+        );
+
+        // Only the outer CTE is multi-use; the inner single-use CTE shadows it
+        // in the inner query body without being materialized itself.
+        let sql = r#"WITH t AS (SELECT random() AS x)
+                      SELECT a.x = b.x FROM t a CROSS JOIN t b WHERE EXISTS (
+                        SELECT 1 FROM (
+                          WITH t AS (SELECT 1 AS x)
+                          SELECT * FROM t
+                        ) s
+                      )"#;
+        let rewritten = rewrite_multi_use_ctes(sql).expect("outer CTE rewrite");
+        assert!(
+            rewritten
+                .to_ascii_lowercase()
+                .starts_with("with t as materialized"),
+            "{rewritten}"
+        );
+        assert_eq!(
+            rewritten
+                .to_ascii_lowercase()
+                .matches("as materialized")
+                .count(),
+            1,
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn sibling_ctes_and_nested_recursive_shadowing() {
+        let sql = r#"WITH a AS (SELECT random() AS x),
+                           b AS (SELECT x FROM a)
+                      SELECT * FROM a CROSS JOIN b"#;
+        let rewritten = rewrite_multi_use_ctes(sql).expect("a is referenced twice");
+        assert_eq!(
+            rewritten
+                .to_ascii_lowercase()
+                .matches("as materialized")
+                .count(),
+            1,
+            "{rewritten}"
+        );
+
+        let sql = r#"WITH t AS (SELECT random() AS x)
+                      SELECT * FROM t a CROSS JOIN t b WHERE EXISTS (
+                        WITH RECURSIVE t(n) AS (
+                          SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3
+                        )
+                        SELECT * FROM t
+                      )"#;
+        let rewritten = rewrite_multi_use_ctes(sql).expect("outer t is still multi-use");
         assert_eq!(
             rewritten
                 .to_ascii_lowercase()
