@@ -413,6 +413,17 @@ struct TokenArgs {
     /// Lifetime of the token: a number with an optional unit s, m, h or d.
     #[clap(long, default_value = "1h", value_parser = auth::parse_ttl)]
     ttl: std::time::Duration,
+
+    /// Workspace role claim for MCP gateways: admin, readwrite or readonly.
+    /// LakeSoul pgwire ignores this claim.
+    #[clap(
+        long,
+        default_value = "readonly",
+        value_parser = clap::builder::PossibleValuesParser::new([
+            "admin", "readwrite", "readonly"
+        ])
+    )]
+    role: String,
 }
 
 /// Parser for the standalone `token` subcommand, used by the merged `lakesoul`
@@ -449,8 +460,14 @@ async fn print_token(args: &TokenArgs) -> Result<()> {
         rootcause::bail!("user {} is not enabled in domain {}", args.user, args.group);
     }
 
-    let token = auth::mint_token(&jwt, &args.user, &args.group, args.ttl)
-        .map_err(|error| rootcause::report!("{error}"))?;
+    let token = auth::mint_token_with_role(
+        &jwt,
+        &args.user,
+        &args.group,
+        Some(&args.role),
+        args.ttl,
+    )
+    .map_err(|error| rootcause::report!("{error}"))?;
     println!("{token}");
     Ok(())
 }
@@ -1230,6 +1247,7 @@ mod cli_probe_tests {
         };
         assert_eq!(args.user, "alice");
         assert_eq!(args.group, "team_a");
+        assert_eq!(args.role, "readonly");
         assert_eq!(args.ttl, std::time::Duration::from_secs(900));
 
         let cli = Cli::try_parse_from(["pg", "token", "--user", "a", "--group", "g"])
@@ -1237,10 +1255,26 @@ mod cli_probe_tests {
         let Some(Command::Token(args)) = cli.command else {
             panic!("token subcommand not parsed");
         };
+        assert_eq!(args.role, "readonly");
         assert_eq!(
             args.ttl,
             std::time::Duration::from_secs(3600),
             "default ttl"
+        );
+
+        let cli = Cli::try_parse_from([
+            "pg", "token", "--user", "a", "--group", "g", "--role", "admin",
+        ])
+        .expect("parse");
+        let Some(Command::Token(args)) = cli.command else {
+            panic!("token subcommand not parsed");
+        };
+        assert_eq!(args.role, "admin");
+        assert!(
+            Cli::try_parse_from([
+                "pg", "token", "--user", "a", "--group", "g", "--role", "owner"
+            ])
+            .is_err()
         );
 
         assert!(
@@ -1266,11 +1300,13 @@ mod cli_probe_tests {
         .expect("parse");
         assert_eq!(cli.args.user, "alice");
         assert_eq!(cli.args.group, "team_a");
+        assert_eq!(cli.args.role, "readonly");
         assert_eq!(cli.args.ttl, std::time::Duration::from_secs(900));
 
         let cli =
             TokenCli::try_parse_from(["lakesoul token", "--user", "a", "--group", "g"])
                 .expect("parse");
+        assert_eq!(cli.args.role, "readonly");
         assert_eq!(cli.args.ttl, std::time::Duration::from_secs(3600));
 
         assert!(

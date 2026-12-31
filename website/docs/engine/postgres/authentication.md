@@ -122,7 +122,9 @@ lakesoul pg_endpoint ... \
 ## The token
 
 The token is the one the Flight server and the S3 proxy accept: HS256, signed
-with the metadata client secret, claims `{sub, group, exp}`.
+with the metadata client secret, claims `{sub, group, exp}`, plus an optional
+`role` claim (`admin`, `readwrite` or `readonly`) used by MCP gateways.
+LakeSoul pgwire ignores the extra `role` claim.
 
 - `sub` must equal the connection's `user`; a token issued to another user is
   refused.
@@ -145,7 +147,7 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtyp
 export LAKESOUL_PG_USERNAME=lakesoul_test
 export LAKESOUL_PG_PASSWORD=lakesoul_test
 
-lakesoul token --user alice --group team_a --ttl 1h
+lakesoul token --user alice --group team_a --role readwrite --ttl 1h
 ```
 
 `token` prints only the token. In an RBAC deployment it reads the
@@ -153,6 +155,9 @@ lakesoul token --user alice --group team_a --ttl 1h
 domain administrator created; a metadata database without that table keeps the
 legacy offline behaviour. `--ttl` takes a number with an optional unit, `s`,
 `m`, `h` or `d` (`90`, `15m`, `1h`, `7d`); seconds when the unit is omitted.
+`--role` sets the workspace role claim (`admin`, `readwrite` or `readonly`,
+default `readonly`); it is meant for MCP gateways and does not change what
+pgwire itself authorizes.
 
 ## Connect
 

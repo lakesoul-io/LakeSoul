@@ -22,6 +22,7 @@ snapshot.
 | **Incremental SQL** | `INSERT ... SELECT` that reads only new commits and writes only changed rows | [Incremental SQL](incremental-sql/overview.md) |
 | **Vector search** | pgvector-compatible SQL over lake-resident IVF + RaBitQ indexes | [Vector search](vector-search/quickstart.md) |
 | **Full-text search** | BM25 ranking over Tantivy indexes in the same engine | [Full-text search](full-text-search/overview.md) |
+| **MCP server** | A FastMCP service exposing LakeSoul through pgwire for AI agents, with JWT roles and portable skills | [MCP Server](mcp/overview.md) |
 | **Distributed execution** | A coordinator plans across `lakesoul-worker` processes; the same tables scale to a PB-scale cluster | [Operations](postgres/operations.md) |
 
 ## One snapshot, several readers
@@ -47,3 +48,4 @@ no replication step between SQL, search and Python.
 - [Incremental SQL](incremental-sql/overview.md)
 - [Vector search](vector-search/quickstart.md)
 - [Full-text search](full-text-search/overview.md)
+- [MCP server](mcp/overview.md)

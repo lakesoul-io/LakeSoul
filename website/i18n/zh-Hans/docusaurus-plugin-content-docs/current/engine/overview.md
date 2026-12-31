@@ -21,6 +21,7 @@ SPDX-License-Identifier: Apache-2.0
 | **增量 SQL** | `INSERT ... SELECT` 只读新提交、只写变化的行 | [增量 SQL](incremental-sql/overview.md) |
 | **向量检索** | 湖上 IVF + RaBitQ 索引上的兼容 pgvector 的 SQL | [向量检索](vector-search/quickstart.md) |
 | **全文检索** | 同一引擎里的 Tantivy BM25 排序 | [全文检索](full-text-search/overview.md) |
+| **MCP 服务** | 通过 pgwire 向 AI Agent 暴露 LakeSoul 的 FastMCP 服务，支持 JWT 角色和通用 skills | [MCP 服务](mcp/overview.md) |
 | **分布式执行** | coordinator 在多个 `lakesoul-worker` 进程之间规划任务；同一批表扩展到 PB 级集群 | [运维](postgres/operations.md) |
 
 ## 一份快照，多个读者
@@ -41,3 +42,4 @@ PostgreSQL 端点、Python SDK 和连接器读取同一个已提交快照。一�
 - [增量 SQL](incremental-sql/overview.md)
 - [向量检索](vector-search/quickstart.md)
 - [全文检索](full-text-search/overview.md)
+- [MCP 服务](mcp/overview.md)

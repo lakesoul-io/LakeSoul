@@ -96,7 +96,7 @@ lakesoul pg_endpoint ... \
 
 ## Token
 
-这里用的就是 Flight server 和 S3 proxy 接受的那枚 token：HS256，用 metadata client secret 签名，claims 为 `{sub, group, exp}`。
+这里用的就是 Flight server 和 S3 proxy 接受的那枚 token：HS256，用 metadata client secret 签名，claims 为 `{sub, group, exp}`，并可附带供 MCP 网关使用的 `role` claim（`admin`、`readwrite` 或 `readonly`）。LakeSoul pgwire 会忽略这个额外的 `role` claim。
 
 - `sub` 必须等于连接的用户名；签给其他用户的 token 会被拒绝。
 - `group` 是连接所属的 LakeSoul 域，只有开 `--rbac` 时才据此限制可见性。
@@ -115,10 +115,10 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtyp
 export LAKESOUL_PG_USERNAME=lakesoul_test
 export LAKESOUL_PG_PASSWORD=lakesoul_test
 
-lakesoul token --user alice --group team_a --ttl 1h
+lakesoul token --user alice --group team_a --role readwrite --ttl 1h
 ```
 
-`token` 只输出 token 本身。在 RBAC 部署中它会先查询 `domain_user` 用户目录，拒绝为不存在的用户签发；没有该表的旧 metadata 库仍保持离线签发行为。`--ttl` 接受数字加可选单位 `s`、`m`、`h`、`d`（如 `90`、`15m`、`1h`、`7d`），省略单位表示秒。
+`token` 只输出 token 本身。在 RBAC 部署中它会先查询 `domain_user` 用户目录，拒绝为不存在的用户签发；没有该表的旧 metadata 库仍保持离线签发行为。`--ttl` 接受数字加可选单位 `s`、`m`、`h`、`d`（如 `90`、`15m`、`1h`、`7d`），省略单位表示秒。`--role` 设置供 MCP 网关使用的 workspace 角色 claim（`admin`、`readwrite` 或 `readonly`，默认 `readonly`），不改变 pgwire 自身的授权规则。
 
 ## 连接
 
