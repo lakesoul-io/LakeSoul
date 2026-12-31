@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
 use arrow_array::{
     Array, Date32Array, Decimal128Array, Int64Array, RecordBatch, StringArray,
 };
@@ -11164,6 +11166,69 @@ async fn row_scalar_direction_re_evaluates_only_shrinking_rows() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "incremental");
     assert_eq!(read_q22r_mv(runtime, &mv).await, vec![(3, 30), (4, 100)]);
+}
+
+/// A primary key may have the short name of a table in the generated SQL.
+#[test_log::test(tokio::test)]
+async fn row_scalar_retracts_with_a_primary_key_named_m() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("m", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("m", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let options = |name: &str, schema: SchemaRef| {
+        IvmTableOptions::new(
+            format!("ivm_scalar_m_{name}_{suffix}"),
+            table_path(&dir, name),
+            schema,
+        )
+        .with_primary_keys(vec!["m".to_string()])
+        .with_allow_fallback(false)
+    };
+    let items = runtime
+        .create_table(options("src", schema.clone()).with_cdc_column(CHANGE_COLUMN))
+        .await
+        .unwrap();
+    let mv = runtime
+        .create_table(options("mv", mv_schema))
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT m, val FROM {} \
+         WHERE val > (SELECT avg(val) FROM {})",
+        mv.table_name, items.table_name, items.table_name
+    );
+    // The second row raises the average, so the first one has to leave.
+    for (row, expected) in [
+        ([(1, 10, "insert"), (2, 30, "insert")], vec![(2, 30)]),
+        ([(1, 10, "insert"), (3, 100, "insert")], vec![(3, 100)]),
+    ] {
+        let columns = q22r_items_batch(&row).columns().to_vec();
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        items.append_batch(runtime.client(), batch).await.unwrap();
+        executor.execute(&statement).await.unwrap();
+        let mut rows = Vec::new();
+        for batch in mv.read_current(runtime.client()).await.unwrap() {
+            let ints = |name: &str| batch[name].as_primitive::<Int64Type>().clone();
+            let kinds = batch[IVM_ROW_KINDS_COLUMN].as_string::<i32>().clone();
+            for row in (0..batch.num_rows()).filter(|row| kinds.value(*row) == "insert") {
+                rows.push((ints("m").value(row), ints("val").value(row)));
+            }
+        }
+        assert_eq!(rows, expected);
+    }
 }
 
 /// A scalar filter whose literal text contains the subquery's SQL must bind

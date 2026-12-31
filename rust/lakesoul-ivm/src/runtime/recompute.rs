@@ -5395,10 +5395,10 @@ impl IvmRuntime {
                 })?
             } else if name == IVM_ROW_COUNT_COLUMN {
                 batch
-                    .column_by_name("__ivm_d_rows")
+                    .column_by_name("__ivm_delta_rows")
                     .cloned()
                     .ok_or_else(|| {
-                        DataFusionError::Execution("missing __ivm_d_rows".to_string())
+                        DataFusionError::Execution("missing __ivm_delta_rows".to_string())
                     })?
             } else if name == IVM_ROW_KINDS_COLUMN {
                 Arc::new(StringArray::from(vec!["insert"; num_rows]))
@@ -5429,11 +5429,11 @@ impl IvmRuntime {
         epoch: i64,
     ) -> DataFusionResult<RecordBatch> {
         let num_rows = batch.num_rows();
-        let rows = batch.column_by_name("__ivm_d_rows").ok_or_else(|| {
-            DataFusionError::Execution("missing __ivm_d_rows".to_string())
+        let rows = batch.column_by_name("__ivm_delta_rows").ok_or_else(|| {
+            DataFusionError::Execution("missing __ivm_delta_rows".to_string())
         })?;
         let rows = rows.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
-            DataFusionError::Execution("__ivm_d_rows is not bigint".to_string())
+            DataFusionError::Execution("__ivm_delta_rows is not bigint".to_string())
         })?;
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
@@ -5444,10 +5444,10 @@ impl IvmRuntime {
                 })?
             } else if name == IVM_ROW_COUNT_COLUMN {
                 batch
-                    .column_by_name("__ivm_d_rows")
+                    .column_by_name("__ivm_delta_rows")
                     .cloned()
                     .ok_or_else(|| {
-                        DataFusionError::Execution("missing __ivm_d_rows".to_string())
+                        DataFusionError::Execution("missing __ivm_delta_rows".to_string())
                     })?
             } else if name == IVM_ROW_KINDS_COLUMN {
                 Arc::new(StringArray::from(vec!["insert"; num_rows]))
@@ -5803,7 +5803,7 @@ impl IvmRuntime {
         let contributions = contributions.join(", ");
         let contrib_sql = format!(
             "select {keys}, ivm_group_row({keys}) as \"{IVM_GROUP_ROW_COLUMN}\", \
-                    {contributions}, cast(coalesce(sum({weight}), 0) as bigint) as __ivm_d_rows \
+                    {contributions}, cast(coalesce(sum({weight}), 0) as bigint) as __ivm_delta_rows \
              from (select *, -1 as {weight} from old union all select *, 1 as {weight} from new) t{filter} \
              group by {keys}",
             filter = filter_where(view.filter.as_deref())
@@ -5908,7 +5908,11 @@ impl IvmRuntime {
                         true,
                     )));
                 }
-                fields.push(Arc::new(Field::new("__ivm_d_rows", DataType::Int64, true)));
+                fields.push(Arc::new(Field::new(
+                    "__ivm_delta_rows",
+                    DataType::Int64,
+                    true,
+                )));
                 Arc::new(Schema::new(fields))
             }
         };
@@ -5960,7 +5964,7 @@ impl IvmRuntime {
                 caller_context.register_table("contrib_chunks", frame.into_view())?;
                 caller_context
                     .sql(&format!(
-                        "select {keys}, {row}, {sums}, sum(__ivm_d_rows) as __ivm_d_rows \
+                        "select {keys}, {row}, {sums}, sum(__ivm_delta_rows) as __ivm_delta_rows \
                          from contrib_chunks group by {keys}, {row}"
                     ))
                     .await?
@@ -6314,7 +6318,7 @@ impl IvmRuntime {
             ));
         }
         contributions.push(format!(
-            "cast(coalesce(sum({weight}), 0) as bigint) as __ivm_d_rows"
+            "cast(coalesce(sum({weight}), 0) as bigint) as __ivm_delta_rows"
         ));
         let group_row = if mv_state {
             String::new()

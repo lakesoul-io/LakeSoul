@@ -2104,18 +2104,19 @@ fn sum_count_having_mv_sql(view: &SumCountView, epoch: i64) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let having = view.having.as_deref().unwrap_or("true");
-    let active_match = key_join_condition_null_safe("a", "s", &view.group_keys);
-    let already_match = key_join_condition_null_safe("a", "p", &view.group_keys);
+    let active_match = key_join_condition_null_safe("a", STORED_ALIAS, &view.group_keys);
+    let already_match =
+        key_join_condition_null_safe("a", RECOMPUTED_ALIAS, &view.group_keys);
     format!(
         "with active as (select * from mv \
                           where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
          already as (select distinct {keys} from mv \
                      where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
          deletes as (select {columns}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from active s \
+                     from active {STORED_ALIAS} \
                      where exists (select 1 from affected a where {active_match})), \
          inserts as (select {columns}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from state_now p \
+                     from state_now {RECOMPUTED_ALIAS} \
                      where \"rowKinds\" = 'insert' and {count} > 0 and ({having}) \
                        and not exists (select 1 from already a where {already_match})) \
          select * from deletes union all select * from inserts \
@@ -2144,11 +2145,11 @@ fn value_count_refresh_cte(
     );
     let old_filter = format!(
         "{}{}",
-        source_delete_filter("o", change_column(view.source)),
+        source_delete_filter(OLD_SOURCE_ALIAS, change_column(view.source)),
         filter_clause(view.filter),
     );
     let plain_where = filter_where(view.filter);
-    let pk_match = key_join_condition("o", "p", &view.source.primary_keys);
+    let pk_match = key_join_condition(OLD_SOURCE_ALIAS, "p", &view.source.primary_keys);
     let new_select = format!("{keys}, {source_value} as {state_value}");
     let new_group = format!("{keys}, {source_value}");
     let state_value_keys = view
@@ -2167,7 +2168,7 @@ fn value_count_refresh_cte(
             .join(", ");
         format!(
             "delta_pks as (select distinct {pks} from delta), \
-             old_changed as (select o.* from old o where {old_filter} \
+             old_changed as (select {OLD_SOURCE_ALIAS}.* from old {OLD_SOURCE_ALIAS} where {old_filter} \
                              and exists (select 1 from delta_pks p where {pk_match})), \
              old_agg as (select {new_select}, count(1) as __ivm_ocount \
                          from old_changed group by {new_group}), \
@@ -2250,11 +2251,11 @@ fn value_count_refresh_cte(
 fn value_count_mv_sql(view: &ValueCountView<'_>, epoch: i64) -> String {
     let keys = quoted_list(view.group_keys);
     let value = quote_ident(IVM_VALUE_COLUMN);
-    let affected_match = key_join_condition_null_safe("a", "state_now", view.group_keys);
-    let active_match = key_join_condition_null_safe("a", "active", view.group_keys);
-    let agg_match = key_join_condition_null_safe("a", "agg", view.group_keys);
+    let affected_match = key_join_condition_null_safe("a", SOURCE_ALIAS, view.group_keys);
+    let active_match = key_join_condition_null_safe("a", STORED_ALIAS, view.group_keys);
+    let agg_match = key_join_condition_null_safe("a", RECOMPUTED_ALIAS, view.group_keys);
     format!(
-        "with agg as (select {keys}, {agg} as {value} from state_now \
+        "with agg as (select {keys}, {agg} as {value} from state_now {SOURCE_ALIAS} \
                       where \"rowKinds\" = 'insert' and {value_count} > 0 \
                         and exists (select 1 from affected a where {affected_match}) \
                       group by {keys}), \
@@ -2262,9 +2263,9 @@ fn value_count_mv_sql(view: &ValueCountView<'_>, epoch: i64) -> String {
          already as (select distinct {keys} from mv_rows where \"__ivm_epoch\" = {epoch}), \
          active as (select * from mv_rows where \"__ivm_epoch\" <> {epoch}), \
          mv_del as (select {keys}, {value} as {value}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                    from active where exists (select 1 from affected a where {active_match})), \
+                    from active {STORED_ALIAS} where exists (select 1 from affected a where {active_match})), \
          mv_ins as (select {keys}, {value}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                    from agg where not exists (select 1 from already a where {agg_match}){having}) \
+                    from agg {RECOMPUTED_ALIAS} where not exists (select 1 from already a where {agg_match}){having}) \
          select * from mv_del union all select * from mv_ins order by {keys}, \"rowKinds\"",
         agg = view.agg.sql(IVM_VALUE_COLUMN),
         value_count = quote_ident(IVM_VALUE_COUNT_COLUMN),
@@ -2403,11 +2404,11 @@ fn grouping_sets_group_now(
     } else {
         format!(
             " and exists (select 1 from affected a where {})",
-            key_join_condition_null_safe("a", "src", &keys)
+            key_join_condition_null_safe("a", SOURCE_ALIAS, &keys)
         )
     };
     let group_now = format!(
-        "select {} from src where {src_where}{affected_filter}{}",
+        "select {} from src {SOURCE_ALIAS} where {src_where}{affected_filter}{}",
         select.join(", "),
         group_by_clause(&keys)
     );
@@ -2429,13 +2430,13 @@ fn grouping_sets_delete(view: &GroupingSetsView, index: usize, epoch: i64) -> St
     } else {
         format!(
             "exists (select 1 from affected a where {})",
-            key_join_condition_null_safe("a", "mv", &keys)
+            key_join_condition_null_safe("a", STORED_ALIAS, &keys)
         )
     };
     let columns = quoted_list(&grouping_sets_columns(view));
     format!(
         "select {columns}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-         from mv where \"rowKinds\" = 'insert' and \"{epoch_column}\" <> {epoch} \
+         from mv {STORED_ALIAS} where \"rowKinds\" = 'insert' and \"{epoch_column}\" <> {epoch} \
            and {grouping} = {index} and {affected}",
         epoch_column = IVM_EPOCH_COLUMN,
         grouping = quote_ident(IVM_GROUPING_COLUMN),
@@ -2457,13 +2458,13 @@ fn grouping_sets_insert(
     let already = if keys.is_empty() {
         "true".to_string()
     } else {
-        key_join_condition_null_safe("m", "recomputed", &keys)
+        key_join_condition_null_safe("m", RECOMPUTED_ALIAS, &keys)
     };
     let group_now = grouping_sets_group_now(view, index, src_where);
     let columns = quoted_list(&grouping_sets_columns(view));
     format!(
         "select {columns}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-         from ({group_now}) recomputed \
+         from ({group_now}) {RECOMPUTED_ALIAS} \
          where not exists (select 1 from mv m where m.\"rowKinds\" = 'insert' \
              and m.\"{epoch_column}\" = {epoch} and m.{grouping} = {index} and ({already}))",
         epoch_column = IVM_EPOCH_COLUMN,
@@ -2489,7 +2490,7 @@ fn grouping_sets_refresh_sql(view: &GroupingSetsView, epoch: i64) -> String {
     );
     let src_where = format!(
         "{}{}",
-        source_delete_filter("src", change_column(&view.source)),
+        source_delete_filter(SOURCE_ALIAS, change_column(&view.source)),
         filter_clause(view.filter.as_deref()),
     );
     let mut branches = Vec::new();

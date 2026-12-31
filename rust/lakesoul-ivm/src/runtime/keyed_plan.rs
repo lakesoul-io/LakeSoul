@@ -3803,7 +3803,7 @@ fn merge_state_batch(
     let old_count = batch
         .column_by_name(&format!("{IVM_STATE_COLUMN_PREFIX}{IVM_ROW_COUNT_COLUMN}"))
         .ok_or_else(|| DataFusionError::Execution("missing old row count".to_string()))?;
-    let delta_count = batch.column_by_name("__ivm_d_rows").ok_or_else(|| {
+    let delta_count = batch.column_by_name("__ivm_delta_rows").ok_or_else(|| {
         DataFusionError::Execution("missing delta row count".to_string())
     })?;
     let old_count = cast(old_count.as_ref(), &DataType::Int64)
@@ -4185,7 +4185,7 @@ mod tests {
                 DataType::Int64,
                 true,
             ),
-            Field::new("__ivm_d_rows", DataType::Int64, false),
+            Field::new("__ivm_delta_rows", DataType::Int64, false),
             Field::new("__ivm_d_v_sum", DataType::Int64, false),
         ]));
         let batch = RecordBatch::try_new(

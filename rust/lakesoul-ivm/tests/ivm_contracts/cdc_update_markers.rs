@@ -17,13 +17,17 @@ use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::memory::MemTable;
 use datafusion::prelude::SessionContext;
+use lakesoul_ivm::runtime::GroupingSetsView;
 use lakesoul_ivm::{
-    IVM_GROUP_ROW_COLUMN, IVM_ROW_KINDS_COLUMN, IVM_VALUE_COLUMN, IvmRuntime, IvmTable,
-    IvmTableOptions, MinMaxKind, MinMaxView, MultiAggView, SumCountView,
-    UnionDistinctView, UnionSource, ValueResultKind, avg_mv_schema_for,
-    multi_agg_mv_schema_for, multi_agg_state_schema_for, sum_count_mv_schema_for,
-    union_distinct_mv_schema_for, union_output_schema_for, value_count_mv_schema_for,
-    value_count_state_schema_for,
+    IVM_GROUP_ROW_COLUMN, IVM_GROUPING_COLUMN, IVM_ROW_KINDS_COLUMN,
+    IVM_ROW_NUMBER_COLUMN, IVM_VALUE_COLUMN, IvmRuntime, IvmTable, IvmTableOptions,
+    MinMaxKind, MinMaxView, MultiAggView, MultiWindowView, SumCountView, TopKView,
+    UnionDistinctView, UnionSource, ValueResultKind, WindowColumn, WindowFunction,
+    WindowGroupSpec, WindowView, avg_mv_schema_for, grouping_sets_mv_schema_for,
+    multi_agg_mv_schema_for, multi_agg_state_schema_for, multi_window_mv_schema_for,
+    sum_count_mv_schema_for, top_k_mv_schema_for, union_distinct_mv_schema_for,
+    union_output_schema_for, value_count_mv_schema_for, value_count_state_schema_for,
+    window_mv_schema_for,
 };
 use tempfile::tempdir;
 
@@ -655,20 +659,26 @@ async fn alias_rows(
 }
 
 /// Refresh twice and rebuild a SUM/COUNT, a MIN and a UNION view with a column
-/// named `key`, and refresh a multi-aggregate view from its state.
+/// named `key`, and refresh a multi-aggregate view from its state. The primary
+/// key of a keyed source is named `id`.
 /// Returns the steps that failed or left wrong rows.
-async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<String> {
+async fn alias_failures(
+    runtime: &IvmRuntime,
+    id: &str,
+    key: &str,
+    keyed: bool,
+) -> Vec<String> {
     let dir = tempdir().unwrap();
     let suffix = uuid::Uuid::new_v4().simple();
     let schema: SchemaRef = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
+        Field::new(id, DataType::Int64, false),
         Field::new(key, DataType::Utf8, false),
         Field::new("amount", DataType::Int64, false),
         Field::new(CHANGE_COLUMN, DataType::Utf8, false),
     ]));
     let groups = vec![key.to_string()];
     let source_keys = if keyed {
-        vec!["id".to_string()]
+        vec![id.to_string()]
     } else {
         Vec::new()
     };
@@ -748,7 +758,9 @@ async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<Str
             .to_vec(),
         union_mv.clone(),
     );
-    let totals = [("total".to_string(), DataType::Int64)];
+    // A result column may be called `rows`, like the count of the changed rows.
+    let total = if key == "d_rows" { "rows" } else { "total" };
+    let totals = [(total.to_string(), DataType::Int64)];
     let multi_schema = multi_agg_mv_schema_for(&schema, &groups, &[], &totals).unwrap();
     let multi_mv = runtime
         .create_table(options("multi", multi_schema, groups.clone()))
@@ -771,7 +783,7 @@ async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<Str
         groups,
         vec![(
             "SUM(amount)".to_string(),
-            "total".to_string(),
+            total.to_string(),
             DataType::Int64,
         )],
     );
@@ -847,10 +859,10 @@ async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<Str
             let multi = runtime
                 .refresh_multi_agg_state(&multi_view, &multi_state)
                 .await;
-            views.push(("MultiAgg", multi, &multi_mv, vec!["total"], expected[3]));
+            views.push(("MultiAgg", multi, &multi_mv, vec![total], expected[3]));
         }
         for (view, result, mv, columns, expected) in views {
-            let case = format!("{key}, keyed source {keyed}, {view} {step}");
+            let case = format!("{id}, {key}, keyed source {keyed}, {view} {step}");
             let rows = alias_rows(runtime, mv, key, &columns).await;
             if let Err(error) = result {
                 failures.push(format!("{case}: {error}"));
@@ -860,6 +872,186 @@ async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<Str
         }
     }
     failures
+}
+
+/// Refresh the views that need a keyed source, with a primary key named `id`
+/// and a group or partition key named `key`.
+/// Returns the steps that failed or left wrong rows.
+async fn keyed_view_failures(runtime: &IvmRuntime, id: &str, key: &str) -> Vec<String> {
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new(id, DataType::Int64, false),
+        Field::new(key, DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let ids = vec![id.to_string()];
+    let groups = vec![key.to_string()];
+    let create = async |name: &str, schema: SchemaRef, primary_keys: &[String]| {
+        let options = IvmTableOptions::new(
+            format!("ivm_keyed_{name}_{suffix}"),
+            table_path(&dir, name),
+            schema,
+        )
+        .with_primary_keys(primary_keys.to_vec());
+        let options = if name == "src" {
+            options.with_cdc_column(CHANGE_COLUMN)
+        } else {
+            options
+        };
+        runtime.create_table(options).await.unwrap()
+    };
+    let source = create("src", schema.clone(), &ids).await;
+    let amount = Some("amount".to_string());
+
+    let having_schema =
+        sum_count_mv_schema_for(&schema, &groups, amount.as_deref()).unwrap();
+    let having_mv = create("having", having_schema, &groups).await;
+    let having_view = SumCountView::new_with_group_keys(
+        format!("keyed_having_{suffix}"),
+        source.clone(),
+        having_mv.clone(),
+        groups.clone(),
+        amount.clone(),
+    )
+    .with_having("sum_v > 0");
+
+    let sets_schema = grouping_sets_mv_schema_for(
+        &schema,
+        &groups,
+        &[],
+        amount.as_deref(),
+        None,
+        false,
+        &[],
+        &[],
+    )
+    .unwrap();
+    let sets_keys = vec![IVM_GROUPING_COLUMN.to_string(), key.to_string()];
+    let sets_mv = create("sets", sets_schema, &sets_keys).await;
+    let sets_view = GroupingSetsView::new(
+        format!("keyed_sets_{suffix}"),
+        source.clone(),
+        sets_mv.clone(),
+        groups.clone(),
+        vec![vec![0]],
+        amount,
+    );
+
+    let window_schema = window_mv_schema_for(&schema, &groups, &ids).unwrap();
+    let window_keys = vec![key.to_string(), id.to_string()];
+    let window_mv = create("window", window_schema, &window_keys).await;
+    let window_view = WindowView::new(
+        format!("keyed_window_{suffix}"),
+        source.clone(),
+        window_mv.clone(),
+        groups.clone(),
+        ids.clone(),
+    );
+
+    let windows = vec![WindowGroupSpec {
+        partition_keys: groups.clone(),
+        order_keys: ids.clone(),
+        order_by: Vec::new(),
+        columns: vec![WindowColumn::new(WindowFunction::RowNumber)],
+    }];
+    let multi_schema = multi_window_mv_schema_for(&schema, &ids, &windows).unwrap();
+    let multi_mv = create("multi_window", multi_schema, &ids).await;
+    let multi_view = MultiWindowView::new(
+        format!("keyed_multi_window_{suffix}"),
+        source.clone(),
+        multi_mv.clone(),
+        windows,
+    );
+
+    let top_columns = vec![id.to_string(), key.to_string(), "amount".to_string()];
+    let top_schema = top_k_mv_schema_for(&schema, &ids, &top_columns).unwrap();
+    let top_mv = create("top", top_schema, &ids).await;
+    let top_view = TopKView::new(
+        format!("keyed_top_{suffix}"),
+        source.clone(),
+        top_mv.clone(),
+        groups,
+        vec!["amount".to_string()],
+        1,
+    )
+    .with_output_columns(top_columns);
+
+    let sums = ["sum_v", "count_v"];
+    let numbers = [IVM_ROW_NUMBER_COLUMN];
+    let mut failures = Vec::new();
+    let steps = [
+        vec![(1, "a", 10, "insert"), (2, "b", 20, "insert")],
+        vec![(1, "a", 15, "update"), (3, "b", 5, "insert")],
+    ];
+    for (step, rows) in steps.iter().enumerate() {
+        let columns = keyed_batch(rows).columns().to_vec();
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        source.append_batch(runtime.client(), batch).await.unwrap();
+        let having = runtime.refresh_sum_count(&having_view).await;
+        let sets = runtime.refresh_grouping_sets(&sets_view).await;
+        let window = runtime.refresh_window(&window_view).await;
+        let multi = runtime.refresh_multi_window(&multi_view).await;
+        let top = runtime.refresh_top_k(&top_view).await;
+        let expected: [&[&str]; 3] = if step == 0 {
+            [
+                &["a: 10 1", "b: 20 1"],
+                &["a: 1", "b: 1"],
+                &["a: 10", "b: 20"],
+            ]
+        } else {
+            [
+                &["a: 15 1", "b: 25 2"],
+                &["a: 1", "b: 1", "b: 2"],
+                &["a: 15", "b: 5"],
+            ]
+        };
+        for (view, result, mv, columns, expected) in [
+            ("HAVING", having, &having_mv, &sums[..], expected[0]),
+            ("GROUPING SETS", sets, &sets_mv, &sums[..], expected[0]),
+            ("window", window, &window_mv, &numbers[..], expected[1]),
+            ("multi window", multi, &multi_mv, &numbers[..], expected[1]),
+            ("top-k", top, &top_mv, &["amount"][..], expected[2]),
+        ] {
+            let case = format!("primary key {id}, group {key}, {view} refresh {step}");
+            let rows = alias_rows(runtime, mv, key, columns).await;
+            if let Err(error) = result {
+                failures.push(format!("{case}: {error}"));
+            } else if rows != expected {
+                failures.push(format!("{case}: {rows:?} instead of {expected:?}"));
+            }
+        }
+    }
+    failures
+}
+
+/// A column may have the name of a table in the generated SQL.
+#[test_log::test(tokio::test)]
+async fn columns_may_be_named_like_internal_tables() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let mut failures = Vec::new();
+    for name in [
+        "s",
+        "p",
+        "c",
+        "m",
+        "o",
+        "mv",
+        "src",
+        "old0",
+        "agg",
+        "active",
+        "state_now",
+        "recomputed",
+    ] {
+        for [id, key] in [["id", name], [name, "g"]] {
+            failures.extend(alias_failures(&runtime, id, key, true).await);
+            failures.extend(keyed_view_failures(&runtime, id, key).await);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A group key may have the name of a column that the generated SQL computes.
@@ -884,7 +1076,7 @@ async fn group_keys_may_be_named_like_internal_aliases() {
         "d_total",
     ] {
         for keyed in [false, true] {
-            failures.extend(alias_failures(&runtime, key, keyed).await);
+            failures.extend(alias_failures(&runtime, "id", key, keyed).await);
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
