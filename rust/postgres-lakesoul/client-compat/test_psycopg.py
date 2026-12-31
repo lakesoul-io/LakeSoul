@@ -369,6 +369,63 @@ def test_duplicate_key_sqlstate_and_recovery(driver, connector, table_factory):
             assert bytes(rows(cursor)[0][0]) == b"\x00\x01\xff"
 
 
+@pytest.mark.parametrize("method", ["pipeline", "executemany"])
+def test_pipeline_is_one_transaction(connector, table_factory, method):
+    """psycopg 3 sends both without a `Sync` between the statements, so on an
+    autocommit connection they still commit or roll back together."""
+    from psycopg.errors import UniqueViolation
+
+    table = table_factory("id int primary key", "client_pipeline")
+    insert = f"INSERT INTO {table} (id) VALUES (%s)"
+    select = f"SELECT id FROM {table} ORDER BY id"
+
+    def write(connection, ids):
+        with connection.cursor() as cursor:
+            if method == "executemany":
+                cursor.executemany(insert, [(i,) for i in ids])
+            else:
+                with connection.pipeline():
+                    for i in ids:
+                        cursor.execute(insert, (i,))
+
+    with (
+        closing(connector("psycopg3")) as connection,
+        closing(connector("psycopg3")) as peer,
+    ):
+        connection.autocommit = peer.autocommit = True
+        with pytest.raises(UniqueViolation):
+            write(connection, [7, 7, 8])
+        # The connection is usable, and neither it nor a peer sees a row.
+        assert connection.execute(select).fetchall() == []
+        assert peer.execute(select).fetchall() == []
+
+        write(connection, [7, 8])
+        assert connection.execute(select).fetchall() == [(7,), (8,)]
+        assert peer.execute(select).fetchall() == [(7,), (8,)]
+
+
+def test_pipeline_sync_ends_a_transaction(connector, table_factory):
+    from psycopg.errors import UniqueViolation
+
+    table = table_factory("id int primary key", "client_pipeline_sync")
+    insert = f"INSERT INTO {table} (id) VALUES (%s)"
+    select = f"SELECT id FROM {table} ORDER BY id"
+    with (
+        closing(connector("psycopg3")) as connection,
+        closing(connector("psycopg3")) as peer,
+    ):
+        connection.autocommit = peer.autocommit = True
+        with pytest.raises(UniqueViolation):
+            with connection.pipeline() as pipeline:
+                connection.execute(insert, (1,))
+                pipeline.sync()
+                assert peer.execute(select).fetchall() == [(1,)]
+                connection.execute(insert, (2,))
+                connection.execute(insert, (1,))
+        assert connection.execute(select).fetchall() == [(1,)]
+        assert peer.execute(select).fetchall() == [(1,)]
+
+
 def test_catalog_introspection(driver, connector, table_factory):
     table = table_factory("id bigint primary key, name text", "client_catalog")
     with closing(connector(driver)) as connection:
@@ -626,7 +683,7 @@ def test_copy_to_stdout(driver, connector, table_factory):
 
 
 def test_psql_copy_to(tmp_path, table_factory, pg_env, connector):
-    """psql \copy TO is the interactive export path; it must write the file
+    r"""psql \copy TO is the interactive export path; it must write the file
     and report the row count."""
     table = table_factory("id bigint primary key, name text", "client_psql_copy_out")
     with closing(connector("psycopg2")) as connection:

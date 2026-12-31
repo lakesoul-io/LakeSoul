@@ -344,7 +344,8 @@ impl CopyInState {
         }
     }
 
-    /// Attach the statement execution started by `begin_copy`.
+    /// Takes over the execution of the `COPY` statement: its slot, token and
+    /// deadline now last until the copy ends.
     fn activate(
         &mut self,
         connection: Arc<ConnectionSession>,
@@ -356,9 +357,22 @@ impl CopyInState {
         self.statement_guard = statement_guard;
     }
 
+    fn execution(&self) -> PgWireResult<Arc<ExecutionState>> {
+        self.execution
+            .clone()
+            .ok_or_else(|| internal("COPY has no statement execution".to_string()))
+    }
+
+    /// Handles one `CopyData` frame. A cancel or a deadline that passed since
+    /// the last frame is reported here, also while the write plan is behind.
+    async fn push(&mut self, chunk: &[u8]) -> PgWireResult<()> {
+        let execution = self.execution()?;
+        run_under_limit(&execution, self.decode(chunk)).await
+    }
+
     /// Decodes every complete row in `chunk`, flushing full batches to the
     /// write plan.
-    async fn push(&mut self, chunk: &[u8]) -> PgWireResult<()> {
+    async fn decode(&mut self, chunk: &[u8]) -> PgWireResult<()> {
         let rows = self.decoder.push(chunk)?;
         for raw in rows {
             self.record(raw)?;
@@ -369,18 +383,13 @@ impl CopyInState {
         Ok(())
     }
 
-    /// Flushes the trailing partial row (if any), closes the source, and
-    /// returns the `COPY` row count. An empty copy never starts a write, so it
-    /// never commits.
+    /// Flushes the remaining rows, closes the source, and returns the `COPY`
+    /// row count. An empty copy never starts a write, so it never commits.
     async fn finish(&mut self) -> PgWireResult<usize> {
-        let rows = self.decoder.finish()?;
-        for raw in rows {
-            self.record(raw)?;
-            if self.rows.len() >= COPY_BATCH_ROWS {
-                self.flush_batch().await?;
-            }
-        }
-        self.flush_batch().await?;
+        // Checked before the source closes: a source that ended normally lets
+        // the write plan commit. From then on the plan watches its own limit.
+        let execution = self.execution()?;
+        run_under_limit(&execution, self.flush_remaining()).await?;
         let Some(write) = self.write.take() else {
             return Ok(0);
         };
@@ -389,6 +398,19 @@ impl CopyInState {
             Ok(result) => result,
             Err(error) => Err(internal(format!("COPY write task failed: {error}"))),
         }
+    }
+
+    /// Hands the trailing partial row (if any) and the last batch to the write
+    /// plan.
+    async fn flush_remaining(&mut self) -> PgWireResult<()> {
+        let rows = self.decoder.finish()?;
+        for raw in rows {
+            self.record(raw)?;
+            if self.rows.len() >= COPY_BATCH_ROWS {
+                self.flush_batch().await?;
+            }
+        }
+        self.flush_batch().await
     }
 
     /// Aborts a copy that will not commit: stop the write task, remove its
@@ -446,11 +468,9 @@ impl CopyInState {
         if self.write.is_some() {
             return Ok(());
         }
+        let execution = self.execution()?;
         let connection = self.connection.as_ref().ok_or_else(|| {
             internal("COPY write started without an active connection".to_string())
-        })?;
-        let execution = self.execution.as_ref().ok_or_else(|| {
-            internal("COPY write started without a statement execution".to_string())
         })?;
         let (sender, receiver) = mpsc::channel(COPY_CHANNEL_BATCHES);
         let partition = Arc::new(CopyPartition {
@@ -469,7 +489,6 @@ impl CopyInState {
         let context = Arc::clone(&connection.session.context);
         let status = self.status;
         let database = connection.session.identity.database.clone();
-        let execution = Arc::clone(execution);
         let task = tokio::spawn(async move {
             run_under_limit(
                 &execution,
@@ -577,7 +596,7 @@ impl QueryHook for CopyStatementHook {
                         .await,
                 );
             }
-            Some(begin_copy(statement, session_context, client).await)
+            Some(begin_copy(statement, session_context, client, false).await)
         })
     }
 
@@ -634,7 +653,7 @@ impl QueryHook for CopyStatementHook {
                     .await,
                 );
             }
-            Some(begin_copy(statement, session_context, client).await)
+            Some(begin_copy(statement, session_context, client, true).await)
         })
     }
 }
@@ -655,14 +674,12 @@ fn no_data_plan() -> LogicalPlan {
 }
 
 /// Validate the copy and record its state on the connection.
-async fn begin_copy<C>(
+async fn begin_copy(
     statement: &Statement,
     session_context: &SessionContext,
-    client: &C,
-) -> PgWireResult<Response>
-where
-    C: ClientInfo + ?Sized,
-{
+    client: &mut dyn HookClient,
+    extended: bool,
+) -> PgWireResult<Response> {
     let request = parse_copy(statement)?;
     let connection = connection_session(client)?;
     // See the simple-query path: a block the client never learned about must
@@ -670,10 +687,29 @@ where
     // reconcile before the COPY can plan it rather than at CopyDone.
     crate::transaction::reconcile(&connection, client.transaction_status()).await;
     let _activity = crate::transaction::expire_idle_block(&connection).await?;
-    let mut state = plan_copy_state(request, session_context, client).await?;
+    // Resolve the target before installing a new block's sink: a lookup with
+    // the sink would lock the table while the client is still waiting to send
+    // data. The write rechecks the table ID under the lock on its first batch.
+    let (status, database) = request_context(client)?;
+    let mut state = plan_copy_state(request, session_context, database, || {
+        if extended && status == TransactionStatus::Idle {
+            crate::transaction::begin_implicit_block(&connection, client)?;
+            if let Some(error) = crate::transaction::read_only_rejection(
+                &connection,
+                statement,
+                client.transaction_status(),
+            ) {
+                return Err(error);
+            }
+        }
+        Ok(client.transaction_status())
+    })
+    .await?;
+    // The `COPY` statement is already running, with a slot and a deadline.
     let execution = connection
         .cancellation
-        .begin_statement(connection.cancellation.execution_timeout(client), None)?;
+        .running()
+        .ok_or_else(|| internal("COPY has no statement execution".to_string()))?;
     let statement_guard = connection
         .session
         .label_statement(execution.query_id(), &execution.span());
@@ -704,19 +740,17 @@ where
     C: ClientInfo + ?Sized,
 {
     let request = parse_copy(statement)?;
-    plan_copy_state(request, session_context, client).await?;
+    let (status, database) = request_context(client)?;
+    plan_copy_state(request, session_context, database, || Ok(status)).await?;
     Ok(())
 }
 
-async fn plan_copy_state<C>(
+async fn plan_copy_state(
     request: CopyRequest,
     session_context: &SessionContext,
-    client: &C,
-) -> PgWireResult<CopyInState>
-where
-    C: ClientInfo + ?Sized,
-{
-    let (status, database) = request_context(client)?;
+    database: String,
+    write_status: impl FnOnce() -> PgWireResult<TransactionStatus>,
+) -> PgWireResult<CopyInState> {
     let (table_ref, table_name) =
         target_reference(&TableObject::TableName(request.table.clone()), &database)?;
     crate::insert::ensure_target_schema(session_context, &database, &table_ref)?;
@@ -777,6 +811,7 @@ where
     }
     // A copy is a write of the same kinds `INSERT` supports; a block stages a
     // LakeSoul write and refuses a foreign/external one.
+    let status = write_status()?;
     check_write_target(
         provider.as_ref(),
         status,
@@ -2609,6 +2644,34 @@ where
     })
 }
 
+/// The connection's open copy, if any.
+fn take_open_copy<C>(client: &C) -> Option<CopyInState>
+where
+    C: ClientInfo + ?Sized,
+{
+    let cell = client.session_extensions().get::<CopyInCell>()?;
+    cell.0.lock().take()
+}
+
+/// Drops a copy whose `CopyInResponse` did not reach the client.
+pub(crate) fn discard_copy<C>(client: &C)
+where
+    C: ClientInfo + ?Sized,
+{
+    drop(take_open_copy(client));
+}
+
+/// Ends the open copy, if any, after an error. When this returns, its writer
+/// has stopped without publishing and its statement slot is free.
+pub(crate) async fn abort_copy<C>(client: &C)
+where
+    C: ClientInfo + ?Sized,
+{
+    if let Some(mut state) = take_open_copy(client) {
+        state.abort().await;
+    }
+}
+
 /// Feed one `CopyData` frame into the open copy.
 pub(crate) async fn push_copy_data<C>(client: &C, data: &[u8]) -> PgWireResult<()>
 where
@@ -2672,13 +2735,7 @@ async fn fail_copy<C>(client: &C, message: &str) -> PgWireError
 where
     C: ClientInfo + ?Sized,
 {
-    let state = client
-        .session_extensions()
-        .get::<CopyInCell>()
-        .and_then(|cell| cell.0.lock().take());
-    if let Some(mut state) = state {
-        state.abort().await;
-    }
+    abort_copy(client).await;
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_string(),
         QUERY_CANCELED.to_string(),

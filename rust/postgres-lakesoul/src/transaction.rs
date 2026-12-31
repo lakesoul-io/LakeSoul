@@ -19,7 +19,9 @@
 //! * a failing `COMMIT` ends the block - the connection reports `I`, not `E`,
 //!   so the next statement runs instead of failing with `25P02`;
 //! * every portal is destroyed when the block ends, so a named portal created
-//!   inside the block cannot execute its plan afterwards;
+//!   inside the block cannot execute its plan afterwards, and `ROLLBACK TO
+//!   SAVEPOINT` destroys the ones created after the savepoint
+//!   ([`PortalLifetimes`]);
 //! * savepoints snapshot the block's staged state; `ROLLBACK TO SAVEPOINT`
 //!   truncates it and recovers a failed block. `COMMIT`/`ROLLBACK AND CHAIN`
 //!   and `DISCARD ALL` inside a block are still refused with PostgreSQL's
@@ -32,6 +34,8 @@
 //!   block's `COMMIT` and `ROLLBACK TO SAVEPOINT` restore them, and `COMMIT`
 //!   ends every `SET LOCAL` override.
 
+use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,7 +46,8 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    DiscardObject, Set, Statement, TransactionAccessMode, TransactionMode, UtilityOption,
+    DiscardObject, Expr, Set, Statement, TransactionAccessMode, TransactionMode,
+    UtilityOption, visit_expressions,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
@@ -56,8 +61,9 @@ use lakesoul_metadata::{
 };
 use lakesoul_metadata_proto::entity::FileOp;
 use pgwire::api::ClientInfo;
+use pgwire::api::portal::{Portal, PortalExecutionState};
 use pgwire::api::results::{Response, Tag};
-use pgwire::api::store::PortalStore;
+use pgwire::api::store::{Entry, PortalStore};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
 use tokio_postgres::error::SqlState;
@@ -258,11 +264,86 @@ pub(crate) enum Isolation {
     ReadCommitted,
 }
 
+/// When the open portals of a block were created, and which have completed.
+///
+/// pgwire's store keeps neither. Only portals created inside the block have a
+/// creation number; one that was bound before it is older than any savepoint
+/// and gets an entry, with number zero, only once it has completed. An entry
+/// goes with its portal, so there are never more of them than portals.
+#[derive(Debug, Default)]
+pub(crate) struct PortalLifetimes {
+    /// The number of the latest portal. It never goes back, so a savepoint can
+    /// be rolled back to again after more portals were created.
+    latest: u64,
+    open: HashMap<String, PortalLifetime>,
+}
+
+#[derive(Debug, Default)]
+struct PortalLifetime {
+    created: u64,
+    /// The portal ran a command without rows and cannot run again. pgwire
+    /// holds only an empty portal for it.
+    completed: bool,
+}
+
+impl PortalLifetimes {
+    /// A `Bind` or `DECLARE` created the portal `name`, replacing an older one.
+    pub(crate) fn create(&mut self, name: &str) {
+        self.latest += 1;
+        let lifetime = PortalLifetime {
+            created: self.latest,
+            completed: false,
+        };
+        self.open.insert(name.to_string(), lifetime);
+    }
+
+    /// The command of `name` has run. The portal stays as old as it is.
+    pub(crate) fn complete(&mut self, name: &str) {
+        self.open.entry(name.to_string()).or_default().completed = true;
+    }
+
+    pub(crate) fn is_completed(&self, name: &str) -> bool {
+        self.open.get(name).is_some_and(|portal| portal.completed)
+    }
+
+    pub(crate) fn close(&mut self, name: &str) {
+        self.open.remove(name);
+    }
+
+    /// Closes every portal but `running`, the one that executes `CLOSE ALL`.
+    pub(crate) fn close_all(&mut self, running: Option<&str>) {
+        self.open.retain(|name, _| Some(name.as_str()) == running);
+    }
+
+    /// Closes the portals created after number `mark` and returns their names.
+    fn close_after(&mut self, mark: u64) -> Vec<String> {
+        self.open
+            .extract_if(|_, portal| portal.created > mark)
+            .map(|(name, _)| name)
+            .collect()
+    }
+}
+
+/// What `ROLLBACK TO SAVEPOINT` leaves to clean up outside the block's lock.
+struct RolledBack {
+    /// Writes staged after the savepoint, whose files must be deleted.
+    discarded: Vec<StagedWrite>,
+    settings: ConnectionSettingsState,
+    /// Portals created after the savepoint.
+    portals: Vec<String>,
+}
+
 /// One open transaction block on a connection.
 #[derive(Debug)]
 pub(crate) struct TransactionState {
     /// The isolation the block runs under.
     pub isolation: Isolation,
+    /// The client did not open this block with `BEGIN`: it is the implicit
+    /// transaction of a pipeline or of a multi-statement `Query`. `Sync`
+    /// commits it and any error rolls it back.
+    implicit: bool,
+    /// The portals `ROLLBACK TO SAVEPOINT` ends and the completed ones.
+    pub portals: PortalLifetimes,
     /// When `BEGIN` opened the block.
     pub started: Instant,
     /// Writes waiting for `COMMIT`, in statement order.
@@ -318,12 +399,17 @@ pub(crate) struct Savepoint {
     /// The block's access mode at the savepoint: `ROLLBACK TO` restores it,
     /// as PostgreSQL restores `transaction_read_only` with the subtransaction.
     pub read_only: bool,
+    /// The number of the latest portal at the savepoint. `RELEASE` needs no
+    /// bookkeeping: its portals are later than the enclosing savepoint too.
+    latest_portal: u64,
 }
 
 impl TransactionState {
     fn new(isolation: Isolation, settings: BlockSettings) -> Self {
         Self {
             isolation,
+            implicit: false,
+            portals: PortalLifetimes::default(),
             started: Instant::now(),
             pending: Vec::new(),
             ddl: DdlChanges::default(),
@@ -354,15 +440,13 @@ impl TransactionState {
             staged_bytes: self.staged_bytes,
             settings: self.settings.mark(settings),
             read_only: self.read_only,
+            latest_portal: self.portals.latest,
         }
     }
 
-    /// Restore the state captured by `savepoint`; returns the writes that were
-    /// staged after it and must be deleted, and the settings to restore.
-    fn rollback_to(
-        &mut self,
-        index: usize,
-    ) -> (Vec<StagedWrite>, ConnectionSettingsState) {
+    /// Restore the state captured by the savepoint at `index`; returns what
+    /// the caller has to drop and to restore outside the block.
+    fn rollback_to(&mut self, index: usize) -> RolledBack {
         let savepoint = self.savepoints[index].clone();
         let discarded = self.pending.split_off(savepoint.pending_len);
         self.ddl = savepoint.ddl;
@@ -373,7 +457,11 @@ impl TransactionState {
         self.read_only = savepoint.read_only;
         let settings = self.settings.rollback_to(&savepoint.settings);
         self.savepoints.truncate(index + 1);
-        (discarded, settings)
+        RolledBack {
+            discarded,
+            settings,
+            portals: self.portals.close_after(savepoint.latest_portal),
+        }
     }
 }
 
@@ -388,10 +476,9 @@ pub(crate) fn shared() -> SharedTransaction {
     Arc::new(parking_lot::Mutex::new(None))
 }
 
-/// Opens the implicit transaction block of one multi-statement simple-query
-/// message. The block is real (staged writes, settings snapshot, sink) while
-/// the client sees an ordinary simple-query execution; the caller commits or
-/// rolls it back before `ReadyForQuery`.
+/// Opens an implicit transaction block. The block is real (staged writes,
+/// settings snapshot, sink) although the client sent no `BEGIN`; the caller
+/// ends it with [`finish_implicit_block`] or [`abort_implicit_transaction`].
 pub(crate) fn begin_implicit_block(
     session: &ConnectionSession,
     client: &mut dyn HookClient,
@@ -401,6 +488,7 @@ pub(crate) fn begin_implicit_block(
         client.metadata(),
     ));
     let mut state = TransactionState::new(LakeSoulTransactionHook::ISOLATION, settings);
+    state.implicit = true;
     // Like a `BEGIN` without an access mode, the implicit block starts with
     // the connection's `default_transaction_read_only`.
     state.read_only = default_transaction_read_only(session, &*client);
@@ -410,10 +498,141 @@ pub(crate) fn begin_implicit_block(
     Ok(())
 }
 
-/// Publishes an implicit batch transaction without sending a COMMIT tag.
-pub(crate) async fn commit_implicit_block(
+/// When an `Execute` outside a transaction opens the implicit transaction of
+/// its pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineStart {
+    /// Not at all, and it runs at once: a read has nothing to roll back,
+    /// transaction control manages its own block, and a resumed portal has
+    /// already run.
+    No,
+    /// Before it runs: `set_config` can be part of a read of any size.
+    Now,
+    /// Unless `Sync` comes next, which only the next message tells. A write
+    /// alone before its `Sync` commits by itself: a block refuses what LakeSoul
+    /// cannot stage (`TRUNCATE`, index DDL, foreign tables, some upserts and
+    /// `DELETE`s), and its commit does not rebase over a concurrent one.
+    UnlessAlone,
+}
+
+/// How executing `portal` starts the implicit transaction of a pipeline.
+pub(crate) fn pipeline_start(client: &dyn HookClient, portal: &str) -> PipelineStart {
+    if client.transaction_status() != TransactionStatus::Idle
+        || client
+            .session_extensions()
+            .get::<ConnectionSession>()
+            .is_none()
+    {
+        return PipelineStart::No;
+    }
+    let Some(Entry::Value(portal)) = client.portal_store().get_portal(portal) else {
+        return PipelineStart::No;
+    };
+    if !is_unstarted(&portal) {
+        return PipelineStart::No;
+    }
+    match &portal.statement.statement.1 {
+        Some((statement, _)) => statement_start(statement),
+        None => PipelineStart::No,
+    }
+}
+
+/// Whether `portal` has not produced a result with rows: it never ran, or its
+/// statement completed without any.
+pub(crate) fn is_unstarted<S: Clone>(portal: &Portal<S>) -> bool {
+    portal
+        .state
+        .try_lock()
+        .is_ok_and(|state| matches!(*state, PortalExecutionState::Initial))
+}
+
+fn statement_start(statement: &Statement) -> PipelineStart {
+    match statement {
+        // COPY opens its own implicit block after resolving the target, before
+        // it accepts data. It cannot wait for the next frontend message.
+        Statement::Copy { to: false, .. } => PipelineStart::No,
+        Statement::Query(_)
+        | Statement::Copy { .. }
+        | Statement::Explain { .. }
+        | Statement::ShowVariable { .. }
+            if write_command(statement).is_none() =>
+        {
+            read_start(statement)
+        }
+        _ if LakeSoulTransactionHook::claims(statement) => PipelineStart::No,
+        _ => PipelineStart::UnlessAlone,
+    }
+}
+
+/// A read changes state only through the functions it calls: `set_config`, and
+/// LakeSoul's own (index, snapshot, subscription and job control), which no
+/// block can stage.
+fn read_start(statement: &Statement) -> PipelineStart {
+    let mut start = PipelineStart::No;
+    let _ = visit_expressions(statement, |expr| {
+        if let Expr::Function(function) = expr
+            && let Some(name) = function.name.0.last().and_then(|part| part.as_ident())
+        {
+            let name = name.value.to_ascii_lowercase();
+            if name.starts_with("lakesoul_") {
+                start = PipelineStart::UnlessAlone;
+                return ControlFlow::Break(());
+            }
+            if name == "set_config" {
+                start = PipelineStart::Now;
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    start
+}
+
+/// Opens the implicit transaction of a pipeline before its first `Execute`.
+pub(crate) async fn begin_pipeline(client: &mut dyn HookClient) -> PgWireResult<()> {
+    let Some(session) = client.session_extensions().get::<ConnectionSession>() else {
+        return Ok(());
+    };
+    reconcile(&session, client.transaction_status()).await;
+    begin_implicit_block(&session, client)
+}
+
+fn in_implicit_block(client: &dyn HookClient) -> bool {
+    client
+        .session_extensions()
+        .get::<ConnectionSession>()
+        .is_some_and(|session| {
+            let block = session.transaction.lock();
+            block.as_ref().is_some_and(|state| state.implicit)
+        })
+}
+
+/// Commits the implicit block, if one is open. An explicit block stays open.
+pub(crate) async fn finish_implicit_block(
     client: &mut dyn HookClient,
 ) -> PgWireResult<()> {
+    if in_implicit_block(client) {
+        commit_implicit_block(client).await?;
+    }
+    Ok(())
+}
+
+/// Ends the implicit transaction after an error: its block, if one is open, is
+/// rolled back, and every portal goes, even one that was only bound. An
+/// explicit block stays open and failed.
+pub(crate) async fn abort_implicit_transaction(client: &mut dyn HookClient) {
+    if in_implicit_block(client) {
+        if let Err(error) = rollback_implicit_block(client).await {
+            warn!(%error, "rolling back the implicit transaction failed");
+        }
+    } else if client.transaction_status() == TransactionStatus::Idle
+        && let Some(session) = client.session_extensions().get::<ConnectionSession>()
+    {
+        LakeSoulTransactionHook::close_portals(&session, client);
+    }
+}
+
+/// Publishes an implicit transaction without sending a COMMIT tag.
+async fn commit_implicit_block(client: &mut dyn HookClient) -> PgWireResult<()> {
     let commit = Statement::Commit {
         chain: false,
         end: false,
@@ -424,10 +643,8 @@ pub(crate) async fn commit_implicit_block(
     result.map(|_| ())
 }
 
-/// Rolls back an implicit batch transaction without sending a ROLLBACK tag.
-pub(crate) async fn rollback_implicit_block(
-    client: &mut dyn HookClient,
-) -> PgWireResult<()> {
+/// Rolls back an implicit transaction without sending a ROLLBACK tag.
+async fn rollback_implicit_block(client: &mut dyn HookClient) -> PgWireResult<()> {
     let rollback = Statement::Rollback {
         chain: false,
         savepoint: None,
@@ -741,13 +958,21 @@ pub(crate) async fn reconcile(session: &ConnectionSession, status: TransactionSt
 /// runs only while the backend waits for the client: the returned
 /// [`StatementActivity`] restarts the block's clock when the statement that
 /// holds it finishes, so a statement's own run time never counts.
+///
+/// An implicit block does not expire. PostgreSQL starts the timer when it sends
+/// `ReadyForQuery` inside a transaction, so a pipeline that waits for messages
+/// before its `Sync` is not idle. An abandoned one keeps its locks and files
+/// until its connection ends; "Open pipelines" in the crate README lists what
+/// it holds and how to bound that.
 pub(crate) async fn expire_idle_block(
     session: &ConnectionSession,
 ) -> PgWireResult<StatementActivity> {
     let activity = StatementActivity(Arc::clone(&session.transaction));
     let timeout = idle_timeout(session);
     let expired = match (timeout, session.transaction.lock().as_ref()) {
-        (Some(timeout), Some(state)) => state.last_activity.elapsed() > timeout,
+        (Some(timeout), Some(state)) => {
+            !state.implicit && state.last_activity.elapsed() > timeout
+        }
         _ => false,
     };
     if !expired {
@@ -1161,7 +1386,17 @@ impl LakeSoulTransactionHook {
                 let status = client.transaction_status();
                 let stale = {
                     let mut block = session.transaction.lock();
-                    if status != TransactionStatus::Idle && block.is_some() {
+                    if status != TransactionStatus::Idle
+                        && let Some(state) = block.as_mut()
+                    {
+                        if std::mem::take(&mut state.implicit) {
+                            // As in PostgreSQL, the statements that ran before
+                            // this BEGIN are part of the block it opens.
+                            state.read_only =
+                                access_mode(modes).unwrap_or(state.read_only);
+                            let begun = Response::TransactionStart(Tag::new("BEGIN"));
+                            return Ok(Some(begun));
+                        }
                         // PostgreSQL ignores a nested BEGIN with a warning.
                         warn!("BEGIN command ignored: already in transaction block");
                         return Ok(Some(Response::Execution(Tag::new("BEGIN"))));
@@ -1202,7 +1437,8 @@ impl LakeSoulTransactionHook {
             Statement::Savepoint { name } => {
                 let (metadata, index) = {
                     let block = session.transaction.lock();
-                    let Some(state) = block.as_ref() else {
+                    let Some(state) = block.as_ref().filter(|state| !state.implicit)
+                    else {
                         return Err(no_active_transaction("SAVEPOINT"));
                     };
                     (Arc::clone(&state.metadata), state.savepoints.len())
@@ -1223,7 +1459,8 @@ impl LakeSoulTransactionHook {
                 let name = savepoint_name(name);
                 let (metadata, index) = {
                     let mut block = session.transaction.lock();
-                    let Some(state) = block.as_mut() else {
+                    let Some(state) = block.as_mut().filter(|state| !state.implicit)
+                    else {
                         return Err(no_active_transaction("RELEASE SAVEPOINT"));
                     };
                     let Some(index) = state
@@ -1251,7 +1488,8 @@ impl LakeSoulTransactionHook {
                 let name = savepoint_name(name);
                 let (metadata, index) = {
                     let block = session.transaction.lock();
-                    let Some(state) = block.as_ref() else {
+                    let Some(state) = block.as_ref().filter(|state| !state.implicit)
+                    else {
                         return Err(no_active_transaction("ROLLBACK TO SAVEPOINT"));
                     };
                     let Some(index) = state
@@ -1275,9 +1513,18 @@ impl LakeSoulTransactionHook {
                     .as_mut()
                     .map(|state| state.rollback_to(index));
                 let discarded = match rolled_back {
-                    // The settings go back with the rest of the savepoint's
+                    // The later portals, also if they never ran, and the
+                    // settings go back with the rest of the savepoint's
                     // state, before the cancellable file cleanup below.
-                    Some((discarded, settings)) => {
+                    Some(RolledBack {
+                        discarded,
+                        settings,
+                        portals,
+                    }) => {
+                        for portal in &portals {
+                            client.portal_store().rm_portal(portal);
+                            session.forget_portal(client, portal);
+                        }
                         crate::transaction_settings::restore(
                             &session,
                             client.metadata_mut(),
@@ -1669,7 +1916,7 @@ fn access_mode(modes: &[TransactionMode]) -> Option<bool> {
 }
 
 /// PostgreSQL's `25006` for a write inside a read-only block.
-fn read_only_rejection(
+pub(crate) fn read_only_rejection(
     session: &ConnectionSession,
     statement: &Statement,
     status: TransactionStatus,
@@ -1972,6 +2219,35 @@ mod staged_limit_tests {
                 "{series} missing in:\n{closed}"
             );
         }
+    }
+
+    /// Creation numbers are never reused, a completed portal keeps its own, and
+    /// closed portals leave nothing behind.
+    #[test]
+    fn portal_lifetimes_follow_creation_and_stay_bounded() {
+        let mut portals = PortalLifetimes::default();
+        portals.create("old");
+        portals.complete("before the block");
+        let mark = portals.latest;
+        for _ in 0..3 {
+            portals.create("new");
+            portals.complete("new");
+            portals.complete("old");
+            assert_eq!(portals.close_after(mark), ["new"]);
+            assert!(!portals.is_completed("new"));
+        }
+        assert!(portals.is_completed("old"));
+        assert!(portals.is_completed("before the block"));
+        assert_eq!(portals.latest, mark + 3);
+
+        for _ in 0..100 {
+            portals.create("");
+        }
+        assert_eq!(portals.open.len(), 3);
+        portals.close_all(Some("old"));
+        assert!(portals.is_completed("old"));
+        portals.close("old");
+        assert!(portals.open.is_empty());
     }
 
     /// The idle timeout accepts PostgreSQL's time units and bare milliseconds.
