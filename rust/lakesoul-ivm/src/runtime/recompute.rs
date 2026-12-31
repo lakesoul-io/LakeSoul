@@ -224,7 +224,7 @@ fn sum_count_contribution(inner: &str, weight: &str, count_column: &str) -> Stri
     // count over the same argument, which DataFusion would otherwise
     // canonicalize to one aggregate output.
     format!(
-        "cast(coalesce(sum(case when {inner} is null then cast(0 as bigint) else cast({weight} as bigint) end), 0) as bigint) as d_{count_column}"
+        "cast(coalesce(sum(case when {inner} is null then cast(0 as bigint) else cast({weight} as bigint) end), 0) as bigint) as __ivm_d_{count_column}"
     )
 }
 
@@ -5394,15 +5394,18 @@ impl IvmRuntime {
                     DataFusionError::Execution(format!("missing {name}"))
                 })?
             } else if name == IVM_ROW_COUNT_COLUMN {
-                batch.column_by_name("d_rows").cloned().ok_or_else(|| {
-                    DataFusionError::Execution("missing d_rows".to_string())
-                })?
+                batch
+                    .column_by_name("__ivm_d_rows")
+                    .cloned()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("missing __ivm_d_rows".to_string())
+                    })?
             } else if name == IVM_ROW_KINDS_COLUMN {
                 Arc::new(StringArray::from(vec!["insert"; num_rows]))
             } else if name == IVM_EPOCH_COLUMN {
                 Arc::new(Int64Array::from(vec![epoch; num_rows]))
             } else {
-                let source = format!("d_{name}");
+                let source = format!("__ivm_d_{name}");
                 let array = batch.column_by_name(&source).cloned().ok_or_else(|| {
                     DataFusionError::Execution(format!("missing {source}"))
                 })?;
@@ -5426,11 +5429,11 @@ impl IvmRuntime {
         epoch: i64,
     ) -> DataFusionResult<RecordBatch> {
         let num_rows = batch.num_rows();
-        let rows = batch
-            .column_by_name("d_rows")
-            .ok_or_else(|| DataFusionError::Execution("missing d_rows".to_string()))?;
+        let rows = batch.column_by_name("__ivm_d_rows").ok_or_else(|| {
+            DataFusionError::Execution("missing __ivm_d_rows".to_string())
+        })?;
         let rows = rows.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
-            DataFusionError::Execution("d_rows is not bigint".to_string())
+            DataFusionError::Execution("__ivm_d_rows is not bigint".to_string())
         })?;
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
@@ -5440,9 +5443,12 @@ impl IvmRuntime {
                     DataFusionError::Execution(format!("missing {name}"))
                 })?
             } else if name == IVM_ROW_COUNT_COLUMN {
-                batch.column_by_name("d_rows").cloned().ok_or_else(|| {
-                    DataFusionError::Execution("missing d_rows".to_string())
-                })?
+                batch
+                    .column_by_name("__ivm_d_rows")
+                    .cloned()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution("missing __ivm_d_rows".to_string())
+                    })?
             } else if name == IVM_ROW_KINDS_COLUMN {
                 Arc::new(StringArray::from(vec!["insert"; num_rows]))
             } else if name == IVM_EPOCH_COLUMN {
@@ -5452,10 +5458,10 @@ impl IvmRuntime {
                 .find(|indicator| indicator.output == *name)
             {
                 let count = batch
-                    .column_by_name(&format!("d_{}", indicator.count_column))
+                    .column_by_name(&format!("__ivm_d_{}", indicator.count_column))
                     .ok_or_else(|| {
                         DataFusionError::Execution(format!(
-                            "missing d_{}",
+                            "missing __ivm_d_{}",
                             indicator.count_column
                         ))
                     })?;
@@ -5464,18 +5470,18 @@ impl IvmRuntime {
                 averages.iter().find(|average| average.output == *name)
             {
                 let sum = batch
-                    .column_by_name(&format!("d_{}", average.sum_column))
+                    .column_by_name(&format!("__ivm_d_{}", average.sum_column))
                     .ok_or_else(|| {
                         DataFusionError::Execution(format!(
-                            "missing d_{}",
+                            "missing __ivm_d_{}",
                             average.sum_column
                         ))
                     })?;
                 let count = batch
-                    .column_by_name(&format!("d_{}", average.count_column))
+                    .column_by_name(&format!("__ivm_d_{}", average.count_column))
                     .ok_or_else(|| {
                         DataFusionError::Execution(format!(
-                            "missing d_{}",
+                            "missing __ivm_d_{}",
                             average.count_column
                         ))
                     })?;
@@ -5485,16 +5491,16 @@ impl IvmRuntime {
                 .find(|indicator| indicator.count_column == *name)
             {
                 batch
-                    .column_by_name(&format!("d_{}", indicator.count_column))
+                    .column_by_name(&format!("__ivm_d_{}", indicator.count_column))
                     .cloned()
                     .ok_or_else(|| {
                         DataFusionError::Execution(format!(
-                            "missing d_{}",
+                            "missing __ivm_d_{}",
                             indicator.count_column
                         ))
                     })?
             } else {
-                let source = format!("d_{name}");
+                let source = format!("__ivm_d_{name}");
                 let array = batch.column_by_name(&source).cloned().ok_or_else(|| {
                     DataFusionError::Execution(format!("missing {source}"))
                 })?;
@@ -5506,10 +5512,10 @@ impl IvmRuntime {
                         .find(|sum_count| sum_count.output == *name)
                 {
                     let count = batch
-                        .column_by_name(&format!("d_{}", sum_count.count_column))
+                        .column_by_name(&format!("__ivm_d_{}", sum_count.count_column))
                         .ok_or_else(|| {
                             DataFusionError::Execution(format!(
-                                "missing d_{}",
+                                "missing __ivm_d_{}",
                                 sum_count.count_column
                             ))
                         })?;
@@ -5774,14 +5780,14 @@ impl IvmRuntime {
             .iter()
             .map(|(inner, column, data_type)| {
                 Ok(format!(
-                    "cast(coalesce(sum({inner} * {weight}), 0) as {}) as d_{column}",
+                    "cast(coalesce(sum({inner} * {weight}), 0) as {}) as __ivm_d_{column}",
                     Self::data_type_sql(data_type)?
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
         contributions.extend(indicators.iter().map(|indicator| {
             format!(
-                "cast(coalesce(sum(({}) * {weight}), 0) as bigint) as d_{}",
+                "cast(coalesce(sum(({}) * {weight}), 0) as bigint) as __ivm_d_{}",
                 indicator.condition, indicator.count_column
             )
         }));
@@ -5797,7 +5803,7 @@ impl IvmRuntime {
         let contributions = contributions.join(", ");
         let contrib_sql = format!(
             "select {keys}, ivm_group_row({keys}) as \"{IVM_GROUP_ROW_COLUMN}\", \
-                    {contributions}, cast(coalesce(sum({weight}), 0) as bigint) as d_rows \
+                    {contributions}, cast(coalesce(sum({weight}), 0) as bigint) as __ivm_d_rows \
              from (select *, -1 as {weight} from old union all select *, 1 as {weight} from new) t{filter} \
              group by {keys}",
             filter = filter_where(view.filter.as_deref())
@@ -5883,26 +5889,26 @@ impl IvmRuntime {
                 )));
                 for (_, column, data_type) in measures {
                     fields.push(Arc::new(Field::new(
-                        format!("d_{column}"),
+                        format!("__ivm_d_{column}"),
                         data_type.clone(),
                         true,
                     )));
                 }
                 for indicator in indicators {
                     fields.push(Arc::new(Field::new(
-                        format!("d_{}", indicator.count_column),
+                        format!("__ivm_d_{}", indicator.count_column),
                         DataType::Int64,
                         true,
                     )));
                 }
                 for sum_count in sum_counts {
                     fields.push(Arc::new(Field::new(
-                        format!("d_{}", sum_count.count_column),
+                        format!("__ivm_d_{}", sum_count.count_column),
                         DataType::Int64,
                         true,
                     )));
                 }
-                fields.push(Arc::new(Field::new("d_rows", DataType::Int64, true)));
+                fields.push(Arc::new(Field::new("__ivm_d_rows", DataType::Int64, true)));
                 Arc::new(Schema::new(fields))
             }
         };
@@ -5936,23 +5942,25 @@ impl IvmRuntime {
                 let mut sums = measures
                     .iter()
                     .map(|(_, column, _)| {
-                        let alias = quote_ident(&format!("d_{column}"));
+                        let alias = quote_ident(&format!("__ivm_d_{column}"));
                         format!("sum({alias}) as {alias}")
                     })
                     .collect::<Vec<_>>();
                 sums.extend(indicators.iter().map(|indicator| {
-                    let alias = quote_ident(&format!("d_{}", indicator.count_column));
+                    let alias =
+                        quote_ident(&format!("__ivm_d_{}", indicator.count_column));
                     format!("sum({alias}) as {alias}")
                 }));
                 sums.extend(sum_counts.iter().map(|sum_count| {
-                    let alias = quote_ident(&format!("d_{}", sum_count.count_column));
+                    let alias =
+                        quote_ident(&format!("__ivm_d_{}", sum_count.count_column));
                     format!("sum({alias}) as {alias}")
                 }));
                 let sums = sums.join(", ");
                 caller_context.register_table("contrib_chunks", frame.into_view())?;
                 caller_context
                     .sql(&format!(
-                        "select {keys}, {row}, {sums}, sum(d_rows) as d_rows \
+                        "select {keys}, {row}, {sums}, sum(__ivm_d_rows) as __ivm_d_rows \
                          from contrib_chunks group by {keys}, {row}"
                     ))
                     .await?
@@ -6250,7 +6258,7 @@ impl IvmRuntime {
             .iter()
             .map(|(inner, column, data_type)| {
                 Ok(format!(
-                    "cast(coalesce(sum({inner} * {weight}), 0) as {}) as d_{column}",
+                    "cast(coalesce(sum({inner} * {weight}), 0) as {}) as __ivm_d_{column}",
                     Self::data_type_sql(data_type)?
                 ))
             })
@@ -6264,18 +6272,18 @@ impl IvmRuntime {
                 .map(|(call, column, data_type)| {
                     if synthetic_global {
                         Ok(format!(
-                            "cast({call} as {}) as d_{column}",
+                            "cast({call} as {}) as __ivm_d_{column}",
                             Self::data_type_sql(data_type)?
                         ))
                     } else {
-                        Ok(format!("max({call}) as d_{column}"))
+                        Ok(format!("max({call}) as __ivm_d_{column}"))
                     }
                 })
                 .collect::<Result<Vec<_>>>()?,
         );
         contributions.extend(indicators.iter().map(|indicator| {
             format!(
-                "cast(coalesce(sum(({}) * {weight}), 0) as bigint) as d_{}",
+                "cast(coalesce(sum(({}) * {weight}), 0) as bigint) as __ivm_d_{}",
                 indicator.condition, indicator.count_column
             )
         }));
@@ -6291,7 +6299,7 @@ impl IvmRuntime {
         for average in &averages {
             let sum_type_sql = Self::data_type_sql(&average.sum_type)?;
             contributions.push(format!(
-                "cast(coalesce(sum(cast(case when {} is not null then {} * {weight} end as {sum_type_sql})), cast(0 as {sum_type_sql})) as {sum_type_sql}) as d_{}",
+                "cast(coalesce(sum(cast(case when {} is not null then {} * {weight} end as {sum_type_sql})), cast(0 as {sum_type_sql})) as {sum_type_sql}) as __ivm_d_{}",
                 average.inner,
                 average.inner,
                 average.sum_column
@@ -6301,12 +6309,12 @@ impl IvmRuntime {
             // same argument, whose expressions DataFusion would otherwise
             // deduplicate into one aggregate.
             contributions.push(format!(
-                "cast(coalesce(sum(case when {} is not null then cast({weight} as bigint) else cast(0 as bigint) end), 0) as bigint) as d_{}",
+                "cast(coalesce(sum(case when {} is not null then cast({weight} as bigint) else cast(0 as bigint) end), 0) as bigint) as __ivm_d_{}",
                 average.inner, average.count_column
             ));
         }
         contributions.push(format!(
-            "cast(coalesce(sum({weight}), 0) as bigint) as d_rows"
+            "cast(coalesce(sum({weight}), 0) as bigint) as __ivm_d_rows"
         ));
         let group_row = if mv_state {
             String::new()

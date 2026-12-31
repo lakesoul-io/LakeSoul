@@ -18,9 +18,12 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::memory::MemTable;
 use datafusion::prelude::SessionContext;
 use lakesoul_ivm::{
-    IVM_ROW_KINDS_COLUMN, IVM_VALUE_COLUMN, IvmRuntime, IvmTable, IvmTableOptions,
-    MinMaxKind, MinMaxView, SumCountView, ValueResultKind, avg_mv_schema_for,
-    sum_count_mv_schema_for, value_count_mv_schema_for, value_count_state_schema_for,
+    IVM_GROUP_ROW_COLUMN, IVM_ROW_KINDS_COLUMN, IVM_VALUE_COLUMN, IvmRuntime, IvmTable,
+    IvmTableOptions, MinMaxKind, MinMaxView, MultiAggView, SumCountView,
+    UnionDistinctView, UnionSource, ValueResultKind, avg_mv_schema_for,
+    multi_agg_mv_schema_for, multi_agg_state_schema_for, sum_count_mv_schema_for,
+    union_distinct_mv_schema_for, union_output_schema_for, value_count_mv_schema_for,
+    value_count_state_schema_for,
 };
 use tempfile::tempdir;
 
@@ -651,7 +654,8 @@ async fn alias_rows(
     rows
 }
 
-/// Refresh twice and rebuild a SUM/COUNT and a MIN view grouped by `key`.
+/// Refresh twice and rebuild a SUM/COUNT, a MIN and a UNION view with a column
+/// named `key`, and refresh a multi-aggregate view from its state.
 /// Returns the steps that failed or left wrong rows.
 async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<String> {
     let dir = tempdir().unwrap();
@@ -678,7 +682,14 @@ async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<Str
     };
     let source = runtime
         .create_table(
-            options("src", schema.clone(), source_keys).with_cdc_column(CHANGE_COLUMN),
+            options("src", schema.clone(), source_keys.clone())
+                .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let other_source = runtime
+        .create_table(
+            options("src2", schema.clone(), source_keys).with_cdc_column(CHANGE_COLUMN),
         )
         .await
         .unwrap();
@@ -715,55 +726,133 @@ async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<Str
         source.clone(),
         min_mv.clone(),
         state,
-        groups,
+        groups.clone(),
         "amount",
         MinMaxKind::Min,
     );
+    let union_columns = vec![key.to_string(), "amount".to_string()];
+    let union_schema = union_distinct_mv_schema_for(
+        &union_output_schema_for(&schema, &union_columns, &[]).unwrap(),
+    );
+    let union_mv = runtime
+        .create_table(options("union", union_schema, union_columns.clone()))
+        .await
+        .unwrap();
+    let union_view = UnionDistinctView::new(
+        format!("alias_union_{suffix}"),
+        [&source, &other_source]
+            .map(|table| {
+                UnionSource::new(table.clone())
+                    .with_projection(union_columns.clone(), Vec::new())
+            })
+            .to_vec(),
+        union_mv.clone(),
+    );
+    let totals = [("total".to_string(), DataType::Int64)];
+    let multi_schema = multi_agg_mv_schema_for(&schema, &groups, &[], &totals).unwrap();
+    let multi_mv = runtime
+        .create_table(options("multi", multi_schema, groups.clone()))
+        .await
+        .unwrap();
+    let multi_state_schema =
+        multi_agg_state_schema_for(&schema, &groups, &totals).unwrap();
+    let group_row = vec![IVM_GROUP_ROW_COLUMN.to_string()];
+    let multi_state = runtime
+        .create_table(
+            options("multi_state", multi_state_schema, group_row.clone())
+                .with_bucket_columns(group_row),
+        )
+        .await
+        .unwrap();
+    let multi_view = MultiAggView::new(
+        format!("alias_multi_{suffix}"),
+        source.clone(),
+        multi_mv.clone(),
+        groups,
+        vec![(
+            "SUM(amount)".to_string(),
+            "total".to_string(),
+            DataType::Int64,
+        )],
+    );
 
+    let batch = |rows: &[(i64, &str, i64, &str)]| {
+        RecordBatch::try_new(schema.clone(), keyed_batch(rows).columns().to_vec())
+            .unwrap()
+    };
+    other_source
+        .append_batch(runtime.client(), batch(&[(9, "b", 20, "insert")]))
+        .await
+        .unwrap();
     let first = vec![(1, "a", 10, "insert"), (2, "b", 20, "insert")];
     let mut second = vec![(1, "a", 15, "update"), (3, "b", 5, "insert")];
     if !keyed {
         // Without a primary key, the ingestion retracts the old row itself.
         second.insert(0, (1, "a", 10, "delete"));
     }
-    let after_first = (["a: 10 1", "b: 20 1"], ["a: 10", "b: 20"]);
-    let after_second = (["a: 15 1", "b: 25 2"], ["a: 15", "b: 5"]);
     let mut failures = Vec::new();
-    for (step, rows, (sums, mins)) in [
-        ("first refresh", first, after_first),
-        ("refresh", second, after_second),
-        ("rebuild", Vec::new(), after_second),
+    for (step, rows) in [
+        ("first refresh", first),
+        ("refresh", second),
+        ("rebuild", Vec::new()),
     ] {
         let rebuild = rows.is_empty();
         if !rebuild {
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                keyed_batch(&rows).columns().to_vec(),
-            );
             source
-                .append_batch(runtime.client(), batch.unwrap())
+                .append_batch(runtime.client(), batch(&rows))
                 .await
                 .unwrap();
         }
-        let (sum_result, min_result) = if rebuild {
+        let (sum, min, union) = if rebuild {
             (
                 runtime.rebuild_sum_count(&sum_view).await.map(Some),
                 runtime.rebuild_min_max(&min_view).await.map(Some),
+                runtime.rebuild_union_distinct(&union_view).await.map(Some),
             )
         } else {
             (
                 runtime.refresh_sum_count(&sum_view).await,
                 runtime.refresh_min_max(&min_view).await,
+                runtime.refresh_union_distinct(&union_view).await,
             )
         };
-        let sum_rows = alias_rows(runtime, &sum_mv, key, &["sum_v", "count_v"]).await;
-        let min_rows = alias_rows(runtime, &min_mv, key, &[IVM_VALUE_COLUMN]).await;
-        for (view, error, rows, expected) in [
-            ("SUM", sum_result.err(), sum_rows, sums),
-            ("MIN", min_result.err(), min_rows, mins),
-        ] {
+        let expected: [&[&str]; 4] = if step == "first refresh" {
+            [
+                &["a: 10 1", "b: 20 1"],
+                &["a: 10", "b: 20"],
+                &["a: 10 1", "b: 20 2"],
+                &["a: 10", "b: 20"],
+            ]
+        } else {
+            [
+                &["a: 15 1", "b: 25 2"],
+                &["a: 15", "b: 5"],
+                &["a: 15 1", "b: 20 2", "b: 5 1"],
+                &["a: 15", "b: 25"],
+            ]
+        };
+        let mut views = vec![
+            ("SUM", sum, &sum_mv, vec!["sum_v", "count_v"], expected[0]),
+            ("MIN", min, &min_mv, vec![IVM_VALUE_COLUMN], expected[1]),
+            (
+                "UNION",
+                union,
+                &union_mv,
+                vec!["amount", "count_v"],
+                expected[2],
+            ),
+        ];
+        // The state path needs a keyed source, and a rebuild does not use it.
+        if keyed && !rebuild {
+            let multi = runtime
+                .refresh_multi_agg_state(&multi_view, &multi_state)
+                .await;
+            views.push(("MultiAgg", multi, &multi_mv, vec!["total"], expected[3]));
+        }
+        for (view, result, mv, columns, expected) in views {
             let case = format!("{key}, keyed source {keyed}, {view} {step}");
-            if let Some(error) = error {
+            let rows = alias_rows(runtime, mv, key, &columns).await;
+            if let Err(error) = result {
                 failures.push(format!("{case}: {error}"));
             } else if rows != expected {
                 failures.push(format!("{case}: {rows:?} instead of {expected:?}"));
@@ -791,6 +880,8 @@ async fn group_keys_may_be_named_like_internal_aliases() {
         "s_epoch",
         "new_c",
         "n_count",
+        "d_rows",
+        "d_total",
     ] {
         for keyed in [false, true] {
             failures.extend(alias_failures(&runtime, key, keyed).await);

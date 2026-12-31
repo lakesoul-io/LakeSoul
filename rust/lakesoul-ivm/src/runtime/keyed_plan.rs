@@ -3490,7 +3490,7 @@ fn add_accumulator(
             DataFusionError::Execution(format!("missing old state {measure}"))
         })?;
     let delta = batch
-        .column_by_name(&format!("d_{measure}"))
+        .column_by_name(&format!("__ivm_d_{measure}"))
         .ok_or_else(|| DataFusionError::Execution(format!("missing delta {measure}")))?;
     let old = cast(old.as_ref(), data_type)
         .map_err(|error| DataFusionError::Execution(error.to_string()))?;
@@ -3803,7 +3803,7 @@ fn merge_state_batch(
     let old_count = batch
         .column_by_name(&format!("{IVM_STATE_COLUMN_PREFIX}{IVM_ROW_COUNT_COLUMN}"))
         .ok_or_else(|| DataFusionError::Execution("missing old row count".to_string()))?;
-    let delta_count = batch.column_by_name("d_rows").ok_or_else(|| {
+    let delta_count = batch.column_by_name("__ivm_d_rows").ok_or_else(|| {
         DataFusionError::Execution("missing delta row count".to_string())
     })?;
     let old_count = cast(old_count.as_ref(), &DataType::Int64)
@@ -3994,7 +3994,8 @@ fn merge_state_batch(
                 .ok_or_else(|| {
                     DataFusionError::Execution(format!("missing old state {name}"))
                 })?;
-            let delta = batch.column_by_name(&format!("d_{name}")).ok_or_else(|| {
+            let delta_column = format!("__ivm_d_{name}");
+            let delta = batch.column_by_name(delta_column.as_str()).ok_or_else(|| {
                 DataFusionError::Execution(format!("missing delta {name}"))
             })?;
             let old = cast(old.as_ref(), field.data_type())
@@ -4133,7 +4134,7 @@ mod tests {
                 data_type.clone(),
                 true,
             ),
-            Field::new("d_v", data_type.clone(), true),
+            Field::new("__ivm_d_v", data_type.clone(), true),
         ]));
         let old = Decimal128Array::from(vec![Some(100), None])
             .with_precision_and_scale(10, 2)
@@ -4184,8 +4185,8 @@ mod tests {
                 DataType::Int64,
                 true,
             ),
-            Field::new("d_rows", DataType::Int64, false),
-            Field::new("d_v_sum", DataType::Int64, false),
+            Field::new("__ivm_d_rows", DataType::Int64, false),
+            Field::new("__ivm_d_v_sum", DataType::Int64, false),
         ]));
         let batch = RecordBatch::try_new(
             input_schema,
