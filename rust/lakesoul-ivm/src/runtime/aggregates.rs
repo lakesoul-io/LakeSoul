@@ -1923,19 +1923,24 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
                 ),
                 format!(
                     ", {} as {avg}",
-                    sum_count_avg_expression(&view.mv.schema, "__ivm_avg_sum", "nonnull")
+                    sum_count_avg_expression(
+                        &view.mv.schema,
+                        "__ivm_avg_sum",
+                        "__ivm_nonnull"
+                    )
                 ),
             )
         } else {
             (String::new(), String::new())
         };
+        // Prefixed aliases, because a group key may be named `dsum`.
         let rebuild = format!(
-            "select {key_select}case when nonnull > 0 then dsum else null end as {}, \
-                    dcount as {}, nonnull as {}{avg_rebuild}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-             from (select {key_select}{signed_sum} as dsum, {signed_count} as dcount, \
-                          {signed_nonnull} as nonnull{avg_sum} \
+            "select {key_select}case when __ivm_nonnull > 0 then __ivm_sum else null end as {}, \
+                    __ivm_count as {}, __ivm_nonnull as {}{avg_rebuild}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
+             from (select {key_select}{signed_sum} as __ivm_sum, \
+                          {signed_count} as __ivm_count, {signed_nonnull} as __ivm_nonnull{avg_sum} \
                    from src{plain_where}{group_by}) \
-             where dcount > 0",
+             where __ivm_count > 0",
             quote_ident(IVM_SUM_COLUMN),
             quote_ident(IVM_COUNT_COLUMN),
             quote_ident(IVM_NONNULL_COUNT_COLUMN),

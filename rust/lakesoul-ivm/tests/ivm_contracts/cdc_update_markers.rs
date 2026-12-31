@@ -626,6 +626,96 @@ async fn keyed_update_folds_and_delete_retracts() {
     );
 }
 
+/// A group key may have the name of a column that the rebuild computes.
+#[test_log::test(tokio::test)]
+async fn append_source_rebuild_accepts_any_group_key_name() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    for key in ["dsum", "dcount", "nonnull"] {
+        let dir = tempdir().unwrap();
+        let suffix = uuid::Uuid::new_v4().simple();
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new(key, DataType::Utf8, false),
+            Field::new("amount", DataType::Int64, false),
+            Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+        ]));
+        let source = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_alias_src_{suffix}"),
+                    table_path(&dir, "src"),
+                    schema.clone(),
+                )
+                .with_cdc_column(CHANGE_COLUMN),
+            )
+            .await
+            .unwrap();
+        let groups = vec![key.to_string()];
+        let mv = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_alias_mv_{suffix}"),
+                    table_path(&dir, "mv"),
+                    sum_count_mv_schema_for(&source.schema, &groups, Some("amount"))
+                        .unwrap(),
+                )
+                .with_primary_keys(groups.clone()),
+            )
+            .await
+            .unwrap();
+        let view = SumCountView::new_with_group_keys(
+            format!("alias_{suffix}"),
+            source.clone(),
+            mv.clone(),
+            groups,
+            Some("amount".to_string()),
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "a", "b"])),
+                Arc::new(Int64Array::from(vec![10, 10, 15, 20])),
+                Arc::new(StringArray::from(vec![
+                    "insert", "delete", "update", "insert",
+                ])),
+            ],
+        )
+        .unwrap();
+        source.append_batch(runtime.client(), batch).await.unwrap();
+
+        runtime
+            .rebuild_sum_count(&view)
+            .await
+            .unwrap_or_else(|err| panic!("group key {key}: {err}"));
+
+        let mut rows = Vec::new();
+        for batch in mv.read_current(runtime.client()).await.unwrap() {
+            let keys = batch[key].as_any().downcast_ref::<StringArray>().unwrap();
+            let sums = batch["sum_v"]
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let counts = batch["count_v"]
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    keys.value(row).to_string(),
+                    sums.value(row),
+                    counts.value(row),
+                ));
+            }
+        }
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [("a".to_string(), 15, 1), ("b".to_string(), 20, 1)],
+            "group key {key}"
+        );
+    }
+}
+
 /// The keyed CDC contract corners: the latest version wins for every marker
 /// mix, a key change is a delete of the old key plus an update/insert of the
 /// new one, and a value outside the contract is a live version.
