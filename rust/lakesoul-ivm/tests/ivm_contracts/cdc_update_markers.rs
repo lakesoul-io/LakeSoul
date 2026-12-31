@@ -626,94 +626,177 @@ async fn keyed_update_folds_and_delete_retracts() {
     );
 }
 
-/// A group key may have the name of a column that the rebuild computes.
-#[test_log::test(tokio::test)]
-async fn append_source_rebuild_accepts_any_group_key_name() {
-    let runtime = IvmRuntime::from_env().await.unwrap();
-    runtime.init_schema().await.unwrap();
-    for key in ["dsum", "dcount", "nonnull"] {
-        let dir = tempdir().unwrap();
-        let suffix = uuid::Uuid::new_v4().simple();
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new(key, DataType::Utf8, false),
-            Field::new("amount", DataType::Int64, false),
-            Field::new(CHANGE_COLUMN, DataType::Utf8, false),
-        ]));
-        let source = runtime
-            .create_table(
-                IvmTableOptions::new(
-                    format!("ivm_alias_src_{suffix}"),
-                    table_path(&dir, "src"),
-                    schema.clone(),
-                )
-                .with_cdc_column(CHANGE_COLUMN),
-            )
-            .await
-            .unwrap();
-        let groups = vec![key.to_string()];
-        let mv = runtime
-            .create_table(
-                IvmTableOptions::new(
-                    format!("ivm_alias_mv_{suffix}"),
-                    table_path(&dir, "mv"),
-                    sum_count_mv_schema_for(&source.schema, &groups, Some("amount"))
-                        .unwrap(),
-                )
-                .with_primary_keys(groups.clone()),
-            )
-            .await
-            .unwrap();
-        let view = SumCountView::new_with_group_keys(
-            format!("alias_{suffix}"),
-            source.clone(),
-            mv.clone(),
-            groups,
-            Some("amount".to_string()),
-        );
-        let batch = RecordBatch::try_new(
+/// The live MV rows as `key: value ...`, sorted.
+async fn alias_rows(
+    runtime: &IvmRuntime,
+    mv: &IvmTable,
+    key: &str,
+    columns: &[&str],
+) -> Vec<String> {
+    let mut rows = Vec::new();
+    for batch in mv.read_current(runtime.client()).await.unwrap() {
+        let text = |name: &str| batch[name].as_any().downcast_ref::<StringArray>();
+        let keys = text(key).unwrap();
+        let kinds = text(IVM_ROW_KINDS_COLUMN).unwrap();
+        for row in (0..batch.num_rows()).filter(|row| kinds.value(*row) == "insert") {
+            let mut line = format!("{}:", keys.value(row));
+            for column in columns {
+                let values = batch[*column].as_any().downcast_ref::<Int64Array>();
+                line.push_str(&format!(" {}", values.unwrap().value(row)));
+            }
+            rows.push(line);
+        }
+    }
+    rows.sort_unstable();
+    rows
+}
+
+/// Refresh twice and rebuild a SUM/COUNT and a MIN view grouped by `key`.
+/// Returns the steps that failed or left wrong rows.
+async fn alias_failures(runtime: &IvmRuntime, key: &str, keyed: bool) -> Vec<String> {
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(key, DataType::Utf8, false),
+        Field::new("amount", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let groups = vec![key.to_string()];
+    let source_keys = if keyed {
+        vec!["id".to_string()]
+    } else {
+        Vec::new()
+    };
+    let options = |name: &str, schema: SchemaRef, primary_keys: Vec<String>| {
+        IvmTableOptions::new(
+            format!("ivm_alias_{name}_{suffix}"),
+            table_path(&dir, name),
             schema,
-            vec![
-                Arc::new(StringArray::from(vec!["a", "a", "a", "b"])),
-                Arc::new(Int64Array::from(vec![10, 10, 15, 20])),
-                Arc::new(StringArray::from(vec![
-                    "insert", "delete", "update", "insert",
-                ])),
-            ],
         )
+        .with_primary_keys(primary_keys)
+    };
+    let source = runtime
+        .create_table(
+            options("src", schema.clone(), source_keys).with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
         .unwrap();
-        source.append_batch(runtime.client(), batch).await.unwrap();
+    let sum_schema = sum_count_mv_schema_for(&schema, &groups, Some("amount")).unwrap();
+    let sum_mv = runtime
+        .create_table(options("sum", sum_schema, groups.clone()))
+        .await
+        .unwrap();
+    let min_schema =
+        value_count_mv_schema_for(&schema, &groups, "amount", ValueResultKind::Min)
+            .unwrap();
+    let min_mv = runtime
+        .create_table(options("min", min_schema, groups.clone()))
+        .await
+        .unwrap();
+    let state_schema = value_count_state_schema_for(&schema, &groups, "amount").unwrap();
+    let state_keys = vec![key.to_string(), IVM_VALUE_COLUMN.to_string()];
+    let state = runtime
+        .create_table(
+            options("state", state_schema, state_keys)
+                .with_bucket_columns(groups.clone()),
+        )
+        .await
+        .unwrap();
+    let sum_view = SumCountView::new_with_group_keys(
+        format!("alias_sum_{suffix}"),
+        source.clone(),
+        sum_mv.clone(),
+        groups.clone(),
+        Some("amount".to_string()),
+    );
+    let min_view = MinMaxView::new_with_group_keys(
+        format!("alias_min_{suffix}"),
+        source.clone(),
+        min_mv.clone(),
+        state,
+        groups,
+        "amount",
+        MinMaxKind::Min,
+    );
 
-        runtime
-            .rebuild_sum_count(&view)
-            .await
-            .unwrap_or_else(|err| panic!("group key {key}: {err}"));
-
-        let mut rows = Vec::new();
-        for batch in mv.read_current(runtime.client()).await.unwrap() {
-            let keys = batch[key].as_any().downcast_ref::<StringArray>().unwrap();
-            let sums = batch["sum_v"]
-                .as_any()
-                .downcast_ref::<Int64Array>()
+    let first = vec![(1, "a", 10, "insert"), (2, "b", 20, "insert")];
+    let mut second = vec![(1, "a", 15, "update"), (3, "b", 5, "insert")];
+    if !keyed {
+        // Without a primary key, the ingestion retracts the old row itself.
+        second.insert(0, (1, "a", 10, "delete"));
+    }
+    let after_first = (["a: 10 1", "b: 20 1"], ["a: 10", "b: 20"]);
+    let after_second = (["a: 15 1", "b: 25 2"], ["a: 15", "b: 5"]);
+    let mut failures = Vec::new();
+    for (step, rows, (sums, mins)) in [
+        ("first refresh", first, after_first),
+        ("refresh", second, after_second),
+        ("rebuild", Vec::new(), after_second),
+    ] {
+        let rebuild = rows.is_empty();
+        if !rebuild {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                keyed_batch(&rows).columns().to_vec(),
+            );
+            source
+                .append_batch(runtime.client(), batch.unwrap())
+                .await
                 .unwrap();
-            let counts = batch["count_v"]
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                rows.push((
-                    keys.value(row).to_string(),
-                    sums.value(row),
-                    counts.value(row),
-                ));
+        }
+        let (sum_result, min_result) = if rebuild {
+            (
+                runtime.rebuild_sum_count(&sum_view).await.map(Some),
+                runtime.rebuild_min_max(&min_view).await.map(Some),
+            )
+        } else {
+            (
+                runtime.refresh_sum_count(&sum_view).await,
+                runtime.refresh_min_max(&min_view).await,
+            )
+        };
+        let sum_rows = alias_rows(runtime, &sum_mv, key, &["sum_v", "count_v"]).await;
+        let min_rows = alias_rows(runtime, &min_mv, key, &[IVM_VALUE_COLUMN]).await;
+        for (view, error, rows, expected) in [
+            ("SUM", sum_result.err(), sum_rows, sums),
+            ("MIN", min_result.err(), min_rows, mins),
+        ] {
+            let case = format!("{key}, keyed source {keyed}, {view} {step}");
+            if let Some(error) = error {
+                failures.push(format!("{case}: {error}"));
+            } else if rows != expected {
+                failures.push(format!("{case}: {rows:?} instead of {expected:?}"));
             }
         }
-        rows.sort_unstable();
-        assert_eq!(
-            rows,
-            [("a".to_string(), 15, 1), ("b".to_string(), 20, 1)],
-            "group key {key}"
-        );
     }
+    failures
+}
+
+/// A group key may have the name of a column that the generated SQL computes.
+#[test_log::test(tokio::test)]
+async fn group_keys_may_be_named_like_internal_aliases() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let mut failures = Vec::new();
+    for key in [
+        "dsum",
+        "dcount",
+        "nonnull",
+        "dnonnull",
+        "osum",
+        "ocount",
+        "new_sum",
+        "n_nonnull",
+        "s_epoch",
+        "new_c",
+        "n_count",
+    ] {
+        for keyed in [false, true] {
+            failures.extend(alias_failures(&runtime, key, keyed).await);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The keyed CDC contract corners: the latest version wins for every marker

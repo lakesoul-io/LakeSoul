@@ -1734,6 +1734,8 @@ fn sum_count_refresh_sql(
         .collect::<Vec<_>>()
         .join(", ");
     let agg_match = key_join_condition_null_safe("n", "o", &view.group_keys);
+    // Computed columns start with `__ivm_`, because a group key may be named
+    // `dsum`.
     let delta_part = if changelog {
         // The source is an internal view: its delta files carry the old
         // (delete) and new (insert) versions, so the old groups come from the
@@ -1742,11 +1744,11 @@ fn sum_count_refresh_sql(
         format!(
             "delta_ins as (select * from delta where {kinds} = 'insert'{ins_filter}), \
              delta_del as (select * from delta where {kinds} = 'delete'{del_filter}), \
-             new_agg as (select {keys}, {sum_expr} as dsum, count(1) as dcount, \
-                                {nonnull_expr} as dnonnull \
+             new_agg as (select {keys}, {sum_expr} as __ivm_dsum, count(1) as __ivm_dcount, \
+                                {nonnull_expr} as __ivm_dnonnull \
                          from delta_ins group by {keys}), \
-             old_agg as (select {keys}, {sum_expr} as osum, count(1) as ocount, \
-                                {nonnull_expr} as ononnull \
+             old_agg as (select {keys}, {sum_expr} as __ivm_osum, count(1) as __ivm_ocount, \
+                                {nonnull_expr} as __ivm_ononnull \
                          from delta_del group by {keys})",
             ins_filter = filter_clause(view.filter.as_deref()),
             del_filter = filter_clause(view.filter.as_deref()),
@@ -1755,8 +1757,8 @@ fn sum_count_refresh_sql(
         // The delta is merged per primary key, so only the surviving version
         // contributes; the previous value is retracted through the as-of read.
         format!(
-            "new_agg as (select {keys}, {sum_expr} as dsum, count(1) as dcount, \
-                            {nonnull_expr} as dnonnull \
+            "new_agg as (select {keys}, {sum_expr} as __ivm_dsum, count(1) as __ivm_dcount, \
+                            {nonnull_expr} as __ivm_dnonnull \
                      from delta where {delta_filter} group by {keys})"
         )
     } else {
@@ -1770,50 +1772,50 @@ fn sum_count_refresh_sql(
             change_column(&view.source),
         );
         format!(
-            "new_agg as (select {keys}, {signed_sum} as dsum, {signed_count} as dcount, \
-                            {signed_nonnull} as dnonnull \
+            "new_agg as (select {keys}, {signed_sum} as __ivm_dsum, {signed_count} as __ivm_dcount, \
+                            {signed_nonnull} as __ivm_dnonnull \
                      from delta{plain_where} group by {keys})"
         )
     };
     let d2 = if changelog {
         format!(
-            "raw as (select {coalesced_keys}, n.dsum as new_sum, o.osum as old_sum, \
-                            n.dcount as new_count, o.ocount as old_count, \
-                            n.dnonnull as new_nonnull, o.ononnull as old_nonnull \
+            "raw as (select {coalesced_keys}, n.__ivm_dsum as __ivm_new_sum, o.__ivm_osum as __ivm_old_sum, \
+                            n.__ivm_dcount as __ivm_new_count, o.__ivm_ocount as __ivm_old_count, \
+                            n.__ivm_dnonnull as __ivm_new_nonnull, o.__ivm_ononnull as __ivm_old_nonnull \
                      from new_agg n full join old_agg o on {agg_match}), \
              d2 as (select {keys}, \
-                           coalesce(new_sum - old_sum, new_sum, -old_sum) as dsum, \
-                           coalesce(new_count - old_count, new_count, -old_count) as dcount, \
-                           coalesce(new_nonnull - old_nonnull, new_nonnull, -old_nonnull) as dnonnull \
+                           coalesce(__ivm_new_sum - __ivm_old_sum, __ivm_new_sum, -__ivm_old_sum) as __ivm_dsum, \
+                           coalesce(__ivm_new_count - __ivm_old_count, __ivm_new_count, -__ivm_old_count) as __ivm_dcount, \
+                           coalesce(__ivm_new_nonnull - __ivm_old_nonnull, __ivm_new_nonnull, -__ivm_old_nonnull) as __ivm_dnonnull \
                     from raw \
-                    where coalesce(new_sum - old_sum, new_sum, -old_sum) <> 0 \
-                       or coalesce(new_count - old_count, new_count, -old_count) <> 0 \
-                       or coalesce(new_nonnull - old_nonnull, new_nonnull, -old_nonnull) <> 0)"
+                    where coalesce(__ivm_new_sum - __ivm_old_sum, __ivm_new_sum, -__ivm_old_sum) <> 0 \
+                       or coalesce(__ivm_new_count - __ivm_old_count, __ivm_new_count, -__ivm_old_count) <> 0 \
+                       or coalesce(__ivm_new_nonnull - __ivm_old_nonnull, __ivm_new_nonnull, -__ivm_old_nonnull) <> 0)"
         )
     } else if keyed {
         format!(
             "old_changed as (select {OLD_SOURCE_ALIAS}.* from old {OLD_SOURCE_ALIAS} where {old_filter} \
                             and exists (select 1 from delta_pks p where {pk_match})), \
-             old_agg as (select {keys}, {sum_expr} as osum, count(1) as ocount, \
-                                 {nonnull_expr} as ononnull \
+             old_agg as (select {keys}, {sum_expr} as __ivm_osum, count(1) as __ivm_ocount, \
+                                 {nonnull_expr} as __ivm_ononnull \
                          from old_changed group by {keys}), \
-             raw as (select {coalesced_keys}, n.dsum as new_sum, o.osum as old_sum, \
-                            n.dcount as new_count, o.ocount as old_count, \
-                            n.dnonnull as new_nonnull, o.ononnull as old_nonnull \
+             raw as (select {coalesced_keys}, n.__ivm_dsum as __ivm_new_sum, o.__ivm_osum as __ivm_old_sum, \
+                            n.__ivm_dcount as __ivm_new_count, o.__ivm_ocount as __ivm_old_count, \
+                            n.__ivm_dnonnull as __ivm_new_nonnull, o.__ivm_ononnull as __ivm_old_nonnull \
                      from new_agg n full join old_agg o on {agg_match}), \
              d2 as (select {keys}, \
-                           coalesce(new_sum - old_sum, new_sum, -old_sum) as dsum, \
-                           coalesce(new_count - old_count, new_count, -old_count) as dcount, \
-                           coalesce(new_nonnull - old_nonnull, new_nonnull, -old_nonnull) as dnonnull \
+                           coalesce(__ivm_new_sum - __ivm_old_sum, __ivm_new_sum, -__ivm_old_sum) as __ivm_dsum, \
+                           coalesce(__ivm_new_count - __ivm_old_count, __ivm_new_count, -__ivm_old_count) as __ivm_dcount, \
+                           coalesce(__ivm_new_nonnull - __ivm_old_nonnull, __ivm_new_nonnull, -__ivm_old_nonnull) as __ivm_dnonnull \
                     from raw \
-                    where coalesce(new_sum - old_sum, new_sum, -old_sum) <> 0 \
-                       or coalesce(new_count - old_count, new_count, -old_count) <> 0 \
-                       or coalesce(new_nonnull - old_nonnull, new_nonnull, -old_nonnull) <> 0)"
+                    where coalesce(__ivm_new_sum - __ivm_old_sum, __ivm_new_sum, -__ivm_old_sum) <> 0 \
+                       or coalesce(__ivm_new_count - __ivm_old_count, __ivm_new_count, -__ivm_old_count) <> 0 \
+                       or coalesce(__ivm_new_nonnull - __ivm_old_nonnull, __ivm_new_nonnull, -__ivm_old_nonnull) <> 0)"
         )
     } else {
         format!(
-            "d2 as (select {keys}, dsum, dcount, dnonnull from new_agg \
-                    where dsum <> 0 or dcount <> 0 or dnonnull <> 0)"
+            "d2 as (select {keys}, __ivm_dsum, __ivm_dcount, __ivm_dnonnull from new_agg \
+                    where __ivm_dsum <> 0 or __ivm_dcount <> 0 or __ivm_dnonnull <> 0)"
         )
     };
     let active_match = key_join_condition_null_safe("s", "d2", &view.group_keys);
@@ -1835,8 +1837,8 @@ fn sum_count_refresh_sql(
             ", {} as {avg}",
             sum_count_avg_expression(
                 &view.mv.schema,
-                "coalesce(sum_v + dsum, sum_v, dsum)",
-                "n_nonnull",
+                "coalesce(sum_v + __ivm_dsum, sum_v, __ivm_dsum)",
+                "__ivm_n_nonnull",
             )
         )
     } else {
@@ -1845,7 +1847,7 @@ fn sum_count_refresh_sql(
     let avg_delete = if view.average {
         format!(
             ", {} as {avg}",
-            sum_count_avg_expression(&view.mv.schema, "sum_v", "s_nonnull")
+            sum_count_avg_expression(&view.mv.schema, "sum_v", "__ivm_s_nonnull")
         )
     } else {
         String::new()
@@ -1861,17 +1863,17 @@ fn sum_count_refresh_sql(
          {delta_part}, {d2}, \
          already as (select distinct {keys} from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
          active as (select * from {active_source} where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
-         merged as (select {coalesced_keys}, s.sum_v, s.count_v, s.{nonnull_c} as s_nonnull, \
-                           s.\"__ivm_epoch\" as s_epoch, d2.dsum, d2.dcount, d2.dnonnull, \
-                           coalesce(s.{nonnull_c} + d2.dnonnull, s.{nonnull_c}, d2.dnonnull) as n_nonnull \
+         merged as (select {coalesced_keys}, s.sum_v, s.count_v, s.{nonnull_c} as __ivm_s_nonnull, \
+                           s.\"__ivm_epoch\" as __ivm_s_epoch, d2.__ivm_dsum, d2.__ivm_dcount, d2.__ivm_dnonnull, \
+                           coalesce(s.{nonnull_c} + d2.__ivm_dnonnull, s.{nonnull_c}, d2.__ivm_dnonnull) as __ivm_n_nonnull \
                     from active s full join d2 on {active_match}), \
          new_values as (select {keys}, \
-                               case when n_nonnull > 0 then coalesce(sum_v + dsum, sum_v, dsum) else null end as sum_v, \
-                               coalesce(count_v + dcount, count_v, dcount) as count_v, \
-                               n_nonnull as {nonnull_c}{avg_new} \
-                        from merged where dcount is not null), \
-         deletes as (select {keys}, sum_v, count_v, s_nonnull as {nonnull_c}{avg_delete}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from merged where s_epoch is not null and dcount is not null), \
+                               case when __ivm_n_nonnull > 0 then coalesce(sum_v + __ivm_dsum, sum_v, __ivm_dsum) else null end as sum_v, \
+                               coalesce(count_v + __ivm_dcount, count_v, __ivm_dcount) as count_v, \
+                               __ivm_n_nonnull as {nonnull_c}{avg_new} \
+                        from merged where __ivm_dcount is not null), \
+         deletes as (select {keys}, sum_v, count_v, __ivm_s_nonnull as {nonnull_c}{avg_delete}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
+                     from merged where __ivm_s_epoch is not null and __ivm_dcount is not null), \
          inserts as (select {keys}, sum_v, count_v, {nonnull_c}{avg_col}, \
                             'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
                      from new_values \
@@ -2007,9 +2009,8 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
 /// - only exact sum types (signed integers and decimals) are admitted;
 ///   floating-point subtraction can round a delta away, and unsigned integers
 ///   have no SQL unary minus for the retraction expression;
-/// - group-key names must not collide with the accumulator CTE aliases
-///   (`dsum`, `dcount`, ...), which would make unqualified references
-///   ambiguous.
+/// - group-key names must not be one of `RESERVED_ALIASES`, the former
+///   accumulator CTE aliases (`dsum`, `dcount`, ...).
 ///
 /// Views outside this contract, and the AVGs of [`avg_needs_source_rows`],
 /// fall back to affected-group recomputation, which re-aggregates the current
@@ -2039,8 +2040,9 @@ fn sum_count_having_state_eligible(view: &SumCountView) -> bool {
     if !exact_type {
         return false;
     }
-    // Keep this in sync with the aliases emitted by `sum_count_refresh_sql`
-    // for both the new-delta and old-image aggregates (`d*` and `o*`).
+    // The aliases of `sum_count_refresh_sql` start with `__ivm_` now and cannot
+    // meet these names. The list stays, because existing views grouped by one
+    // of them have no accumulator state and would need a rebuild.
     const RESERVED_ALIASES: &[&str] = &[
         "dsum",
         "dcount",
@@ -2124,8 +2126,8 @@ fn sum_count_having_mv_sql(view: &SumCountView, epoch: i64) -> String {
 }
 
 /// The CTE chain of one value-count refresh window. It defines `counts`
-/// (`(group, value) -> dcount`), `state_del` / `state_ins` (the state rows to
-/// write) and `merged` (the post-window state with `n_count`).
+/// (`(group, value) -> __ivm_dcount`), `state_del` / `state_ins` (the state rows to
+/// write) and `merged` (the post-window state with `__ivm_n_count`).
 fn value_count_refresh_cte(
     view: &ValueCountView<'_>,
     keyed: bool,
@@ -2167,31 +2169,33 @@ fn value_count_refresh_cte(
             "delta_pks as (select distinct {pks} from delta), \
              old_changed as (select o.* from old o where {old_filter} \
                              and exists (select 1 from delta_pks p where {pk_match})), \
-             old_agg as (select {new_select}, count(1) as ocount \
+             old_agg as (select {new_select}, count(1) as __ivm_ocount \
                          from old_changed group by {new_group}), \
-             raw as (select {coalesced}, n.dcount as new_c, o.ocount as old_c \
+             raw as (select {coalesced}, n.__ivm_dcount as __ivm_new_c, o.__ivm_ocount as __ivm_old_c \
                      from new_agg n full join old_agg o on {agg_match}), \
              counts as (select {state_list}, \
-                               coalesce(new_c - old_c, new_c, -old_c) as dcount \
+                               coalesce(__ivm_new_c - __ivm_old_c, __ivm_new_c, -__ivm_old_c) as __ivm_dcount \
                         from raw \
-                        where coalesce(new_c - old_c, new_c, -old_c) <> 0)",
+                        where coalesce(__ivm_new_c - __ivm_old_c, __ivm_new_c, -__ivm_old_c) <> 0)",
             pks = quoted_list(&view.source.primary_keys),
         )
     } else {
-        format!("counts as (select {state_list}, dcount from new_agg where dcount <> 0)")
+        format!(
+            "counts as (select {state_list}, __ivm_dcount from new_agg where __ivm_dcount <> 0)"
+        )
     };
     // The append-only new_agg must sign its rows instead of filtering the
     // retractions out, so update pairs and deletes move the counts.
     let new_agg = if keyed {
         format!(
-            "new_agg as (select {new_select}, count(1) as dcount from delta \
+            "new_agg as (select {new_select}, count(1) as __ivm_dcount from delta \
                           where {delta_filter} group by {new_group})"
         )
     } else {
         let retract = source_retract_condition("delta", change_column(view.source));
         format!(
             "new_agg as (select {new_select}, \
-                                sum(case when {retract} then -1 else 1 end) as dcount \
+                                sum(case when {retract} then -1 else 1 end) as __ivm_dcount \
                          from delta{plain_where} group by {new_group})"
         )
     };
@@ -2228,13 +2232,13 @@ fn value_count_refresh_cte(
                      where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
          active as (select * from {active_source} \
                     where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
-         merged as (select {coalesced}, s.{value_count}, s.\"__ivm_epoch\" as s_epoch, c.dcount, \
-                           coalesce(s.{value_count} + c.dcount, s.{value_count}, c.dcount) as n_count \
+         merged as (select {coalesced}, s.{value_count}, s.\"__ivm_epoch\" as __ivm_s_epoch, c.__ivm_dcount, \
+                           coalesce(s.{value_count} + c.__ivm_dcount, s.{value_count}, c.__ivm_dcount) as __ivm_n_count \
                     from active s full join counts c on {merged_match}), \
          state_del as (select {state_list}, {value_count}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                       from merged where s_epoch is not null and dcount is not null), \
-         state_ins as (select {state_list}, n_count as {value_count}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                       from merged where dcount is not null and n_count > 0 \
+                       from merged where __ivm_s_epoch is not null and __ivm_dcount is not null), \
+         state_ins as (select {state_list}, __ivm_n_count as {value_count}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
+                       from merged where __ivm_dcount is not null and __ivm_n_count > 0 \
                          and not exists (select 1 from already a where {already_match}))",
         value_count = quote_ident(IVM_VALUE_COUNT_COLUMN),
         active_source = active_source,
@@ -4261,7 +4265,7 @@ mod avg_formula_tests {
         let refresh = sum_count_refresh_sql(view, true, 1, false, true, false);
         assert!(
             refresh.contains(
-                "cast(coalesce(sum_v + dsum, sum_v, dsum) as double) / cast(n_nonnull as double)"
+                "cast(coalesce(sum_v + __ivm_dsum, sum_v, __ivm_dsum) as double) / cast(__ivm_n_nonnull as double)"
             ),
             "{case}: {refresh}"
         );
