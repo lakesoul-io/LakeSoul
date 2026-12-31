@@ -76,7 +76,7 @@ export LAKESOUL_PG_PASSWORD=lakesoul_test
 
 关键词检索（对 content 列的 `match`）按 BM25 返回带数值 `_score` 的命中，并在当前行上做精确校验，因此被更新或删除的文档不会漏出。
 
-普通（不含显式语法）关键词查询使用**全语料 BM25 统计量**打分：网关收集各 shard 的文档数、平均字段长度与查询词的文档频率，再按合并后的统计量对每个命中行计算统一分数——即分布式检索引擎的 `dfs_query_then_fetch` 语义。因此排序不再依赖 hash bucket 数量：在同一批 20K 文档上实测，1 bucket 与 4 bucket 的 nDCG@10 与 Recall@100 完全一致。带显式语法（短语、`AND`/`OR`）的查询仍使用 Tantivy 的按 shard 打分。
+普通（不含显式语法）关键词查询使用**全语料 BM25 统计量**打分：网关收集各 shard 的文档数、平均字段长度与查询词的文档频率，再按合并后的统计量对每个命中行计算统一分数——即分布式检索引擎的 `dfs_query_then_fetch` 语义。因此排序不再依赖 hash bucket 数量：在同一批 20K 文档上实测，1 bucket 与 4 bucket 的 nDCG@10 与 Recall@100 完全一致。带显式语法（短语、`AND`/`OR`）的查询保留 shard 本地 BM25 统计量（显式语法没有跨 bucket 全局统计）；在单个 hash-bucket shard 内，多 split shard 会在读取时合成为一个 shard 级 searcher。在 mutation-backed 或排除主键的 shard 上，普通查询与 provider-aware 显式节点（term/phrase/boolean/boost）使用 live/排除感知统计；`PhrasePrefixQuery` 仍是 Tantivy 0.26 的上游例外，从 shard 级 inclusive searcher 语料打分（命中仍按 mutation/exclusion 过滤）。跨多个 hash bucket 时显式语法按设计保留 shard-local 统计，可能与单一全局索引不同。普通查询仍使用全语料 live 统计进行候选召回与重打分，并由网关按合并后的统计量对每个命中行计算统一分数。
 
 当精确校验导致结果少于请求的 `size`（陈旧候选占满每 shard 预算）时，检索会以 4 倍候选预算重试，避免返回不足。RRF 融合由客户端完成。
 

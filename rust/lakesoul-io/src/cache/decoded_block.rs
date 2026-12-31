@@ -21,6 +21,7 @@
 use std::io::Write;
 use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use memmap2::Mmap;
 
@@ -129,14 +130,18 @@ fn mapped_block(path: &std::path::Path, key: &str) -> Option<DecodedBlock> {
 
 /// A disk-backed decoded-block cache with its own root and byte budget.
 pub struct DecodedBlockCache {
-    store: IndexDiskCache,
+    store: Arc<IndexDiskCache>,
 }
 
 impl DecodedBlockCache {
     pub fn new(capacity: u64, root: PathBuf) -> Self {
-        Self {
-            store: IndexDiskCache::new(capacity, root),
-        }
+        let store = Arc::new(IndexDiskCache::new(capacity, root));
+        // The block cache has its own root under `<cache>/blocks`, so the
+        // global index-cache cleanup never scans it. Schedule the same
+        // restart cleanup/adoption here so old blocks and stale temp files do
+        // not accumulate across restarts.
+        store.spawn_background_cleanup();
+        Self { store }
     }
 
     pub fn enabled(&self) -> bool {
@@ -239,6 +244,70 @@ impl DecodedBlockCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn set_old_mtime(path: &std::path::Path, age_seconds: u64) {
+        let modified =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(age_seconds);
+        std::fs::File::open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    #[test]
+    fn restart_cleanup_prunes_old_blocks_and_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("blocks");
+        let namespace_dir = root.join("vector");
+        std::fs::create_dir_all(&namespace_dir).unwrap();
+
+        let old_block = namespace_dir.join("old.blk");
+        let kept_block = namespace_dir.join("kept.blk");
+        let stale_tmp = namespace_dir.join("stale.tmp");
+        let fresh_tmp = namespace_dir.join("fresh.tmp");
+        std::fs::write(&old_block, [1u8; 15]).unwrap();
+        std::fs::write(&kept_block, [2u8; 15]).unwrap();
+        std::fs::write(&stale_tmp, [3u8; 5]).unwrap();
+        std::fs::write(&fresh_tmp, [4u8; 5]).unwrap();
+        set_old_mtime(&old_block, 3 * 3600);
+        set_old_mtime(&kept_block, 2 * 3600);
+        set_old_mtime(&stale_tmp, 2 * 3600);
+
+        // Capacity 20 is below the 30 bytes of blocks: cleanup must remove the
+        // oldest untracked block, adopt the remaining one, and leave fresh tmp
+        // files that may be in-flight writes.
+        let cache = DecodedBlockCache::new(20, root);
+        for _ in 0..500 {
+            if !old_block.exists()
+                && !stale_tmp.exists()
+                && cache.store.used_bytes() == 15
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !old_block.exists(),
+            "oldest untracked block must be pruned on restart"
+        );
+        assert!(
+            kept_block.exists(),
+            "newer untracked block must be adopted on restart"
+        );
+        assert!(
+            !stale_tmp.exists(),
+            "stale tmp file must be pruned on restart"
+        );
+        assert!(
+            fresh_tmp.exists(),
+            "fresh tmp file may be an in-flight write"
+        );
+        assert_eq!(
+            cache.store.used_bytes(),
+            15,
+            "the adopted block must be charged to the block cache budget"
+        );
+    }
 
     #[test]
     fn stores_and_mmaps_decoded_blocks() {

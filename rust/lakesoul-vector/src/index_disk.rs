@@ -457,10 +457,12 @@ pub fn enabled() -> bool {
 impl IndexDiskCache {
     /// Start the one-shot startup cleanup on a detached background thread.
     ///
-    /// Only the global cache spawns it; a custom `IndexDiskCache::new` used by
-    /// tests/embedded callers stays lightweight and can invoke `cleanup`
-    /// explicitly.
-    fn spawn_background_cleanup(self: &Arc<Self>) {
+    /// The global cache uses this automatically; a custom cache with its own
+    /// root (for example the decoded-block cache) must schedule it explicitly
+    /// after wrapping the cache in an `Arc` so restart cleanup and adoption are
+    /// not skipped. Custom callers that need deterministic cleanup can invoke
+    /// [`Self::cleanup`] directly.
+    pub fn spawn_background_cleanup(self: &Arc<Self>) {
         if self.capacity() == 0 {
             return;
         }
@@ -480,7 +482,7 @@ impl IndexDiskCache {
     /// concurrent insert is not deleted.  Only `.tmp` files older than
     /// `TMP_MAX_AGE` are removed, so an in-flight write in this or another
     /// process survives.
-    fn cleanup(&self) {
+    pub fn cleanup(&self) {
         let (root, capacity, tracked) = {
             let state = self.state.lock();
             let Some(root) = state.root.clone() else {

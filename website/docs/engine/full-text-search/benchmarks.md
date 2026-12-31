@@ -8,9 +8,11 @@ LakeSoul's full-text search is built on an **inverted index** (Tantivy) that
 is maintained asynchronously by the unified maintenance worker. Writes commit
 data only; maintenance appends immutable index *deltas* (or `cdc_delta` splits
 with a mutation chain for CDC tables) and compaction merges them into fresh
-splits while removing superseded rows. A search reads per-split BM25 candidates,
-merges them by primary key, filters stale rows through coverage/mutation proofs
-or exact verification, and returns current matches. This page documents the
+splits while removing superseded rows. A search composes a multi-split shard's
+segments into one shard-wide Tantivy `Index`/`Searcher` at read time (the
+single-split path is unchanged), scores a shard-wide top-k, merges candidates
+by primary key across shards, filters stale rows through coverage/mutation
+proofs or exact verification, and returns current matches. This page documents the
 benchmark suite used to quantify that behaviour on real IR corpora, the results
 obtained, and what each experiment tells us.
 
@@ -46,6 +48,10 @@ The benchmark is a self-contained Rust scenario runner
 > the final code was re-measured on **all five datasets** with a cache-size sweep;
 > see [T10-6](#t10-6--2026-12-30-final-code-five-dataset-cache-size-measurement).
 > T10-6 supersedes T10-3 and the old-build T10 tables for current behavior.
+> T4, T5, T8 and T9 also predate read-time shard composition (2026-12-31);
+> statements about per-split top-k merging, per-split BM25 statistics or
+> multi-split candidate ordering differences describe that earlier
+> implementation and are kept as historical evidence.
 >
 > **Phase 1 granular cache (2026-12-30):** T10-6 below is the pre-Phase-1
 > single-split cache baseline. Phase 1 multi-split writing, per-split L1/L2
@@ -58,6 +64,53 @@ The benchmark is a self-contained Rust scenario runner
 > benchmark table uses CDC and therefore remains single-split. Within the
 > T10-6 sections below, "final code" means the final single-split cache code
 > before Phase 1.
+
+> **Read-time shard composition (2026-12-31).** Multi-split shards now always
+> compose one shard-wide Tantivy `Index`/`Searcher` at read time; there is no
+> environment switch or new user parameter, and the single-split path is
+> unchanged. BM25 statistics and top-k are shard-wide for every query syntax,
+> and the old per-split ranking/score drift is gone. On mutation-backed or
+> exclusion-filtered shards, plain queries use live/exclusion-aware statistics,
+> and explicit term/phrase/boolean/boost nodes also use caller-supplied or
+> internally computed shard-wide live/exclusion-aware statistics, removing
+> pre-/post-compaction score drift for those nodes. One upstream exception
+> remains in Tantivy 0.26: `PhrasePrefixQuery` ignores the external
+> `Bm25StatisticsProvider` and scores from the searcher, so short phrase-prefix
+> BM25 still uses the shard-wide inclusive searcher corpus (hits are still
+> mutation/exclusion filtered); rare short-prefix residuals also come from
+> per-segment `max_expansions` and tie handling, not per-split BM25 statistics.
+> Plain queries on SQL/Python/ES still use cross-shard global/live statistics,
+> and the direct multi-shard benchmark uses merged cross-shard live statistics;
+> explicit syntax intentionally keeps shard-local statistics across multiple
+> hash buckets (no cross-bucket global stats for explicit), so it can still
+> differ from a single global index by design. The harness now
+> reports `recall_at_10`, `dcg_at_10`, `ndcg_at_10` (IDCG@10), `recall_at_100`
+> and `mrr_at_10`. Measured with reduced split targets to exercise multi-split
+> composition, SciFact (39 splits at a 128KiB target) exact top-k recall is
+> 0.9982, and plain qrels are Recall@10 0.7909 / DCG@10 0.6978 / nDCG@10
+> 0.6611, matching the single-index exact baseline. Warm-cache QPS (8MiB targets
+> for TREC-COVID/T2Retrieval, 16MiB for MS MARCO 1M) is ~942 on TREC-COVID (171k
+> docs, 9 splits; single-split baseline 481; plain nDCG@10 0.5710), ~551 on
+> T2Retrieval (118k, 21 splits) and ~667 on MS MARCO 1M (9 splits). Cache-off
+> and Partial placement remain slower for tiny splits because each query must
+> open all segment readers.
+>
+> **Composed-reader admission and benchmark guard.** A Full placement retains
+> the composed reader only when the planner's conservative L1 admission check
+> fits: view base + loaded mutation chain's estimated heap + composed-reader
+> estimate + all split-entry fixed estimates + the charged payloads of L1
+> splits and small (≤1 MiB) L2 splits counted twice (view + split entry).
+> Otherwise the placement stays Full with cached split entries, but each query
+> builds a transient composed reader and drops it. For a mutation-backed shard,
+> on a shard-view L1 miss, the mutation chain is loaded first under the same
+> lazy read lease so the planner reserves its actual `estimated_heap_bytes()`; a
+> warm view L1 hit skips both the planner and the mutation-sidecar read (with
+> warm split entries, no lease is acquired). For a retained reader, concurrent
+> cold composed builds are serialized per view snapshot: one query builds while
+> others wait and share it.
+> `--scenario search` now fails fast when live data files exist but the catalog
+> has zero splits, so another test cleaning the shared metadata database cannot
+> silently produce zero-hit benchmark results.
 
 ## What the benchmark answers
 
@@ -135,12 +188,15 @@ code path is measured.
 
 ### Metrics
 
-- **nDCG@10 / MRR@10 / Recall@100** — retrieval quality against the dataset
-  qrels of the current live rows.
-- **Recall@10 vs exact BM25** — agreement between what the index retrieved
-  and an exact single-index BM25 over the same live rows; a value below 100%
-  isolates candidate loss, a value of 100% means the index order equals the
-  exact BM25 order.
+- **qrels quality** — `recall_at_10`, `dcg_at_10` (mean raw DCG@10),
+  `ndcg_at_10` (IDCG@10), `recall_at_100` and `mrr_at_10` against the dataset
+  qrels of the current live rows. Without `--qrels` the aggregate keys report
+  `0.0`, and per-variant groups without judged relevance report `null`.
+- **Recall@10 vs exact BM25 / exact top-k fidelity** — agreement between what
+  the index retrieved and an exact single-index BM25 over the same live rows;
+  a value below 100% isolates candidate loss, a value of 100% means the index
+  order equals the exact BM25 order. `--query-mode plain|explicit|both` selects
+  plain queries, deterministic explicit-syntax variants, or both.
 - **p50 / p95 / p99, QPS** — query latency through the production scan path.
 - **build / update time** — wall time of a fresh build, of one incremental
   index update, and of a rebuild; **docs/s** normalizes it.
@@ -302,9 +358,13 @@ after a production rebuild, 1 split).
 | rebuilt | 200 | 100.0% | 82.4% | 16.7 ms | 64 | 11.3 ms |
 | fresh, no verify | 100 | 100.0% | 82.4% | **2.6 ms** | 335 | — |
 
-- The index order equals the exact BM25 order at **any** candidate count
-  (recall@10 vs exact BM25 is 100% even at 10 candidates): BM25 ranking is
-  local enough that a per-split top-k merge reproduces it.
+- In this historical T4 run (before read-time shard composition, when splits
+  were searched separately), the index order equalled the exact BM25 order at
+  **any** candidate count (recall@10 vs exact BM25 is 100% even at 10
+  candidates): per-split top-k merging reproduced it closely enough. Under the
+  current composed model, a multi-split shard is scored shard-wide, so ranking
+  no longer depends on per-split merge order; see the read-time composition
+  note above.
 - Recall@100 saturates at ~100 candidates, which is exactly the production
   default; 200 candidates buy nothing and cost ~50% more latency.
 - Verification costs 3–6 ms per query (it rebuilds a tiny in-memory index
@@ -336,10 +396,13 @@ Query latency grows almost linearly with the number of shards — every shard
 is searched and its candidates fetched and verified, and the candidate
 budget multiplies (100 per shard).  Build throughput collapses at 64 shards
 because each shard has its own writer and Tantivy indexing overhead is
-per-split.  Per-split BM25 statistics also make the merged ranking slightly
-approximate (nDCG 0.314–0.352 against 0.350 for a single shard).  Use as
-few shards as the write parallelism requires; sharding is not a way to make
-search faster.
+per-split.  This T5 run predates global live BM25 statistics and read-time
+shard composition: its nDCG spread (0.314–0.352 against 0.350 for a single
+shard) reflects the old per-shard/per-split statistics.  Under the current
+model, splits inside each shard are composed shard-wide; plain queries merge
+cross-shard global/live statistics, while explicit syntax intentionally keeps
+shard-local statistics across hash buckets.  Use as few shards as the write
+parallelism requires; sharding is not a way to make search faster.
 
 ![T5 shard count](/img/text-benchmark/t5_msmarco_shards.png)
 
@@ -835,9 +898,12 @@ the same series as this page:
 - **Pick the analyzer by language.** `en_stem` for English, `jieba` for
   Chinese (mandatory), and disable positions and stored text unless phrases
   or direct stored-text access are needed.
-- **Keep shards few.** Latency grows ~linearly with shard count and
-  per-split BM25 statistics make the global ranking approximate; start at
-  1 shard per partition and shard only as write parallelism requires.
+- **Keep shards few.** Latency grows ~linearly with shard count because every
+  shard is searched and verified; within a shard, multi-split reads are
+  composed shard-wide (the old per-split ranking drift is gone), while across
+  hash buckets explicit syntax intentionally keeps shard-local statistics and
+  plain queries merge cross-shard global/live statistics. Start at 1 shard per
+  partition and shard only as write parallelism requires.
 - **Candidate count 100 is the sweet spot.** Recall@100 saturates there;
   more candidates cost latency and buy nothing on these corpora.
 - **Choose the end-to-end entry point from measurements.** The old claim that

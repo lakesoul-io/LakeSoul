@@ -43,7 +43,8 @@ property. Each entry is a JSON object:
 > `max_delta_ratio`. Pure appends accumulate delta too, so a later catch-up
 > triggers compaction once the threshold is exceeded. `rebuild_mode=none` suits
 > append-only tables where compaction is run manually; it disables automatic
-> compaction only, not analyzer, mutation-chain or CDC-proof repair rebuilds.
+> compaction only, not analyzer, malformed-build-group, mutation-chain or
+> CDC-proof repair rebuilds.
 
 > **CDC text indexes** are enabled only by the canonical
 > `lakesoul_cdc_change_column` table property; the legacy `cdc_change_column`
@@ -109,8 +110,12 @@ About `hash_bucket_num`:
 - More buckets parallelize build and query work, but each bucket takes its own
   candidates and results are merged; query latency grows with shard count. BM25
   statistics and index overhead are stored per bucket; ordinary queries merge
-  query-wide live statistics on mutation-backed shards, while explicit syntax
-  keeps local statistics.
+  query-wide live statistics on mutation-backed shards. Within one bucket, a
+  multi-split shard is composed into one shard-wide searcher at read time, so
+  explicit term/phrase/boolean/boost nodes use shard-wide live/exclusion-aware
+  statistics on mutation-backed or exclusion-filtered shards (short phrase-prefix
+  BM25 remains on the shard-wide inclusive searcher corpus); across buckets
+  explicit syntax intentionally remains shard-local.
 - Start with 1–4 buckets unless write parallelism requires more; set it
   explicitly for predictable layouts (see T5 in [Benchmarks](benchmarks.md)).
 - Changing bucket count affects shard placement of existing data; rebuild the
@@ -220,8 +225,11 @@ retains `__lakesoul_text_score`; `extra_columns` adds projected columns. See
   [SQL reference](sql-reference.md) for the full fast-path and boundary list.
   CDC tables are maintained incrementally, while explicit CDC builds always
   rebuild from active files; an all-delete rebuild publishes a covered empty
-  split. Ordinary queries use query-wide live BM25 statistics across shards
-  (explicit Tantivy syntax keeps per-shard statistics); Python ordered scans can
+  split. Ordinary queries use query-wide live BM25 statistics across shards;
+  explicit term/phrase/boolean/boost nodes use shard-wide live/exclusion-aware
+  statistics inside a shard on mutation-backed or exclusion-filtered shards
+  (short phrase-prefix BM25 remains on the inclusive searcher corpus), while
+  explicit syntax across hash buckets keeps per-shard statistics; Python ordered scans can
   still take the per-partition PK/score fast path. The SQL candidate budget per
   bucket is `max(10 × LIMIT, 100)`.
 - `ORDER BY text_score(...) DESC` defines relevance ordering; `text_score` is
@@ -250,7 +258,24 @@ Notes:
   fill, keyed-container and hard-limit rules below apply per split; a fill
   invalidates only that split's L1 entry, and a shard bypasses the cache only
   when the planner finds no viable coverage. CDC builds (full rebuild and
-  delta) and unordered fallback builds remain single-split. See
+  delta) and unordered fallback builds remain single-split. **Read-time shard
+  composition (2026-12-31):** a multi-split shard always composes one
+  shard-wide `Index`/`Searcher` at read time (no environment switch or new
+  user parameter; the single-split path is unchanged). Multi-split split
+  entries hold only immutable `SplitBundle`s; a Full placement may cache one
+  composed reader only when the planner's conservative L1 admission check fits
+  (view base + loaded mutation chain's estimated heap + composed-reader
+  estimate + split-entry fixed estimates + double-charged payload); otherwise
+  it keeps cached split entries and builds a transient reader per query. For a
+  mutation-backed shard, on a view L1 miss the mutation chain is loaded first
+  with the same lazy read lease and the planner reserves its actual
+  `estimated_heap_bytes()`; a warm view L1 hit skips both the planner and the
+  mutation-sidecar read (with warm split entries, no lease is acquired).
+  Concurrent cold builds share a retained reader per view snapshot, and a
+  cached reader is rebuilt/released when L2 fill or L1 reopen changes bundle
+  allocations. Cold/Partial placements, and placements whose reader was not
+  admitted, use a transient reader.
+  See
   [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions)
   for measured results and boundaries.
 - Text indexes no longer have a dedicated local split cache directory; the old
@@ -261,13 +286,22 @@ Notes:
   `LAKESOUL_TEXT_SPLIT_CACHE_DIR` variable is warned about once and ignored.
 - L1 shares the process-wide Moka pool with vector (TinyLFU admission + LRU);
   L1 counts process-private heap only — prepared-reader estimates (base + per
-  segment), heap payload bytes for an in-memory L3 bundle or an L2 hit whose
-  payload is heap-read (≤1 MiB, or a larger file that fell back from `mmap`),
-  the mutation chain's estimated heap, and a fixed 128 KiB reservation for the
-  bounded statistics caches. mmap file pages belong to the OS page cache and are
-  not counted again as `.split` size; an L2 hit that successfully mmaps its
-  payload adds no payload bytes. Cold text traffic does not displace vector hot
-  entries by static priority; if both hot sets exceed the shared budget, increase
+  segment) or a Full multi-split view's composed-reader estimate, heap payload
+  bytes for an in-memory L3 bundle or an L2 hit whose payload is heap-read
+  (≤1 MiB, or a larger file that fell back from `mmap`), the loaded mutation
+  chain's estimated heap, and a fixed 128 KiB reservation for the bounded
+  statistics caches. A Full multi-split view also charges the composed payload
+  bytes it may retain, while its split entries still charge their own payload
+  (a conservative double-count). For a mutation-backed shard, on a view L1 miss,
+  the mutation chain is loaded first and the planner reserves its actual
+  `estimated_heap_bytes()` (the view weight charges the same estimate);
+  composed-reader caching is admitted only when the full conservative charge
+  fits L1; otherwise split entries stay
+  cached but queries use a transient composed reader. mmap file pages
+  belong to the OS page cache and are not counted again as `.split` size; an L2
+  hit that successfully mmaps its payload adds no payload bytes. Cold text
+  traffic does not displace vector hot entries by static priority; if both hot
+  sets exceed the shared budget, increase
   the budget or split processes. L1 also enforces a hard single-entry limit: an
   entry whose `memory_bytes()` exceeds the L1 budget is returned to the current
   query but never inserted, so it produces a miss and reloads on every access
@@ -342,11 +376,15 @@ Notes:
   `L1=500MiB/L2=0` on 8.8M), cache-on matches off speed (0.95–1.04×). The 8.8M
   datasets were tested with representative cacheable configurations plus one
   uncacheable configuration; see [Benchmarks T10-6](benchmarks.md#t10-6--2026-12-30-final-code-five-dataset-cache-size-measurement).
-  Phase 1 multi-split results (64MiB target) are in
+  Pre-composition Phase 1 multi-split results (64MiB target) are historical:
   [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions):
   MS MARCO native reaches 53–54 QPS at L2=2GiB, 54.3 at L2=1GiB (previously
   bypassed), and 6.4 at L1=500MiB/L2=0 (previously ~1.3); mMARCO-zh reaches
-  ~70 QPS at L2=2GiB.
+  ~70 QPS at L2=2GiB. After read-time shard composition (2026-12-31),
+  warm-cache QPS is ~942 on TREC-COVID (171k docs, 9 splits; single-split
+  baseline 481), ~551 on T2Retrieval (118k, 21 splits) and ~667 on MS MARCO 1M
+  (9 splits); SciFact (39 splits) exact top-k recall is 0.9982 and its plain
+  qrels match the single-index baseline (0.7909/0.6978/0.6611).
 - The L2 budget, cleanup and adoption are per process: multiple processes sharing
   a cache directory do not share `used_bytes`, can adopt/evict the same files,
   and a cleanup concurrent with queries has an extreme re-download window.
@@ -394,8 +432,9 @@ Notes:
   `<LAKESOUL_CACHE_PATH>/index-cache` via the shared budget instead (do not delete
   directories while a process is using cached files; new queries refill on
   demand).
-- After a process restart, in-memory `PreparedTextIndex`/searcher state is lost;
-  if the shared L2 directory survives, only mmap/open is needed, not download
+- After a process restart, in-memory shard views, single-split
+  `PreparedTextIndex` readers and multi-split composed readers are lost; if the
+  shared L2 directory survives, only mmap/open is needed, not download
   (the first L2 miss still downloads and fills asynchronously; strict 2Q means
   the fill starts on the shard's second logical search access, including for
   shards larger than the L1 budget). An entry above the L1 budget is never
@@ -409,7 +448,10 @@ Notes:
   `lakesoul_index_cache_{hits,misses,evictions}_by_kind_total{kind="text|vector|unknown"}`
   counters (first key segment; unrecognized/legacy keys count as `unknown`); L1
   still has no namespace dimension and no per-kind quota. Text L2/fill metrics
-  are described above.
+  are described above. `lakesoul_text_split_live_mappings` is a process gauge
+  for the split-bundle mmap count sampled at the last cached shard open (4096
+  cap unchanged); old-commit and L2-mapping retention is bounded by the L1 LRU
+  and that cap, with no TTL cleanup.
 
 ## 6. Tuning guidance
 
@@ -419,7 +461,7 @@ Notes:
 | English search | Start with `default`; evaluate `en_stem` for recall (slower build, slightly larger index) |
 | Smaller index/faster build | Set `with_positions=false` when phrase queries are not needed; keep `stored=false` unless needed |
 | Control query fan-out | Reduce `hash_bucket_num`; one bucket has the cheapest global merge |
-| Cache hit rate/QPS | Confirm L1 is not disabled by `LAKESOUL_CACHE=0` and `<LAKESOUL_CACHE_PATH>/index-cache` is writable; size `LAKESOUL_INDEX_SSD_BYTES` for the combined vector + text + PK hot set rather than configuring a separate text cache; a shard larger than L1 needs an L2 half-budget that can hold a split (so fill reopens a small mmap-backed entry), multi-split coverage under the P/S/U planner, or sharding, because an over-L1 entry is never inserted. Phase 1 splits ordered builds at `LAKESOUL_TEXT_SPLIT_TARGET_BYTES` (default 64MiB); keep the target in the 64–128MiB range |
+| Cache hit rate/QPS | Confirm L1 is not disabled by `LAKESOUL_CACHE=0` and `<LAKESOUL_CACHE_PATH>/index-cache` is writable; size `LAKESOUL_INDEX_SSD_BYTES` for the combined vector + text + PK hot set rather than configuring a separate text cache, including the conservative L1 charge for a Full multi-split view's composed reader/payload (if it does not fit, the placement stays Full but queries use transient composed readers); a shard larger than L1 needs an L2 half-budget that can hold a split (so fill reopens a small mmap-backed entry), multi-split coverage under the P/S/U planner, or sharding, because an over-L1 entry is never inserted. Phase 1 splits ordered builds at `LAKESOUL_TEXT_SPLIT_TARGET_BYTES` (default 64MiB); keep the target in the 64–128MiB range |
 | Control stale versions | Use `rebuild_mode=auto` and tune `max_delta_ratio`; run `build_text_index(rebuild=True)` after heavy updates |
 | Avoid candidate budget starvation | Use a smaller `max_delta_ratio` (more frequent compaction) or rebuild during a maintenance window |
 | Write-latency sensitive | Keep the unified maintenance process (`lakesoul index_maintenance`) running, or let the ES gateway supervise it (`index_maintenance_executor = "local"`); writes are deferred-only, so size worker capacity to keep catch-up latency within your SLO |

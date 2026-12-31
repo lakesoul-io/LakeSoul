@@ -191,10 +191,13 @@ Key points:
 SQL / scan / Daft
   │
   ├─ parse text_index_columns and the current catalog commit
-  ├─ read or load splits (L1 hit: no lease; L1 miss: lease at resolved commit → L2/L3 → SplitBundle → Tantivy Index)
-  ├─ PreparedTextIndex: cached searcher snapshot + PK column per segment
-  ├─ per split: analyze query → TopDocs (BM25) → materialize primary keys
-  ├─ merge candidates by primary key (keep highest score)
+  ├─ view L1 hit: reuse cached placement and mutation state (no planner or mutation-sidecar read)
+  ├─ view L1 miss: lease at resolved commit → (mutation-backed) load mutation chain → plan placement with its actual estimated heap → L2/L3 → SplitBundle
+  ├─ single split: PreparedTextIndex (searcher snapshot + PK column per segment)
+  ├─ multi-split: compose all split segments into one shard-wide Index/Searcher
+  │    (Full placement reuses the view's composed reader only if admitted; else/cold/Partial build a transient reader)
+  ├─ analyze query → shard-wide TopDocs (BM25) → materialize primary keys
+  ├─ merge candidates by primary key across shards (keep highest score)
   ├─ inject a primary-key candidate filter
   ├─ coverage fast path (clean cover, mutation-backed chain, or SQL pending-tail prefix; matching analyzer, query-wide live stats; PK/score-only or mappable SQL wide projections) → return/filter candidates and scores
   └─ otherwise read current rows (merge-on-read / CDC) → exact verification → return real matches
@@ -231,6 +234,13 @@ SQL / scan / Daft
   scanned twice, and scans uncovered tail files itself;
   see [gateway docs](../../connectors/elasticsearch-gateway.md).
 
+All entry points share the statistics rules in §6–§7: on mutation-backed or
+exclusion-filtered shards, plain queries and provider-aware explicit nodes
+(term, phrase, boolean, boost) use live/exclusion-aware statistics;
+`PhrasePrefixQuery` remains an exception that scores from the shard-wide
+inclusive searcher corpus, and explicit syntax across multiple hash buckets
+stays shard-local.
+
 ### 4.2 Exact verification
 
 The index returns **possible** matches whose indexed text may be stale:
@@ -258,6 +268,13 @@ For a **coverage-proof** query, the reader or SQL executor can skip full row rea
   tail-touched keys (including CDC tombstones) are excluded from the index prefix
   before top-k, up to a limit; beyond that or without a valid proof, the query
   falls back to exact scan.
+
+All of these proofs first require the split list to form complete, structurally
+valid build groups. The remaining parts of a truncated multi-part build still
+list every `data_files` entry, so a union of recorded coverage is not enough:
+an incomplete or malformed group makes SQL and the ES gateway fall back to
+exact scanning, Python/Daft text scans fail with a maintenance hint, and
+maintenance repairs the shard in every `rebuild_mode`.
 
 In SQL, narrow PK/score projections use index-only; wide projections that map to
 data columns (including `text_score(...)`) use index ranking plus top-k
@@ -291,13 +308,29 @@ large-set p50 latency. Today:
 - `PreparedTextIndex` fixes an `IndexReader`/`Searcher` snapshot at open and
   caches a `Column<u64>` per segment.
 - The hit loop only reads the primary key by `DocId`.
-- The production `CachedTextShard` stores prepared splits; multi-split shards
-  load splits in parallel (L2 hit, L3 download, or Tantivy open in parallel),
-  with mutation chains loaded concurrently with splits; a single split stays
-  inline with no extra scheduling. Cold starts (new process or first open of an
-  uncached split) do not get this benefit. An L1 hit serves the prepared splits
-  without reopening them or acquiring a read lease; an L1 miss acquires the
-  lease for the exact resolved commit inside the cache loader.
+- A single-split shard stores its `PreparedTextIndex` directly and keeps the
+  existing inline path with no extra scheduling. A multi-split shard keeps only
+  immutable `SplitBundle`s in its per-split entries and composes all split
+  segments into one shard-wide Tantivy `Index`/`Searcher` at read time;
+  segment-level search runs on the shared bounded executor. For a retained
+  composed reader, concurrent cold builds are serialized per view snapshot, so
+  one query builds while others wait and share that reader; transient
+  placements build a per-query reader. A Full placement
+  retains the composed reader only when the planner's conservative L1
+  admission check fits (view base + loaded mutation chain's estimated heap +
+  composed-reader estimate + split-entry fixed estimates + double-charged
+  payload); otherwise the placement stays Full with cached split entries but
+  each query builds and drops a transient reader. Cold and Partial placements
+  also use a transient reader. For a mutation-backed shard, on a view L1 miss,
+  the loader acquires the lazy read lease for the exact resolved commit and
+  loads the mutation chain first and passes the preloaded state to the view
+  loader, so the planner reserves its actual `estimated_heap_bytes()`; a warm
+  view L1 hit skips both the planner and the mutation-sidecar read (with warm
+  split entries, no lease is acquired). Cold starts (new process or first open
+  of an uncached split) do not get the
+  prepared/composed reader benefit. An L1 hit serves the single-split prepared
+  reader or the cached composed reader without reopening splits or acquiring a
+  read lease.
 - The `search_index` compatibility entry opens the columns once per query.
 
 ## 5. Caching
@@ -316,8 +349,23 @@ query-result cache.
 > descriptors, P/S/U placement, mutation chain and statistics caches) plus
 > **one keyed entry per split**; the per-split preparation, accounting, 2Q fill
 > and hard-limit rules below apply to those split entries. L1/L2 placement is
-> determined by the deterministic P/S/U planner; multi-split queries search
-> splits concurrently. See
+> determined by the deterministic P/S/U planner. **Read-time shard composition
+> (2026-12-31):** a multi-split shard always composes one shard-wide
+> `Index`/`Searcher` at read time (no environment switch or new user
+> parameter); split entries then hold only immutable `SplitBundle`s, the shard
+> view may cache one composed reader for Full placement and rebuilds/releases
+> it when L2 fill or an L1 eviction/reopen changes bundle allocations, and cold
+> or Partial placements use a per-query transient composed reader. For a
+> mutation-backed shard, on a view L1 miss, the mutation chain is loaded first
+> under the same lazy read lease and preloaded into the view loader, so the
+> planner reserves the loaded mutation table's actual `estimated_heap_bytes()`
+> (the view weight charges the same estimate) and admits the cached composed
+> reader only when the full conservative L1 charge fits; otherwise the placement
+> stays Full but queries use transient readers. A warm view L1 hit skips both
+> the planner and the mutation-sidecar read.
+> When the reader is retained, concurrent cold composed builds are serialized
+> per view snapshot and share it; otherwise each query builds a transient
+> reader. The single-split path is unchanged. See
 > [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions)
 > for the placement rules, measurements and boundaries.
 
@@ -333,13 +381,17 @@ query-result cache.
   L2 key uses the separate cross-process `disk_identity()` instead. Each entry
   also records the `commit_id` it was resolved at.
 - Value: the shard **view** holds the commit id, split descriptors, P/S/U
-  placement, mutation chain, split count and the bounded statistics caches;
-  each **split entry** holds the prepared reader/PK columns, prepared heap
-  accounting and pending L2 fill for that one split. There is no
-  public `bytes` field; `heap_bytes` is private and used for L1 accounting.
-  Queries for the same commit reuse open Tantivy indexes, prepared readers/PK
-  columns, the mutation chain and inclusive/live statistics keyed by query
-  terms.
+  placement, mutation chain, split count, bounded statistics caches and — for
+  Full placement of a multi-split shard when the conservative admission check
+  fits — one composed reader over the current bundle allocations. A
+  single-split **split entry** holds its prepared
+  reader/PK columns; a multi-split **split entry** holds only the immutable
+  `SplitBundle`, heap accounting and pending L2 fill for that one split (the
+  composed reader is the shard-wide query snapshot). There is no public `bytes`
+  field; `heap_bytes` is private and used for L1 accounting. Queries for the
+  same commit reuse open Tantivy indexes, single-split prepared readers/PK
+  columns or the composed multi-split reader, the mutation chain and
+  inclusive/live statistics keyed by query terms.
 - Admission and concurrency: Moka `try_get_with` is no longer used for shard
   loads. Loaders run under a per-key sharded async lock plus a global
   invalidation `RwLock`: the same commit loads once and waiters reuse the entry;
@@ -353,9 +405,18 @@ query-result cache.
   prefix.
 - Memory accounting: L1 charges process-private heap only. Each prepared reader
   is charged an estimate (`size_of::<PreparedTextIndex>()` + 4 KiB base + 1 KiB
-  per segment); the mutation chain adds `estimated_heap_bytes()`; and each
-  shard reserves a fixed 128 KiB for its bounded statistics caches. Payload
-  bytes follow the bundle's backing via `SplitBundle::heap_payload_bytes()`:
+  per segment); a Full multi-split view additionally charges the composed
+  reader estimate and the payload bytes of the composed bundles that can be
+  retained (L1 splits plus L2 splits no larger than 1 MiB), and its split
+  entries keep their own heap accounting (so retained payload is conservatively
+  double-charged, which avoids under-counting but can disable composed-reader
+  caching on tight L1 budgets); the loaded mutation chain's
+  `estimated_heap_bytes()` is charged to the view, and for a mutation-backed
+  shard, on a view L1 miss the mutation chain is loaded before planning so the
+  planner reserves that same estimated heap before admitting composed-reader
+  caching; each shard also reserves a fixed 128 KiB for its bounded statistics
+  caches. Payload bytes follow the bundle's backing via
+  `SplitBundle::heap_payload_bytes()`:
   an in-memory L3 bundle, an L2 hit with a small (≤1 MiB) heap-read payload,
   and a larger L2 payload that fell back to a heap read (mapping cap exhausted
   or `mmap` failed) all add their actual heap payload bytes; an L2 hit that
@@ -382,7 +443,8 @@ query-result cache.
 - Statistics cache: inclusive/live `CorpusStats` and `live_df` use bounded Moka
   caches (64/256 entries) with per-key single-flight inside each shard snapshot;
   `live_base` is a separate `Moka(1)` single-flight. Errors stay `Arc<TextError>`
-  instead of being stringified; queries with more than 32 terms bypass the
+  instead of being stringified; queries with more than 32 terms, any single term
+  longer than 1 KiB, or more than 8 KiB total query-term bytes bypass the
   statistics caches; `live_stats_for_terms_excluding` is not cached.
   Statistics, search and `contains_any_ids` run on a bounded blocking pool;
   poisoned process-local mutexes recover.
@@ -401,7 +463,10 @@ query-result cache.
   Python's `shard_live_stats_leased`. The cache loader calls the provider only on
   an L1 miss, leases the exact resolved commit (`acquire_lease_at`) and holds the
   lease for the load. L1 hits never acquire a lease; an L1 miss acquires one even
-  when L2 then hits, so mutation-chain or L3 fallback reads keep read protection.
+  when the split payloads then hit L2, so mutation-sidecar or L3 fallback reads
+  keep read protection. For a mutation-backed shard, on a view L1 miss, the
+  mutation chain is loaded first under this lease and the planner reserves its
+  actual `estimated_heap_bytes()`.
   Python/Daft resolve text commits with `resolve_text_index_shards` (no lease) and
   lazy-lease a miss through `CatalogTextLeaseProvider`; `_sync_reader`/`_one_reader`
   pass the provider via `with_index_lease_provider`, and `_text_global_stats` no
@@ -506,7 +571,10 @@ query-result cache.
   `lakesoul_text_cache_fill_total{outcome="written|existing|retry|busy|fatal|rejected|dedup"}`
   and only a successful `written` fill that is admitted to the L2 LRU increments
   `lakesoul_text_cache_fill_bytes_total`; L2 lookups are observed via
-  `lakesoul_text_split_cache_hits_total` and `_misses_total`. Once a split is
+  `lakesoul_text_split_cache_hits_total` and `_misses_total`. The process gauge
+  `lakesoul_text_split_live_mappings` reports the split-bundle mmap count
+  sampled at the last cached shard open; the 4096-mapping cap is unchanged.
+  Once a split is
   filled, only that split's heap-backed L1 entry is invalidated; the next query
   reopens it from L2. Large mmap-backed payloads then take much less
   L1, while ≤1 MiB heap-read or mmap-fallback payloads remain charged. A split
@@ -556,6 +624,8 @@ query-result cache.
   Old split files are reclaimed by the LRU without depending on object-store GC.
   Mappings are bounded to 4096 live entries per process and eviction only unlinks
   files, so L2 mappings and eviction do not exhaust the process address space.
+  Old-commit/L2-mapping retention is bounded by the L1 LRU and this mapping cap
+  (observable via `lakesoul_text_split_live_mappings`) and has no TTL cleanup.
   L1 has the corresponding single-entry hard limit: an entry above the L1 budget
   is served without being inserted, keeping a huge shard from evicting resident
   entries or inflating the nominal budget (see §5.1).
@@ -573,7 +643,8 @@ query-result cache.
   pre-fetch text leases; vector commits keep their pinned checked leases. The
   maintenance builder's base open takes none. If the exact resolved commit no
   longer exists (for example it was already collected), `acquire_lease_at`
-  returns no lease and the loader proceeds.
+  returns no lease and the cache loader fails closed instead of reading object
+  storage unleased (the SQL prefix+tail hybrid may degrade to an exact scan).
 - L2 cache files are local copies of object-store objects and do not participate
   in object-store GC decisions; deleting old generations from object storage
   affects neither persisted L2 copies nor queries with open mmaps; the shared
@@ -622,7 +693,8 @@ query-result cache.
   max_delta_ratio` (the first split of the generation is the base), or when
   stale mutation keys / live docs reach `max_delta_ratio` (`live_docs > 0`).
   `rebuild_mode=none` disables automatic compaction only; analyzer,
-  mutation-chain and CDC-proof failures still trigger repair rebuilds.
+  malformed-build-group, mutation-chain and CDC-proof failures still trigger
+  repair rebuilds.
 - **Explicit rebuild**: `build_text_index(rebuild=True)` /
   `build_table_text_index(..., rebuild=True)` and PostgreSQL `REINDEX` /
   `lakesoul_rebuild_index` rebuild from active files; explicit CDC builds are
@@ -636,11 +708,22 @@ query-result cache.
 - **Live BM25 statistics:** ordinary (non-explicit syntax) queries use live
   statistics on mutation-backed shards. SQL and multi-bucket Python/Daft queries
   merge query-wide live statistics; native ordered scans use shard-live
-  statistics by default (inclusive merge for clean multi-split, local for a
-  single clean split); the ES gateway uses live statistics for candidate
-  retrieval and rescoring. Explicit syntax keeps per-shard local statistics.
-  Multi-split candidate merging can still produce minor ordering differences
-  versus post-compaction ordering.
+  statistics by default; the ES gateway uses live statistics for candidate
+  retrieval and rescoring. Within a shard, multi-split segments are composed
+  into one shard-wide searcher at read time, so every query syntax uses
+  shard-wide BM25 statistics and top-k; the old per-split ranking/score drift is
+  gone. On mutation-backed or exclusion-filtered shards, plain queries use
+  live/exclusion-aware statistics, and explicit term/phrase/boolean/boost nodes
+  also use caller-supplied or internally computed shard-wide live/exclusion-aware
+  statistics, which removes pre-/post-compaction score drift for those nodes.
+  `PhrasePrefixQuery` remains an exception in Tantivy 0.26: it ignores the
+  external `Bm25StatisticsProvider` and scores from the searcher, so short
+  phrase-prefix BM25 still uses the shard-wide inclusive searcher corpus (hits
+  are still mutation/exclusion filtered); rare short-prefix residuals also come
+  from per-segment `max_expansions`/ties. Explicit syntax intentionally keeps
+  shard-local statistics across multiple hash buckets (no cross-bucket global
+  stats for explicit), so it can still differ from a single global index by
+  design.
 - **Strict fast path vs upsert**: the fast path changes only how a new split is
   written (omitting unnecessary deletes), not cross-split visibility. Any input
   not proven strictly increasing and unique falls back to the delete-before-add
@@ -655,9 +738,15 @@ query-result cache.
   split set from the commit they resolved.
 - **Cross-shard ranking**: ordinary (non-explicit syntax) queries merge
   query-wide live BM25 statistics on mutation-backed shards, so cross-shard
-  ranking uses current corpus statistics; explicit Tantivy syntax keeps per-split
-  local statistics, and multi-split candidate merging can still produce minor
-  ordering differences versus post-compaction ordering.
+  ranking uses current corpus statistics. Within one hash-bucket shard, all
+  splits are composed into one shard-wide searcher at read time, so explicit
+  Tantivy syntax uses shard-wide statistics; provider-aware explicit nodes
+  (term, phrase, boolean, boost) use live/exclusion-aware statistics on
+  mutation-backed or exclusion-filtered shards, while `PhrasePrefixQuery`
+  remains on the shard-wide inclusive searcher corpus (hits are still filtered).
+  The old per-split ranking/score drift is gone. Across multiple hash buckets,
+  explicit syntax intentionally keeps shard-local statistics, so it can still
+  differ from a single global index by design.
 - **Format independence**: `.split` is self-contained and uses only the generic
   `object_store` interface; text indexes do not require Parquet or Vortex data or
   a particular object-store implementation such as MinIO.
@@ -679,7 +768,9 @@ query-result cache.
   query from evicting a newer cached entry.
 - **Cache boundaries**: filter-only pending buckets still exact-scan the whole
   bucket; explicit-syntax cross-shard global statistics are not implemented;
-  L1/L2 have no per-kind quotas and share their pools; L2 capacity accounting is
+  L1/L2 have no per-kind quotas and share their pools; old-commit/L2-mapping
+  retention is bounded by the L1 LRU and the 4096-mapping cap (observable via
+  `lakesoul_text_split_live_mappings`) and has no TTL cleanup; L2 capacity accounting is
   per process, so multiple processes sharing a cache directory do not share
   accounting. Cross-process fill coordination uses a sibling `.lock.tmp` file
   (O_EXCL, 10-minute stale takeover) so only one process writes an L2 file and an
@@ -761,9 +852,17 @@ configuration improves every entry, and when neither L1 nor the L2 half-budget
 can hold a split, cache-on matches off speed (0.95–1.04×). ES improves on every
 cacheable configuration after the PK-locator predicate sparsity fallback, but
 still pays candidate fetch/verification. T10-6 is the pre-Phase-1 single-split
-baseline; Phase 1 multi-split measurements (64MiB target) are summarized in
+baseline. Pre-composition Phase 1 measurements (64MiB target) are historical
+(for example MS MARCO native 53–54 QPS at L2=2GiB and 54.3 at L2=1GiB). After
+read-time shard composition (2026-12-31) with reduced split targets,
+warm-cache QPS is ~942 on TREC-COVID
+(171k docs, 9 splits; single-split baseline 481; plain nDCG@10 0.5710), ~551 on
+T2Retrieval (118k, 21 splits) and ~667 on MS MARCO 1M (9 splits); SciFact
+(39 splits) exact top-k recall is 0.9982 and its plain qrels match the
+single-index baseline (Recall@10 0.7909 / DCG@10 0.6978 / nDCG@10 0.6611).
+Current results are summarized in
 [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions)
-(for example MS MARCO native 53–54 QPS at L2=2GiB and 54.3 at L2=1GiB). See
+and the read-time composition note in [Benchmarks](benchmarks.md). See
 [Benchmarks T10-6](benchmarks.md#t10-6--2026-12-30-final-code-five-dataset-cache-size-measurement)
 for the full method, tables and limits. See T8 for the complete tables, sampling
 and known limitations; T9 (dataset-scale CDC retest) is documented on the

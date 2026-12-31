@@ -110,9 +110,13 @@ hit. `lakesoul-io` keeps prepared splits in its shard cache; callers that use
 `search_index` in a tight loop still get one column open per query instead of
 one per returned hit.
 
-Scoring is Tantivy's BM25 over the split's own statistics; scores of different
-splits are therefore not strictly comparable, which is why the reader treats
-the result as a candidate set (see below).
+Scoring is Tantivy's BM25 over the searcher's corpus. `search_splits` and
+`merge_hits` are low-level helpers for callers holding independent indexes;
+their per-split scores are not strictly comparable. Production multi-split
+shards in `lakesoul-io` are composed into one logical index/searcher at read
+time (`compose_split_index`), so BM25 statistics and top-k are shard-wide and
+all query syntaxes share the same corpus. The reader still treats index
+results as candidates (see below), because indexed text may be stale.
 
 ## Exact Verification
 

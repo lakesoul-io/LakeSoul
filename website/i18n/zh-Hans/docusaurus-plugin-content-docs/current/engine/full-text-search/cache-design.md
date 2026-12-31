@@ -13,7 +13,7 @@ SPDX-License-Identifier: Apache-2.0
 
 本页说明 LakeSoul 共享全文检索缓存的设计，是[架构与缓存](architecture.md)中缓存摘要背后的设计依据；运维参数见[配置](configuration.md)，完整实测表格见[性能基准](benchmarks.md)。本文面向修改缓存路径的开发者，以及需要为缓存做容量规划或排查问题的运维人员。
 
-> **Phase 1 范围说明。** §1–§8 描述最初的 per-shard 缓存架构。Phase 1（2026-12-30）增加了多 split 构建、shard **view** 加 per-split L1 entry，以及确定性 P/S/U 放置，并把相关机制改为 per-split：2Q 准入与填充、半预算资格、硬上限记账和填充后的 invalidate。下文中若仍有 shard 级措辞，以[§9.3](#93-缓存粒度与后续方向)的 per-split 规则为准。
+> **Phase 1 范围说明。** §1–§8 描述最初的 per-shard 缓存架构。Phase 1（2026-12-30）增加了多 split 构建、shard **view** 加 per-split L1 entry，以及确定性 P/S/U 放置，并把相关机制改为 per-split：2Q 准入与填充、半预算资格、硬上限记账和填充后的 invalidate。下文中若仍有 shard 级措辞，以[§9.3](#93-缓存粒度与后续方向)的 per-split 规则为准。**Phase 1.5（2026-12-31）增加读时 shard 合成：** 多 split shard 始终在读取时合成为一个 shard 级 Tantivy `Index`/`Searcher`，split entry 只保留不可变 `SplitBundle`，shard view 仅在保守 L1 准入检查通过时为 Full 放置缓存一个 composed reader。§9.3 的 per-split 规则与 Phase 1.5 说明共同描述当前行为；其中保留的较早 Phase 1 实测均标注为读时合成前的历史值。composed-reader 缓存需通过保守 L1 记账准入（含已加载 mutation 链的估算堆占用与双计共享 payload）；未准入时 Full 放置保留 cached split entry，但使用 transient composed reader。对 mutation-backed shard，在 shard view L1 miss 时，先用同一懒读租约加载 mutation 链，再以实际加载表的 `estimated_heap_bytes()` 做 L1 放置规划；warm view L1 hit 跳过规划与 mutation 侧车读取（split 也命中 L1 时不取租约）。同一 view snapshot 上，保留 composed reader 时并发冷 composed 构建共享一个 reader；未保留时每查询构建 transient reader。
 
 ## 1. 目标与不变量
 
@@ -72,14 +72,14 @@ L1  进程内存 —— 一个共享 Moka resident cache（TinyLFU + LRU）
 
 - **L3 —— 对象存储。** 保存每个 `.split` 的唯一权威副本。冷 miss 时一个 split 需要一次整对象 GET；L2 命中不读取 L3。
 - **L2 —— 共享 `IndexDiskCache`。** `segments`、`pk` 和 `text` 共用同一根目录、同一 `LAKESOUL_INDEX_SSD_BYTES` 字节预算和同一个 LRU。`text` 是分类与目录布局用的 namespace 名称，不是容量配额。
-- **L1 —— 共享 Moka 缓存。** text shard entry 与 vector shard entry 在同一个自适应字节池中按 Moka 的 TinyLFU 准入和 LRU 淘汰竞争。一个 text entry 保存 prepared split reader、mutation 链、birth version、统计缓存以及待填充的 L2 pending。
+- **L1 —— 共享 Moka 缓存。** text shard entry 与 vector shard entry 在同一个自适应字节池中按 Moka 的 TinyLFU 准入和 LRU 淘汰竞争。一个 text shard entry 由 view 加 per-split entry 组成：单 split entry 保存 prepared reader，多 split entry 只保存不可变 `SplitBundle`；view 保存 mutation 链、birth version、统计缓存、待填充的 L2 pending，以及（Full 放置且准入通过时）一个 composed reader（§9.3）。
 - **这里不缓存的内容。** 共享缓存不保存查询结果和租约。resolved commit view 在查询内复用（catalog 另有按 commit 复用的 view cache）；混合查询的 `RetrievalSnapshot` 是预留边界（见 §10）。
 - **绕过数据页缓存。** `_text_index` 对象绕过数据页的 `ReadThroughCache`，因此 split 不会在共享索引缓存之外又被复制进数据页缓存层。
 
 **缓存访问路径**
 
-- **L1 命中。** 查询解析出 commit 后，缓存返回该精确 commit 的 entry；不取租约，也不访问对象存储或本地文件。
-- **L1 miss、L2 命中。** loader 先为精确 resolved commit 取读租约，校验带 key 绑定的缓存文件，打开只读 `SplitBundle`（映射或堆读 payload），再把 entry 插入 L1。不读取 L3。
+- **L1 命中。** 查询解析出 commit 后，缓存返回该精确 commit 的 entry；不取租约，也不访问对象存储或本地文件。对 mutation-backed shard，warm view L1 hit 还会跳过放置规划与 mutation 侧车读取。
+- **L1 miss、L2 命中。** loader 先为精确 resolved commit 取读租约，校验带 key 绑定的缓存文件，打开只读 `SplitBundle`（映射或堆读 payload），再把 entry 插入 L1。不读取 L3 split；在 view L1 miss 时，mutation-backed shard 会在同一租约下先加载 mutation 链，使规划器预留实际加载表的 `estimated_heap_bytes()`。
 - **L1 miss、L2 miss。** loader 取读租约，从 L3 为每个缺失的 split 各下载一次，校验后直接用内存 bundle 回答查询。该 split 成为待填充的 2Q pending；只有同一 shard 的第二次逻辑 search 访问才异步写 L2（严格 2Q）。
 - **旧 commit。** 查询解析到的 commit 旧于缓存中的 entry 时，绕过缓存执行自己的 loader；不写入、不驱逐、不替换新的 entry。
 - **不可缓存 shard。** 若没有任何 split 能进入 L2 半预算，且 shard 的最小堆占用（`sum(split.file_size)`）已超过 L1，text loader 会跳过共享缓存查找/插入与 2Q 准入，直接执行与 cache-off 相同的 loader；各 split 也在 split 层跳过 L2 lookup（不打开/校验 L2 文件，不记 L2 miss）。租约语义不变（§4.2、§5.2）。
@@ -139,7 +139,7 @@ loader（§5.2）。
 
 ## 4. L1：共享进程内 shard 缓存
 
-L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经过类型擦除，因此 text 与 vector 共享同一字节预算、同一 TinyLFU 准入和同一 LRU。text entry 是 `CachedTextShard`：包含该 commit 各 split 的 prepared text index、mutation 链、birth version、统计缓存以及待填充的 L2 pending。
+L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经过类型擦除，因此 text 与 vector 共享同一字节预算、同一 TinyLFU 准入和同一 LRU。text shard value 由 view（split 描述、放置、mutation 链、birth version、统计缓存与待填充的 L2 pending）加 per-split entry 组成：单 split entry 保存其 prepared text index，多 split entry 只保存不可变 `SplitBundle`，view 在 Full 放置且通过保守 L1 准入检查时可缓存一个 composed shard 级 reader（§9.3）。
 
 ### 4.1 commit 准入与并发
 
@@ -157,8 +157,9 @@ L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经�
 - `CachedTextShard::heap_bytes` 是私有字段（没有公开的 `bytes` 字段），其值为：
   - 每个 split 的 prepared-reader 估算：`size_of::<PreparedTextIndex>()` + 4 KiB base + 每 segment 1 KiB；
   - `SplitBundle::heap_payload_bytes()` 给出的堆上 payload 字节：L3 内存 bundle、L2 命中的 ≤1 MiB 堆读，以及大文件 mmap 超限/失败后的堆读回退，都按实际 payload 字节计入；L2 命中且 mmap 成功时报告 0；
-  - mutation 链的 `estimated_heap_bytes()`；
+  - 已加载 mutation 链的 `estimated_heap_bytes()`；
   - 每 shard 为有界统计缓存固定预留的 128 KiB。
+- 多 split Full 放置的 composed-reader 缓存需通过准入检查。对 mutation-backed shard，在 shard view L1 miss 时，`open_cached_shard_with` 先用同一懒读租约加载 mutation 链并预加载到 view loader（mutation 表可能远大于其记录数），再把实际加载表的 `estimated_heap_bytes()` 传入规划器；规划器预留同一估算堆——view 权重仍计 `estimated_heap_bytes()`——并要求 L1 同时容纳 view 基础、该 mutation 堆、composed reader 估算、全部 split entry 固定估算，以及 L1 split 与 ≤1 MiB L2 split 的计费 payload 双份（view + split entry）。warm view L1 hit 跳过规划与 mutation 侧车读取；split entry 也命中 L1 时不取租约。若该保守总量放不进 L1，放置仍为 Full、split entry 继续缓存，但每个查询构建 transient composed reader。双计是刻意的保守策略，不会少记内存，但 L1 预算紧张时可能禁用 composed-reader 缓存。
 - mmap 文件页是可回收的 OS page cache。若再按 split 大小计一份账，text entry 会在文件页本可回收时显得很大，并让 vector entry 无谓地被淘汰。
 - 某个 split 的 2Q 填充成功后，只丢弃该 split 的 heap-backed L1 entry；下一次查询从 L2 重新打开该 split。此时大文件映射 payload 只计 prepared-reader 估算，而堆读 payload（≤1 MiB 或 mmap 回退）仍计入其字节。
 - 这些都是估算值，不是精确堆计数。L1 对单 entry 有硬上限：`get_or_load` / `get_or_load_scoped` 在插入前检查 `memory_bytes()` 是否超过 L1 预算；超过整个预算的 entry 仍返回并服务当前查询，但**不会插入 L1**，每次访问都会 miss 并重新加载，同时 warning 记录该 shard 超过缓存预算、每次查询都会重新加载。该规则同时适用于共享 L1 中的 text 与 vector entry。它避免一个巨大 shard 挤掉所有已驻留 shard，也避免 L1 名义容量失真；映射/地址空间风险仍由每进程 4096 个 mapping 上限与淘汰只 unlink 单独约束（§5.3）。这与 vector 侧原则一致：vector segment 超过 L2 预算 1/4 不缓存，cluster 超过其 L1 cluster 缓存预算时也只服务当前查询而不进入缓存。text shard 若首次以 heap 形式超过 L1，在 L2 填充成功后以 mmap entry 重新打开、私有堆大幅下降，仍可进入 L1。
@@ -168,7 +169,8 @@ L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经�
 
 - 统计量属于 shard snapshot，没有全局统计缓存。
 - `CachedTextShard` 内有四个有界 Moka 缓存：inclusive `CorpusStats`（64 项）、live `CorpusStats`（64 项）、`live_df`（256 个词项）和 `live_base`（1 项）。key 是排序去重后的查询词项（或单个词项），因此共享词项的查询可以复用；Moka `try_get_with` 提供同 key single-flight。
-- 查询词项超过 32 个时绕过统计缓存：缓存按项数有界，无界的词项列表会把它变成按字节无界。`live_stats_for_terms_excluding` 对每次查询不同，不缓存。
+- 查询词项超过 32 个、任一词项超过 1 KiB 或查询词项总字节超过 8 KiB 时绕过统计缓存：缓存同时按项数与字节上限有界。`live_stats_for_terms_excluding` 对每次查询不同，不缓存。
+- 在 mutation-backed 或排除主键的 shard 上，显式 term/phrase/boolean/boost 节点请求 live/排除感知统计（或使用调用方传入的统计）；只有 Tantivy 0.26 的 `PhrasePrefixQuery` 直接读取 searcher 语料。
 - loader 错误保留为 `Arc<TextError>`，不再转成字符串化的 `Invalid`；错误不缓存，因此失败的查询会重试。
 - 统计扫描、检索和 `contains_any_ids` 都在有界 blocking 池上执行（§8）。ES 网关先为每个 shard 计算一次 live 统计并传给 search collector，避免同一批 postings 被重复扫描；单个 mutation-free split 且调用方未传入外部统计时，仍走本地统计快路径。
 - 统计缓存随 shard 加载时创建，随 L1 entry 存活；新 commit 从空的统计缓存开始。固定 128 KiB 预留覆盖它们的近似堆开销。
@@ -219,6 +221,7 @@ L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经�
 ### 5.3 映射策略
 
 - payload 按大小分别处理：≤1 MiB 每次命中都堆读并校验 CRC；更大的 payload 走 mmap，CRC 规则见 §6。进程内 live mapping 上限为 4096；达到上限或 `mmap` 失败时，回退为堆读并校验 CRC。这样可避免大量缓存 split 耗尽 `vm.max_map_count`。映射数量始终有界，且 L2 淘汰只 unlink 文件，因此 L2 映射/淘汰不会耗尽进程地址空间。L1 的单 entry 硬上限（§4.2）同样避免一个巨大 shard 挤掉已驻留 entry 或让 L1 名义容量失真。
+- 进程级 gauge `lakesoul_text_split_live_mappings` 报告上次缓存 shard 打开时采样的 split-bundle mmap 数量（4096 映射上限不变）；旧 commit/L2 mapping 滞留受 L1 LRU 与该上限约束，没有 TTL 清理。
 - 堆读 payload 字节计入 L1 记账；映射页属于 OS page cache，不重复计入。`SplitBundle::heap_payload_bytes()` 报告当前使用的是哪种 backing。
 
 ### 5.4 启动清理与 lazy adopt
@@ -268,8 +271,8 @@ L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经�
 
 - `IndexLeaseProvider`（`rust/lakesoul-io/src/index/lease.rs`）是缓存 loader 与 metadata 之间的边界。带 metadata 的层实现它并传给 IO 层：SQL 执行器、ES 网关以及 Python/Daft 文本路径（`CatalogTextLeaseProvider`）。执行器还把它传给 global/hybrid 统计、membership 辅助函数和 filtered search；网关把它传给 search 与统计；Python 的全局统计调用 `shard_live_stats_leased`。
 - loader 只在 L1 miss 时、读取对象存储之前调用 provider，使用精确 resolved commit（`index_prefix`、`commit_id`、generation、version；文本 provider 将其映射为 `acquire_lease_at(index_prefix, commit_id, ttl, owner)`）。租约持有到整个 load 完成并在 loader 返回时释放。L1 命中绝不调用 provider，也不访问对象存储。
-- L1 miss 即使随后命中 L2 也会先取租约：loader 尚未检查 L2，还可能读取 mutation 链或回退 L3。租约在 load 开始时获取一次，而不是每个 split 各取一次。
-- 精确 resolved commit 已不存在（例如已被 GC 回收）时，`acquire_lease_at` 返回无租约，loader 继续执行。相反，metadata 错误会让 load 失败，而不是静默地无保护读取。租约保护的是本次 load；它并不保证已经回收的 commit 仍可从 L3 读取。
+- L1 miss 即使 split payload 随后命中 L2 也会先取租约：loader 尚未检查 L2，还可能读取 mutation 侧车或回退 L3。对 mutation-backed shard，在 view L1 miss 时，mutation 链会在同一租约下先加载，其实际 `estimated_heap_bytes()` 会传给 L1 规划器；warm view L1 hit 跳过规划与 mutation 侧车读取，split entry 也命中 L1 时不取租约。租约在每次 load 开始时获取一次，而不是每个 split 各取一次。
+- 精确 resolved commit 已不存在（例如已被 GC 回收）时，`acquire_lease_at` 返回无租约；缓存 loader 将其视为致命错误并 fail closed，与 metadata 错误一样不会在没有精确 commit 租约的情况下读取对象存储（SQL 的 prefix+tail hybrid 在可降级时回退精确扫描，其他 reader 返回错误）。错误会带 commit 与 prefix，调用方可重新解析或重建后重试。租约保护的是本次 load；它并不保证已经回收的 commit 仍可从 L3 读取。
 - 把获取下沉到 loader 消除了此前“调用方探测”方案的竞态：在“entry 已加载，可跳过租约”与实际打开之间，entry 可能被淘汰或替换，reader 就会在没有租约的情况下读取对象存储。因此生产调用方不再探测 `is_loaded_scoped`，也不再在 reader 配置中预取文本租约。
 - Python/Daft 用 `resolve_text_index_shards` 解析文本 commit（不取租约），L1 miss 时由缓存 loader 懒取租约；`_sync_reader`/`_one_reader` 通过 `with_index_lease_provider` 传入 provider，`_text_global_stats` 不再预取文本租约。向量路径保持原有的 pinned checked read lease，行为不变。
 - 维护构建器通过不计数的 `open_cached_shard` 打开 base shard，且不传 provider，因此构建过程不取读租约。纯文本 Python scan 仍使用每次调用创建的 runtime；文本租约在缓存 loader 内 drop，释放在当前 runtime 上 fire-and-forget，无 runtime 时由租约 TTL 兜底。
@@ -295,7 +298,7 @@ L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经�
 | 已验证文件指纹 | 4096 | `(path, len, mtime)` 记录的有界 Moka |
 | 2Q 准入表 | 4096 | `(namespace token, prefix, commit)` 计数 |
 | 每 shard 统计缓存 | 64 / 64 / 256 / 1 | inclusive / live / `live_df` / `live_base` 项数 |
-| 缓存查询词项 | 32 | 超过该数量的查询绕过统计缓存 |
+| 缓存查询词项 | 32 项 / 1 KiB 单词项 / 8 KiB 总字节 | 超过任一限制的查询绕过统计缓存 |
 
 这些是内部资源上限，不是缓存容量配置项，也不改变缓存容量的公平共享。它们避免冷 text 流量占满 vector 查询共用的 Tokio worker 或对象存储连接。填充是异步的，运行在进程级 runtime 上；触发填充的查询不等待写盘。
 
@@ -306,6 +309,7 @@ L1 是 `lakesoul-io/src/index/cache.rs` 中的进程级 Moka 缓存。entry 经�
 | `lakesoul_index_cache_hits_total`、`lakesoul_index_cache_misses_total`、`lakesoul_index_cache_evictions_total` | L1 全局 | 既有的共享索引缓存计数器 |
 | `lakesoul_index_cache_hits_by_kind_total{kind="text\|vector\|unknown"}`、`lakesoul_index_cache_misses_by_kind_total`、`lakesoul_index_cache_evictions_by_kind_total` | L1 per-kind | kind 从 key 首段解析；legacy 或无法识别的 key 归 `unknown`。淘汰计数包含容量淘汰与替换淘汰，不包含显式 invalidate。 |
 | `lakesoul_text_split_cache_hits_total`、`lakesoul_text_split_cache_misses_total` | text L2 | L2 查询命中/未命中；缓存关闭或没有缓存路径时不计数；key 不匹配、I/O `NotFound` 与无效文件计为未命中 |
+| `lakesoul_text_split_live_mappings` | text split mapping，进程 gauge | 上次缓存 shard 打开时采样的 split-bundle mmap 数量；4096 映射上限不变；滞留受 L1 LRU 与 mapping 上限约束，无 TTL 清理 |
 | `lakesoul_text_cache_fill_total{outcome="written\|existing\|retry\|busy\|fatal\|rejected\|dedup"}` | text 填充 | 每个填充结果累加一次 |
 | `lakesoul_text_cache_fill_bytes_total` | text 填充 | 仅成功进入 L2 LRU 的 `written` 填充所写字节数 |
 
@@ -373,22 +377,28 @@ payload 缓存单位仍是**不可变 split**：一个 `.split` 对象对应一�
 
 **已实现 Phase 1：多 split 写入、per-split L1/L2 与 P/S/U 放置。** 严格按主键有序的构建现在会按可配置目标切成多个不可变 split（`LAKESOUL_TEXT_SPLIT_TARGET_BYTES`，默认 64MiB；`0` 关闭轮转）。同一次构建的 split 共享 build id、part 序号与 key 边界；覆盖、CDC 与 mutation 证明会校验完整 build group，因此多 split commit 仍遵守既有的 exact-cover/index-only 安全规则，旧单 split catalog entry 继续兼容。无序 fallback 构建和 CDC 构建（full rebuild 与 delta）仍只发布一个 split。
 
-shard 缓存拆成一个小型 **view entry**（split 描述、放置计划、mutation chain 与统计缓存）加 **每个 split 一个 keyed L1 entry**。放置计划由缓存预算确定性计算：L2 先按大小接收满足单 split 半预算条件的 split，其余 split 在容纳得下 view 与 L2 entry 的前提下按大小固定在 L1，剩下的 split 明确不缓存（U），每次查询直接读 L3。P∪S 覆盖全部 split（可来自 L1、L2 或两层混合）为 Full；只覆盖一部分为 Partial（其余为 U；覆盖低于 1/8 时回退 bypass）。S split 沿用 2Q 填充与 mmap 重开，填充成功只 invalidate 该 split 的 L1 entry。多 split 查询在共享 text blocking 上限内并发执行各 split 搜索，避免按 split top-k 截断导致的缓存态 fan-out 回退。
+shard 缓存拆成一个小型 **view entry**（split 描述、放置计划、mutation chain 与统计缓存）加 **每个 split 一个 keyed L1 entry**。放置计划由缓存预算确定性计算：L2 先按大小接收满足单 split 半预算条件的 split，其余 split 在容纳得下 view 与 L2 entry 的前提下按大小固定在 L1，剩下的 split 明确不缓存（U），每次查询直接读 L3。P∪S 覆盖全部 split（可来自 L1、L2 或两层混合）为 Full；只覆盖一部分为 Partial（其余为 U；覆盖低于 1/8 时回退 bypass）。S split 沿用 2Q 填充与 mmap 重开，填充成功只 invalidate 该 split 的 L1 entry。**读时合成（Phase 1.5，见下）** 取代了早期的 per-split 搜索：多 split shard 始终在读取时合成为一个 shard 级 `Index`/`Searcher`，不再有 per-split top-k 截断/合并。
 
-T10 实测（64MiB 目标、plain BM25 查询、非 CDC 共享表）：SciFact 保持 1 个 split；TREC-COVID 与 T2Retrieval 各 2 个；MS MARCO 12 个（总索引 718.3MB，较单 split +4.3%，构建 122.3s），mMARCO-zh 13 个（802.5MB，+6.1%，构建 324.4s）。所有缓存配置与 cache-off 的逐查询结果均 exact-order 一致且集合相等。MS MARCO native QPS：L2=2GiB 53–54（原 29–30），L1=2GiB/L2=0 53.8（原 29.8），L2=1GiB 54.3（旧实现约 1.3 bypass），L1=500MiB/L2=256MiB 54.0（Full），L1=500MiB/L2=0 6.4（旧 bypass 约 1.3）。mMARCO 同趋势（L2=2GiB 约 70 对 44；L2=1GiB 约 69 对 1.2 bypass；L1=500MiB/L2=0 4.7 对 1.2）。cache-off 也变快（MS MARCO 2.3 对 1.3 QPS，mMARCO 2.1 对 1.2）。只要还剩一个 U split，其 L3 拉取字节数与延迟就会主导：mMARCO 上 L1=256MiB/L2=512MiB 仅剩一个 31.8MB U split 时为 28 QPS（全量命中 70）；L1=500MiB/L2=256MiB 同样只剩一个 U split，但该 split 为 63.8MB（largest-first 贪心先让 L2 选入 3 个大 split，再用 33.1MB split 填满剩余容量），QPS 降到 11.1；L1=128MiB/L2=512MiB（三个 U split，合计约 153MiB）为 7.4。小数据集持平或更快；SciFact 在 ±4% 内。
+**读时合成前的 Phase 1 实测（历史，2026-12-30）。** 这些数字测于读时 shard 合成之前，当时多 split shard 分别检索各 split。T10 实测（64MiB 目标、plain BM25 查询、非 CDC 共享表）：SciFact 保持 1 个 split；TREC-COVID 与 T2Retrieval 各 2 个；MS MARCO 12 个（总索引 718.3MB，较单 split +4.3%，构建 122.3s），mMARCO-zh 13 个（802.5MB，+6.1%，构建 324.4s）。所有缓存配置与 cache-off 的逐查询结果均 exact-order 一致且集合相等。MS MARCO native QPS：L2=2GiB 53–54（原 29–30），L1=2GiB/L2=0 53.8（原 29.8），L2=1GiB 54.3（旧实现约 1.3 bypass），L1=500MiB/L2=256MiB 54.0（Full），L1=500MiB/L2=0 6.4（旧 bypass 约 1.3）。mMARCO 同趋势（L2=2GiB 约 70 对 44；L2=1GiB 约 69 对 1.2 bypass；L1=500MiB/L2=0 4.7 对 1.2）。cache-off 也变快（MS MARCO 2.3 对 1.3 QPS，mMARCO 2.1 对 1.2）。只要还剩一个 U split，其 L3 拉取字节数与延迟就会主导：mMARCO 上 L1=256MiB/L2=512MiB 仅剩一个 31.8MB U split 时为 28 QPS（全量命中 70）；L1=500MiB/L2=256MiB 同样只剩一个 U split，但该 split 为 63.8MB（largest-first 贪心先让 L2 选入 3 个大 split，再用 33.1MB split 填满剩余容量），QPS 降到 11.1；L1=128MiB/L2=512MiB（三个 U split，合计约 153MiB）为 7.4。小数据集持平或更快；SciFact 在 ±4% 内。
 
 **后续方向（Phase 1 未实现）。** 整个 shard 的 split 集合能放进 L2 时，仍应使用整 split L2 mmap 路径：内核 page cache 已提供懒加载，且对象存储请求数更少。以下两个阶段仍是提案：
 
 1. **lazy range directory**：利用 Tantivy 的按词 `postings_range`/`positions_range` 和只读 lazy `Directory`，L1 保留 term dictionary、fieldnorm、fast fields、metadata，只取查询词的 posting range（短语查询才取 positions，请求 stored 文本时才取 store）。它把 U 的 L3 读取降到查询词 posting 级别，是在小 L1 或无 L2 时超越 pinned 子集的路径；收益取决于一次查询实际触碰多少 `.idx`，启用前必须先实测。
 2. **对超长 posting list 的块级读取和 L2 block cache**：只有数据证明值得时才做。
 
-Phase 1 仍让 CDC 表（包括 ES gateway benchmark 使用的 CDC 表）保持单 split 索引，因此它们尚不能获得多 split / L2=1GiB 的收益；ES/CDC 的专门优化留待下一轮。Phase 1 的已知边界还包括：largest-first 贪心放置并非最优装箱，可能比更好的 L2 子集留下更大的 U split；小于 1MiB 的 split target 会让 L2 payload 读入 heap 而非 mmap，不推荐使用；较大的 mutation chain 未计入 view 的 L1 放置估算；带显式语法的查询仍使用 per-split local BM25 统计。完整内部设计记录与详细基准捕获保存在开发记录中；本页汇总实现、实测与已知边界。
+Phase 1 仍让 CDC 表（包括 ES gateway benchmark 使用的 CDC 表）保持单 split 索引，因此它们尚不能获得多 split / L2=1GiB 的收益；ES/CDC 的专门优化留待下一轮。Phase 1 的已知边界还包括：largest-first 贪心放置并非最优装箱，可能比更好的 L2 子集留下更大的 U split；小于 1MiB 的 split target 会让 L2 payload 读入 heap 而非 mmap，不推荐使用；在 view L1 miss 时，规划器会预留已加载 mutation 链的估算堆占用，这会占用 L1 放置预算并可能减少能容纳的 split 数。Phase 1.5 消除了 shard 内的 per-split 排序边界；跨多个 hash bucket 的显式语法按设计保留 shard-local 统计。完整内部设计记录与详细基准捕获保存在开发记录中；本页汇总实现、实测与已知边界。
+
+**Phase 1.5：读时 shard 合成（2026-12-31 已实现）。** 多 split shard 现在始终在读取时将全部 split segment 合成为一个 shard 级 Tantivy `Index`/`Searcher`；没有环境开关或新用户参数，单 split 路径不变。多 split 的 split entry 只保留不可变 `SplitBundle`（不再保存 per-split `PreparedTextIndex`）。Full 放置只有在规划器的保守 L1 准入检查通过时才在 shard view 中保留一个 composed reader：view 基础 + 已加载 mutation 链的估算堆占用 + composed reader 估算 + 全部 split entry 固定估算 + L1 split 与 ≤1 MiB L2 split 的计费 payload 双份（view + split entry）。否则放置仍为 Full、split entry 继续缓存，但每个查询构建 transient composed reader 并在查询后释放。对 mutation-backed shard，在 view L1 miss 时，mutation 链先用同一懒读租约加载，规划器预留其实际 `estimated_heap_bytes()`；warm view L1 hit 跳过规划与 mutation 侧车读取，split entry 也命中 L1 时不取租约。准入的 reader 与当前 bundle 分配绑定：当 L2 填充/重开或 L1 淘汰/重开产生新 bundle 时，下一次查询重建并替换该 reader，释放旧 reader 及其映射，而不是继续返回陈旧快照。同一 view snapshot 上，保留 composed reader 时并发冷 composed 构建按 view snapshot 串行化：一个查询构建 reader，其余查询等待并共享它；未保留时每查询构建 transient reader。冷、Partial 与 Bypass 放置也使用 query 级 transient composed reader。缓存预算、2Q、P/S/U、commit 准入与重启规则不变。共享 payload 仍保守双计，不会少记内存，但 L1 预算紧张时可能禁用 composed-reader 缓存。
+
+所有查询语法的 BM25 统计量与 top-k 现在都以合成后的 shard 为边界，旧的 per-split 排名/分数漂移已消除。在 mutation-backed 或排除主键的 shard 上，普通查询使用 live/排除感知统计，显式 term/phrase/boolean/boost 节点也使用调用方传入或内部计算的 shard 级 live/排除感知统计，消除这些节点在 compaction 前后的分数漂移。Tantivy 0.26 的 `PhrasePrefixQuery` 忽略外部 `Bm25StatisticsProvider`，直接从 searcher 打分，因此短 phrase-prefix 的 BM25 仍使用 shard 级 inclusive searcher 语料（命中仍按 mutation/exclusion 过滤）；少量短前缀残余也来自 per-segment `max_expansions` 与并列截断，而非 per-split BM25 统计。SQL/Python/ES 的普通查询仍使用跨 shard 全局/live 统计（直接多 shard benchmark 使用合并后的 live 统计）。显式语法按设计保留 shard-local 统计，因此跨多个 hash bucket 时仍可能与单一全局索引不同（显式语法没有跨 bucket 全局统计）。
+
+在 SciFact（5,183 文档，39 splits，128KiB target）、TREC-COVID（171,332 文档，9 splits，8MiB target）、T2Retrieval（118,605 文档，21 splits，8MiB target）与 MS MARCO 1M（9 splits，16MiB target）上实测：plain qrels 与单索引精确基线一致。SciFact plain qrels 为 Recall@10 0.7909 / DCG@10 0.6978 / nDCG@10 0.6611，2,100 条 plain+explicit 查询的 exact top-k recall 为 0.9982；TREC-COVID plain nDCG@10 为 0.5710。TREC-COVID 热缓存 QPS 约 942（单 split 基线 481），T2Retrieval 约 551，MS MARCO 1M 约 667。Benchmark 报告 `recall_at_10`、`dcg_at_10`、`ndcg_at_10`（IDCG@10）、`recall_at_100`、`mrr_at_10`。cache-off 与 Partial 放置对极小 split 仍更慢，因为每次查询都要打开全部 segment reader。8.8M T10 矩阵与完整四入口矩阵未用读时合成重跑。
 
 ### 9.4 测试与 benchmark 的覆盖边界
 
-缓存模块的单元测试覆盖本页的契约：同 commit 并发 single-flight、旧 commit 不驱逐/替换新 entry、loader 错误隔离、invalidate 等待 in-flight load、keyed header/key/长度/截断拒绝、映射 payload 的按文件懒 CRC、填充锁互斥与 stale 接管、复用已有有效文件、损坏文件替换、超过 L1 预算的 entry 只服务当前查询而不插入，以及 L1/L2/fill 指标计数。Phase 1 还覆盖 build group 的覆盖/CDC/mutation 证明、P/S/U 规划器不变量、per-split 2Q/fill 与 keyed L1 缓存、多 split 与 cache-off 的 exact-order 一致性、并发 split 搜索，以及各调用点的 group-aware proof。`lakesoul-io` 的 text 单测与 e2e 套件已在 default、cache-off、1MiB/2GiB、64KiB/2GiB、500MiB/L2-off、16MiB/256MiB 缓存预算下运行；DataFusion text 套件在 default、cache-off、1MiB/2GiB、500MiB/L2-off、16MiB/256MiB 下运行，并在强制 4KiB split target 下也全部通过。
+缓存模块的单元测试覆盖本页的契约：同 commit 并发 single-flight、旧 commit 不驱逐/替换新 entry、loader 错误隔离、invalidate 等待 in-flight load、keyed header/key/长度/截断拒绝、映射 payload 的按文件懒 CRC、填充锁互斥与 stale 接管、复用已有有效文件、损坏文件替换、超过 L1 预算的 entry 只服务当前查询而不插入，以及 L1/L2/fill 指标计数。Phase 1 还覆盖 build group 的覆盖/CDC/mutation 证明、P/S/U 规划器不变量、per-split 2Q/fill 与 keyed L1 缓存、多 split 与 cache-off 的 exact-order 一致性，以及各调用点的 group-aware proof。Phase 1.5 增加读时合成 shard 的一致性测试、composed reader 复用与 L2 重开/L1 淘汰后的重建/释放检查，以及 benchmark 的 qrels/保真指标。加固轮次还覆盖显式 live/排除感知统计（含 excluded 主键）、已加载 mutation 堆估算的规划器记账与 composed-cache 准入、并发冷 composed 构建共享，以及 warm view L1 hit 复用预加载 mutation 状态且不重读侧车/不重新取租约。`lakesoul-io` 的 text 单测与 e2e 套件已在 default、cache-off、1MiB/2GiB、64KiB/2GiB、500MiB/L2-off、16MiB/256MiB 缓存预算下运行；DataFusion text 套件在 default、cache-off、1MiB/2GiB、500MiB/L2-off、16MiB/256MiB 下运行，并在强制 4KiB split target 下也全部通过。
 
-仍未覆盖的项：ES/CDC 的多 split 优化留待后续（ES benchmark 表使用 CDC，因此仍为单 split）；缺少多 split shard 的高并发多查询吞吐或 vector+text 混合基准；T10 上未对比 64MiB 与 128MiB 目标；mutation 密集的多 split shard 未做基准；没有多进程共享 L2 的实测；keyed 容器校验成本与懒租约的 QPS 收益未单独测量；Phase 2 lazy range 尚未实现。完整表格、采样口径与已知问题见[性能基准](benchmarks.md)。
+仍未覆盖的项：ES/CDC 的多 split 优化留待后续（ES benchmark 表使用 CDC，因此仍为单 split）；缺少多 split shard 的高并发多查询吞吐或 vector+text 混合基准；T10 上未对比 64MiB 与 128MiB 目标；mutation 密集的多 split shard 未做基准；没有多进程共享 L2 的实测；keyed 容器校验成本与懒租约的 QPS 收益未单独测量；8.8M T10 与完整四入口矩阵未用读时合成重跑；Phase 2 lazy range 尚未实现。完整表格、采样口径与已知问题见[性能基准](benchmarks.md)。
 
 ## 10. 实现边界与遗留限制
 
@@ -396,15 +406,16 @@ Phase 1 仍让 CDC 表（包括 ES gateway benchmark 使用的 CDC 表）保持�
 - **没有 per-kind 配额或 namespace 指标。** L1 是共享 Moka 池（TinyLFU 准入），L2 是共享字节 LRU，没有 per-kind 配额或优先级。L1 的 hit/miss/eviction 可按 kind 拆分，但没有 namespace 维度，也没有 L2 namespace 指标；`used_bytes_in(namespace)` 只报告本进程 tracked 字节。
 - **共享热集可能超出预算。** vector 与 text 的热集之和超过共享 L1 或 L2 预算时，任何准入策略都无法保证两边都维持满 QPS；需要扩容现有容量，或在部署上拆进程/拆实例。per-kind 隔离不是缓存配置项。
 - **L2 计量、清理与 adopt 按进程进行。** 共用缓存目录的多个进程不共享 `used_bytes`，各自执行启动清理/adopt，总磁盘占用可能超过单进程的 `LAKESOUL_INDEX_SSD_BYTES`。跨进程 `.lock.tmp` 只协调单个 split 的写盘；冷 miss 仍可能被每个进程各下载一次，stale 锁接管存在 TOCTOU 窗口，可能短暂双写（临时文件名唯一 + 原子 rename，不会损坏文件）。启动清理删除超过 1 小时的 `.tmp`（含 `.lock.tmp`）；更年轻的残留锁由 10 分钟 stale 规则处理。清理与查询并发时存在短暂的重新下载窗口。
-- **L1 记账是近似值，但单 entry 有硬上限。** prepared-reader 估算、mutation 估算与固定 128 KiB 统计缓存预留都是近似；payload 字节按实际 backing 计算。`memory_bytes()` 超过 L1 预算的 entry 只服务当前查询、不会插入，因此不会挤掉已驻留 entry 或让名义预算失真；它每次访问都重载并记录 warning（§4.2）。L1 应按热 shard 配置，或拆分 shard。
+- **L1 记账是近似值，但单 entry 有硬上限。** prepared-reader 估算、mutation 估算与固定 128 KiB 统计缓存预留都是近似；payload 字节按实际 backing 计算。多 split Full 放置还在准入检查中加入 composed reader 估算、保守双计的共享 payload（view + split entry）与已加载 mutation 链的估算堆占用；L1 预算紧张时可能保留 split entry 但禁用 composed-reader 缓存。`memory_bytes()` 超过 L1 预算的 entry 只服务当前查询、不会插入，因此不会挤掉已驻留 entry 或让名义预算失真；它每次访问都重载并记录 warning（§4.2）。L1 应按热 shard 配置，或拆分 shard。
+- **旧 commit/L2 mapping 滞留无 TTL 清理。** view/split 的 L1 key 含 commit，旧 commit 仅随 Moka LRU 与 4096 mapping 上限回收。L2 淘汰只 unlink 文件，仍被 live mapping 钉住的块在 mapping 释放前保留。`lakesoul_text_split_live_mappings` 可观测上次缓存 shard 打开时采样的 mapping 数，但没有按 commit/TTL 的主动清理或 L2 驱逐订阅。
 - **不可缓存 shard 绕过缓存。** 若没有任何 split 能进入 L2 半预算且 shard 的最小堆超过 L1，text loader 直接调用与 cache-off 相同的 loader，租约语义不变；两层都无法保留时，cache-on 不会比 cache-off 更慢（§5.2）。
 - **映射文件校验信任指纹。** 大文件映射缓存文件在 `(path, length, mtime)` 指纹未变时，每进程只做一次全量校验；校验后若外部篡改同时保持长度和 mtime 不变，后续加载不会发现。低层 `SplitBundle` API 对映射文件按文件在首次访问时懒校验，若在该访问中发现损坏，本次查询失败。大文件不做每次命中的全量 CRC，是为降低重载延迟而刻意做的取舍。
 - **opaque store 不跨进程共享 L2。** 没有可靠 backend 身份的 store 使用 `v1|mem:<token>`；隔离比共享持久化 key 更安全，但重启后无法复用其 L2 entry。解析器只识别已知的 LakeSoul 包装层；其他包装或注册时未登记身份的 store 会退化为 opaque 身份。
 - **路径 hash 碰撞被处理但未被消除。** L2 路径使用 64-bit FNV-1a。碰撞按 miss 处理（填充时返回 busy），保留其他 key 的文件；它不会读错 split，但碰撞的 key 可能反复回源。该 hash 不是密码学 hash。
 - **构建器与 worker 边界。** 维护构建器只上传 split，不写 L2，也不做 tee warm；其 base open 通过不带 lease provider 的 `open_cached_shard` 执行，不取读租约（由 GC 宽限期与维护协调保护构建读取）。只查询一次性小 shard 一次的进程到不了 2Q，不会写 L2；严格 2Q 下超预算 shard 也只在第二次逻辑 search 访问时填充；单 split 缓存文件超过共享 L2 预算一半时永不写 L2；L1 与 L2 半预算都放不下时直接走 uncached loader。进程立即退出会丢失 L1 和未完成的填充。
-- **租约边界。** resolved commit 已被回收时 `acquire_lease_at` 返回无租约，loader 继续执行。纯文本 Python scan 保留每次调用的 runtime；text 租约释放为 fire-and-forget 并以 TTL 兜底，vector commit 仍保持 pinned checked read lease。L1 驻留不钉住租约，因此热查询不会阻塞 GC。
+- **租约边界。** resolved commit 已被回收时 `acquire_lease_at` 返回无租约，缓存 loader fail closed 而不是继续执行（SQL 的 prefix+tail hybrid 在可降级时回退精确扫描）。纯文本 Python scan 保留每次调用的 runtime；text 租约释放为 fire-and-forget 并以 TTL 兜底，vector commit 仍保持 pinned checked read lease。L1 驻留不钉住租约，因此热查询不会阻塞 GC。
 - **旧格式/旧输入。** 旧的独立 text split 缓存目录不再读取；设置旧 `LAKESOUL_TEXT_SPLIT_CACHE_DIR` 时 warn 一次后忽略，`LAKESOUL_INDEX_SSD_DIR` 也被忽略。共享 `text` namespace 中不带 `LSXC` header 的文件（如中断写入或非缓存文件）会校验失败并被 invalidate、重新获取。旧格式 split 以及其他 CDC change column 构建的 split 仍回退精确校验；缓存不改变证明或可见性规则。
-- **统计缓存与进程内状态。** 错误不缓存，因此失败的统计查询会在重试时重新计算；超过 32 个词项以及带 excluded 集合的统计路径不缓存。2Q 准入表有界，清表只丢历史。进程内准入与 in-flight 互斥锁对 poison 做恢复。
+- **统计缓存与进程内状态。** 错误不缓存，因此失败的统计查询会在重试时重新计算；超过 32 个词项、任一词项超过 1 KiB、总查询词项字节超过 8 KiB 以及带 excluded 集合的统计路径不缓存。2Q 准入表有界，清表只丢历史。进程内准入与 in-flight 互斥锁对 poison 做恢复。
 - **测量边界。** T10-6 是 Phase 1 之前的代码的五数据集实测，仍为单 bucket、单进程、顺序查询，不含并发写/维护；8.8M 数据集只跑 6 组配置（而非 11 组，小 L2 尺寸由三个较小数据集覆盖），且只测初始单 split 索引。Phase 1 多 split 实测见 §9.3。vector-only 干扰、高 churn 与多进程共享 L2 尚未测量。ES 与 ID-only 入口不是同等工作量，不能作为候选密集型负载的保证。T10-5 与旧 T10 表格早于严格 2Q、半预算、L1 单 entry 硬上限、uncached 旁路和 PK locator 稀疏回退。
 - **ES 网关范围。** 缓存只覆盖检索与租约获取；`_search` 仍需支付 HTTP、候选回表与校验成本。PK locator 的稀疏 predicate 回退把 medium/large 表上的 ES 候选回表（`pk IN (...)`，由 DataFusion 执行）放回 regular scan 路径，避免 cache-on 反而拖慢这次回表。T10-6 测得该回退后的 ES 在所有可缓存配置上均提升，但收益仍小于 ID-only 入口；旧 T10 的 ES 数字早于该回退。缓存没有给网关增加 index-only 或跳过校验的快路径。
 - **L2 淘汰算法。** L2 目前是共享 LRU + L1 级 2Q 准入。若 text/vector 热集竞争仍造成 QPS 抖动，下一步是对所有 namespace 一视同仁地升级扫描抗性策略（例如 S3-FIFO/TinyLFU 风格），而不是增加 per-kind 配额。

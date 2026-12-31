@@ -797,22 +797,18 @@ impl TextShardIndexBuilder {
                     last_clean_id = Some(*id);
                 }
                 if *clean_chain && let Some(base) = base_membership {
-                    for prepared in &base.prepared {
-                        match prepared.contains_any_ids(&row_ids) {
-                            Ok(true) => {
-                                *clean_chain = false;
-                                break;
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                warn!(
-                                    index_prefix,
-                                    "cannot verify append-only delta membership; \
-                                     keeping the clean-chain proof off: {error}"
-                                );
-                                *clean_chain = false;
-                                break;
-                            }
+                    match base.contains_any_ids(&row_ids) {
+                        Ok(true) => {
+                            *clean_chain = false;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            warn!(
+                                index_prefix,
+                                "cannot verify append-only delta membership; \
+                                 keeping the clean-chain proof off: {error}"
+                            );
+                            *clean_chain = false;
                         }
                     }
                 }

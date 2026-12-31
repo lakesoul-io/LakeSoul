@@ -2342,6 +2342,27 @@ struct VectorShardOutcome {
 /// dozens of index files at once.
 const SHARD_CONCURRENCY: usize = 8;
 
+/// Pending tail files of one text shard and whether its build groups are
+/// structurally valid for index search.
+///
+/// [`pending_shard_files`] only unions the recorded file coverage. A truncated
+/// multi-part build still lists every data file on its remaining parts, so the
+/// union would look complete while documents stored in the missing parts are
+/// invisible.  Invalid layouts fail closed: the caller treats every shard file
+/// as pending and skips the index search, leaving an exact tail scan.
+fn text_shard_pending_files(
+    shard_files: &[String],
+    view: Option<&IndexCommitView<TextSplitEntry>>,
+) -> (bool, Vec<String>) {
+    match view {
+        Some(view) if lakesoul_text::text_split_groups_valid(&view.segments) => {
+            (true, pending_shard_files(shard_files, &view.segments))
+        }
+        Some(_) => (false, shard_files.to_vec()),
+        None => (true, shard_files.to_vec()),
+    }
+}
+
 /// Search every shard's text index and merge the candidate scores.
 ///
 /// Shards whose data files are not fully covered by the index commit also
@@ -2444,11 +2465,17 @@ async fn collect_candidates(
                     .unwrap_or_else(|| fallback_config.clone());
                 // Files no segment covers: an untouched shard contributes
                 // all of them, a legacy commit (no coverage recorded) is
-                // skipped by the helper.
-                let pending = match &view {
-                    Some(view) => pending_shard_files(&shard_files, &view.segments),
-                    None => shard_files.clone(),
-                };
+                // skipped by the helper.  A malformed or truncated build group
+                // invalidates the whole commit's coverage view; scan every
+                // shard file exactly instead of trusting a partial group.
+                let (layout_ready, pending) =
+                    text_shard_pending_files(&shard_files, view.as_ref());
+                if !layout_ready {
+                    tracing::warn!(
+                        index = %prefix,
+                        "text index build groups are incomplete or malformed; scanning shard files exactly"
+                    );
+                }
                 let tail_started = Instant::now();
                 let mut tail_hits = Vec::new();
                 let mut tail_ids = HashSet::new();
@@ -2472,7 +2499,7 @@ async fn collect_candidates(
                 let lease = None;
                 let mut hits = Vec::new();
                 let mut search_ms = 0.0;
-                if let Some(view) = &view {
+                if layout_ready && let Some(view) = &view {
                     let resolved = ResolvedIndex {
                         kind: IndexKind::Text,
                         index_prefix: prefix.clone(),
@@ -3257,6 +3284,82 @@ fn char_window_end(text: &str, offset: usize, max_chars: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_split_part(
+        build_id: &str,
+        part_index: u32,
+        part_count: u32,
+        files: &[&str],
+        key: Option<(u64, u64)>,
+    ) -> TextSplitEntry {
+        TextSplitEntry {
+            split_id: format!("{build_id}-{part_index}"),
+            filename: format!("{build_id}-{part_index}.split"),
+            data_files: files.iter().map(|file| (*file).to_string()).collect(),
+            num_docs: 1,
+            build_id: build_id.to_string(),
+            part_index,
+            part_count,
+            key_min: key.map(|(min, _)| min),
+            key_max: key.map(|(_, max)| max),
+            ..Default::default()
+        }
+    }
+
+    fn text_view(segments: Vec<TextSplitEntry>) -> IndexCommitView<TextSplitEntry> {
+        IndexCommitView {
+            shard_id: 1,
+            commit_id: 1,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments,
+            covered_files: None,
+            mutation_head: None,
+            mutation_records: 0,
+        }
+    }
+
+    #[test]
+    fn text_shard_pending_files_rejects_truncated_build_groups() {
+        let shard_files = vec![
+            "s3://bucket/a.parquet".to_string(),
+            "s3://bucket/b.parquet".to_string(),
+        ];
+        let part0 =
+            text_split_part("build-1", 0, 2, &["a.parquet", "b.parquet"], Some((1, 10)));
+        let part1 =
+            text_split_part("build-1", 1, 2, &["a.parquet", "b.parquet"], Some((11, 20)));
+
+        let complete = text_view(vec![part0.clone(), part1.clone()]);
+        assert_eq!(
+            text_shard_pending_files(&shard_files, Some(&complete)),
+            (true, Vec::new()),
+            "a complete group covering every file leaves no pending tail"
+        );
+
+        let truncated = text_view(vec![part0.clone()]);
+        assert_eq!(
+            text_shard_pending_files(&shard_files, Some(&truncated)),
+            (false, shard_files.clone()),
+            "a truncated group must fall back to scanning every shard file"
+        );
+
+        let mut mismatched = part1;
+        mismatched.data_files = vec!["a.parquet".to_string()];
+        let inconsistent = text_view(vec![part0, mismatched]);
+        assert_eq!(
+            text_shard_pending_files(&shard_files, Some(&inconsistent)),
+            (false, shard_files.clone()),
+            "parts disagreeing on coverage must fail closed"
+        );
+
+        assert_eq!(
+            text_shard_pending_files(&shard_files, None),
+            (true, shard_files),
+            "an unbuilt shard keeps its normal pending-tail behavior"
+        );
+    }
 
     #[test]
     fn compare_json_keeps_u64_precision() {

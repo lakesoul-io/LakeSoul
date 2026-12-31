@@ -116,12 +116,25 @@ but do not use the top-k index path.
 - **Statistics and ordering:** ordinary (non-explicit Tantivy syntax) queries
   use live BM25 statistics on mutation-backed shards. SQL and multi-bucket
   Python/Daft queries merge query-wide live statistics across participating
-  shards; native ordered scans use shard-live statistics by default (inclusive
-  merge for clean multi-split, local for a single clean split); the ES gateway
-  uses live statistics for candidate retrieval and corpus-wide rescoring.
-  Explicit Tantivy syntax and query-time analyzer overrides keep per-shard local
-  statistics. Fast-path tie truncation is not guaranteed to match full exact
-  sorting; sets, tie-aware/recall metrics and nDCG are preserved.
+  shards; native ordered scans use shard-live statistics by default; the ES
+  gateway uses live statistics for candidate retrieval and corpus-wide
+  rescoring. Within a shard, a multi-split shard is composed into one
+  shard-wide searcher at read time, so all query syntaxes use shard-wide BM25
+  statistics and top-k. On mutation-backed or exclusion-filtered shards, plain
+  queries use live/exclusion-aware statistics, and explicit
+  term/phrase/boolean/boost nodes also use caller-supplied or internally
+  computed shard-wide live/exclusion-aware statistics, removing
+  pre-/post-compaction score drift for those nodes. Tantivy 0.26's
+  `PhrasePrefixQuery` ignores the external statistics provider and scores from
+  the searcher, so short phrase-prefix BM25 still uses the shard-wide inclusive
+  searcher corpus (hits are still mutation/exclusion filtered); rare
+  short-prefix residuals also come from per-segment `max_expansions`/tie
+  handling. Explicit Tantivy syntax and query-time analyzer overrides
+  intentionally keep shard-local statistics across multiple hash buckets (no
+  cross-bucket global stats for explicit), so they can still differ from a
+  single global index by design. Fast-path tie truncation is not guaranteed to
+  match full exact sorting; sets, tie-aware/recall metrics and nDCG are
+  preserved.
 - **Python and Daft:** Python ordered scans use index-only only for PK/score
   narrow projections over resolved index shards; payload projections fall back to
   verification. Pending-tail and wide top-k materialization are not implemented

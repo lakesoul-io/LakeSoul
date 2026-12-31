@@ -2,21 +2,27 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Text index search: load a shard's splits and merge their BM25 top-k.
+//! Text index search over cached shards.
+//!
+//! A single-split shard is searched through its prepared reader.  A
+//! multi-split shard is composed into one logical Tantivy index at read time,
+//! so its BM25 statistics and top-k are shard-wide, and all production entry
+//! points share that path.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, TryStreamExt};
 use lakesoul_common::IndexKind;
+use lakesoul_text::tantivy::Executor;
 use lakesoul_text::{
     CorpusStats, PreparedTextIndex, SplitBundle, TextError, TextHit, TextSplitEntry,
-    is_plain_query, merge_hits,
+    compose_split_index_with_layout, is_plain_query, merge_hits,
 };
 use lakesoul_vector::index_disk;
 use lakesoul_vector::rabitq::mutation::{
@@ -42,9 +48,40 @@ use crate::index::options::SearchRequest;
 use crate::index::prefix::derive_index_prefixes;
 use crate::index::{Candidate, IndexLease};
 use crate::text::cache_plan::{
-    SHARD_VIEW_BASE_ESTIMATE_BYTES, TextShardPlacement, TextShardPlacementBudget,
-    plan_text_shard_placement,
+    COMPOSED_HEAP_CACHE_MAX_SPLIT_BYTES, PREPARED_READER_BASE_BYTES,
+    PREPARED_SEGMENT_READER_BYTES, SHARD_VIEW_BASE_ESTIMATE_BYTES,
+    SPLIT_ENTRY_FIXED_ESTIMATE_BYTES, TextShardPlacement, TextShardPlacementBudget,
+    composed_reader_estimate_bytes, plan_text_shard_placement,
 };
+
+/// One composed reader over all segments of a multi-split shard.
+///
+/// `segments_per_bundle` maps segment ordinals back to the originating split,
+/// so mutation visibility and birth versions stay split-local while BM25
+/// statistics and top-k are shard-wide.
+struct ComposedShardReader {
+    prepared: Arc<PreparedTextIndex>,
+    segments_per_bundle: Vec<usize>,
+    /// Bundles the composed reader was opened over.  A later query compares
+    /// these handles with its freshly loaded bundles; an L2 fill/reopen creates
+    /// new bundle allocations and therefore triggers a rebuild instead of
+    /// serving (and retaining) the old payload and mappings.
+    bundles: Vec<SplitBundle>,
+}
+
+/// Whether a cached composed reader was opened over the exact bundle
+/// allocations the current query loaded.
+fn composed_reader_matches(
+    reader: &ComposedShardReader,
+    bundles: &[SplitBundle],
+) -> bool {
+    reader.bundles.len() == bundles.len()
+        && reader
+            .bundles
+            .iter()
+            .zip(bundles)
+            .all(|(cached, current)| cached.shares_payload_with(current))
+}
 
 /// Metadata, split descriptors and cache placement of one text shard commit.
 ///
@@ -87,6 +124,20 @@ pub struct CachedTextShardView {
     /// Estimated private heap of the view: split descriptors, the bounded
     /// statistics reservation and the mutation chain.
     heap_bytes: usize,
+    /// Worst-case heap payload that the view is charged for when it retains
+    /// the composed multi-split reader (see [`CachedTextShard::composed_prepared`]).
+    composed_payload_bytes: u64,
+    /// Whether the L1 budget admitted retaining the composed reader on this
+    /// view together with the split entries it anticipates.
+    composed_cache: bool,
+    /// Lazily composed single searcher for a fully cached multi-split shard.
+    /// The composed reader references the same immutable split bundles as the
+    /// per-split entries, so caching it avoids reopening every segment reader
+    /// on each query without copying payload bytes.  The reader is replaced
+    /// when split entries reopen to new bundle allocations (for example after
+    /// an L2 fill), so the cached reader always belongs to the current
+    /// snapshot and old payloads/mappings are dropped.
+    composed: RwLock<Option<Arc<ComposedShardReader>>>,
 }
 
 impl IndexCacheEntry for CachedTextShardView {
@@ -108,7 +159,14 @@ impl IndexCacheEntry for CachedTextShardView {
 pub struct CachedTextSplit {
     pub commit_id: i64,
     pub split_id: String,
-    pub prepared: Arc<PreparedTextIndex>,
+    /// Cached reader for a single-split shard.  Multi-split shards store only
+    /// the immutable bundle; their one composed reader owns the segment
+    /// readers, so no per-split reader is opened twice.
+    pub prepared: Option<Arc<PreparedTextIndex>>,
+    /// The immutable split payload retained for read-time shard composition.
+    /// This is the same `Arc` already owned by the prepared reader, so it adds
+    /// no payload copy and no extra heap accounting.
+    pub bundle: SplitBundle,
     heap_bytes: usize,
     /// Whether the shared L1 cache may retain this entry.  A heap-backed L2
     /// candidate must never displace a split pinned in L1, so only entries
@@ -140,10 +198,15 @@ impl IndexCacheEntry for CachedTextSplit {
 /// entry: the view and each split are cached as separate keyed L1 entries.
 pub struct CachedTextShard {
     view: Arc<CachedTextShardView>,
-    /// Splits with reusable reader snapshots and fast-field columns. Corpus
-    /// statistics are collected from these same snapshots, so no split is
-    /// opened twice.
+    /// Single-split prepared reader (empty for composed multi-split shards).
     pub prepared: Vec<Arc<PreparedTextIndex>>,
+    /// Split bundles in commit order.  Multi-split shards keep only bundles in
+    /// cache entries and compose one reader for the shard.
+    pub bundles: Vec<SplitBundle>,
+    /// Per-query composed reader reuse when the placement is not Full.  It
+    /// lets statistics, existence checks and search share one reader without
+    /// retaining uncached payloads across queries.
+    transient_composed: OnceLock<Arc<ComposedShardReader>>,
 }
 
 impl Deref for CachedTextShard {
@@ -160,13 +223,18 @@ impl Deref for CachedTextShard {
 /// acquires a lease.  The first loader that has to touch L2 or the object
 /// store acquires the lease once for the exact resolved commit; the other
 /// loaders of the same query reuse it until the query finishes.
+///
+/// When a provider is configured, a missing lease for the resolved commit is
+/// fatal: cache loaders must not read object storage without the lease that
+/// keeps the commit alive against GC.  Only an unconfigured provider (legacy
+/// and embedded callers) loads without a lease.
 struct LeaseOnce {
     provider: Option<Arc<dyn IndexLeaseProvider>>,
     prefix: String,
     commit_id: i64,
     generation: u64,
     version: u64,
-    cell: OnceCell<Option<Arc<IndexLease>>>,
+    cell: OnceCell<Arc<IndexLease>>,
 }
 
 impl LeaseOnce {
@@ -194,7 +262,7 @@ impl LeaseOnce {
         let lease = self
             .cell
             .get_or_try_init(|| async {
-                provider
+                let lease = provider
                     .acquire(&self.prefix, self.commit_id, self.generation, self.version)
                     .await
                     .map_err(|error| {
@@ -202,10 +270,17 @@ impl LeaseOnce {
                             "failed to acquire text index read lease at '{}': {error}",
                             self.prefix
                         ))
-                    })
+                    })?;
+                lease.ok_or_else(|| {
+                    TextError::Invalid(format!(
+                        "text index read lease unavailable: resolved commit {} at '{}' \
+                         no longer exists; rebuild or resolve the shard again",
+                        self.commit_id, self.prefix
+                    ))
+                })
             })
             .await?;
-        Ok(lease.clone())
+        Ok(Some(Arc::clone(lease)))
     }
 }
 
@@ -225,12 +300,20 @@ const LIVE_DF_CACHE_ENTRIES: usize = 256;
 /// statistics: the cache key is a `Vec<String>` and an unbounded term list
 /// would make the entry-count-bounded caches effectively byte-unbounded.
 const MAX_CACHED_QUERY_TERMS: usize = 32;
-/// Fixed cost of a prepared reader beyond its per-segment metadata; the
-/// remaining T10 measurement (`~5 KB` for a warm single-split entry) supports
-/// this order of magnitude.
-const PREPARED_READER_BASE_BYTES: usize = 4096;
-const PREPARED_SEGMENT_READER_BYTES: usize = 1024;
+/// Byte caps for statistics-cache keys.  Real query terms are short; bounding
+/// the total key bytes and each individual term keeps the entry-count-bounded
+/// caches also byte-bounded against pathological (for example URL/base64)
+/// tokens.  Over-limit queries are still scored, just without caching.
+const MAX_CACHED_QUERY_TERM_BYTES: usize = 8 * 1024;
+const MAX_CACHED_SINGLE_TERM_BYTES: usize = 1024;
 
+fn query_terms_cacheable(key: &[String]) -> bool {
+    key.len() <= MAX_CACHED_QUERY_TERMS
+        && key
+            .iter()
+            .all(|term| term.len() <= MAX_CACHED_SINGLE_TERM_BYTES)
+        && key.iter().map(String::len).sum::<usize>() <= MAX_CACHED_QUERY_TERM_BYTES
+}
 /// Concurrency caps for text CPU/IO work.  These are internal resource
 /// limits (not cache capacity knobs) so cold text traffic cannot monopolise
 /// the shared Tokio workers or object-store connection pool used by vector
@@ -257,6 +340,13 @@ static TEXT_FETCH: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(TEXT_FETCH_CONCURRENCY)));
 static TEXT_FILL: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(TEXT_FILL_CONCURRENCY)));
+/// Shared per-segment search pool for composed multi-split shards.  Keeping
+/// one bounded pool per process avoids creating a rayon pool for every query
+/// while preserving the existing text CPU cap.
+static TEXT_SEARCH_EXECUTOR: LazyLock<Executor> = LazyLock::new(|| {
+    Executor::multi_thread(TEXT_BLOCKING_CONCURRENCY, "lakesoul-text-search-")
+        .unwrap_or_else(|_| Executor::single_thread())
+});
 static FILL_ADMISSION: LazyLock<Mutex<HashMap<String, u32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static FILL_INFLIGHT: LazyLock<Mutex<HashSet<PathBuf>>> =
@@ -281,6 +371,7 @@ const TEXT_SPLIT_CACHE_HITS_TOTAL: &str = "lakesoul_text_split_cache_hits_total"
 const TEXT_SPLIT_CACHE_MISSES_TOTAL: &str = "lakesoul_text_split_cache_misses_total";
 const TEXT_CACHE_FILL_TOTAL: &str = "lakesoul_text_cache_fill_total";
 const TEXT_CACHE_FILL_BYTES_TOTAL: &str = "lakesoul_text_cache_fill_bytes_total";
+const TEXT_SPLIT_LIVE_MAPPINGS: &str = "lakesoul_text_split_live_mappings";
 
 const FILL_OUTCOME_WRITTEN: &str = "written";
 const FILL_OUTCOME_EXISTING: &str = "existing";
@@ -311,7 +402,20 @@ fn describe_text_cache_metrics() {
             TEXT_CACHE_FILL_BYTES_TOTAL,
             "Bytes written to text split cache files by successful fills"
         );
+        metrics::describe_gauge!(
+            TEXT_SPLIT_LIVE_MAPPINGS,
+            "Split-bundle L2 file mappings currently held by this process"
+        );
     });
+}
+
+/// Record the current number of live split-bundle mappings.  The mapping cap
+/// is process-wide; this gauge makes old-commit/view retention visible before
+/// it reaches the fallback-to-heap threshold.
+fn record_live_split_mappings() {
+    describe_text_cache_metrics();
+    metrics::gauge!(TEXT_SPLIT_LIVE_MAPPINGS)
+        .set(lakesoul_text::live_cache_mappings() as f64);
 }
 
 /// Record one L2 lookup of a text split.  Only called when the disk cache is
@@ -397,12 +501,124 @@ impl CachedTextShard {
         )
     }
 
-    fn compute_stats(&self, key: &[String]) -> lakesoul_text::Result<CorpusStats> {
-        let mut stats = CorpusStats::default();
-        for prepared in &self.prepared {
-            stats.merge(prepared.collect_stats(key)?);
+    /// Membership check over the shard's committed corpus, using the composed
+    /// reader for multi-split shards.
+    pub fn contains_any_ids(&self, ids: &[u64]) -> Result<bool, TextError> {
+        if ids.is_empty() || self.bundles.is_empty() {
+            return Ok(false);
         }
-        Ok(stats)
+        if let Some(prepared) = self.prepared.first() {
+            prepared.contains_any_ids(ids)
+        } else {
+            self.composed_prepared()?.prepared.contains_any_ids(ids)
+        }
+    }
+
+    /// Return the composed single-searcher reader for this shard.
+    ///
+    /// A Full placement whose heap payload fits the view's charged composed
+    /// payload can retain the composed reader on the cached view.  The cached
+    /// reader is tied to the current bundle allocations: after an L2 fill or an
+    /// L1 eviction reopens splits into new bundles, the next query rebuilds and
+    /// replaces it, releasing the old payload/mappings instead of serving and
+    /// retaining a stale snapshot.  Partial/bypass placements and Full
+    /// placements whose heap payload exceeds the charged budget build a
+    /// transient reader once per query snapshot and drop it after the query.
+    fn composed_prepared(
+        &self,
+    ) -> std::result::Result<Arc<ComposedShardReader>, TextError> {
+        let build = || -> std::result::Result<Arc<ComposedShardReader>, TextError> {
+            let composed = compose_split_index_with_layout(&self.bundles)?;
+            let mut index = composed.index;
+            index.set_executor(TEXT_SEARCH_EXECUTOR.clone());
+            Ok(Arc::new(ComposedShardReader {
+                prepared: Arc::new(PreparedTextIndex::open(&index)?),
+                segments_per_bundle: composed.segments_per_bundle,
+                bundles: self.bundles.clone(),
+            }))
+        };
+        if self.view.composed_cache {
+            let cached = self
+                .view
+                .composed
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(composed) = cached
+                && composed_reader_matches(&composed, &self.bundles)
+            {
+                return Ok(composed);
+            }
+            let heap_payload: u64 = self
+                .bundles
+                .iter()
+                .map(SplitBundle::heap_payload_bytes)
+                .sum();
+            let cacheable =
+                heap_payload == 0 || heap_payload <= self.view.composed_payload_bytes;
+            let mut guard = self
+                .view
+                .composed
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Re-check under the write lock: a concurrent query may have built
+            // the reader while this one waited.  Building while holding the
+            // lock keeps one composed reader per view snapshot instead of
+            // letting a burst of cold queries each open every segment and then
+            // discard all but one.
+            if let Some(existing) = guard.as_ref()
+                && composed_reader_matches(existing, &self.bundles)
+            {
+                return Ok(Arc::clone(existing));
+            }
+            if cacheable {
+                let composed = build()?;
+                *guard = Some(Arc::clone(&composed));
+                return Ok(composed);
+            }
+            // The current bundles cannot be retained under the view's
+            // accounting.  Drop any stale reader so its old payload/mappings
+            // are not kept alive while this query uses a transient reader.
+            let stale = guard.take();
+            drop(guard);
+            drop(stale);
+        }
+        if let Some(composed) = self.transient_composed.get() {
+            return Ok(Arc::clone(composed));
+        }
+        let composed = build()?;
+        let _ = self.transient_composed.set(Arc::clone(&composed));
+        Ok(composed)
+    }
+
+    /// Query terms for statistics collection, using the single cached reader
+    /// when present and the composed reader for multi-split shards.
+    fn query_terms(
+        &self,
+        query: &str,
+        analyzer: Option<&str>,
+    ) -> lakesoul_text::Result<Vec<String>> {
+        if self.bundles.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(prepared) = self.prepared.first() {
+            prepared.query_terms_for_statistics(query, analyzer)
+        } else {
+            self.composed_prepared()?
+                .prepared
+                .query_terms_for_statistics(query, analyzer)
+        }
+    }
+
+    fn compute_stats(&self, key: &[String]) -> lakesoul_text::Result<CorpusStats> {
+        if self.bundles.is_empty() {
+            return Ok(CorpusStats::default());
+        }
+        if let Some(prepared) = self.prepared.first() {
+            prepared.collect_stats(key)
+        } else {
+            self.composed_prepared()?.prepared.collect_stats(key)
+        }
     }
 
     fn stats_for_terms(
@@ -412,7 +628,7 @@ impl CachedTextShard {
         let mut key = terms.to_vec();
         key.sort();
         key.dedup();
-        if key.len() > MAX_CACHED_QUERY_TERMS {
+        if !query_terms_cacheable(&key) {
             return self.compute_stats(&key).map(Arc::new).map_err(Arc::new);
         }
         let key_for_loader = key.clone();
@@ -431,13 +647,13 @@ impl CachedTextShard {
         &self,
         terms: &[String],
     ) -> std::result::Result<Arc<CorpusStats>, Arc<TextError>> {
-        if self.mutation.is_empty() {
+        if self.mutation.is_empty() || self.bundles.is_empty() {
             return self.stats_for_terms(terms);
         }
         let mut key = terms.to_vec();
         key.sort();
         key.dedup();
-        if key.len() > MAX_CACHED_QUERY_TERMS {
+        if !query_terms_cacheable(&key) {
             return self.compute_live_stats(&key);
         }
         let key_for_loader = key.clone();
@@ -453,41 +669,22 @@ impl CachedTextShard {
         let live_base = self.live_base.try_get_with(
             (),
             || -> lakesoul_text::Result<(u64, u64)> {
-                let mut base = (0u64, 0u64);
-                for (split_index, prepared) in self.prepared.iter().enumerate() {
-                    let birth_version =
-                        self.birth_versions.get(split_index).copied().unwrap_or(0);
-                    let mutation = Arc::clone(&self.mutation);
-                    let (docs, tokens) = prepared.live_token_base(&|pk| {
-                        mutation.is_valid(&text_mutation_key(pk), birth_version)
-                    })?;
-                    base.0 += docs;
-                    base.1 += tokens;
-                }
-                Ok(base)
+                let (prepared, births) = self.live_reader()?;
+                let mutation = Arc::clone(&self.mutation);
+                prepared.live_token_base_with_segment(&|segment_ord, pk| {
+                    let birth = births.get(segment_ord as usize).copied().unwrap_or(0);
+                    mutation.is_valid(&text_mutation_key(pk), birth)
+                })
             },
         )?;
         let mut doc_freq = HashMap::new();
         for term in key {
-            let frequency = self.live_df_cache.try_get_with(
-                term.clone(),
-                || -> lakesoul_text::Result<u64> {
-                    let mut frequency = 0u64;
-                    for (split_index, prepared) in self.prepared.iter().enumerate() {
-                        let birth_version =
-                            self.birth_versions.get(split_index).copied().unwrap_or(0);
-                        let mutation = Arc::clone(&self.mutation);
-                        let split_df = prepared.live_doc_freqs(
-                            std::slice::from_ref(term),
-                            &|pk| {
-                                mutation.is_valid(&text_mutation_key(pk), birth_version)
-                            },
-                        )?;
-                        frequency += split_df.get(term).copied().unwrap_or(0);
-                    }
-                    Ok(frequency)
-                },
-            )?;
+            let frequency = if term.len() <= MAX_CACHED_SINGLE_TERM_BYTES {
+                self.live_df_cache
+                    .try_get_with(term.clone(), || self.compute_live_df(term))?
+            } else {
+                self.compute_live_df(term)?
+            };
             doc_freq.insert(term.clone(), frequency);
         }
         Ok(Arc::new(CorpusStats {
@@ -495,6 +692,19 @@ impl CachedTextShard {
             total_tokens: live_base.1,
             doc_freq,
         }))
+    }
+
+    fn compute_live_df(&self, term: &str) -> lakesoul_text::Result<u64> {
+        let (prepared, births) = self.live_reader()?;
+        let mutation = Arc::clone(&self.mutation);
+        let frequencies = prepared.live_doc_freqs_with_segment(
+            std::slice::from_ref(&term.to_string()),
+            &|segment_ord, pk| {
+                let birth = births.get(segment_ord as usize).copied().unwrap_or(0);
+                mutation.is_valid(&text_mutation_key(pk), birth)
+            },
+        )?;
+        Ok(frequencies.get(term).copied().unwrap_or(0))
     }
 
     /// Live corpus statistics with additional `excluded` primary keys removed.
@@ -508,53 +718,81 @@ impl CachedTextShard {
         terms: &[String],
         excluded: &HashSet<u64>,
     ) -> std::result::Result<Arc<CorpusStats>, Arc<TextError>> {
+        if self.bundles.is_empty() {
+            return Ok(Arc::new(CorpusStats::default()));
+        }
         if excluded.is_empty() {
             return self.live_stats_for_terms(terms);
         }
         let mut key = terms.to_vec();
         key.sort();
         key.dedup();
-        let mut base = (0u64, 0u64);
-        for (split_index, prepared) in self.prepared.iter().enumerate() {
-            let birth_version =
-                self.birth_versions.get(split_index).copied().unwrap_or(0);
-            let mutation = Arc::clone(&self.mutation);
-            let has_mutation = !mutation.is_empty();
-            let filter = move |pk: u64| {
-                !excluded.contains(&pk)
-                    && (!has_mutation
-                        || mutation.is_valid(&text_mutation_key(pk), birth_version))
-            };
-            let (docs, tokens) = prepared.live_token_base(&filter).map_err(Arc::new)?;
-            base.0 += docs;
-            base.1 += tokens;
-        }
+        let (prepared, births) = self.live_reader().map_err(Arc::new)?;
+        let mutation = Arc::clone(&self.mutation);
+        let has_mutation = !mutation.is_empty();
+        let filter = |segment_ord: u32, pk: u64| {
+            if excluded.contains(&pk) {
+                return false;
+            }
+            !has_mutation || {
+                let birth = births.get(segment_ord as usize).copied().unwrap_or(0);
+                mutation.is_valid(&text_mutation_key(pk), birth)
+            }
+        };
+        let (docs, tokens) = prepared
+            .live_token_base_with_segment(&filter)
+            .map_err(Arc::new)?;
         let mut doc_freq = HashMap::new();
         for term in &key {
-            let mut frequency = 0u64;
-            for (split_index, prepared) in self.prepared.iter().enumerate() {
-                let birth_version =
-                    self.birth_versions.get(split_index).copied().unwrap_or(0);
-                let mutation = Arc::clone(&self.mutation);
-                let has_mutation = !mutation.is_empty();
-                let filter = move |pk: u64| {
-                    !excluded.contains(&pk)
-                        && (!has_mutation
-                            || mutation.is_valid(&text_mutation_key(pk), birth_version))
-                };
-                let split_df = prepared
-                    .live_doc_freqs(std::slice::from_ref(term), &filter)
-                    .map_err(Arc::new)?;
-                frequency += split_df.get(term).copied().unwrap_or(0);
-            }
+            let frequencies = prepared
+                .live_doc_freqs_with_segment(std::slice::from_ref(term), &filter)
+                .map_err(Arc::new)?;
+            let frequency = frequencies.get(term).copied().unwrap_or(0);
             doc_freq.insert(term.clone(), frequency);
         }
         Ok(Arc::new(CorpusStats {
-            num_docs: base.0,
-            total_tokens: base.1,
+            num_docs: docs,
+            total_tokens: tokens,
             doc_freq,
         }))
     }
+
+    /// Return the reader and per-segment birth versions used by live
+    /// statistics.  Single-split shards use the cached prepared reader;
+    /// multi-split shards use their composed reader and per-bundle layout.
+    fn live_reader(
+        &self,
+    ) -> std::result::Result<(Arc<PreparedTextIndex>, Vec<u64>), TextError> {
+        if let Some(prepared) = self.prepared.first() {
+            let birth = self.birth_versions.first().copied().unwrap_or(0);
+            return Ok((Arc::clone(prepared), vec![birth; prepared.num_segments()]));
+        }
+        let reader = self.composed_prepared()?;
+        let births =
+            birth_versions_by_segment(&self.birth_versions, &reader.segments_per_bundle)?;
+        Ok((Arc::clone(&reader.prepared), births))
+    }
+}
+
+/// Expand split-level birth versions to one entry per segment ordinal.
+fn birth_versions_by_segment(
+    birth_versions: &[u64],
+    segments_per_bundle: &[usize],
+) -> std::result::Result<Vec<u64>, TextError> {
+    if birth_versions.len() != segments_per_bundle.len() {
+        return Err(TextError::Invalid(format!(
+            "composed text shard has {} bundles but {} birth versions",
+            segments_per_bundle.len(),
+            birth_versions.len()
+        )));
+    }
+    let mut births = Vec::with_capacity(segments_per_bundle.iter().sum());
+    for (birth, segments) in birth_versions.iter().zip(segments_per_bundle) {
+        for _ in 0..*segments {
+            births.push(*birth);
+        }
+    }
+    Ok(births)
 }
 
 /// Search one resolved text index shard (all splits of its current commit).
@@ -770,11 +1008,99 @@ async fn search_one_split(
     .and_then(|result| result)
 }
 
-/// Search one already opened text shard snapshot and merge its splits' top-k.
+/// Search a multi-split shard as one logical index.
 ///
-/// The snapshot may come from the shared cache or from an explicit placement;
-/// every prepared split is scored (concurrently when there is more than one)
-/// and the per-split top-k lists are merged by descending score and primary key.
+/// Every split payload is already loaded according to the cache placement;
+/// this composes their segments into one `Searcher`, so BM25 statistics and
+/// top-k are shard-wide for every query syntax (including query nodes that
+/// read statistics directly from the searcher).  Segment ordinals stay in
+/// split order, which lets the mutation predicate select the owning split's
+/// birth version while filtering.
+async fn search_composed_shard(
+    resolved: &ResolvedIndex,
+    entry: Arc<CachedTextShard>,
+    query: String,
+    top_k: usize,
+    analyzer: Option<String>,
+    stats: Option<Arc<CorpusStats>>,
+    excluded: Option<Arc<HashSet<u64>>>,
+) -> IoResult<Vec<TextHit>> {
+    let hits = run_blocking(move || {
+        let reader = entry.composed_prepared()?;
+        let has_mutation = !entry.mutation.is_empty();
+        if has_mutation || excluded.is_some() {
+            let birth_by_segment = if has_mutation {
+                birth_versions_by_segment(
+                    &entry.birth_versions,
+                    &reader.segments_per_bundle,
+                )?
+            } else {
+                Vec::new()
+            };
+            if has_mutation && birth_by_segment.len() != reader.prepared.num_segments() {
+                return Err(TextError::Invalid(format!(
+                    "composed text shard has {} segments but {} birth versions",
+                    reader.prepared.num_segments(),
+                    birth_by_segment.len()
+                )));
+            }
+            let mutation = Arc::clone(&entry.mutation);
+            let excluded_owned = excluded;
+            let filter = move |segment_ord: u32, pk: u64| {
+                if let Some(excluded) = &excluded_owned
+                    && excluded.contains(&pk)
+                {
+                    return false;
+                }
+                !has_mutation || {
+                    let birth = birth_by_segment
+                        .get(segment_ord as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    mutation.is_valid(&text_mutation_key(pk), birth)
+                }
+            };
+            match &stats {
+                Some(stats) => reader.prepared.search_with_stats_segment_filtered(
+                    &query,
+                    top_k,
+                    analyzer.as_deref(),
+                    stats.as_ref(),
+                    filter,
+                ),
+                None => reader.prepared.search_with_segment_filter(
+                    &query,
+                    top_k,
+                    analyzer.as_deref(),
+                    filter,
+                ),
+            }
+        } else {
+            match &stats {
+                Some(stats) => reader.prepared.search_with_stats(
+                    &query,
+                    top_k,
+                    analyzer.as_deref(),
+                    stats.as_ref(),
+                ),
+                None => reader
+                    .prepared
+                    .search_with(&query, top_k, analyzer.as_deref()),
+            }
+        }
+    })
+    .await
+    .map_err(|error| text_search_error(resolved, error))?
+    .map_err(|error| text_search_error(resolved, error))?;
+    Ok(hits)
+}
+
+/// Search one already opened text shard snapshot.
+///
+/// A single split uses its cached prepared reader.  A multi-split shard is
+/// always scored as one logical index over all of its segments, so BM25
+/// statistics and top-k are shard-wide and every query syntax has the same
+/// corpus boundary.
 #[allow(clippy::too_many_arguments)]
 async fn search_opened_shard(
     resolved: &ResolvedIndex,
@@ -785,31 +1111,34 @@ async fn search_opened_shard(
     supplied_stats: Option<&CorpusStats>,
     excluded: Option<&Arc<HashSet<u64>>>,
 ) -> IoResult<Vec<Candidate>> {
-    // Multi-split plain queries need one BM25 statistics set for every split;
-    // otherwise scores depend on which split a document happened to land in.
-    // A mutation-backed shard must use its live statistics even when no
-    // caller supplied them: inclusive statistics count base documents the
-    // mutation chain hides, so the default native/gateway path would score
-    // CDC commits differently from the SQL executor's live-statistics path.
-    // When the caller excludes tail-superseded primary keys, the statistics
-    // must omit those prefix rows before candidate truncation too; otherwise
-    // the gateway's shard-local scoring diverges from its exclusion-aware
-    // rescore (the SQL executor already supplies exclusion-aware statistics).
-    // A single mutation-free split already is its own corpus, so keep that
-    // path untouched unless the caller supplied cross-shard statistics or
-    // excluded primary keys.
-    let global_stats = if !is_plain_query(query) {
-        None
-    } else if let Some(stats) = supplied_stats {
+    // A caller-supplied statistics set (global across hash buckets or
+    // exclusion-aware) applies to every query node that honors Tantivy's
+    // Bm25StatisticsProvider, including explicit term/phrase/boolean/boost
+    // nodes.  Otherwise:
+    // - mutation/exclusion always needs live or exclusion-aware statistics,
+    //   for explicit syntax too; inclusive statistics count base documents
+    //   the mutation chain hides and would drift from the live corpus before
+    //   and after compaction;
+    // - plain multi-split queries need one shard-wide statistics set, because
+    //   split-local BM25 would rank a document by where it happened to land;
+    // - mutation-free explicit queries already read shard-wide statistics from
+    //   the composed searcher (or from their single split), so multi-shard
+    //   explicit queries keep their documented per-shard local statistics.
+    // A single mutation-free split already is its own corpus; keep that path
+    // untouched unless the caller supplied statistics or excluded keys.
+    let multi_split = entry.bundles.len() > 1;
+    let has_mutation = !entry.mutation.is_empty();
+    let needs_internal_stats = supplied_stats.is_none()
+        && !entry.bundles.is_empty()
+        && (has_mutation || excluded.is_some() || (is_plain_query(query) && multi_split));
+    let global_stats = if let Some(stats) = supplied_stats {
         Some(Arc::new(stats.clone()))
-    } else if !entry.prepared.is_empty()
-        && (entry.prepared.len() > 1 || !entry.mutation.is_empty() || excluded.is_some())
-    {
+    } else if needs_internal_stats {
         let terms_entry = Arc::clone(&entry);
         let query_owned = query.to_string();
         let analyzer_owned = analyzer.map(str::to_string);
         let terms = run_blocking(move || {
-            terms_entry.prepared[0].query_terms(&query_owned, analyzer_owned.as_deref())
+            terms_entry.query_terms(&query_owned, analyzer_owned.as_deref())
         })
         .await
         .map_err(|error| text_search_error(resolved, error))?
@@ -828,7 +1157,7 @@ async fn search_opened_shard(
                 .await
                 .map_err(|error| text_search_error(resolved, error))?
                 .map_err(|error| text_search_error(resolved, error.as_ref()))?
-            } else if entry.mutation.is_empty() {
+            } else if !has_mutation {
                 run_blocking(move || stats_entry.stats_for_terms(&terms_lookup))
                     .await
                     .map_err(|error| text_search_error(resolved, error))?
@@ -849,7 +1178,8 @@ async fn search_opened_shard(
     let analyzer_owned = analyzer.map(str::to_string);
     let excluded_owned = excluded.cloned();
     let stats_owned = global_stats.clone();
-    let split_count = entry.prepared.len();
+    let split_count = entry.bundles.len();
+    let composed = split_count > 1;
     let hits: Vec<TextHit> = if split_count == 0 {
         Vec::new()
     } else if split_count == 1 {
@@ -865,40 +1195,23 @@ async fn search_opened_shard(
         .await
         .map_err(|error| text_search_error(resolved, error))?
     } else {
-        // Exhaustive text queries touch every split.  Splits are independent
-        // prepared readers, so search them concurrently: per-split top-k and
-        // the shared `TEXT_BLOCKING` cap keep total text CPU bounded while the
-        // wall time of a query does not grow linearly with the split count.
-        let concurrency = split_count.min(TEXT_BLOCKING_CONCURRENCY);
-        futures::stream::iter(0..split_count)
-            .map(|split_index| {
-                let entry = Arc::clone(&entry);
-                let query_owned = query_owned.clone();
-                let analyzer_owned = analyzer_owned.clone();
-                let stats_owned = stats_owned.clone();
-                let excluded_owned = excluded_owned.clone();
-                search_one_split(
-                    entry,
-                    split_index,
-                    query_owned,
-                    top_k,
-                    analyzer_owned,
-                    stats_owned,
-                    excluded_owned,
-                )
-            })
-            .buffer_unordered(concurrency)
-            .try_collect::<Vec<Vec<TextHit>>>()
-            .await
-            .map_err(|error| text_search_error(resolved, error))?
-            .into_iter()
-            .flatten()
-            .collect()
+        search_composed_shard(
+            resolved,
+            Arc::clone(&entry),
+            query_owned,
+            top_k,
+            analyzer_owned,
+            stats_owned,
+            excluded_owned,
+        )
+        .await
+        .map_err(|error| text_search_error(resolved, error))?
     };
     let merged = merge_hits(hits, top_k);
     tracing::info!(
         prefix = %resolved.index_prefix,
-        splits = entry.prepared.len(),
+        splits = split_count,
+        composed,
         results = merged.len(),
         "text index search"
     );
@@ -1070,19 +1383,11 @@ pub async fn shard_contains_any_ids_leased(
         return Ok(false);
     }
     let entry = open_cached_shard_leased(store, resolved, lease_provider).await?;
-    let shard = Arc::clone(&entry);
     let ids = ids.to_vec();
-    let found = run_blocking(move || {
-        for prepared in &shard.prepared {
-            if prepared.contains_any_ids(&ids)? {
-                return Ok::<bool, TextError>(true);
-            }
-        }
-        Ok(false)
-    })
-    .await
-    .map_err(|error| text_search_error(resolved, error))?
-    .map_err(|error| text_search_error(resolved, error))?;
+    let found = run_blocking(move || entry.contains_any_ids(&ids))
+        .await
+        .map_err(|error| text_search_error(resolved, error))?
+        .map_err(|error| text_search_error(resolved, error))?;
     Ok(found)
 }
 
@@ -1116,6 +1421,20 @@ fn text_prepared_heap_bytes(prepared: &PreparedTextIndex) -> usize {
                 .saturating_mul(PREPARED_SEGMENT_READER_BYTES),
         )
         .saturating_add(PREPARED_READER_BASE_BYTES)
+}
+
+/// Heap accounting for one split cache entry.  A multi-split shard keeps only
+/// the immutable bundle; its single composed reader is accounted on the shard
+/// view, so the entry only carries a fixed bookkeeping estimate plus any
+/// heap-backed payload.
+fn text_bundle_entry_heap_bytes(
+    prepared: Option<&PreparedTextIndex>,
+    payload_heap: u64,
+) -> usize {
+    let metadata = prepared
+        .map(text_prepared_heap_bytes)
+        .unwrap_or(SPLIT_ENTRY_FIXED_ESTIMATE_BYTES as usize);
+    metadata.saturating_add(heap_payload_as_usize(payload_heap))
 }
 
 fn heap_payload_as_usize(bytes: u64) -> usize {
@@ -1170,7 +1489,13 @@ async fn open_split_cached(
     prefix: &str,
     disk_identity: &str,
     split: &TextSplitEntry,
-) -> lakesoul_text::Result<(PreparedTextIndex, usize, Option<PendingFill>)> {
+    open_prepared: bool,
+) -> lakesoul_text::Result<(
+    SplitBundle,
+    Option<PreparedTextIndex>,
+    usize,
+    Option<PendingFill>,
+)> {
     warn_legacy_split_cache_env();
     let cache = index_disk::global();
     let key = text_split_cache_key(disk_identity, prefix, split);
@@ -1224,28 +1549,30 @@ async fn open_split_cached(
                     }
                 }
             }
-            let index = bundle.open_index()?;
-            Ok::<(PreparedTextIndex, u64), TextError>((
-                PreparedTextIndex::open(&index)?,
+            let prepared = if open_prepared {
+                let index = bundle.open_index()?;
+                Some(PreparedTextIndex::open(&index)?)
+            } else {
+                None
+            };
+            Ok::<(SplitBundle, Option<PreparedTextIndex>, u64), TextError>((
+                bundle,
+                prepared,
                 payload_heap,
             ))
         })
         .await?;
         match opened {
-            Ok((prepared, payload_heap)) => {
+            Ok((bundle, prepared, payload_heap)) => {
                 record_split_cache_lookup(true);
                 // Adopt only after the file has been validated and opened, so
                 // a corrupt or foreign file cannot evict live cache entries.
                 let _ = cache.adopt(&path);
-                // Small cache payloads (and large ones that had to fall back
-                // to a heap read) stay owned by the prepared reader's bundle,
-                // so their payload bytes are private heap and must be charged.
-                let heap = text_prepared_heap_bytes(&prepared)
-                    .saturating_add(heap_payload_as_usize(payload_heap));
+                let heap = text_bundle_entry_heap_bytes(prepared.as_ref(), payload_heap);
                 if profile {
                     eprintln!("[cache] l2 hit key={} capacity={}", key, cache.capacity());
                 }
-                return Ok((prepared, heap, None));
+                return Ok((bundle, prepared, heap, None));
             }
             Err(TextError::CacheKeyMismatch) => {
                 record_split_cache_lookup(false);
@@ -1286,7 +1613,8 @@ async fn open_split_cached(
         }
     }
 
-    let (bundle, prepared, heap) = fetch_split_from_l3(store, prefix, split).await?;
+    let (bundle, prepared, heap) =
+        fetch_split_from_l3(store, prefix, split, open_prepared).await?;
 
     // Do not write L2 on the first access: keep the bundle in the split entry
     // and let a later search access trigger the asynchronous fill.
@@ -1294,14 +1622,14 @@ async fn open_split_cached(
         && let Some(cache_path) = cache.path_for(TEXT_SPLIT_NAMESPACE, &key, "split")
     {
         Some(PendingFill {
-            bundle,
+            bundle: bundle.clone(),
             cache_path,
             key,
         })
     } else {
         None
     };
-    Ok((prepared, heap, pending))
+    Ok((bundle, prepared, heap, pending))
 }
 
 /// Download one split bundle from object storage, validate its size and
@@ -1313,7 +1641,8 @@ async fn fetch_split_from_l3(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     split: &TextSplitEntry,
-) -> lakesoul_text::Result<(SplitBundle, PreparedTextIndex, usize)> {
+    open_prepared: bool,
+) -> lakesoul_text::Result<(SplitBundle, Option<PreparedTextIndex>, usize)> {
     let object_path = ObjectPath::from(format!(
         "{}/{}",
         prefix.trim_end_matches('/'),
@@ -1346,13 +1675,17 @@ async fn fetch_split_from_l3(
             )));
         }
         bundle.verify_checksums()?;
-        let index = bundle.open_index()?;
-        let prepared = PreparedTextIndex::open(&index)?;
-        Ok::<(SplitBundle, PreparedTextIndex), TextError>((bundle, prepared))
+        let prepared = if open_prepared {
+            let index = bundle.open_index()?;
+            Some(PreparedTextIndex::open(&index)?)
+        } else {
+            None
+        };
+        Ok::<(SplitBundle, Option<PreparedTextIndex>), TextError>((bundle, prepared))
     })
     .await??;
-    let heap = text_prepared_heap_bytes(&prepared)
-        .saturating_add(heap_payload_as_usize(bundle.heap_payload_bytes()));
+    let heap =
+        text_bundle_entry_heap_bytes(prepared.as_ref(), bundle.heap_payload_bytes());
     Ok((bundle, prepared, heap))
 }
 
@@ -1429,9 +1762,19 @@ fn l2_split_file_present(
 }
 
 /// Estimated private heap of a shard view entry.
-fn view_heap_bytes(splits: usize, mutation: &MutationState) -> usize {
-    let estimated = SHARD_VIEW_BASE_ESTIMATE_BYTES
+fn view_heap_bytes(
+    splits: usize,
+    mutation: &MutationState,
+    composed_cache: bool,
+    composed_payload_bytes: u64,
+) -> usize {
+    let mut estimated = SHARD_VIEW_BASE_ESTIMATE_BYTES
         .saturating_add((splits as u64).saturating_mul(256));
+    if composed_cache {
+        estimated = estimated
+            .saturating_add(composed_reader_estimate_bytes(splits) as u64)
+            .saturating_add(composed_payload_bytes);
+    }
     heap_payload_as_usize(estimated).saturating_add(mutation.estimated_heap_bytes())
 }
 
@@ -1451,6 +1794,7 @@ async fn load_text_shard_view(
     version: u64,
     mutation_head: Option<String>,
     mutation_records: u32,
+    preloaded_mutation: Option<MutationState>,
     lease: Arc<LeaseOnce>,
 ) -> std::result::Result<CachedTextShardView, TextError> {
     if mutation_head.is_some() != (mutation_records > 0) {
@@ -1459,7 +1803,9 @@ async fn load_text_shard_view(
             mutation_head.is_some()
         )));
     }
-    let mutation = if mutation_head.is_some() {
+    let mutation = if let Some(mutation) = preloaded_mutation {
+        mutation
+    } else if mutation_head.is_some() {
         let _lease = lease.acquire().await?;
         let istore = IndexStore::new(store, prefix.clone());
         load_mutation_state(&istore, mutation_head.as_deref(), mutation_records, version)
@@ -1473,7 +1819,27 @@ async fn load_text_shard_view(
         MutationState::new(version, 0, Vec::new())
     };
     let birth_versions = splits.iter().map(|split| split.birth_version).collect();
-    let heap_bytes = view_heap_bytes(splits.len(), &mutation);
+    let composed_cache = placement.composed_cache && splits.len() > 1;
+    let composed_payload_bytes = if composed_cache {
+        splits
+            .iter()
+            .enumerate()
+            .filter(|(index, split)| {
+                placement.in_l1(*index)
+                    || (placement.in_l2(*index)
+                        && split.file_size <= COMPOSED_HEAP_CACHE_MAX_SPLIT_BYTES)
+            })
+            .map(|(_, split)| split.file_size)
+            .sum()
+    } else {
+        0
+    };
+    let heap_bytes = view_heap_bytes(
+        splits.len(),
+        &mutation,
+        composed_cache,
+        composed_payload_bytes,
+    );
     Ok(CachedTextShardView {
         commit_id,
         splits,
@@ -1485,6 +1851,9 @@ async fn load_text_shard_view(
         mutation: Arc::new(mutation),
         birth_versions,
         heap_bytes,
+        composed_payload_bytes,
+        composed_cache,
+        composed: RwLock::new(None),
     })
 }
 
@@ -1496,14 +1865,17 @@ async fn load_pinned_split(
     prefix: String,
     split: TextSplitEntry,
     commit_id: i64,
+    open_prepared: bool,
     lease: Arc<LeaseOnce>,
 ) -> std::result::Result<CachedTextSplit, TextError> {
     let _lease = lease.acquire().await?;
-    let (_bundle, prepared, heap) = fetch_split_from_l3(&store, &prefix, &split).await?;
+    let (bundle, prepared, heap) =
+        fetch_split_from_l3(&store, &prefix, &split, open_prepared).await?;
     Ok(CachedTextSplit {
         commit_id,
         split_id: split.split_id,
-        prepared: Arc::new(prepared),
+        prepared: prepared.map(Arc::new),
+        bundle,
         heap_bytes: heap,
         l1_cacheable: true,
         pending_fill: Mutex::new(None),
@@ -1525,16 +1897,18 @@ async fn load_keyed_split(
     split: TextSplitEntry,
     commit_id: i64,
     allow_heap_in_l1: bool,
+    open_prepared: bool,
     lease: Arc<LeaseOnce>,
 ) -> std::result::Result<CachedTextSplit, TextError> {
     let _lease = lease.acquire().await?;
-    let (prepared, heap, pending) =
-        open_split_cached(&store, &prefix, &disk_identity, &split).await?;
+    let (bundle, prepared, heap, pending) =
+        open_split_cached(&store, &prefix, &disk_identity, &split, open_prepared).await?;
     let l1_cacheable = allow_heap_in_l1 || pending.is_none();
     Ok(CachedTextSplit {
         commit_id,
         split_id: split.split_id,
-        prepared: Arc::new(prepared),
+        prepared: prepared.map(Arc::new),
+        bundle,
         heap_bytes: heap,
         l1_cacheable,
         pending_fill: Mutex::new(pending),
@@ -1555,15 +1929,17 @@ async fn load_transient_l2_split(
     disk_identity: &str,
     split: &TextSplitEntry,
     commit_id: i64,
+    open_prepared: bool,
     lease: &Arc<LeaseOnce>,
 ) -> std::result::Result<CachedTextSplit, TextError> {
     let _lease = lease.acquire().await?;
-    let (prepared, heap, pending) =
-        open_split_cached(store, prefix, disk_identity, split).await?;
+    let (bundle, prepared, heap, pending) =
+        open_split_cached(store, prefix, disk_identity, split, open_prepared).await?;
     Ok(CachedTextSplit {
         commit_id,
         split_id: split.split_id.clone(),
-        prepared: Arc::new(prepared),
+        prepared: prepared.map(Arc::new),
+        bundle,
         heap_bytes: heap,
         l1_cacheable: false,
         pending_fill: Mutex::new(pending),
@@ -1579,14 +1955,17 @@ async fn load_uncached_split(
     prefix: &str,
     split: &TextSplitEntry,
     commit_id: i64,
+    open_prepared: bool,
     lease: &Arc<LeaseOnce>,
 ) -> std::result::Result<CachedTextSplit, TextError> {
     let _lease = lease.acquire().await?;
-    let (_bundle, prepared, heap) = fetch_split_from_l3(store, prefix, split).await?;
+    let (bundle, prepared, heap) =
+        fetch_split_from_l3(store, prefix, split, open_prepared).await?;
     Ok(CachedTextSplit {
         commit_id,
         split_id: split.split_id.clone(),
-        prepared: Arc::new(prepared),
+        prepared: prepared.map(Arc::new),
+        bundle,
         heap_bytes: heap,
         l1_cacheable: false,
         pending_fill: Mutex::new(None),
@@ -1604,10 +1983,12 @@ fn plan_shard_placement(
     disk_identity: &str,
     l1_capacity: Option<u64>,
     l2_capacity: u64,
+    mutation_heap_bytes: u64,
 ) -> TextShardPlacement {
     let cache = index_disk::global();
     let mut budget =
         TextShardPlacementBudget::new(l1_capacity, l2_capacity, splits.len());
+    budget.mutation_reserve_bytes = mutation_heap_bytes;
     for (index, split) in splits.iter().enumerate() {
         let key = text_split_cache_key(disk_identity, prefix, split);
         budget.l2_eligible[index] = split_cache_eligible(cache, &key, split.file_size);
@@ -1677,11 +2058,30 @@ fn split_cache_eligible(
     cache.enabled() && split_cache_file_fits(cache.capacity(), key, payload_len)
 }
 
-fn mark_fill_inflight(path: &Path) -> bool {
-    FILL_INFLIGHT
+/// RAII marker for one in-process L2 fill attempt.
+///
+/// Dropping the guard always removes the path, including on task cancellation
+/// or unwind inside the fill task; otherwise the path would stay permanently
+/// deduplicated for the rest of the process.
+struct FillInflightGuard {
+    path: PathBuf,
+}
+
+impl Drop for FillInflightGuard {
+    fn drop(&mut self) {
+        unmark_fill_inflight(&self.path);
+    }
+}
+
+/// Mark `path` in-flight, returning a guard when this caller owns the fill.
+fn mark_fill_inflight(path: &Path) -> Option<FillInflightGuard> {
+    let inserted = FILL_INFLIGHT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(path.to_path_buf())
+        .insert(path.to_path_buf());
+    inserted.then(|| FillInflightGuard {
+        path: path.to_path_buf(),
+    })
 }
 
 fn unmark_fill_inflight(path: &Path) {
@@ -2007,15 +2407,15 @@ async fn fill_split_pending(
         key: fill.key.clone(),
     };
     let path = fill.cache_path.clone();
-    if !mark_fill_inflight(&path) {
+    let Some(_inflight) = mark_fill_inflight(&path) else {
         // Another entry/query is already writing this exact split; keep the
         // pending bundle for a later retry instead of duplicating IO.
         record_fill_outcome(FILL_OUTCOME_DEDUP);
         store_pending_fill(&entry, retry_pending);
         return;
-    }
+    };
     let result = write_pending_fill(fill).await;
-    unmark_fill_inflight(&path);
+    drop(_inflight);
     match result {
         Ok(filled) => {
             if cache.insert(filled.path.clone(), filled.total_bytes) {
@@ -2126,27 +2526,104 @@ async fn open_cached_shard_with(
         let cache = index_disk::global();
         if cache.enabled() { cache.capacity() } else { 0 }
     };
-    let placement =
-        plan_shard_placement(&splits, &prefix, &disk_identity, l1_capacity, l2_capacity);
+    let lease = Arc::new(LeaseOnce::new(
+        lease_provider,
+        prefix.clone(),
+        resolved.commit_id,
+        resolved.generation,
+        resolved.version,
+    ));
+    let view_subkey = view_l1_subkey(resolved.commit_id);
+    // A view L1 hit already carries its deterministic placement and mutation
+    // state, so a warm query needs neither planning nor a mutation-sidecar
+    // read (and therefore acquires no lease).
+    let cached_view = cache::get_loaded_keyed::<CachedTextShardView>(
+        IndexKind::Text,
+        &prefix,
+        &namespace,
+        &view_subkey,
+        resolved.commit_id,
+    )
+    .await;
+    let (placement, preloaded_mutation) = if let Some(view) = cached_view {
+        (view.placement.clone(), None)
+    } else {
+        if resolved.mutation_head.is_some() != (resolved.mutation_records > 0) {
+            return Err(shard_load_error(
+                &resolved.index_prefix,
+                TextError::Invalid(format!(
+                    "inconsistent text mutation chain at '{prefix}': head present={}, records={}",
+                    resolved.mutation_head.is_some(),
+                    resolved.mutation_records
+                )),
+            ));
+        }
+        // The mutation table is retained by the cached view and can be much
+        // larger than its record count (one delta carries many keys).  Load it
+        // before planning so the L1 budget reserves its actual heap size.
+        let mutation = if resolved.mutation_head.is_some() {
+            lease
+                .acquire()
+                .await
+                .map_err(|error| shard_load_error(&resolved.index_prefix, error))?;
+            let istore = IndexStore::new(Arc::clone(store), prefix.clone());
+            let state = load_mutation_state(
+                &istore,
+                resolved.mutation_head.as_deref(),
+                resolved.mutation_records,
+                resolved.version,
+            )
+            .await
+            .map_err(|error| {
+                shard_load_error(
+                    &resolved.index_prefix,
+                    TextError::Invalid(format!(
+                        "invalid text mutation chain at '{prefix}': {error}"
+                    )),
+                )
+            })?;
+            Some(state)
+        } else {
+            None
+        };
+        let mutation_heap_bytes = mutation
+            .as_ref()
+            .map(|state| state.estimated_heap_bytes() as u64)
+            .unwrap_or(0);
+        let placement = plan_shard_placement(
+            &splits,
+            &prefix,
+            &disk_identity,
+            l1_capacity,
+            l2_capacity,
+            mutation_heap_bytes,
+        );
+        (placement, mutation)
+    };
     tracing::debug!(
         prefix = %prefix,
         commit_id = resolved.commit_id,
         mode = ?placement.mode,
         l1_splits = placement.l1.len(),
         l2_splits = placement.l2.len(),
+        composed_cache = placement.composed_cache,
         covered_bytes = placement.covered_bytes,
         total_bytes = placement.total_bytes,
         "text shard cache placement"
     );
-    open_cached_shard_placed(
+    let shard = open_cached_shard_placed_inner(
         store,
         resolved,
-        lease_provider,
+        None,
         count_search_access,
         splits,
         placement,
+        preloaded_mutation,
+        Some(lease),
     )
-    .await
+    .await;
+    record_live_split_mappings();
+    shard
 }
 
 /// Load every split as an uncached (U) split for one query (bypass mode).
@@ -2158,6 +2635,7 @@ async fn load_text_shard_direct(
     resolved: &ResolvedIndex,
     splits: Vec<TextSplitEntry>,
     placement: TextShardPlacement,
+    preloaded_mutation: Option<MutationState>,
     lease: Arc<LeaseOnce>,
 ) -> std::result::Result<CachedTextShard, TextError> {
     // Cache-off semantics: a configured provider is leased once per query
@@ -2173,42 +2651,56 @@ async fn load_text_shard_direct(
         resolved.version,
         resolved.mutation_head.clone(),
         resolved.mutation_records,
+        preloaded_mutation,
         Arc::clone(&lease),
     )
     .await?;
+    let open_prepared = view.splits.len() == 1;
     let opens = futures::stream::iter(view.splits.iter().cloned().enumerate())
         .map(|(index, split)| {
             let store = Arc::clone(store);
             let prefix = prefix.clone();
             async move {
-                let (_bundle, prepared, _heap) =
-                    fetch_split_from_l3(&store, &prefix, &split).await?;
-                Ok::<(usize, Arc<PreparedTextIndex>), TextError>((
+                let (bundle, prepared, _heap) =
+                    fetch_split_from_l3(&store, &prefix, &split, open_prepared).await?;
+                Ok::<(usize, Option<Arc<PreparedTextIndex>>, SplitBundle), TextError>((
                     index,
-                    Arc::new(prepared),
+                    prepared.map(Arc::new),
+                    bundle,
                 ))
             }
         })
         .buffered(TEXT_SPLIT_OPEN_CONCURRENCY)
         .try_collect::<Vec<_>>()
         .await?;
-    let mut slots: Vec<Option<Arc<PreparedTextIndex>>> =
+    let mut slots: Vec<Option<(Option<Arc<PreparedTextIndex>>, SplitBundle)>> =
         (0..view.splits.len()).map(|_| None).collect();
-    for (index, prepared) in opens {
-        slots[index] = Some(prepared);
+    for (index, prepared, bundle) in opens {
+        slots[index] = Some((prepared, bundle));
     }
     let mut prepared = Vec::with_capacity(slots.len());
+    let mut bundles = Vec::with_capacity(slots.len());
     for (index, slot) in slots.into_iter().enumerate() {
-        let Some(split_prepared) = slot else {
+        let Some((split_prepared, split_bundle)) = slot else {
             return Err(TextError::Invalid(format!(
                 "text index split {index} was not loaded"
             )));
         };
-        prepared.push(split_prepared);
+        if let Some(split_prepared) = split_prepared {
+            prepared.push(split_prepared);
+        }
+        bundles.push(split_bundle);
+    }
+    if open_prepared && prepared.is_empty() {
+        return Err(TextError::Invalid(
+            "single-split text shard did not produce a prepared reader".to_string(),
+        ));
     }
     Ok(CachedTextShard {
         view: Arc::new(view),
         prepared,
+        bundles,
+        transient_composed: OnceLock::new(),
     })
 }
 
@@ -2219,6 +2711,7 @@ async fn load_text_shard_direct(
 /// this entry point to exercise P/S/U placement deterministically regardless
 /// of the process-wide cache capacity.  A bypass placement skips every cache
 /// lookup, insert and 2Q transition.
+#[cfg(test)]
 async fn open_cached_shard_placed(
     store: &Arc<dyn ObjectStore>,
     resolved: &ResolvedIndex,
@@ -2227,19 +2720,45 @@ async fn open_cached_shard_placed(
     splits: Vec<TextSplitEntry>,
     placement: TextShardPlacement,
 ) -> IoResult<Arc<CachedTextShard>> {
+    open_cached_shard_placed_inner(
+        store,
+        resolved,
+        lease_provider,
+        count_search_access,
+        splits,
+        placement,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_cached_shard_placed_inner(
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    lease_provider: Option<Arc<dyn IndexLeaseProvider>>,
+    count_search_access: bool,
+    splits: Vec<TextSplitEntry>,
+    placement: TextShardPlacement,
+    preloaded_mutation: Option<MutationState>,
+    preloaded_lease: Option<Arc<LeaseOnce>>,
+) -> IoResult<Arc<CachedTextShard>> {
     let index_prefix = resolved.index_prefix.clone();
     let prefix = index_prefix.trim_end_matches('/').to_string();
     let commit_id = resolved.commit_id;
     let version = resolved.version;
     let namespace = cache::store_namespace(store);
     let disk_identity = namespace.disk_identity();
-    let lease = Arc::new(LeaseOnce::new(
-        lease_provider,
-        prefix.clone(),
-        commit_id,
-        resolved.generation,
-        version,
-    ));
+    let lease = preloaded_lease.unwrap_or_else(|| {
+        Arc::new(LeaseOnce::new(
+            lease_provider,
+            prefix.clone(),
+            commit_id,
+            resolved.generation,
+            version,
+        ))
+    });
 
     if placement.is_bypass() {
         let shard = load_text_shard_direct(
@@ -2247,6 +2766,7 @@ async fn open_cached_shard_placed(
             resolved,
             splits,
             placement,
+            preloaded_mutation,
             Arc::clone(&lease),
         )
         .await
@@ -2264,6 +2784,7 @@ async fn open_cached_shard_placed(
         let placement = placement.clone();
         let mutation_head = resolved.mutation_head.clone();
         let mutation_records = resolved.mutation_records;
+        let preloaded_mutation = preloaded_mutation.clone();
         let lease = Arc::clone(&lease);
         move || {
             let store = Arc::clone(&store);
@@ -2271,6 +2792,7 @@ async fn open_cached_shard_placed(
             let splits = splits.clone();
             let placement = placement.clone();
             let mutation_head = mutation_head.clone();
+            let preloaded_mutation = preloaded_mutation.clone();
             let lease = Arc::clone(&lease);
             async move {
                 load_text_shard_view(
@@ -2282,6 +2804,7 @@ async fn open_cached_shard_placed(
                     version,
                     mutation_head,
                     mutation_records,
+                    preloaded_mutation,
                     lease,
                 )
                 .await
@@ -2297,6 +2820,7 @@ async fn open_cached_shard_placed(
     //    `buffered` keeps the results in split order; any split failure fails
     //    the query instead of returning a partial shard.
     let split_count = view.splits.len();
+    let open_prepared = split_count == 1;
     let loaded: Vec<(usize, Arc<CachedTextSplit>)> =
         futures::stream::iter(0..split_count)
             .map(|index| {
@@ -2334,7 +2858,12 @@ async fn open_cached_shard_placed(
                                 let lease = Arc::clone(&lease);
                                 async move {
                                     load_pinned_split(
-                                        store, prefix, split, commit_id, lease,
+                                        store,
+                                        prefix,
+                                        split,
+                                        commit_id,
+                                        open_prepared,
+                                        lease,
                                     )
                                     .await
                                 }
@@ -2347,24 +2876,35 @@ async fn open_cached_shard_placed(
                         .await
                         .map_err(|error| shard_load_error(&index_prefix, error))?
                     } else if in_l2 {
-                        if allow_heap_in_l1
-                            || l2_split_file_present(&disk_identity, &prefix, &split)
-                        {
-                            // S with an L2 file (or the L2-full path, where no
-                            // split is pinned): cache the reopened entry in L1.
-                            let loader = {
+                        // Try the keyed L1 entry first: it may still be live
+                        // after L2 eviction (or an earlier reopen), and an L1
+                        // hit must not touch storage or a lease.  Only a miss
+                        // inspects whether an L2 file exists: S with an L2
+                        // file (or the L2-full path, where no split is pinned)
+                        // caches the reopened entry in L1; a hybrid placement
+                        // without an L2 file serves a transient L3 heap entry
+                        // and never inserts it into L1 because a P split is
+                        // pinned there.
+                        let loader = {
+                            let store = Arc::clone(&store);
+                            let prefix = prefix.clone();
+                            let disk_identity = disk_identity.clone();
+                            let split = split.clone();
+                            let lease = Arc::clone(&lease);
+                            move || {
                                 let store = Arc::clone(&store);
                                 let prefix = prefix.clone();
                                 let disk_identity = disk_identity.clone();
                                 let split = split.clone();
                                 let lease = Arc::clone(&lease);
-                                move || {
-                                    let store = Arc::clone(&store);
-                                    let prefix = prefix.clone();
-                                    let disk_identity = disk_identity.clone();
-                                    let split = split.clone();
-                                    let lease = Arc::clone(&lease);
-                                    async move {
+                                async move {
+                                    if allow_heap_in_l1
+                                        || l2_split_file_present(
+                                            &disk_identity,
+                                            &prefix,
+                                            &split,
+                                        )
+                                    {
                                         load_keyed_split(
                                             store,
                                             prefix,
@@ -2372,37 +2912,40 @@ async fn open_cached_shard_placed(
                                             split,
                                             commit_id,
                                             allow_heap_in_l1,
+                                            open_prepared,
                                             lease,
+                                        )
+                                        .await
+                                    } else {
+                                        load_transient_l2_split(
+                                            &store,
+                                            &prefix,
+                                            &disk_identity,
+                                            &split,
+                                            commit_id,
+                                            open_prepared,
+                                            &lease,
                                         )
                                         .await
                                     }
                                 }
-                            };
-                            let subkey = split_l1_subkey(commit_id, &split.split_id);
-                            get_or_load_text_keyed(
-                                &prefix, &namespace, &subkey, commit_id, loader,
-                            )
-                            .await
-                            .map_err(|error| shard_load_error(&index_prefix, error))?
-                        } else {
-                            // Hybrid placement: never insert an L3 heap entry
-                            // into L1 while P splits are pinned there.
-                            let entry = load_transient_l2_split(
-                                &store,
-                                &prefix,
-                                &disk_identity,
-                                &split,
-                                commit_id,
-                                &lease,
-                            )
-                            .await
-                            .map_err(|error| shard_load_error(&index_prefix, error))?;
-                            Arc::new(entry)
-                        }
+                            }
+                        };
+                        let subkey = split_l1_subkey(commit_id, &split.split_id);
+                        get_or_load_text_keyed(
+                            &prefix, &namespace, &subkey, commit_id, loader,
+                        )
+                        .await
+                        .map_err(|error| shard_load_error(&index_prefix, error))?
                     } else {
                         // U: deliberately uncached, read from L3 every query.
                         let entry = load_uncached_split(
-                            &store, &prefix, &split, commit_id, &lease,
+                            &store,
+                            &prefix,
+                            &split,
+                            commit_id,
+                            open_prepared,
+                            &lease,
                         )
                         .await
                         .map_err(|error| shard_load_error(&index_prefix, error))?;
@@ -2431,6 +2974,7 @@ async fn open_cached_shard_placed(
     }
 
     let mut prepared = Vec::with_capacity(split_count);
+    let mut bundles = Vec::with_capacity(split_count);
     for (index, entry) in entries.iter().enumerate() {
         let Some(entry) = entry else {
             return Err(rootcause::report!(
@@ -2438,9 +2982,23 @@ async fn open_cached_shard_placed(
                 index_prefix
             ));
         };
-        prepared.push(Arc::clone(&entry.prepared));
+        if let Some(prepared_reader) = &entry.prepared {
+            prepared.push(Arc::clone(prepared_reader));
+        }
+        bundles.push(entry.bundle.clone());
     }
-    Ok(Arc::new(CachedTextShard { view, prepared }))
+    if open_prepared && prepared.is_empty() {
+        return Err(rootcause::report!(
+            "failed to load text index at '{}': single split produced no prepared reader",
+            index_prefix
+        ));
+    }
+    Ok(Arc::new(CachedTextShard {
+        view,
+        prepared,
+        bundles,
+        transient_composed: OnceLock::new(),
+    }))
 }
 
 /// Open (or reuse from the shared cache) every split of a text shard without
@@ -2644,6 +3202,56 @@ mod tests {
         }
     }
 
+    struct NoLeaseProvider;
+
+    impl IndexLeaseProvider for NoLeaseProvider {
+        fn acquire<'a>(
+            &'a self,
+            _index_prefix: &'a str,
+            _commit_id: i64,
+            _generation: u64,
+            _version: u64,
+        ) -> BoxFuture<'a, IoResult<Option<Arc<IndexLease>>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_once_fails_closed_when_configured_provider_has_no_lease() {
+        let lease = LeaseOnce::new(
+            Some(Arc::new(NoLeaseProvider)),
+            "file:///bucket/index/text/language".to_string(),
+            7,
+            1,
+            1,
+        );
+        let error = lease
+            .acquire()
+            .await
+            .expect_err("a vanished resolved commit must not load unleased");
+        let message = format!("{error}");
+        assert!(
+            message.contains("no longer exists"),
+            "unexpected lease error: {message}"
+        );
+        assert!(
+            message.contains("commit 7"),
+            "lease error should identify the resolved commit: {message}"
+        );
+
+        let no_provider = LeaseOnce::new(
+            None,
+            "file:///bucket/index/text/language".to_string(),
+            7,
+            1,
+            1,
+        );
+        assert!(
+            no_provider.acquire().await.unwrap().is_none(),
+            "an unconfigured provider keeps the no-lease legacy path"
+        );
+    }
+
     fn config_with_excluded(raw: &str) -> LakeSoulIOConfig {
         LakeSoulIOConfigBuilder::new()
             .with_option(
@@ -2753,9 +3361,25 @@ mod tests {
         };
         let shard = open_cached_shard(&store, &resolved).await.unwrap();
         assert_eq!(
-            shard.prepared.len(),
+            shard.bundles.len(),
             entries.len(),
-            "every split must be opened exactly once"
+            "every split bundle must be retained exactly once"
+        );
+        assert!(
+            shard.prepared.is_empty(),
+            "multi-split shards must not open per-split prepared readers"
+        );
+        assert_eq!(
+            shard
+                .bundles
+                .iter()
+                .map(|bundle| bundle.num_docs())
+                .collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|entry| entry.num_docs)
+                .collect::<Vec<_>>(),
+            "split bundles must stay in commit split order"
         );
         assert_eq!(
             shard.birth_versions,
@@ -2765,31 +3389,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             "birth versions must stay in commit split order"
         );
+        let all_ids: Vec<u64> = split_docs.iter().flatten().map(|(id, _)| *id).collect();
+        let composed = shard.composed_prepared().unwrap();
+        assert_eq!(
+            composed.prepared.num_segments(),
+            entries.len(),
+            "composed reader must contain every split segment"
+        );
+        assert_eq!(
+            composed.segments_per_bundle,
+            vec![1; entries.len()],
+            "single-segment splits must map one segment per bundle"
+        );
+        assert!(
+            composed.prepared.contains_any_ids(&all_ids).unwrap(),
+            "composed reader must cover every split's documents"
+        );
         assert!(
             shard.memory_bytes()
                 >= shard
-                    .prepared
+                    .bundles
                     .len()
-                    .saturating_mul(PREPARED_READER_BASE_BYTES),
-            "L1 accounting must cover every prepared reader"
+                    .saturating_mul(PREPARED_SEGMENT_READER_BYTES),
+            "view accounting must cover the composed reader estimate"
         );
-        for (index, prepared) in shard.prepared.iter().enumerate() {
-            let own: Vec<u64> = split_docs[index].iter().map(|(id, _)| *id).collect();
-            assert!(
-                prepared.contains_any_ids(&own).unwrap(),
-                "prepared split {index} must own its documents"
-            );
-            for (other, docs) in split_docs.iter().enumerate() {
-                if other == index {
-                    continue;
-                }
-                let foreign: Vec<u64> = docs.iter().map(|(id, _)| *id).collect();
-                assert!(
-                    !prepared.contains_any_ids(&foreign).unwrap(),
-                    "prepared split {index} must not own split {other}'s documents"
-                );
-            }
-        }
     }
     /// A mutation-backed multi-split shard must score with live BM25
     /// statistics even when the caller (native reader / ES gateway) does not
@@ -2868,7 +3491,7 @@ mod tests {
         };
         let query = "apple";
         let shard = open_cached_shard(&store, &resolved).await.unwrap();
-        let terms = shard.prepared[0].query_terms(query, None).unwrap();
+        let terms = shard.query_terms(query, None).unwrap();
         let live = shard.live_stats_for_terms(&terms).unwrap();
         let inclusive = shard.stats_for_terms(&terms).unwrap();
         assert_eq!(live.num_docs, 4, "live corpus hides ids 1 and 2");
@@ -2914,6 +3537,290 @@ mod tests {
                 (default - score).abs() < 1e-6,
                 "id {id}: default score {default} != live BM25 score {score}"
             );
+        }
+
+        // Explicit term/boolean/phrase nodes honor the same live statistics
+        // provider, so a mutation-backed shard no longer scores them against
+        // stale base documents before compaction.  Mutation and excluded-PK
+        // predicates still hide stale documents before top-k truncation.
+        let explicit =
+            search_resolved_shard_with(&store, &resolved, "apple OR banana", 10, None)
+                .await
+                .unwrap();
+        let mut explicit_ids: Vec<u64> = explicit.iter().map(|hit| hit.id).collect();
+        explicit_ids.sort_unstable();
+        assert_eq!(
+            explicit_ids,
+            vec![1, 3, 5],
+            "explicit syntax must hide the stale base ids and the deleted id"
+        );
+        let explicit_terms = shard.query_terms("apple OR banana", None).unwrap();
+        let explicit_live = shard.live_stats_for_terms(&explicit_terms).unwrap();
+        let explicit_live_hits = search_resolved_shard_filtered(
+            &store,
+            &resolved,
+            "apple OR banana",
+            10,
+            None,
+            Some(explicit_live.as_ref()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let explicit_scores = by_id(&explicit);
+        let explicit_live_scores = by_id(&explicit_live_hits);
+        assert_eq!(explicit_scores.len(), explicit_live_scores.len());
+        for (id, score) in &explicit_live_scores {
+            let default = explicit_scores.get(id).copied().unwrap_or(f32::NAN);
+            assert!(
+                (default - score).abs() < 1e-6,
+                "explicit id {id}: default score {default} != live BM25 score {score}"
+            );
+        }
+        let excluded = HashSet::from([3u64]);
+        let explicit_excluded = search_resolved_shard_with_excluded(
+            &store,
+            &resolved,
+            "apple OR banana",
+            10,
+            None,
+            Some(&excluded),
+        )
+        .await
+        .unwrap();
+        let mut excluded_ids: Vec<u64> =
+            explicit_excluded.iter().map(|hit| hit.id).collect();
+        excluded_ids.sort_unstable();
+        assert_eq!(
+            excluded_ids,
+            vec![1, 5],
+            "explicit syntax must also honor the excluded primary keys"
+        );
+        let excluded_live = shard
+            .live_stats_for_terms_excluding(&explicit_terms, &excluded)
+            .unwrap();
+        let explicit_excluded_live = search_resolved_shard_filtered(
+            &store,
+            &resolved,
+            "apple OR banana",
+            10,
+            None,
+            Some(excluded_live.as_ref()),
+            Some(&excluded),
+            None,
+        )
+        .await
+        .unwrap();
+        let excluded_scores = by_id(&explicit_excluded);
+        let excluded_live_scores = by_id(&explicit_excluded_live);
+        assert_eq!(excluded_scores.len(), excluded_live_scores.len());
+        for (id, score) in &excluded_live_scores {
+            let default = excluded_scores.get(id).copied().unwrap_or(f32::NAN);
+            assert!(
+                (default - score).abs() < 1e-6,
+                "explicit excluded id {id}: default score {default} != live BM25 score {score}"
+            );
+        }
+    }
+
+    /// A mutation-backed production open loads the chain once on a cold view,
+    /// reuses the same lease for split loads, and does not read the mutation
+    /// sidecar or acquire a lease again when the view and splits hit L1.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warm_mutation_view_hit_reuses_preloaded_state_without_lease() {
+        use crate::index::mutation::text_mutation_key;
+        use lakesoul_vector::rabitq::mutation::{
+            MutationBatch, delta_filename, write_delta,
+        };
+        use lakesoul_vector::rabitq::segment::IndexStore;
+        use object_store::memory::InMemory;
+
+        let Some(capacity) = cache::capacity_bytes() else {
+            return;
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/mutation-lease/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let split_docs: Vec<Vec<(u64, &str)>> = vec![
+            vec![(1u64, "apple one"), (2, "banana two")],
+            vec![(3u64, "apple three"), (4, "cherry four")],
+        ];
+        let entries = write_shard_splits(&store, &prefix, &split_docs).await;
+        let payload: u64 = entries.iter().map(|entry| entry.file_size).sum();
+        // Leave headroom for the mutation table and conservative composed
+        // reader charge so the test only runs when both cache entries fit.
+        let needed = SHARD_VIEW_BASE_ESTIMATE_BYTES
+            + (entries.len() as u64) * 256
+            + composed_reader_estimate_bytes(entries.len()) as u64
+            + (entries.len() as u64) * SPLIT_ENTRY_FIXED_ESTIMATE_BYTES
+            + payload * 2
+            + 1024 * 1024;
+        if capacity < needed {
+            return;
+        }
+        let mutation_key = delta_filename(1, "mutation-lease");
+        write_delta(
+            &IndexStore::new(store.clone(), prefix.clone()),
+            &mutation_key,
+            &MutationBatch::new(1, None, vec![text_mutation_key(1)]),
+        )
+        .await
+        .unwrap();
+        let mut resolved = resolved_for(&prefix, 521, &entries);
+        resolved.mutation_head = Some(mutation_key);
+        resolved.mutation_records = 1;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn IndexLeaseProvider> = Arc::new(CountingLeaseProvider {
+            calls: Arc::clone(&calls),
+        });
+        let first =
+            open_cached_shard_leased(&store, &resolved, Some(Arc::clone(&provider)))
+                .await
+                .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cold mutation open must acquire one read lease for the sidecar and splits"
+        );
+        let second =
+            open_cached_shard_leased(&store, &resolved, Some(Arc::clone(&provider)))
+                .await
+                .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "warm view/split L1 hits must not read the mutation sidecar or re-lease"
+        );
+        assert!(Arc::ptr_eq(&first.view, &second.view));
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        for entry in &entries {
+            if let Some(path) = l2_cache_path_for(&store, &prefix, entry) {
+                clear_l2_split_path(&path);
+            }
+        }
+    }
+
+    /// A configured provider that cannot lease the exact resolved commit must
+    /// fail the cache load before any unleased read or L1 insertion.
+    ///
+    /// The split (and mutation sidecar) objects are deleted so a loader that
+    /// read storage before acquiring the lease would report a missing object
+    /// instead of the lease error.  A warm L1 hit is covered separately by
+    /// `warm_mutation_view_hit_reuses_preloaded_state_without_lease`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loader_fails_closed_when_resolved_commit_has_no_lease() {
+        use lakesoul_vector::rabitq::mutation::{
+            MutationBatch, delta_filename, write_delta,
+        };
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        // 1) Mutation-free single split: the view loader does not read
+        //    object storage, but the pinned split loader must lease before
+        //    fetching or reopening the split.
+        let prefix = format!(
+            "text_index/lease-fail-closed-plain/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries =
+            write_shard_splits(&store, &prefix, &[vec![(1u64, "apple one")]]).await;
+        let resolved = resolved_for(&prefix, 701, &entries);
+        let split_path = ObjectPath::from(format!("{prefix}/{}", entries[0].filename));
+        store.delete(&split_path).await.unwrap();
+        let provider: Arc<dyn IndexLeaseProvider> = Arc::new(NoLeaseProvider);
+        let error = search_resolved_shard_filtered(
+            &store,
+            &resolved,
+            "apple",
+            10,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&provider)),
+        )
+        .await
+        .expect_err("a configured provider without a lease must fail the split load");
+        let message = format!("{error}");
+        assert!(
+            message.contains("no longer exists") && message.contains("commit 701"),
+            "the lease failure must precede any storage read: {message}"
+        );
+        let namespace = cache::store_namespace(&store);
+        assert!(
+            cache::get_loaded_keyed::<CachedTextSplit>(
+                IndexKind::Text,
+                &prefix,
+                &namespace,
+                &split_l1_subkey(701, &entries[0].split_id),
+                701,
+            )
+            .await
+            .is_none(),
+            "a failed lease must not insert a split entry into L1"
+        );
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        if let Some(path) = l2_cache_path_for(&store, &prefix, &entries[0]) {
+            clear_l2_split_path(&path);
+        }
+
+        // 2) Mutation-backed shard: the view/mutation loader leases before
+        //    reading the sidecar and must not insert an L1 view entry either.
+        let prefix = format!(
+            "text_index/lease-fail-closed-mutation/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries =
+            write_shard_splits(&store, &prefix, &[vec![(1u64, "apple one")]]).await;
+        let mutation_key = delta_filename(1, "lease-fail-closed");
+        write_delta(
+            &IndexStore::new(store.clone(), prefix.clone()),
+            &mutation_key,
+            &MutationBatch::new(1, None, vec![text_mutation_key(1)]),
+        )
+        .await
+        .unwrap();
+        let mut resolved = resolved_for(&prefix, 702, &entries);
+        resolved.mutation_head = Some(mutation_key);
+        resolved.mutation_records = 1;
+        let error = search_resolved_shard_filtered(
+            &store,
+            &resolved,
+            "apple",
+            10,
+            None,
+            None,
+            None,
+            Some(provider),
+        )
+        .await
+        .expect_err("a configured provider without a lease must fail the mutation load");
+        let message = format!("{error}");
+        assert!(
+            message.contains("no longer exists") && message.contains("commit 702"),
+            "the lease failure must precede reading the mutation sidecar: {message}"
+        );
+        assert!(
+            cache::get_loaded_keyed::<CachedTextShardView>(
+                IndexKind::Text,
+                &prefix,
+                &namespace,
+                &view_l1_subkey(702),
+                702,
+            )
+            .await
+            .is_none(),
+            "a failed lease must not insert a shard view into L1"
+        );
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        for entry in &entries {
+            if let Some(path) = l2_cache_path_for(&store, &prefix, entry) {
+                clear_l2_split_path(&path);
+            }
         }
     }
 
@@ -2970,7 +3877,7 @@ mod tests {
         };
         let query = "apple";
         let shard = open_cached_shard(&store, &resolved).await.unwrap();
-        let terms = shard.prepared[0].query_terms(query, None).unwrap();
+        let terms = shard.query_terms(query, None).unwrap();
         let excluded = Arc::new(HashSet::from([1u64]));
         let live_excluding = shard
             .live_stats_for_terms_excluding(&terms, excluded.as_ref())
@@ -3806,10 +4713,11 @@ mod tests {
 
                 // Cold lookup: no cache file yet, so the split comes from L3
                 // and defers its L2 fill.
-                let (prepared, _heap, pending) =
-                    open_split_cached(&store, &prefix, &disk_identity, &entry)
+                let (_bundle, prepared, _heap, pending) =
+                    open_split_cached(&store, &prefix, &disk_identity, &entry, true)
                         .await
                         .unwrap();
+                let prepared = prepared.expect("single split opens a prepared reader");
                 assert!(prepared.contains_any_ids(&[1, 2]).unwrap());
                 let pending = pending.expect("a cacheable split must defer its L2 fill");
                 pending
@@ -3818,10 +4726,11 @@ mod tests {
                     .unwrap();
 
                 // Warm lookup: the valid cache file serves the split directly.
-                let (prepared, _heap, pending) =
-                    open_split_cached(&store, &prefix, &disk_identity, &entry)
+                let (_bundle, prepared, _heap, pending) =
+                    open_split_cached(&store, &prefix, &disk_identity, &entry, true)
                         .await
                         .unwrap();
+                let prepared = prepared.expect("single split opens a prepared reader");
                 assert!(prepared.contains_any_ids(&[1, 2]).unwrap());
                 assert!(pending.is_none(), "a valid L2 hit must not defer a fill");
 
@@ -3971,6 +4880,218 @@ mod tests {
         entries
     }
 
+    /// Build one split larger than the heap-cache threshold so an L2 hit is
+    /// mapped (zero heap payload) rather than read into the heap.
+    async fn write_large_split_docs(
+        store: &Arc<dyn ObjectStore>,
+        prefix: &str,
+    ) -> TextSplitEntry {
+        use lakesoul_text::{
+            DEFAULT_WRITER_MEMORY_BUDGET, TextIndexConfig, TextSplitMode, TextSplitWriter,
+        };
+
+        let config = TextIndexConfig {
+            column_name: "body".to_string(),
+            tokenizer: "default".to_string(),
+            with_positions: true,
+            stored: false,
+        };
+        let mut writer = TextSplitWriter::new(
+            &config,
+            DEFAULT_WRITER_MEMORY_BUDGET,
+            TextSplitMode::Upsert,
+        )
+        .unwrap();
+        for id in 0u64..12000 {
+            let text = format!(
+                "apple unique{id} alpha{id} beta{id} gamma{id} delta{id} \
+                 epsilon{id} zeta{id} eta{id} theta{id} iota{id} kappa{id} \
+                 lambda{id}"
+            );
+            writer.add_document(id, &text).unwrap();
+        }
+        let entry = writer.finish(store, prefix).await.unwrap();
+        assert!(
+            entry.file_size > COMPOSED_HEAP_CACHE_MAX_SPLIT_BYTES,
+            "the large fixture split must exceed the heap-cache threshold ({} bytes)",
+            entry.file_size
+        );
+        entry
+    }
+
+    /// Standard IEEE CRC32, matching `crc32fast` used by the bundle writer.
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Unpack one `LSTX` split payload into its named files, verifying the
+    /// footer checksums through the test-local CRC32 implementation.
+    fn split_bundle_files(payload: &[u8]) -> Vec<(String, Vec<u8>)> {
+        assert!(payload.len() >= 8 + 4, "test bundle payload too small");
+        assert_eq!(&payload[..4], b"LSTX", "unexpected test bundle magic");
+        let version = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+        assert_eq!(version, 1, "unexpected test bundle version");
+        let footer_len_offset = payload.len() - 4;
+        let footer_len =
+            u32::from_le_bytes(payload[footer_len_offset..].try_into().unwrap()) as usize;
+        assert!(footer_len > 0 && footer_len <= footer_len_offset);
+        let footer_start = footer_len_offset - footer_len;
+        let footer: serde_json::Value =
+            serde_json::from_slice(&payload[footer_start..footer_len_offset]).unwrap();
+        assert_eq!(footer["format_version"].as_u64(), Some(1));
+        let files = footer["files"].as_array().expect("test bundle files array");
+        let mut unpacked = Vec::with_capacity(files.len());
+        for file in files {
+            let name = file["name"]
+                .as_str()
+                .expect("test bundle file name")
+                .to_string();
+            let offset = file["offset"].as_u64().expect("test bundle offset") as usize;
+            let len = file["len"].as_u64().expect("test bundle length") as usize;
+            let crc = file["crc32"].as_u64().expect("test bundle crc32") as u32;
+            let data = payload[offset..offset + len].to_vec();
+            assert_eq!(
+                crc32_ieee(&data),
+                crc,
+                "test CRC32 must match the writer's crc32fast value for '{name}'"
+            );
+            unpacked.push((name, data));
+        }
+        unpacked
+    }
+
+    /// Combine several single-segment splits into one multi-segment split
+    /// bundle.  Building the bundle container directly keeps the fixture small
+    /// and fast; forcing `TextSplitWriter` to flush two segments needs more
+    /// than its 15 MiB minimum writer budget.
+    async fn write_multi_segment_split(
+        store: &Arc<dyn ObjectStore>,
+        prefix: &str,
+        parts: &[Vec<(u64, &str)>],
+    ) -> (TextSplitEntry, usize) {
+        assert!(
+            parts.len() >= 2,
+            "a multi-segment split needs at least two source segments"
+        );
+        let mut part_files = Vec::with_capacity(parts.len());
+        let mut part_metas = Vec::with_capacity(parts.len());
+        let mut total_docs = 0u64;
+        for docs in parts {
+            let part = write_split_docs(store, prefix, docs).await;
+            total_docs += part.num_docs;
+            let payload = store
+                .get(&ObjectPath::from(format!("{prefix}/{}", part.filename)))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let files = split_bundle_files(&payload);
+            let meta_bytes = files
+                .iter()
+                .find(|(name, _)| name == "meta.json")
+                .map(|(_, bytes)| bytes.clone())
+                .expect("source split bundle must contain meta.json");
+            let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+            let segments = meta["segments"]
+                .as_array()
+                .expect("source split meta segments array");
+            assert_eq!(
+                segments.len(),
+                1,
+                "write_split_docs must produce one segment per source part"
+            );
+            part_metas.push(meta);
+            part_files.push(files);
+        }
+
+        let mut combined_meta = part_metas[0].clone();
+        let mut combined_segments = Vec::new();
+        let mut opstamp = 0u64;
+        for meta in &part_metas {
+            assert_eq!(
+                meta["schema"], part_metas[0]["schema"],
+                "multi-segment parts must share a schema"
+            );
+            assert_eq!(
+                meta["index_settings"], part_metas[0]["index_settings"],
+                "multi-segment parts must share index settings"
+            );
+            combined_segments
+                .extend(meta["segments"].as_array().unwrap().iter().cloned());
+            opstamp = opstamp.max(meta["opstamp"].as_u64().unwrap_or(0));
+        }
+        combined_meta["segments"] = serde_json::Value::Array(combined_segments);
+        combined_meta["opstamp"] = serde_json::Value::from(opstamp);
+        combined_meta
+            .as_object_mut()
+            .expect("split meta object")
+            .remove("payload");
+        let combined_meta_bytes = serde_json::to_vec(&combined_meta).unwrap();
+
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for part in part_files {
+            for (name, bytes) in part {
+                if name == "meta.json" {
+                    continue;
+                }
+                assert!(
+                    seen.insert(name.clone()),
+                    "source segment file '{name}' collides across multi-segment parts"
+                );
+                files.push((name, bytes));
+            }
+        }
+        files.push(("meta.json".to_string(), combined_meta_bytes));
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"LSTX");
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        let mut footer_files = Vec::with_capacity(files.len());
+        for (name, bytes) in &files {
+            let offset = payload.len() as u64;
+            payload.extend_from_slice(bytes);
+            footer_files.push(serde_json::json!({
+                "name": name,
+                "offset": offset,
+                "len": bytes.len() as u64,
+                "crc32": crc32_ieee(bytes),
+            }));
+        }
+        let footer = serde_json::json!({
+            "format_version": 1u32,
+            "num_docs": total_docs,
+            "files": footer_files,
+        });
+        let footer_bytes = serde_json::to_vec(&footer).unwrap();
+        payload.extend_from_slice(&footer_bytes);
+        payload.extend_from_slice(&(footer_bytes.len() as u32).to_le_bytes());
+
+        let split_id = uuid::Uuid::new_v4().simple().to_string();
+        let filename = format!("{split_id}.split");
+        let object_path = ObjectPath::from(format!("{prefix}/{filename}"));
+        let file_size = payload.len() as u64;
+        store.put(&object_path, payload.into()).await.unwrap();
+        let entry = TextSplitEntry {
+            split_id,
+            filename,
+            num_docs: total_docs,
+            file_size,
+            ..TextSplitEntry::default()
+        };
+        (entry, parts.len())
+    }
+
     fn resolved_for(
         prefix: &str,
         commit_id: i64,
@@ -4017,6 +5138,7 @@ mod tests {
             l1,
             l2,
             mode,
+            composed_cache: mode == TextShardPlacementMode::Full,
             covered_bytes,
             total_bytes,
         }
@@ -4142,6 +5264,22 @@ mod tests {
             assert!(
                 (expected_score - actual_score).abs() < 1e-6,
                 "score differs for id {}: {expected_score} vs {actual_score}",
+                expected.id
+            );
+        }
+    }
+
+    /// Like [`assert_same_hits`], but requires bit-identical scores.
+    fn assert_same_hits_exact(expected: &[Candidate], actual: &[Candidate]) {
+        assert_eq!(expected.len(), actual.len(), "hit count differs");
+        for (expected, actual) in expected.iter().zip(actual) {
+            assert_eq!(expected.id, actual.id, "hit order differs");
+            let expected_score = expected.score.expect("expected score");
+            let actual_score = actual.score.expect("actual score");
+            assert_eq!(
+                expected_score.to_bits(),
+                actual_score.to_bits(),
+                "score bits differ for id {}: {expected_score} vs {actual_score}",
                 expected.id
             );
         }
@@ -4454,9 +5592,9 @@ mod tests {
                 );
                 assert!(
                     rendered.contains(
-                        "lakesoul_index_cache_misses_by_kind_total{kind=\"text\"} 3"
+                        "lakesoul_index_cache_misses_by_kind_total{kind=\"text\"} 5"
                     ),
-                    "expected view, pinned and S reload misses in:\n{rendered}"
+                    "expected view, pinned, S transient and S reload misses in:\n{rendered}"
                 );
                 assert!(
                     rendered.contains("lakesoul_text_split_cache_hits_total 1"),
@@ -4466,6 +5604,164 @@ mod tests {
                     rendered.contains("lakesoul_text_split_cache_misses_total 2"),
                     "expected two L2 misses before the S split is filled in:\n{rendered}"
                 );
+                cache::invalidate(IndexKind::Text, &prefix).await;
+                for path in &paths {
+                    clear_l2_split_path(path);
+                }
+            });
+        });
+    }
+
+    /// A partial placement (`P` = split 0, `S` = split 1, `U` = split 2) must
+    /// serve the S split from its keyed L1 entry even after the shared L2 LRU
+    /// evicts its cache file.  The fourth query must not perform another L2
+    /// lookup or re-read the S split from L3.
+    #[test]
+    fn s_split_reuses_live_l1_entry_after_l2_eviction() {
+        use object_store::memory::InMemory;
+
+        if !index_disk::global().enabled() {
+            return;
+        }
+        let recorder =
+            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let prefix = format!(
+                    "text_index/placement-s-l1-hit/body/b1/{}",
+                    uuid::Uuid::new_v4().simple()
+                );
+                let split_docs = vec![
+                    vec![(1u64, "apple one"), (2, "banana two")],
+                    vec![(3u64, "apple three"), (4, "cherry four")],
+                    vec![(5u64, "apple five"), (6, "date six")],
+                ];
+                let entries = write_shard_splits(&store, &prefix, &split_docs).await;
+                if !l1_capacity_holds(&entries) {
+                    return;
+                }
+                let resolved = resolved_for(&prefix, 31, &entries);
+                let placement = test_placement(&entries, &[0], &[1]);
+                assert_eq!(placement.mode, TextShardPlacementMode::Partial);
+                let paths: Vec<PathBuf> = entries
+                    .iter()
+                    .map(|entry| {
+                        l2_cache_path_for(&store, &prefix, entry).expect("L2 cache path")
+                    })
+                    .collect();
+                for path in &paths {
+                    clear_l2_split_path(path);
+                }
+                let calls = Arc::new(AtomicUsize::new(0));
+                let provider: Arc<dyn IndexLeaseProvider> =
+                    Arc::new(CountingLeaseProvider {
+                        calls: Arc::clone(&calls),
+                    });
+
+                let first = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    Some(Arc::clone(&provider)),
+                )
+                .await
+                .unwrap();
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(first.len(), 3);
+                assert!(
+                    l1_split_entry(&store, &prefix, 31, &entries[1].split_id)
+                        .await
+                        .is_none(),
+                    "the first S access serves a transient L3 entry"
+                );
+
+                let second = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    Some(Arc::clone(&provider)),
+                )
+                .await
+                .unwrap();
+                assert_same_hits(&first, &second);
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert!(
+                    wait_for_l2_entry(&paths[1], Duration::from_secs(10)).await,
+                    "the second S access must fill its L2 file"
+                );
+
+                let third = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    Some(Arc::clone(&provider)),
+                )
+                .await
+                .unwrap();
+                assert_same_hits(&first, &third);
+                assert_eq!(calls.load(Ordering::SeqCst), 3);
+                assert!(
+                    l1_split_entry(&store, &prefix, 31, &entries[1].split_id)
+                        .await
+                        .is_some(),
+                    "the third S access must reopen the L2 file into L1"
+                );
+
+                // Simulate the shared L2 LRU evicting the S cache file while
+                // its keyed L1 entry is still live.
+                clear_l2_split_path(&paths[1]);
+                assert!(!paths[1].exists());
+
+                let fourth = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    Some(Arc::clone(&provider)),
+                )
+                .await
+                .unwrap();
+                assert_same_hits(&first, &fourth);
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    4,
+                    "the U split still leases once, but S must not add a load"
+                );
+                assert!(
+                    l1_split_entry(&store, &prefix, 31, &entries[1].split_id)
+                        .await
+                        .is_some(),
+                    "the live S L1 entry must not be dropped when its L2 file is gone"
+                );
+
+                let rendered = handle.render();
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_hits_total 1"),
+                    "expected exactly one S L2 hit in:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_misses_total 2"),
+                    "the L1-hit query must not add an L2 miss for the evicted S \
+                     file (without the keyed lookup it would be 3) in:\n{rendered}"
+                );
+
                 cache::invalidate(IndexKind::Text, &prefix).await;
                 for path in &paths {
                     clear_l2_split_path(path);
@@ -4924,9 +6220,9 @@ mod tests {
                 );
                 assert!(
                     rendered.contains(
-                        "lakesoul_index_cache_misses_by_kind_total{kind=\"text\"} 4"
+                        "lakesoul_index_cache_misses_by_kind_total{kind=\"text\"} 5"
                     ),
-                    "expected view, pinned, corrupt S fallback and S reopen misses in:\n{rendered}"
+                    "expected view, pinned, S transient fallback and S reopen misses in:\n{rendered}"
                 );
                 assert!(
                     rendered.contains("lakesoul_text_split_cache_hits_total 1"),
@@ -5234,7 +6530,7 @@ mod tests {
 
         // No budget can hold the shard: bypass with no placement.
         for (l1, l2) in [(None, 0u64), (Some(0), 0), (Some(100), 0)] {
-            let plan = plan_shard_placement(&three, prefix, identity, l1, l2);
+            let plan = plan_shard_placement(&three, prefix, identity, l1, l2, 0);
             assert_eq!(plan.mode, TextShardPlacementMode::Bypass);
             assert!(plan.l1.is_empty() && plan.l2.is_empty());
             assert_eq!(plan.total_bytes, total);
@@ -5249,13 +6545,14 @@ mod tests {
             .collect();
         let four_view = SHARD_VIEW_BASE_ESTIMATE_BYTES + (four.len() as u64) * 256;
         let l1_capacity = four_view + SPLIT_ENTRY_FIXED_ESTIMATE_BYTES + 4000;
-        let plan = plan_shard_placement(&four, prefix, identity, Some(l1_capacity), 0);
+        let plan = plan_shard_placement(&four, prefix, identity, Some(l1_capacity), 0, 0);
         assert_eq!(plan.mode, TextShardPlacementMode::Partial);
         assert_eq!(plan.l1, vec![3]);
         assert!(plan.l2.is_empty());
         assert_eq!(plan.uncached(four.len()), vec![0, 1, 2]);
         assert_eq!(plan.covered_bytes, 4000);
-        let again = plan_shard_placement(&four, prefix, identity, Some(l1_capacity), 0);
+        let again =
+            plan_shard_placement(&four, prefix, identity, Some(l1_capacity), 0, 0);
         assert_eq!(plan, again, "placement must be deterministic");
 
         // One covered split out of ten is below the minimum coverage: bypass.
@@ -5263,7 +6560,7 @@ mod tests {
             (0..10).map(|index| synthetic_split(index, 1000)).collect();
         let ten_view = SHARD_VIEW_BASE_ESTIMATE_BYTES + (ten.len() as u64) * 256;
         let tiny_l1 = ten_view + SPLIT_ENTRY_FIXED_ESTIMATE_BYTES + 1000;
-        let plan = plan_shard_placement(&ten, prefix, identity, Some(tiny_l1), 0);
+        let plan = plan_shard_placement(&ten, prefix, identity, Some(tiny_l1), 0, 0);
         assert_eq!(plan.mode, TextShardPlacementMode::Bypass);
         assert!(plan.l1.is_empty() && plan.l2.is_empty());
 
@@ -5281,7 +6578,7 @@ mod tests {
                 SplitBundle::cache_file_len(&key, entry.file_size)
             })
             .sum();
-        let plan = plan_shard_placement(&three, prefix, identity, None, l2_total);
+        let plan = plan_shard_placement(&three, prefix, identity, None, l2_total, 0);
         assert_eq!(plan.mode, TextShardPlacementMode::Full);
         assert_eq!(plan.l2, vec![0, 1, 2]);
         assert!(plan.l1.is_empty());
@@ -5294,8 +6591,14 @@ mod tests {
             + SPLIT_ENTRY_FIXED_ESTIMATE_BYTES
             + (three[1].file_size + SPLIT_ENTRY_FIXED_ESTIMATE_BYTES)
             + (three[0].file_size + SPLIT_ENTRY_FIXED_ESTIMATE_BYTES);
-        let plan =
-            plan_shard_placement(&three, prefix, identity, Some(l1_hybrid), l2_largest);
+        let plan = plan_shard_placement(
+            &three,
+            prefix,
+            identity,
+            Some(l1_hybrid),
+            l2_largest,
+            0,
+        );
         assert_eq!(plan.mode, TextShardPlacementMode::Full);
         assert_eq!(plan.l2, vec![2]);
         assert_eq!(plan.l1, vec![0, 1]);
@@ -5303,8 +6606,14 @@ mod tests {
             plan.l1.iter().all(|index| !plan.l2.contains(index)),
             "P and S must be disjoint"
         );
-        let again =
-            plan_shard_placement(&three, prefix, identity, Some(l1_hybrid), l2_largest);
+        let again = plan_shard_placement(
+            &three,
+            prefix,
+            identity,
+            Some(l1_hybrid),
+            l2_largest,
+            0,
+        );
         assert_eq!(plan, again, "hybrid placement must be deterministic");
     }
 
@@ -5851,5 +7160,2087 @@ mod tests {
                 clear_l2_split_path(&path);
             }
         }
+    }
+
+    /// Read-time composition must score explicit syntax against the whole
+    /// shard corpus.  Phrase-prefix queries are the critical case because
+    /// Tantivy's `PhrasePrefixQuery` does not honor an external statistics
+    /// provider; a composed searcher makes its local statistics shard-wide.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn composed_multi_split_search_matches_single_corpus_for_explicit_queries() {
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let split_docs: Vec<Vec<(u64, &str)>> = vec![
+            vec![(1, "alpha beta gamma"), (2, "alpha alpha beta")],
+            vec![(3, "beta gamma gamma"), (4, "gamma gamma alpha")],
+            vec![(5, "alpha beta gamma gamma"), (6, "beta beta")],
+        ];
+        let all_docs: Vec<(u64, &str)> = split_docs.iter().flatten().copied().collect();
+
+        let single_prefix = format!(
+            "text_index/composed-single/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let single_entry = write_split_docs(&store, &single_prefix, &all_docs).await;
+        let single_resolved =
+            resolved_for(&single_prefix, 501, std::slice::from_ref(&single_entry));
+        let single = open_cached_shard(&store, &single_resolved).await.unwrap();
+
+        let multi_prefix = format!(
+            "text_index/composed-multi/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries = write_shard_splits(&store, &multi_prefix, &split_docs).await;
+        let multi_resolved = resolved_for(&multi_prefix, 502, &entries);
+        let multi = open_cached_shard(&store, &multi_resolved).await.unwrap();
+        assert_eq!(multi.bundles.len(), entries.len());
+        assert!(multi.prepared.is_empty());
+        assert_eq!(multi.bundles.len(), entries.len());
+
+        for query in [
+            "alpha beta gamma",
+            "\"alpha beta gamma\"",
+            "\"alpha beta gam\"*",
+            "alpha AND beta",
+            "alpha OR gamma",
+            "alpha^2 beta",
+        ] {
+            let expected = merge_hits(
+                single.prepared[0]
+                    .search_with(query, 10, None)
+                    .unwrap_or_else(|error| {
+                        panic!("single corpus query {query}: {error}")
+                    }),
+                10,
+            );
+            let actual = merge_hits(
+                search_composed_shard(
+                    &multi_resolved,
+                    Arc::clone(&multi),
+                    query.to_string(),
+                    10,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("composed query {query}: {error}")),
+                10,
+            );
+            assert_eq!(
+                actual.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                expected.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                "composed top-k differs for {query}"
+            );
+            for (expected_hit, actual_hit) in expected.iter().zip(&actual) {
+                assert!(
+                    (expected_hit.score - actual_hit.score).abs() < 1e-4,
+                    "composed score for id {} differs on {query}: {} vs {}",
+                    expected_hit.id,
+                    expected_hit.score,
+                    actual_hit.score
+                );
+            }
+            // Exercise the production entry point as well: reverting the
+            // multi-split dispatch to per-split searches would still leave the
+            // direct helper above passing.
+            let production = search_resolved_shard_filtered(
+                &store,
+                &multi_resolved,
+                query,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("production dispatch query {query}: {error}"));
+            assert_eq!(
+                production
+                    .iter()
+                    .map(|candidate| candidate.id)
+                    .collect::<Vec<_>>(),
+                expected.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                "production explicit dispatch differs for {query}"
+            );
+            for (expected_hit, candidate) in expected.iter().zip(&production) {
+                let score = candidate.score.unwrap_or_else(|| {
+                    panic!("production hit {} has no score", candidate.id)
+                });
+                assert!(
+                    (expected_hit.score - score).abs() < 1e-4,
+                    "production score for id {} differs on {query}: {} vs {}",
+                    expected_hit.id,
+                    expected_hit.score,
+                    score
+                );
+            }
+        }
+
+        // The segment-aware collector must still filter before top-k when the
+        // caller excludes primary keys (the pending-tail prefix path).
+        let excluded: Arc<HashSet<u64>> = Arc::new(HashSet::from([1]));
+        let filtered = merge_hits(
+            search_composed_shard(
+                &multi_resolved,
+                Arc::clone(&multi),
+                "alpha beta gamma".to_string(),
+                10,
+                None,
+                None,
+                Some(excluded),
+            )
+            .await
+            .unwrap(),
+            10,
+        );
+        assert!(
+            filtered.iter().all(|hit| hit.id != 1),
+            "excluded primary key leaked into composed hits: {filtered:?}"
+        );
+
+        cache::invalidate(IndexKind::Text, &single_prefix).await;
+        cache::invalidate(IndexKind::Text, &multi_prefix).await;
+    }
+
+    /// A shard with many segments must compose into one logical index without
+    /// losing candidates or changing BM25 scores, including when the composed
+    /// reader is transient (cache bypass / cold placement).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_split_composition_matches_single_index() {
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let split_count = 16usize;
+        let owned: Vec<Vec<(u64, String)>> = (0..split_count)
+            .map(|index| {
+                let fill = "fill ".repeat(index);
+                vec![
+                    (index as u64 * 10 + 1, format!("apple one {fill}")),
+                    (index as u64 * 10 + 2, format!("banana two {fill}")),
+                ]
+            })
+            .collect();
+        let split_docs: Vec<Vec<(u64, &str)>> = owned
+            .iter()
+            .map(|docs| docs.iter().map(|(id, text)| (*id, text.as_str())).collect())
+            .collect();
+        let all_docs: Vec<(u64, &str)> = owned
+            .iter()
+            .flat_map(|docs| {
+                docs.iter()
+                    .map(|(id, text)| (*id, text.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let single_prefix = format!(
+            "text_index/many-single/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let single_entry = write_split_docs(&store, &single_prefix, &all_docs).await;
+        let single_resolved =
+            resolved_for(&single_prefix, 511, std::slice::from_ref(&single_entry));
+        let single = open_cached_shard(&store, &single_resolved).await.unwrap();
+
+        let multi_prefix = format!(
+            "text_index/many-multi/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries = write_shard_splits(&store, &multi_prefix, &split_docs).await;
+        assert_eq!(entries.len(), split_count);
+        let multi_resolved = resolved_for(&multi_prefix, 512, &entries);
+        let multi = open_cached_shard(&store, &multi_resolved).await.unwrap();
+        assert_eq!(multi.bundles.len(), split_count);
+        assert!(multi.prepared.is_empty());
+
+        for query in ["apple", "apple AND one", "\"apple one\""] {
+            let expected = merge_hits(
+                single.prepared[0]
+                    .search_with(query, split_count * 4, None)
+                    .unwrap_or_else(|error| panic!("single query {query}: {error}")),
+                split_count * 4,
+            );
+            let actual = merge_hits(
+                search_composed_shard(
+                    &multi_resolved,
+                    Arc::clone(&multi),
+                    query.to_string(),
+                    split_count * 4,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("composed query {query}: {error}")),
+                split_count * 4,
+            );
+            assert_eq!(
+                actual.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                expected.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+                "many-split top-k differs for {query}"
+            );
+            for (expected_hit, actual_hit) in expected.iter().zip(&actual) {
+                assert!(
+                    (expected_hit.score - actual_hit.score).abs() < 1e-4,
+                    "many-split score for id {} differs on {query}: {} vs {}",
+                    expected_hit.id,
+                    expected_hit.score,
+                    actual_hit.score
+                );
+            }
+        }
+
+        cache::invalidate(IndexKind::Text, &single_prefix).await;
+        cache::invalidate(IndexKind::Text, &multi_prefix).await;
+    }
+
+    /// Concurrent first queries on a Full placement must serialize composed
+    /// reader construction, return the same hits as a direct scan, and leave
+    /// one shared composed reader on the cached view.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cold_full_cache_shares_composed_reader() {
+        use futures::future::try_join_all;
+        use object_store::memory::InMemory;
+
+        let Some(capacity) = cache::capacity_bytes() else {
+            return;
+        };
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let docs: Vec<Vec<(u64, &str)>> = vec![
+            vec![(1u64, "apple one"), (2, "banana two")],
+            vec![(3u64, "apple three"), (4, "cherry four")],
+            vec![(5u64, "apple five"), (6, "banana six")],
+            vec![(7u64, "apple seven"), (8, "cherry eight")],
+        ];
+        let prefix = format!(
+            "text_index/concurrent-composed/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries = write_shard_splits(&store, &prefix, &docs).await;
+        let payload: u64 = entries.iter().map(|entry| entry.file_size).sum();
+        let needed = SHARD_VIEW_BASE_ESTIMATE_BYTES
+            + (entries.len() as u64) * 256
+            + composed_reader_estimate_bytes(entries.len()) as u64
+            + (entries.len() as u64) * SPLIT_ENTRY_FIXED_ESTIMATE_BYTES
+            + payload * 2;
+        if capacity < needed {
+            return;
+        }
+
+        let resolved = resolved_for(&prefix, 303, &entries);
+        let baseline = search_placed(
+            &store,
+            &resolved,
+            entries.clone(),
+            test_placement(&entries, &[], &[]),
+            "apple",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        for entry in &entries {
+            if let Some(path) = l2_cache_path_for(&store, &prefix, entry) {
+                clear_l2_split_path(&path);
+            }
+        }
+
+        let placement = test_placement(&entries, &[0, 1, 2, 3], &[]);
+        assert!(placement.composed_cache);
+        let wave = || {
+            (0..8usize).map(|_| {
+                let store = Arc::clone(&store);
+                let entries = entries.clone();
+                let placement = placement.clone();
+                let resolved = resolved.clone();
+                async move {
+                    search_placed(
+                        &store, &resolved, entries, placement, "apple", 10, None,
+                    )
+                    .await
+                }
+            })
+        };
+        let hits = tokio::time::timeout(Duration::from_secs(30), try_join_all(wave()))
+            .await
+            .expect("concurrent cold composed searches must not deadlock")
+            .unwrap();
+        for actual in &hits {
+            assert_same_hits(&baseline, actual);
+        }
+
+        let view = l1_view_entry(&store, &prefix, 303)
+            .await
+            .expect("the Full view must be cached");
+        assert!(view.composed_cache);
+        assert!(
+            view.composed.read().unwrap().is_some(),
+            "concurrent cold queries must leave one cached composed reader"
+        );
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        for entry in &entries {
+            if let Some(path) = l2_cache_path_for(&store, &prefix, entry) {
+                clear_l2_split_path(&path);
+            }
+        }
+    }
+
+    /// `CachedTextShard::contains_any_ids` must cover every split of a
+    /// multi-split shard now that those shards have no per-split prepared
+    /// readers.  The builder's clean-chain proof relies on this membership
+    /// check to notice overlapping delta primary keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shard_membership_spans_all_splits() {
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/membership/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let split_docs = vec![
+            vec![(1u64, "apple one"), (2, "banana two")],
+            vec![(3u64, "apple three"), (4, "cherry four")],
+            vec![(5u64, "apple five"), (6, "date six")],
+        ];
+        let entries = write_shard_splits(&store, &prefix, &split_docs).await;
+        let resolved = resolved_for(&prefix, 601, &entries);
+
+        let shard = open_cached_shard(&store, &resolved).await.unwrap();
+        assert!(
+            shard.prepared.is_empty(),
+            "multi-split shards have no per-split prepared readers"
+        );
+        assert_eq!(shard.bundles.len(), entries.len());
+        assert!(
+            !shard.contains_any_ids(&[]).unwrap(),
+            "empty membership query must be false"
+        );
+        for id in [1u64, 3, 6] {
+            assert!(
+                shard.contains_any_ids(&[id]).unwrap(),
+                "multi-split shard must find id {id}"
+            );
+        }
+        assert!(
+            shard.contains_any_ids(&[2, 5]).unwrap(),
+            "membership must scan every split"
+        );
+        assert!(
+            !shard.contains_any_ids(&[7, 99, u64::MAX]).unwrap(),
+            "absent ids must not match"
+        );
+        let all_ids = [1u64, 2, 3, 4, 5, 6];
+        let direct = shard
+            .composed_prepared()
+            .unwrap()
+            .prepared
+            .contains_any_ids(&all_ids)
+            .unwrap();
+        assert_eq!(shard.contains_any_ids(&all_ids).unwrap(), direct);
+
+        // The public wrapper preserves empty-id, single-split and error
+        // behavior while using the shard-level membership method.
+        assert!(
+            !shard_contains_any_ids(&store, &resolved, &[])
+                .await
+                .unwrap()
+        );
+        assert!(
+            shard_contains_any_ids(&store, &resolved, &[4])
+                .await
+                .unwrap()
+        );
+        assert!(
+            !shard_contains_any_ids(&store, &resolved, &[7, 8])
+                .await
+                .unwrap()
+        );
+
+        let single_prefix = format!(
+            "text_index/membership-single/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let single_entry =
+            write_split_docs(&store, &single_prefix, &[(11u64, "single apple")]).await;
+        let single_resolved =
+            resolved_for(&single_prefix, 602, std::slice::from_ref(&single_entry));
+        let single = open_cached_shard(&store, &single_resolved).await.unwrap();
+        assert_eq!(single.prepared.len(), 1);
+        assert!(single.contains_any_ids(&[11]).unwrap());
+        assert!(!single.contains_any_ids(&[12]).unwrap());
+        assert!(!single.contains_any_ids(&[]).unwrap());
+        assert!(
+            !shard_contains_any_ids(&store, &single_resolved, &[12])
+                .await
+                .unwrap()
+        );
+
+        // An empty shard contains nothing; the wrapper keeps returning the
+        // text-index kind error for a non-text resolved index.
+        let empty_prefix = format!(
+            "text_index/membership-empty/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let empty_resolved = resolved_for(&empty_prefix, 603, &[]);
+        let empty_shard = open_cached_shard(&store, &empty_resolved).await.unwrap();
+        assert!(empty_shard.bundles.is_empty());
+        assert!(!empty_shard.contains_any_ids(&[1]).unwrap());
+        assert!(
+            !shard_contains_any_ids(&store, &empty_resolved, &[1])
+                .await
+                .unwrap()
+        );
+        let mut vector_resolved = resolved_for(&prefix, 604, &entries);
+        vector_resolved.kind = IndexKind::Vector;
+        let error = shard_contains_any_ids(&store, &vector_resolved, &[1])
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error}").contains("not a text index"),
+            "unexpected non-text error: {error}"
+        );
+
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        cache::invalidate(IndexKind::Text, &single_prefix).await;
+        cache::invalidate(IndexKind::Text, &empty_prefix).await;
+        for entry in &entries {
+            if let Some(path) = l2_cache_path_for(&store, &prefix, entry) {
+                clear_l2_split_path(&path);
+            }
+        }
+    }
+
+    /// A multi-segment split contributes several segment ordinals that all
+    /// belong to the same split birth version.  Mutation visibility and
+    /// excluded-PK filtering must map each ordinal back to the owning split.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_segment_split_maps_birth_versions_for_mutation_and_exclusion() {
+        use crate::index::mutation::text_mutation_key;
+        use lakesoul_vector::rabitq::mutation::{
+            MutationBatch, delta_filename, write_delta,
+        };
+        use lakesoul_vector::rabitq::segment::IndexStore;
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/multi-segment-mutation/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        // Base split: ids 1, 2 and 6 are superseded by revision 2.
+        let mut base = write_split_docs(
+            &store,
+            &prefix,
+            &[
+                (1u64, "apple base one"),
+                (2u64, "apple base two"),
+                (3u64, "banana base three"),
+                (6u64, "apple base six"),
+            ],
+        )
+        .await;
+        base.birth_version = 0;
+
+        // Delta split: two segments in one bundle.  Segment ordinal 1 carries
+        // the updated id 1 and ordinal 2 carries the updated id 6; both must
+        // resolve to birth version 2 rather than a defaulted 0.
+        let (mut delta, segments) = write_multi_segment_split(
+            &store,
+            &prefix,
+            &[
+                vec![
+                    (1u64, "apple delta one"),
+                    (4u64, "apple delta four"),
+                    (5u64, "cherry delta five"),
+                ],
+                vec![(6u64, "apple delta six"), (7u64, "banana delta seven")],
+            ],
+        )
+        .await;
+        assert_eq!(segments, 2);
+        delta.birth_version = 2;
+        delta.cdc_delta = true;
+        let entries = vec![base, delta];
+        let mutation_key = delta_filename(
+            1,
+            &format!("multi-segment-{}", uuid::Uuid::new_v4().simple()),
+        );
+        let keys = vec![
+            text_mutation_key(1),
+            text_mutation_key(2),
+            text_mutation_key(6),
+        ];
+        write_delta(
+            &IndexStore::new(store.clone(), prefix.clone()),
+            &mutation_key,
+            &MutationBatch::new(2, None, keys),
+        )
+        .await
+        .unwrap();
+        let resolved = ResolvedIndex {
+            kind: IndexKind::Text,
+            index_prefix: prefix.clone(),
+            commit_id: 2,
+            generation: 1,
+            version: 2,
+            header: Vec::new(),
+            segments: serde_json::to_value(&entries).unwrap(),
+            mutation_head: Some(mutation_key),
+            mutation_records: 1,
+        };
+
+        let placement = test_placement(&entries, &[], &[]);
+        assert!(placement.is_bypass());
+        let shard = open_cached_shard_placed(
+            &store,
+            &resolved,
+            None,
+            true,
+            entries.clone(),
+            placement,
+        )
+        .await
+        .unwrap();
+        let composed = shard.composed_prepared().unwrap();
+        assert_eq!(
+            composed.segments_per_bundle,
+            vec![1, 2],
+            "the delta split must contribute two ordered segments"
+        );
+        assert_eq!(composed.prepared.num_segments(), 3);
+        assert!(shard.prepared.is_empty());
+
+        let terms = shard.query_terms("apple", None).unwrap();
+        let live = shard.live_stats_for_terms(&terms).unwrap();
+        let inclusive = shard.stats_for_terms(&terms).unwrap();
+        assert_eq!(live.num_docs, 6, "three superseded base docs are hidden");
+        assert_eq!(inclusive.num_docs, 9, "the physical corpus keeps all rows");
+
+        let hits = search_opened_shard(
+            &resolved,
+            Arc::clone(&shard),
+            "apple",
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ids: Vec<u64> = hits.iter().map(|hit| hit.id).collect();
+        assert!(
+            ids.contains(&1),
+            "delta segment 0's updated id 1 must stay visible: {ids:?}"
+        );
+        assert!(
+            ids.contains(&4),
+            "delta segment 0's id 4 must stay visible: {ids:?}"
+        );
+        assert!(
+            ids.contains(&6),
+            "delta segment 1's updated id 6 must stay visible: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&2),
+            "superseded base id 2 must be hidden: {ids:?}"
+        );
+
+        // Single-corpus baseline built from the live rows.
+        let live_prefix = format!(
+            "text_index/multi-segment-live/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let live_entries = write_shard_splits(
+            &store,
+            &live_prefix,
+            &[vec![
+                (1u64, "apple delta one"),
+                (3u64, "banana base three"),
+                (4u64, "apple delta four"),
+                (5u64, "cherry delta five"),
+                (6u64, "apple delta six"),
+                (7u64, "banana delta seven"),
+            ]],
+        )
+        .await;
+        let live_resolved = resolved_for(&live_prefix, 701, &live_entries);
+        let baseline = search_placed(
+            &store,
+            &live_resolved,
+            live_entries.clone(),
+            test_placement(&live_entries, &[], &[]),
+            "apple",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_same_hits(&baseline, &hits);
+
+        // Exclude keys from the base split (3) and from both delta segments
+        // (4 in segment 0, 6 in segment 1).  The statistics and the candidate
+        // collector must both drop them.
+        let excluded: HashSet<u64> = HashSet::from([3, 4, 6]);
+        let excluded_hits = search_resolved_shard_with_excluded(
+            &store,
+            &resolved,
+            "apple",
+            10,
+            None,
+            Some(&excluded),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            excluded_hits.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+            vec![1],
+            "only the delta id 1 survives the excluded set"
+        );
+
+        let excluded_prefix = format!(
+            "text_index/multi-segment-excluded/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let excluded_entries = write_shard_splits(
+            &store,
+            &excluded_prefix,
+            &[vec![
+                (1u64, "apple delta one"),
+                (5u64, "cherry delta five"),
+                (7u64, "banana delta seven"),
+            ]],
+        )
+        .await;
+        let excluded_resolved = resolved_for(&excluded_prefix, 702, &excluded_entries);
+        let excluded_baseline = search_placed(
+            &store,
+            &excluded_resolved,
+            excluded_entries.clone(),
+            test_placement(&excluded_entries, &[], &[]),
+            "apple",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_same_hits(&excluded_baseline, &excluded_hits);
+
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        for entry in &entries {
+            if let Some(path) = l2_cache_path_for(&store, &prefix, entry) {
+                clear_l2_split_path(&path);
+            }
+        }
+    }
+
+    /// Restart semantics: once L2 files are filled, clearing L1 (a simulated
+    /// process restart) must serve the next query from L2 with identical hits
+    /// and scores.  Removing L2 afterwards must still fall back to a cold L3
+    /// read with the same results.
+    #[test]
+    fn multi_split_restart_reopens_from_l2_and_falls_back_cold() {
+        use object_store::memory::InMemory;
+
+        if !index_disk::global().enabled() {
+            return;
+        }
+        let recorder =
+            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let prefix = format!(
+                    "text_index/restart/body/b1/{}",
+                    uuid::Uuid::new_v4().simple()
+                );
+                let split_docs = vec![
+                    vec![(1u64, "apple apple one"), (2u64, "banana two")],
+                    vec![(3u64, "apple three"), (4u64, "cherry four")],
+                    vec![(5u64, "apple apple apple five"), (6u64, "date six")],
+                ];
+                let entries = write_shard_splits(&store, &prefix, &split_docs).await;
+                if !l1_capacity_holds(&entries) {
+                    return;
+                }
+                let resolved = resolved_for(&prefix, 811, &entries);
+                let placement = test_placement(&entries, &[], &[0, 1, 2]);
+                assert_eq!(placement.mode, TextShardPlacementMode::Full);
+                let paths: Vec<PathBuf> = entries
+                    .iter()
+                    .map(|entry| {
+                        l2_cache_path_for(&store, &prefix, entry).expect("L2 cache path")
+                    })
+                    .collect();
+                for path in &paths {
+                    clear_l2_split_path(path);
+                }
+
+                // Cache-off reference read straight from object storage.
+                let direct = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    test_placement(&entries, &[], &[]),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(!direct.is_empty());
+
+                // First query: cold L3 load caching heap entries and deferred
+                // fills; no L2 file exists yet.
+                let first = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits(&direct, &first);
+                for path in &paths {
+                    assert!(!path.exists(), "the first query must not write L2");
+                }
+                for entry in &entries {
+                    let cold_entry =
+                        l1_split_entry(&store, &prefix, 811, &entry.split_id)
+                            .await
+                            .expect("the first query must cache the heap split in L1");
+                    assert!(
+                        cold_entry
+                            .pending_fill
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .is_some(),
+                        "the first access must defer the L2 fill"
+                    );
+                }
+
+                // Second query: all-L1 hit that triggers the 2Q L2 fills.
+                let second = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&first, &second);
+                for path in &paths {
+                    assert!(
+                        wait_for_l2_entry(path, Duration::from_secs(10)).await,
+                        "the second query must fill every split's L2 cache file"
+                    );
+                }
+                for entry in &entries {
+                    assert!(
+                        wait_until_l1_split_absent(
+                            &store,
+                            &prefix,
+                            811,
+                            &entry.split_id,
+                            Duration::from_secs(10),
+                        )
+                        .await,
+                        "a filled split's heap L1 entry must be invalidated"
+                    );
+                }
+                let rendered = handle.render();
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_misses_total 3"),
+                    "each split must record one cold L2 miss:\n{rendered}"
+                );
+
+                // Third query: reopen every split from L2.
+                let warm = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&first, &warm);
+                assert_same_hits(&direct, &warm);
+                for entry in &entries {
+                    let reopened = l1_split_entry(&store, &prefix, 811, &entry.split_id)
+                        .await
+                        .expect("the warm query must reopen the split from L2");
+                    assert!(reopened.l1_cacheable);
+                    assert!(
+                        reopened
+                            .pending_fill
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .is_none(),
+                        "an L2-reopened split has no pending fill"
+                    );
+                }
+                let rendered = handle.render();
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_hits_total 3"),
+                    "the warm query must serve all three splits from L2:\n{rendered}"
+                );
+
+                // Simulate a process restart: drop all L1 entries while the L2
+                // cache files stay on disk.
+                cache::invalidate(IndexKind::Text, &prefix).await;
+                assert!(l1_view_entry(&store, &prefix, 811).await.is_none());
+                for entry in &entries {
+                    assert!(
+                        l1_split_entry(&store, &prefix, 811, &entry.split_id)
+                            .await
+                            .is_none(),
+                        "a restart must drop the split's L1 entry"
+                    );
+                }
+                for path in &paths {
+                    assert!(path.exists(), "the restart must keep the L2 files");
+                }
+
+                // Post-restart query: rebuild the view, then serve all splits
+                // from L2 without any L3 read.
+                let restarted = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&warm, &restarted);
+                assert_same_hits(&direct, &restarted);
+                let rendered = handle.render();
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_hits_total 6"),
+                    "the post-restart query must serve every split from L2:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_misses_total 3"),
+                    "the post-restart query must not fall back to L3:\n{rendered}"
+                );
+                for entry in &entries {
+                    let reopened = l1_split_entry(&store, &prefix, 811, &entry.split_id)
+                        .await
+                        .expect("the post-restart query must reopen the split into L1");
+                    assert!(reopened.l1_cacheable);
+                    assert!(
+                        reopened
+                            .pending_fill
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .is_none()
+                    );
+                }
+
+                // Remove the L2 files and L1 again: a cold L3 fallback must
+                // still return identical results.
+                cache::invalidate(IndexKind::Text, &prefix).await;
+                for path in &paths {
+                    clear_l2_split_path(path);
+                    assert!(!path.exists());
+                }
+                let cold = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&warm, &cold);
+                assert_same_hits(&direct, &cold);
+                let rendered = handle.render();
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_hits_total 6"),
+                    "removing L2 files must not add L2 hits:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_misses_total 6"),
+                    "the cold fallback must miss L2 once per split:\n{rendered}"
+                );
+                // The fallback also re-arms the 2Q fills; wait for them to
+                // finish before cleaning up so no background fill escapes.
+                for path in &paths {
+                    assert!(
+                        wait_for_l2_entry(path, Duration::from_secs(10)).await,
+                        "the cold fallback must refill the L2 cache file"
+                    );
+                }
+                for entry in &entries {
+                    assert!(
+                        wait_until_l1_split_absent(
+                            &store,
+                            &prefix,
+                            811,
+                            &entry.split_id,
+                            Duration::from_secs(10),
+                        )
+                        .await,
+                        "a refilled split's heap L1 entry must be invalidated"
+                    );
+                }
+
+                cache::invalidate(IndexKind::Text, &prefix).await;
+                for path in &paths {
+                    clear_l2_split_path(path);
+                }
+            });
+        });
+    }
+
+    /// Composed-reader lifecycle under a Full placement: a heap-backed shard
+    /// whose payload exceeds the view's charged composed payload uses a
+    /// transient reader; after L2 fills map the large split and charge the
+    /// small one, the next query caches `view.composed` and later queries
+    /// reuse the same reader without per-split prepared readers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn composed_reader_is_transient_until_l2_fill_then_reused() {
+        use object_store::memory::InMemory;
+
+        if !index_disk::global().enabled() {
+            return;
+        }
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/composed-lifecycle/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let big = write_large_split_docs(&store, &prefix).await;
+        let small =
+            write_split_docs(&store, &prefix, &[(20_000u64, "apple small doc")]).await;
+        assert!(small.file_size <= COMPOSED_HEAP_CACHE_MAX_SPLIT_BYTES);
+        let entries = vec![big.clone(), small.clone()];
+        if !l1_capacity_holds(&entries) {
+            return;
+        }
+        let resolved = resolved_for(&prefix, 821, &entries);
+        let placement = test_placement(&entries, &[], &[0, 1]);
+        assert_eq!(placement.mode, TextShardPlacementMode::Full);
+        let paths: Vec<PathBuf> = entries
+            .iter()
+            .map(|entry| {
+                l2_cache_path_for(&store, &prefix, entry).expect("L2 cache path")
+            })
+            .collect();
+        for path in &paths {
+            clear_l2_split_path(path);
+        }
+
+        let baseline = search_placed(
+            &store,
+            &resolved,
+            entries.clone(),
+            test_placement(&entries, &[], &[]),
+            "apple",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!baseline.is_empty());
+        assert!(
+            baseline.iter().any(|hit| hit.id == 20_000),
+            "the small split must contribute a candidate"
+        );
+
+        // First query: both splits are heap-backed, and the large split's
+        // payload is not charged to the view's composed payload budget, so
+        // the composed reader must stay transient.
+        let first_shard = open_cached_shard_placed(
+            &store,
+            &resolved,
+            None,
+            true,
+            entries.clone(),
+            placement.clone(),
+        )
+        .await
+        .unwrap();
+        let first_hits = search_opened_shard(
+            &resolved,
+            Arc::clone(&first_shard),
+            "apple",
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_same_hits(&baseline, &first_hits);
+        assert_eq!(first_shard.bundles.len(), 2);
+        assert!(
+            first_shard.prepared.is_empty(),
+            "multi-split shards must not open per-split prepared readers"
+        );
+        assert!(
+            first_shard.transient_composed.get().is_some(),
+            "the first heap-backed query must use a transient composed reader"
+        );
+        let first_view = l1_view_entry(&store, &prefix, 821)
+            .await
+            .expect("the shard view must be cached in L1");
+        assert!(first_view.placement.is_full());
+        assert!(
+            first_view.composed.read().unwrap().is_none(),
+            "the first heap-backed query must not pin the composed reader on the view"
+        );
+        assert_eq!(
+            first_view.composed_payload_bytes, small.file_size,
+            "only the mmap-eligible small split is charged as composed payload"
+        );
+        let expected_view_bytes =
+            view_heap_bytes(2, first_view.mutation.as_ref(), true, small.file_size);
+        assert_eq!(
+            first_view.memory_bytes(),
+            expected_view_bytes,
+            "view accounting must charge the composed reader estimate and charged payload"
+        );
+        assert!(
+            first_view.memory_bytes() < big.file_size as usize,
+            "the large heap payload must not be charged to the view"
+        );
+        for entry in &entries {
+            let cached = l1_split_entry(&store, &prefix, 821, &entry.split_id)
+                .await
+                .expect("the first query must cache the heap split in L1");
+            assert!(cached.prepared.is_none());
+            assert!(
+                cached
+                    .pending_fill
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some()
+            );
+        }
+
+        // Second query: all-L1 hit and 2Q fill.
+        let second = search_placed(
+            &store,
+            &resolved,
+            entries.clone(),
+            placement.clone(),
+            "apple",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_same_hits(&baseline, &second);
+        for path in &paths {
+            assert!(
+                wait_for_l2_entry(path, Duration::from_secs(10)).await,
+                "the second query must fill every split's L2 cache file"
+            );
+        }
+        for entry in &entries {
+            assert!(
+                wait_until_l1_split_absent(
+                    &store,
+                    &prefix,
+                    821,
+                    &entry.split_id,
+                    Duration::from_secs(10),
+                )
+                .await,
+                "a filled split's heap L1 entry must be invalidated"
+            );
+        }
+
+        // Third query: the large split is reopened from L2 as an mmap entry
+        // (zero heap payload), so the view can now retain the composed reader.
+        let cached_shard = open_cached_shard_placed(
+            &store,
+            &resolved,
+            None,
+            true,
+            entries.clone(),
+            placement.clone(),
+        )
+        .await
+        .unwrap();
+        let cached_hits = search_opened_shard(
+            &resolved,
+            Arc::clone(&cached_shard),
+            "apple",
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_same_hits(&baseline, &cached_hits);
+        let view = l1_view_entry(&store, &prefix, 821)
+            .await
+            .expect("the shard view must survive split fills");
+        assert!(
+            Arc::ptr_eq(&view, &first_view),
+            "the view entry must be reused across split fills"
+        );
+        let cached_reader = Arc::clone(
+            view.composed
+                .read()
+                .unwrap()
+                .as_ref()
+                .expect("the post-fill query must cache the composed reader"),
+        );
+        assert!(
+            cached_shard.transient_composed.get().is_none(),
+            "a retained composed reader must not also build a transient one"
+        );
+        let big_entry = l1_split_entry(&store, &prefix, 821, &entries[0].split_id)
+            .await
+            .expect("the large split must reopen from L2");
+        assert_eq!(
+            big_entry.bundle.heap_payload_bytes(),
+            0,
+            "an mmap-backed L2 hit must not hold heap payload"
+        );
+        assert!(big_entry.prepared.is_none());
+        assert!(big_entry.l1_cacheable);
+        assert!(
+            big_entry
+                .pending_fill
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        let small_entry = l1_split_entry(&store, &prefix, 821, &entries[1].split_id)
+            .await
+            .expect("the small split must reopen from L2");
+        assert_eq!(
+            small_entry.bundle.heap_payload_bytes(),
+            small.file_size,
+            "small L2 payloads are heap-read and charged"
+        );
+        assert!(small_entry.prepared.is_none());
+        assert!(small_entry.l1_cacheable);
+        assert_eq!(
+            view.memory_bytes(),
+            view_heap_bytes(2, view.mutation.as_ref(), true, small.file_size),
+            "view accounting must be unchanged after the composed reader is retained"
+        );
+
+        // Fourth query: reuse the same composed reader and split entries.
+        let fourth = open_cached_shard_placed(
+            &store,
+            &resolved,
+            None,
+            true,
+            entries.clone(),
+            placement,
+        )
+        .await
+        .unwrap();
+        let reused_reader = fourth.composed_prepared().unwrap();
+        assert!(
+            Arc::ptr_eq(&reused_reader, &cached_reader),
+            "later queries must reuse the retained composed reader"
+        );
+        assert!(
+            fourth.transient_composed.get().is_none(),
+            "reused composed readers must not open a transient duplicate"
+        );
+        let fourth_hits =
+            search_opened_shard(&resolved, fourth, "apple", 10, None, None, None)
+                .await
+                .unwrap();
+        assert_same_hits_exact(&cached_hits, &fourth_hits);
+        assert!(
+            Arc::ptr_eq(
+                view.composed
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .expect("composed reader stays cached"),
+                &cached_reader
+            ),
+            "the view's composed reader must stay the same Arc"
+        );
+        let big_after = l1_split_entry(&store, &prefix, 821, &entries[0].split_id)
+            .await
+            .expect("the large split entry stays in L1");
+        assert!(Arc::ptr_eq(&big_entry, &big_after));
+        let small_after = l1_split_entry(&store, &prefix, 821, &entries[1].split_id)
+            .await
+            .expect("the small split entry stays in L1");
+        assert!(Arc::ptr_eq(&small_entry, &small_after));
+
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        for path in &paths {
+            clear_l2_split_path(path);
+        }
+    }
+
+    /// Repeated queries on one commit must reuse the cached view, split
+    /// entries and composed reader without adding L1 mappings, growing the
+    /// view, or writing extra L2 files.  Switching commits must build a fresh
+    /// composed reader for the new commit instead of serving stale hits.
+    #[test]
+    fn repeated_queries_do_not_grow_cache_and_commit_switch_is_not_stale() {
+        use object_store::memory::InMemory;
+
+        if !index_disk::global().enabled() {
+            return;
+        }
+        let recorder =
+            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let prefix = format!(
+                    "text_index/no-growth/body/b1/{}",
+                    uuid::Uuid::new_v4().simple()
+                );
+                let split_docs = parity_split_docs();
+                let entries = write_shard_splits(&store, &prefix, &split_docs).await;
+                if !l1_capacity_holds(&entries) {
+                    return;
+                }
+                let resolved = resolved_for(&prefix, 831, &entries);
+                let placement = test_placement(&entries, &[], &[0, 1, 2]);
+                assert_eq!(placement.mode, TextShardPlacementMode::Full);
+                let paths: Vec<PathBuf> = entries
+                    .iter()
+                    .map(|entry| {
+                        l2_cache_path_for(&store, &prefix, entry)
+                            .expect("L2 cache path")
+                    })
+                    .collect();
+                for path in &paths {
+                    clear_l2_split_path(path);
+                }
+
+                // Warm the shard: cold query, fill-triggering query, reopen.
+                let first = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                let second = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&first, &second);
+                for path in &paths {
+                    assert!(
+                        wait_for_l2_entry(path, Duration::from_secs(10)).await,
+                        "the second query must fill every split's L2 cache file"
+                    );
+                }
+                for entry in &entries {
+                    assert!(
+                        wait_until_l1_split_absent(
+                            &store,
+                            &prefix,
+                            831,
+                            &entry.split_id,
+                            Duration::from_secs(10),
+                        )
+                        .await
+                    );
+                }
+                let warm = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&first, &warm);
+
+                // Snapshot the warm cache state.
+                let view = l1_view_entry(&store, &prefix, 831)
+                    .await
+                    .expect("the shard view must be cached");
+                assert_eq!(view.splits.len(), entries.len());
+                assert_eq!(view.placement, placement);
+                let view_bytes = view.memory_bytes();
+                assert_eq!(
+                    view_bytes,
+                    view_heap_bytes(
+                        entries.len(),
+                        view.mutation.as_ref(),
+                        true,
+                        view.composed_payload_bytes
+                    )
+                );
+                view.stats_cache.run_pending_tasks();
+                assert_eq!(
+                    view.stats_cache.entry_count(),
+                    1,
+                    "the warm view must cache exactly the repeated query's statistics"
+                );
+                let composed = Arc::clone(
+                    view.composed
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .expect("the warm view must retain a composed reader"),
+                );
+                let mut split_entries = Vec::new();
+                for entry in &entries {
+                    let cached = l1_split_entry(&store, &prefix, 831, &entry.split_id)
+                        .await
+                        .expect("every split must be resident in L1 after reopen");
+                    assert!(cached.l1_cacheable);
+                    assert!(cached.prepared.is_none());
+                    assert!(
+                        cached
+                            .pending_fill
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .is_none()
+                    );
+                    split_entries.push(cached);
+                }
+                let l2_lengths: Vec<u64> = paths
+                    .iter()
+                    .map(|path| std::fs::metadata(path).unwrap().len())
+                    .collect();
+                for path in &paths {
+                    assert!(path.exists());
+                    assert!(
+                        !fill_lock_path(path).exists(),
+                        "completed fills must not leave a lock file"
+                    );
+                }
+                let rendered = handle.render();
+                assert!(
+                    rendered.contains(
+                        "lakesoul_index_cache_hits_by_kind_total{kind=\"text\"} 5"
+                    ),
+                    "expected warm hits after three queries in:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains(
+                        "lakesoul_index_cache_misses_by_kind_total{kind=\"text\"} 7"
+                    ),
+                    "expected cold view/split misses plus post-fill reloads in:\n{rendered}"
+                );
+
+                // Repeated queries: no new L1 entries, no L2 growth.
+                let repeated = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&warm, &repeated);
+                let repeated_again = search_placed(
+                    &store,
+                    &resolved,
+                    entries.clone(),
+                    placement.clone(),
+                    "apple",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&warm, &repeated_again);
+
+                let rendered = handle.render();
+                assert!(
+                    rendered.contains(
+                        "lakesoul_index_cache_hits_by_kind_total{kind=\"text\"} 13"
+                    ),
+                    "each repeated query must hit the view and all splits in:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains(
+                        "lakesoul_index_cache_misses_by_kind_total{kind=\"text\"} 7"
+                    ),
+                    "repeated queries must not load any L1 entry in:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_hits_total 3"),
+                    "repeated L1 hits must not touch L2 in:\n{rendered}"
+                );
+                assert!(
+                    rendered.contains("lakesoul_text_split_cache_misses_total 3"),
+                    "repeated L1 hits must not add L2 misses in:\n{rendered}"
+                );
+                let view_after = l1_view_entry(&store, &prefix, 831)
+                    .await
+                    .expect("the view must remain cached");
+                assert!(Arc::ptr_eq(&view, &view_after));
+                assert_eq!(view_after.memory_bytes(), view_bytes);
+                assert!(Arc::ptr_eq(
+                    view_after
+                        .composed
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .expect("composed reader stays"),
+                    &composed
+                ));
+                view_after.stats_cache.run_pending_tasks();
+                assert_eq!(
+                    view_after.stats_cache.entry_count(),
+                    1,
+                    "repeated queries must not grow the statistics cache"
+                );
+                for (entry, before) in entries.iter().zip(&split_entries) {
+                    let after = l1_split_entry(&store, &prefix, 831, &entry.split_id)
+                        .await
+                        .expect("split entry must remain cached");
+                    assert!(
+                        Arc::ptr_eq(before, &after),
+                        "repeated queries must not replace the cached split entry"
+                    );
+                }
+                let existing_l2: Vec<&PathBuf> =
+                    paths.iter().filter(|path| path.exists()).collect();
+                assert_eq!(
+                    existing_l2.len(),
+                    entries.len(),
+                    "the shard must have exactly one L2 file per split"
+                );
+                for (path, expected_len) in paths.iter().zip(&l2_lengths) {
+                    assert_eq!(std::fs::metadata(path).unwrap().len(), *expected_len);
+                }
+
+                // Commit switch: a new commit under the same prefix has new
+                // splits and must not reuse commit 831's composed reader.
+                let new_docs = vec![
+                    vec![(10u64, "pear ten"), (11u64, "pear eleven")],
+                    vec![(12u64, "pear pear twelve"), (13u64, "plum thirteen")],
+                ];
+                let new_entries = write_shard_splits(&store, &prefix, &new_docs).await;
+                let new_resolved = resolved_for(&prefix, 832, &new_entries);
+                let new_placement = test_placement(&new_entries, &[], &[0, 1]);
+                assert_eq!(new_placement.mode, TextShardPlacementMode::Full);
+                let new_paths: Vec<PathBuf> = new_entries
+                    .iter()
+                    .map(|entry| {
+                        l2_cache_path_for(&store, &prefix, entry)
+                            .expect("L2 cache path")
+                    })
+                    .collect();
+                for path in &new_paths {
+                    clear_l2_split_path(path);
+                }
+
+                // Commit 832 contains no "apple": a stale composed reader
+                // would have returned commit 831's hits.
+                let new_shard = open_cached_shard_placed(
+                    &store,
+                    &new_resolved,
+                    None,
+                    false,
+                    new_entries.clone(),
+                    new_placement.clone(),
+                )
+                .await
+                .unwrap();
+                let stale_query = search_opened_shard(
+                    &new_resolved,
+                    Arc::clone(&new_shard),
+                    "apple",
+                    10,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    stale_query.is_empty(),
+                    "the new commit must not reuse the old commit's hits: {stale_query:?}"
+                );
+                let new_view = l1_view_entry(&store, &prefix, 832)
+                    .await
+                    .expect("the new commit must cache its own view");
+                assert!(
+                    !Arc::ptr_eq(&view, &new_view),
+                    "different commits must have distinct view entries"
+                );
+                let new_composed = new_view
+                    .composed
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .cloned()
+                    .expect("the new commit must build its own composed reader");
+                assert!(
+                    !Arc::ptr_eq(&composed, &new_composed),
+                    "the new commit must not reuse the previous commit's composed reader"
+                );
+                assert_eq!(
+                    new_view.composed_payload_bytes,
+                    new_entries
+                        .iter()
+                        .map(|entry| entry.file_size)
+                        .sum::<u64>()
+                );
+
+                let pear_shard = open_cached_shard_placed(
+                    &store,
+                    &new_resolved,
+                    None,
+                    false,
+                    new_entries.clone(),
+                    new_placement.clone(),
+                )
+                .await
+                .unwrap();
+                let pear_hits = search_opened_shard(
+                    &new_resolved,
+                    Arc::clone(&pear_shard),
+                    "pear",
+                    10,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                let pear_baseline = search_placed(
+                    &store,
+                    &new_resolved,
+                    new_entries.clone(),
+                    test_placement(&new_entries, &[], &[]),
+                    "pear",
+                    10,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits(&pear_baseline, &pear_hits);
+
+                // The old commit still serves its own results from its L1
+                // view and composed reader.
+                let old_shard_after = open_cached_shard_placed(
+                    &store,
+                    &resolved,
+                    None,
+                    false,
+                    entries.clone(),
+                    placement.clone(),
+                )
+                .await
+                .unwrap();
+                let old_hits_after = search_opened_shard(
+                    &resolved,
+                    old_shard_after,
+                    "apple",
+                    10,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_same_hits_exact(&warm, &old_hits_after);
+                assert!(Arc::ptr_eq(
+                    view.composed
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .expect("old composed reader stays cached"),
+                    &composed
+                ));
+                for path in &paths {
+                    assert!(
+                        path.exists(),
+                        "the old commit's L2 files must not be touched by the new commit"
+                    );
+                }
+                for path in &new_paths {
+                    assert!(
+                        !path.exists(),
+                        "non-search opens of the new commit must not fill L2"
+                    );
+                }
+
+                cache::invalidate(IndexKind::Text, &prefix).await;
+                for path in paths.iter().chain(&new_paths) {
+                    clear_l2_split_path(path);
+                }
+            });
+        });
+    }
+
+    /// The view's inclusive statistics cache is bounded, and queries with more
+    /// than `MAX_CACHED_QUERY_TERMS` terms bypass it instead of growing it with
+    /// unbounded keys.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bounded_stats_cache_and_large_query_cache_bypass() {
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/stats-bounded/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries = write_shard_splits(&store, &prefix, &parity_split_docs()).await;
+        let resolved = resolved_for(&prefix, 841, &entries);
+        let shard = open_cached_shard_placed(
+            &store,
+            &resolved,
+            None,
+            false,
+            entries.clone(),
+            test_placement(&entries, &[], &[]),
+        )
+        .await
+        .unwrap();
+
+        for index in 0..100 {
+            let query = format!("absent{index:03}");
+            search_opened_shard(
+                &resolved,
+                Arc::clone(&shard),
+                &query,
+                10,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        shard.view.stats_cache.run_pending_tasks();
+        let cached = shard.view.stats_cache.entry_count();
+        assert!(
+            cached > 0 && cached <= STATS_CACHE_ENTRIES as u64,
+            "the statistics cache must stay within its bound, got {cached}"
+        );
+        assert!(
+            cached < 100,
+            "one hundred distinct terms must evict older statistics entries, got {cached}"
+        );
+        shard.view.live_stats_cache.run_pending_tasks();
+        assert_eq!(
+            shard.view.live_stats_cache.entry_count(),
+            0,
+            "mutation-free queries must not populate the live statistics cache"
+        );
+        shard.view.live_df_cache.run_pending_tasks();
+        assert_eq!(
+            shard.view.live_df_cache.entry_count(),
+            0,
+            "mutation-free queries must not populate the live df cache"
+        );
+
+        // A query above MAX_CACHED_QUERY_TERMS is scored without retaining its
+        // statistics as a cache key.
+        let large_query = (0..MAX_CACHED_QUERY_TERMS + 1)
+            .map(|index| format!("absent{index:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut large_terms = shard.query_terms(&large_query, None).unwrap();
+        large_terms.sort();
+        large_terms.dedup();
+        assert_eq!(large_terms.len(), MAX_CACHED_QUERY_TERMS + 1);
+        shard.view.stats_cache.run_pending_tasks();
+        let before_large = shard.view.stats_cache.entry_count();
+        search_opened_shard(
+            &resolved,
+            Arc::clone(&shard),
+            &large_query,
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        shard.view.stats_cache.run_pending_tasks();
+        assert_eq!(
+            shard.view.stats_cache.entry_count(),
+            before_large,
+            "an over-limit query must not insert into the statistics cache"
+        );
+        assert!(
+            !shard.view.stats_cache.contains_key(&large_terms),
+            "an over-limit query key must not be retained"
+        );
+
+        // A single pathological long token is also scored without caching its
+        // statistics key, even though it is only one term.
+        let long_term = "x".repeat(MAX_CACHED_SINGLE_TERM_BYTES + 1);
+        let long_terms = vec![long_term.clone()];
+        shard.view.stats_cache.run_pending_tasks();
+        let before_long = shard.view.stats_cache.entry_count();
+        search_opened_shard(
+            &resolved,
+            Arc::clone(&shard),
+            &long_term,
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        shard.view.stats_cache.run_pending_tasks();
+        assert_eq!(
+            shard.view.stats_cache.entry_count(),
+            before_long,
+            "an over-limit term byte length must not insert into the statistics cache"
+        );
+        assert!(
+            !shard.view.stats_cache.contains_key(&long_terms),
+            "an over-limit term key must not be retained"
+        );
+    }
+
+    /// A mutation-backed shard uses the bounded live statistics and live
+    /// document-frequency caches; a long run of distinct query terms must not
+    /// grow them past their configured entry limits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bounded_live_stats_caches_for_mutation_shard() {
+        use crate::index::mutation::text_mutation_key;
+        use lakesoul_vector::rabitq::mutation::{
+            MutationBatch, delta_filename, write_delta,
+        };
+        use lakesoul_vector::rabitq::segment::IndexStore;
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/live-stats-bounded/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries = write_shard_splits(&store, &prefix, &parity_split_docs()).await;
+        let mutation_key =
+            delta_filename(1, &format!("bounded-{}", uuid::Uuid::new_v4().simple()));
+        write_delta(
+            &IndexStore::new(store.clone(), prefix.clone()),
+            &mutation_key,
+            &MutationBatch::new(2, None, vec![text_mutation_key(1)]),
+        )
+        .await
+        .unwrap();
+        let mut resolved = resolved_for(&prefix, 842, &entries);
+        resolved.mutation_head = Some(mutation_key);
+        resolved.mutation_records = 1;
+        resolved.version = 2;
+        let shard = open_cached_shard_placed(
+            &store,
+            &resolved,
+            None,
+            false,
+            entries.clone(),
+            test_placement(&entries, &[], &[]),
+        )
+        .await
+        .unwrap();
+
+        for index in 0..300 {
+            let query = format!("absent{index:03}");
+            search_opened_shard(
+                &resolved,
+                Arc::clone(&shard),
+                &query,
+                10,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        shard.view.live_stats_cache.run_pending_tasks();
+        shard.view.live_df_cache.run_pending_tasks();
+        shard.view.live_base.run_pending_tasks();
+        shard.view.stats_cache.run_pending_tasks();
+        let live_stats = shard.view.live_stats_cache.entry_count();
+        assert!(
+            live_stats > 0 && live_stats <= STATS_CACHE_ENTRIES as u64,
+            "live statistics cache must stay bounded, got {live_stats}"
+        );
+        assert!(
+            live_stats < 300,
+            "three hundred distinct query terms must evict older live statistics"
+        );
+        let live_df = shard.view.live_df_cache.entry_count();
+        assert!(
+            live_df > 0 && live_df <= LIVE_DF_CACHE_ENTRIES as u64,
+            "live df cache must stay bounded, got {live_df}"
+        );
+        assert!(
+            live_df < 300,
+            "three hundred distinct query terms must evict older live df entries"
+        );
+        assert!(
+            shard.view.live_base.entry_count() <= 1,
+            "the live token base cache is capped at one entry per shard snapshot"
+        );
+        assert_eq!(
+            shard.view.stats_cache.entry_count(),
+            0,
+            "a mutation-backed shard scores with live statistics only"
+        );
+    }
+
+    /// A composed reader cached over heap L1 bundles must be rebuilt when an L2
+    /// fill invalidates those entries and the next query reopens the splits
+    /// into new bundle allocations.  Keeping the old reader would retain its
+    /// payload/mappings forever and ignore the current split entries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn composed_reader_rebuilds_after_l2_reopen_releases_old_bundles() {
+        use object_store::memory::InMemory;
+
+        if !index_disk::global().enabled() {
+            return;
+        }
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/composed-refresh/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let entries = write_shard_splits(&store, &prefix, &parity_split_docs()).await;
+        if !l1_capacity_holds(&entries) {
+            return;
+        }
+        let resolved = resolved_for(&prefix, 851, &entries);
+        let placement = test_placement(&entries, &[], &[0, 1, 2]);
+        assert_eq!(placement.mode, TextShardPlacementMode::Full);
+        let paths: Vec<PathBuf> = entries
+            .iter()
+            .map(|entry| {
+                l2_cache_path_for(&store, &prefix, entry).expect("L2 cache path")
+            })
+            .collect();
+        for path in &paths {
+            clear_l2_split_path(path);
+        }
+
+        // First query: heap-backed L1 entries; the small payload fits the
+        // view's composed charge, so the reader is cached over those bundles.
+        let first = search_placed(
+            &store,
+            &resolved,
+            entries.clone(),
+            placement.clone(),
+            "apple",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!first.is_empty());
+        let view = l1_view_entry(&store, &prefix, 851)
+            .await
+            .expect("the shard view must be cached");
+        let first_reader = Arc::clone(
+            view.composed
+                .read()
+                .unwrap()
+                .as_ref()
+                .expect("the first query must cache the composed reader"),
+        );
+        assert_eq!(first_reader.bundles.len(), entries.len());
+
+        // Second query triggers the 2Q L2 fills; each filled split's heap L1
+        // entry is invalidated while the view (and its old reader) stays.
+        let second = search_placed(
+            &store,
+            &resolved,
+            entries.clone(),
+            placement.clone(),
+            "apple",
+            10,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_same_hits(&first, &second);
+        for path in &paths {
+            assert!(
+                wait_for_l2_entry(path, Duration::from_secs(10)).await,
+                "the second query must fill every split's L2 cache file"
+            );
+        }
+        for entry in &entries {
+            assert!(
+                wait_until_l1_split_absent(
+                    &store,
+                    &prefix,
+                    851,
+                    &entry.split_id,
+                    Duration::from_secs(10),
+                )
+                .await,
+                "a filled split's heap L1 entry must be invalidated"
+            );
+        }
+
+        // Third query reopens every split from L2 into new bundles; the
+        // composed reader must be rebuilt over those bundles and the old one
+        // released.
+        let shard = open_cached_shard_placed(
+            &store,
+            &resolved,
+            None,
+            true,
+            entries.clone(),
+            placement,
+        )
+        .await
+        .unwrap();
+        let third = search_opened_shard(
+            &resolved,
+            Arc::clone(&shard),
+            "apple",
+            10,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_same_hits(&first, &third);
+        let view_after = l1_view_entry(&store, &prefix, 851)
+            .await
+            .expect("the view must survive split fills");
+        assert!(
+            Arc::ptr_eq(&view, &view_after),
+            "split fills must not replace the shard view"
+        );
+        let second_reader = Arc::clone(
+            view_after
+                .composed
+                .read()
+                .unwrap()
+                .as_ref()
+                .expect("the reopened query must retain a composed reader"),
+        );
+        assert!(
+            !Arc::ptr_eq(&first_reader, &second_reader),
+            "the composed reader must be rebuilt when split bundles reopen"
+        );
+        assert_eq!(second_reader.bundles.len(), shard.bundles.len());
+        for (cached_bundle, current_bundle) in
+            second_reader.bundles.iter().zip(&shard.bundles)
+        {
+            assert!(
+                cached_bundle.shares_payload_with(current_bundle),
+                "the cached composed reader must reference the current split bundles"
+            );
+        }
+        assert_eq!(
+            Arc::strong_count(&first_reader),
+            1,
+            "the replaced composed reader must be released so its old payload/mappings are dropped"
+        );
+
+        cache::invalidate(IndexKind::Text, &prefix).await;
+        for path in &paths {
+            clear_l2_split_path(path);
+        }
+    }
+
+    /// A zero-split shard snapshot (for example an empty legacy/embedder
+    /// commit) must behave like the old empty prepared-reader path: searches
+    /// return no hits, statistics are empty, and membership is false instead
+    /// of failing with "zero split bundles".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn empty_shard_stats_membership_and_search_are_empty() {
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = format!(
+            "text_index/empty-shard/body/b1/{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let resolved = resolved_for(&prefix, 861, &[]);
+        let shard = open_cached_shard(&store, &resolved).await.unwrap();
+        assert!(shard.bundles.is_empty());
+        assert!(shard.prepared.is_empty());
+        assert!(!shard.contains_any_ids(&[]).unwrap());
+        assert!(!shard.contains_any_ids(&[1]).unwrap());
+        assert!(
+            !shard_contains_any_ids(&store, &resolved, &[1])
+                .await
+                .unwrap()
+        );
+        assert!(
+            search_resolved_shard(&store, &resolved, "apple", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stats = shard_stats(&store, &resolved, &["apple".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(stats.num_docs, 0);
+        assert_eq!(stats.total_tokens, 0);
+        assert!(stats.doc_freq.is_empty());
+        let live = shard_live_stats(&store, &resolved, &["apple".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(live.num_docs, 0);
+        assert!(live.doc_freq.is_empty());
+        let live_excluding = shard_live_stats_excluding(
+            &store,
+            &resolved,
+            &["apple".to_string()],
+            &HashSet::from([1u64]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(live_excluding.num_docs, 0);
+        assert!(live_excluding.doc_freq.is_empty());
+        cache::invalidate(IndexKind::Text, &prefix).await;
     }
 }

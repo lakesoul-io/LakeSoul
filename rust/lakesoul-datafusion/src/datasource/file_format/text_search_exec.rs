@@ -2635,13 +2635,20 @@ type VisibleTextRows = (Vec<(u64, Option<String>)>, Vec<usize>);
 /// shard must be treated as unusable and the query falls back to the exact
 /// path.  Commits written before coverage tracking carry no file lists
 /// (`data_files` empty): they keep the previous behavior and stay usable.  An
-/// empty commit with active files is never ready.
+/// empty commit with active files is never ready.  The split sequence must
+/// also form complete, well-formed build groups: a truncated multi-part build
+/// still lists every `data_files` entry on its remaining parts, so a union of
+/// the recorded coverage would otherwise treat it as ready and silently omit
+/// the documents stored in the missing parts.
 fn text_index_ready_for_active_files(
     active_files: &[String],
     segments: &[TextSplitEntry],
 ) -> bool {
     if segments.is_empty() {
         return active_files.is_empty();
+    }
+    if !lakesoul_text::text_split_groups_valid(segments) {
+        return false;
     }
     if !segments
         .iter()
@@ -3134,6 +3141,28 @@ mod tests {
         }
     }
 
+    fn text_split_group_part(
+        build_id: &str,
+        part_index: u32,
+        part_count: u32,
+        files: &[&str],
+        num_docs: u64,
+        key: (u64, u64),
+    ) -> TextSplitEntry {
+        TextSplitEntry {
+            split_id: format!("{build_id}-{part_index}"),
+            filename: format!("{build_id}-{part_index}.split"),
+            data_files: files.iter().map(|file| (*file).to_string()).collect(),
+            num_docs,
+            build_id: build_id.to_string(),
+            part_index,
+            part_count,
+            key_min: Some(key.0),
+            key_max: Some(key.1),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn text_index_readiness_requires_full_coverage_but_keeps_legacy_commits() {
         let active = vec![
@@ -3154,6 +3183,52 @@ mod tests {
             "legacy commits without coverage metadata must stay usable"
         );
         assert!(text_index_ready_for_active_files(&[], &[]));
+    }
+
+    #[test]
+    fn text_index_readiness_rejects_truncated_or_malformed_groups() {
+        let active = vec![
+            "s3://bucket/a.parquet".to_string(),
+            "s3://bucket/b.parquet".to_string(),
+        ];
+        let part0 = text_split_group_part(
+            "build-1",
+            0,
+            2,
+            &["a.parquet", "b.parquet"],
+            1,
+            (1, 10),
+        );
+        let part1 = text_split_group_part(
+            "build-1",
+            1,
+            2,
+            &["a.parquet", "b.parquet"],
+            1,
+            (11, 20),
+        );
+        assert!(
+            text_index_ready_for_active_files(&active, &[part0.clone(), part1.clone()]),
+            "a complete build group covering every active file is ready"
+        );
+        assert!(
+            !text_index_ready_for_active_files(&active, std::slice::from_ref(&part0)),
+            "a truncated multi-part group must not look ready from its union coverage"
+        );
+
+        let mut inconsistent = part1.clone();
+        inconsistent.data_files = vec!["a.parquet".to_string()];
+        assert!(
+            !text_index_ready_for_active_files(&active, &[part0.clone(), inconsistent]),
+            "parts that disagree on data-file coverage must fail closed"
+        );
+
+        let mut missing_bounds = part1;
+        missing_bounds.key_min = None;
+        assert!(
+            !text_index_ready_for_active_files(&active, &[part0, missing_bounds]),
+            "a multi-part group without non-overlapping key bounds must fail closed"
+        );
     }
 
     #[test]

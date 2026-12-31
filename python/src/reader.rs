@@ -310,6 +310,13 @@ fn validate_resolved_text_shards(
                      Run text index maintenance to rebuild it"
                 ));
             }
+            if !lakesoul_text::text_split_groups_valid(&segments) {
+                return Err(rootcause::report!(
+                    "text index for column '{column}' at '{prefix}' has incomplete or \
+                     malformed build groups; Python/Daft text scans cannot prove \
+                     completeness. Run text index maintenance to rebuild it"
+                ));
+            }
             let pending = lakesoul_common::index::pending_shard_files(&files, &segments);
             if !pending.is_empty() {
                 return Err(rootcause::report!(
@@ -995,5 +1002,103 @@ impl Iterator for OneReader {
 impl RecordBatchReader for OneReader {
     fn schema(&self) -> arrow_schema::SchemaRef {
         self.schema.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_part(
+        build_id: &str,
+        part_index: u32,
+        part_count: u32,
+        files: &[&str],
+        key: Option<(u64, u64)>,
+    ) -> TextSplitEntry {
+        TextSplitEntry {
+            split_id: format!("{build_id}-{part_index}"),
+            filename: format!("{build_id}-{part_index}.split"),
+            data_files: files.iter().map(|file| (*file).to_string()).collect(),
+            num_docs: 1,
+            file_size: 10,
+            build_id: build_id.to_string(),
+            part_index,
+            part_count,
+            key_min: key.map(|(min, _)| min),
+            key_max: key.map(|(_, max)| max),
+            ..Default::default()
+        }
+    }
+
+    fn shard_for(file_urls: &[String], entries: &[TextSplitEntry]) -> Vec<ResolvedIndex> {
+        let table_prefix = crate::index::derive_prefix_from_url(&file_urls[0]);
+        let prefixes = lakesoul_io::index::prefix::derive_index_prefixes(
+            std::slice::from_ref(&file_urls[0]),
+            &table_prefix,
+            IndexKind::Text,
+            "body",
+        );
+        let (prefix, _) = prefixes.into_iter().next().expect("text shard prefix");
+        vec![ResolvedIndex {
+            kind: IndexKind::Text,
+            index_prefix: prefix,
+            commit_id: 1,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments: serde_json::to_value(entries).unwrap(),
+            mutation_head: None,
+            mutation_records: 0,
+        }]
+    }
+
+    fn text_options() -> Option<Vec<(String, String)>> {
+        Some(vec![
+            ("text_search_column".to_string(), "body".to_string()),
+            ("text_search_query".to_string(), "apple".to_string()),
+        ])
+    }
+
+    #[test]
+    fn resolved_text_shards_reject_truncated_build_groups() {
+        let file_urls = vec!["file:///tmp/lakesoul-text-test/part-abcdef_0001.parquet".to_string()];
+        let part0 = text_part("build-1", 0, 2, &[&file_urls[0]], Some((1, 10)));
+        let part1 = text_part("build-1", 1, 2, &[&file_urls[0]], Some((11, 20)));
+
+        validate_resolved_text_shards(
+            &file_urls,
+            &text_options(),
+            &shard_for(&file_urls, &[part0.clone(), part1.clone()]),
+            None,
+        )
+        .expect("a complete group with full coverage is accepted");
+
+        let error = validate_resolved_text_shards(
+            &file_urls,
+            &text_options(),
+            &shard_for(&file_urls, std::slice::from_ref(&part0)),
+            None,
+        )
+        .expect_err("a truncated multi-part group must not be trusted");
+        let message = format!("{error}");
+        assert!(
+            message.contains("incomplete or malformed build groups"),
+            "unexpected validation error: {message}"
+        );
+
+        let mut mismatched = part1;
+        mismatched.data_files = vec!["file:///tmp/other.parquet".to_string()];
+        let error = validate_resolved_text_shards(
+            &file_urls,
+            &text_options(),
+            &shard_for(&file_urls, &[part0, mismatched]),
+            None,
+        )
+        .expect_err("parts disagreeing on coverage must not be trusted");
+        assert!(
+            format!("{error}").contains("incomplete or malformed build groups"),
+            "unexpected validation error: {error}"
+        );
     }
 }

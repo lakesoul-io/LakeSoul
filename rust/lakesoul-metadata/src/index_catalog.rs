@@ -1042,6 +1042,11 @@ impl<S: CatalogSegment> IndexCatalog<S> {
     /// the caller resolved.  Text cache loaders use it so a commit advancing
     /// between resolution and lease acquisition cannot leave the splits they
     /// are about to read outside the lease.
+    ///
+    /// Returns `Ok(None)` when the shard or exact commit no longer exists
+    /// (for example after GC).  A cache loader must treat that as fatal and
+    /// fail closed; continuing to read without a lease would violate the
+    /// lease invariant documented in `lakesoul_io::index::lease`.
     pub async fn acquire_lease_at(
         &self,
         index_prefix: &str,

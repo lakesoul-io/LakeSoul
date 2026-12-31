@@ -25,6 +25,22 @@ operators who size or debug it.
 > eligibility, hard-limit accounting, and fill invalidation. Where a paragraph
 > below still uses shard-level wording, the per-split rule in
 > [§9.3](#93-cache-granularity-and-future-directions) takes precedence.
+> **Phase 1.5 (2026-12-31) adds read-time shard composition:** a multi-split
+> shard always composes one shard-wide Tantivy `Index`/`Searcher` at read time,
+> split entries hold only immutable `SplitBundle`s, and the shard view may
+> cache one composed reader for Full placement. The Phase 1.5 note in §9.3, together
+> with the per-split rules, describes current behavior; earlier Phase 1
+> measurements retained there are marked as pre-composition historical values.
+> Composed-reader caching is admission-checked against conservative L1
+> accounting (including the loaded mutation chain's estimated heap and a
+> double-charged shared payload); otherwise a Full placement keeps cached split
+> entries but uses transient composed readers. For a mutation-backed shard, on a
+> shard-view L1 miss the mutation chain is loaded first under the same lazy read
+> lease, so the planner reserves the loaded mutation table's actual
+> `estimated_heap_bytes()`; a warm view L1 hit skips both the planner and the
+> mutation-sidecar read. When the reader is retained, concurrent cold composed
+> builds share one reader per view snapshot; otherwise each query builds a
+> transient reader.
 
 ## 1. Goals and invariants
 
@@ -122,8 +138,11 @@ L1  Process memory — one shared Moka resident cache (TinyLFU + LRU)
   name for classification and directory layout, not a capacity quota.
 - **L1 — shared Moka cache.** Text shard entries and vector shard entries
   compete in the same adaptive byte pool under Moka's TinyLFU admission and LRU
-  eviction. A text entry holds prepared split readers, the mutation chain,
-  birth versions, statistics caches and pending L2 fills.
+  eviction. A text shard entry is a view plus per-split entries: a single-split
+  entry holds its prepared reader, a multi-split entry holds only its immutable
+  `SplitBundle`, and the view holds the mutation chain, birth versions,
+  statistics caches, pending L2 fills and — for Full placement when admitted —
+  one composed reader (§9.3).
 - **Not cached here.** Query results and leases are not stored in the shared
   cache. Resolved commit views are reused within a query (the catalog keeps its
   own view cache keyed by commit); `RetrievalSnapshot` for mixed queries is a
@@ -136,10 +155,14 @@ L1  Process memory — one shared Moka resident cache (TinyLFU + LRU)
 
 - **L1 hit.** The query resolves its commit, the cache returns the entry for
   that exact commit, and no lease is acquired and no object-store or disk read
-  happens.
+  happens. For a mutation-backed shard, a warm view L1 hit also skips placement
+  planning and the mutation-sidecar read.
 - **L1 miss, L2 hit.** The loader acquires a read lease for the exact resolved
   commit, validates the keyed cache file, opens the read-only `SplitBundle`
-  (mapped or heap-read payload) and inserts the entry into L1. No L3 read.
+  (mapped or heap-read payload) and inserts the entry into L1. No L3 split
+  read. On a view L1 miss, a mutation-backed shard loads its mutation chain
+  first under the same lease so the planner can reserve the loaded table's
+  actual `estimated_heap_bytes()`.
 - **L1 miss, L2 miss.** The loader acquires a read lease, downloads each missing
   split once from L3, validates it and serves the query from an in-memory
   bundle. The split becomes a pending 2Q fill; the second logical search access
@@ -241,9 +264,12 @@ matrix: the text loader calls the same direct loader as cache-off (§5.2).
 
 L1 is the process-wide Moka cache in `lakesoul-io/src/index/cache.rs`. Entries
 are type-erased so text and vector share one byte budget, one TinyLFU admission
-and one LRU. A text entry is a `CachedTextShard`: prepared text indexes for the
-commit's splits, the mutation chain, birth versions, the statistics caches and
-pending L2 fills.
+and one LRU. A text shard value is a view (split descriptors, placement,
+mutation chain, birth versions, statistics caches and pending L2 fills) plus
+per-split entries: a single-split entry holds its prepared text index, while a
+multi-split entry holds only its immutable `SplitBundle` and the view may cache
+one composed shard-wide reader for Full placement when the conservative L1
+admission check fits (§9.3).
 
 ### 4.1 Commit admission and concurrency
 
@@ -280,8 +306,24 @@ pending L2 fills.
     in-memory bundle, a small (≤1 MiB) L2 heap-read, and a large L2 payload
     that fell back to heap reading report their actual payload bytes; a
     successfully mapped L2 payload reports 0;
-  - the mutation chain's `estimated_heap_bytes()`;
+  - the loaded mutation chain's `estimated_heap_bytes()`;
   - a fixed 128 KiB reservation per shard for the bounded statistics caches.
+- For a multi-split Full placement, composed-reader caching is admission-checked.
+  For a mutation-backed shard, on a shard-view L1 miss, `open_cached_shard_with`
+  loads the mutation chain first, using the same lazy read lease, passes the
+  actual loaded mutation table's `estimated_heap_bytes()` into the planner, and
+  passes the preloaded mutation state to the view loader (a mutation table can
+  be much larger than its record count). The planner reserves that same
+  estimated heap—the view weight still charges `estimated_heap_bytes()`—and
+  requires room for the view base, that mutation
+  heap, the composed-reader estimate, all split-entry fixed estimates, and the
+  charged payloads of L1 splits and small (≤1 MiB) L2 splits counted twice
+  (view + split entry). A warm view L1 hit skips both the planner and the
+  mutation-sidecar read; with warm split entries it acquires no lease. If the
+  conservative total does not fit L1, the placement
+  stays Full with cached split entries but each query builds a transient
+  composed reader. The double charge is intentional conservatism, so memory is
+  not under-counted, but tight L1 budgets may disable composed-reader caching.
 - mmap file pages are reclaimable OS page cache. Charging them again as split
   size would make a text entry look large while its pages are reclaimable, and
   would evict vector entries for no reason.
@@ -316,9 +358,13 @@ pending L2 fills.
   term), so queries sharing terms reuse work; Moka `try_get_with` gives
   per-key single-flight.
 - Queries with more than 32 terms bypass the statistics caches: the caches are
-  bounded by entry count, and an unbounded term list would make them
-  effectively byte-unbounded. `live_stats_for_terms_excluding` is query-specific
-  and is not cached.
+  bounded by entry count, plus per-term (1 KiB) and total query-term (8 KiB)
+  byte caps. `live_stats_for_terms_excluding` is query-specific and is not
+  cached.
+- On mutation-backed or exclusion-filtered shards, explicit
+  term/phrase/boolean/boost nodes request live/exclusion-aware statistics (or
+  use caller-supplied statistics); only Tantivy 0.26's `PhrasePrefixQuery`
+  reads the searcher corpus directly.
 - Loader errors stay `Arc<TextError>` instead of being stringified into
   `Invalid` errors; failures are not cached, so a failed query retries.
 - Statistics scans, searches and `contains_any_ids` run on the bounded blocking
@@ -463,7 +509,11 @@ degrades to cache-off speed.
   reached or `mmap` fails, the payload is heap-read and CRC-verified instead.
   This avoids exhausting `vm.max_map_count` with many cached splits. Mappings
   are bounded per process and eviction only unlinks cache files, so L2 mappings
-  and eviction do not exhaust the process address space. The L1 single-entry
+  and eviction do not exhaust the process address space. The process gauge
+  `lakesoul_text_split_live_mappings` reports the split-bundle mmap count
+  sampled at the last cached text shard open (the 4096 cap is unchanged);
+  old-commit/L2-mapping retention is
+  bounded by the L1 LRU and this cap and has no TTL cleanup. The L1 single-entry
   hard limit (§4.2) likewise keeps one huge shard from evicting resident entries
   or making the nominal L1 budget meaningless.
 - Heap-read payload bytes count in L1 accounting; mapped pages belong to the OS
@@ -587,13 +637,20 @@ the key, size and CRC checks on top of that.
   `acquire_lease_at(index_prefix, commit_id, ttl, owner)`). The lease is held for
   the duration of the load and released when the loader returns. An L1 hit never
   calls the provider and never touches object storage.
-- An L1 miss takes the lease even if the subsequent read is an L2 hit: the
-  loader has not checked L2 yet and may read the mutation chain or fall back to
-  L3. The lease is acquired once at load start, not once per split.
+- An L1 miss takes the lease even if the split payloads then hit L2: the loader
+  has not checked L2 yet and may read the mutation sidecar or fall back to L3.
+  For a mutation-backed shard, on a view L1 miss, the mutation chain is loaded
+  first under this same lease, and its actual `estimated_heap_bytes()` is passed
+  to the L1 planner; a warm view L1 hit skips both the planner and the
+  mutation-sidecar read and acquires no lease when the split entries also hit
+  L1. The lease is acquired once per load, not once per split.
 - `acquire_lease_at` returns no lease when the exact resolved commit no longer
-  exists (for example, GC already collected it); the loader then proceeds
-  without a lease. A metadata error, in contrast, fails the load instead of
-  silently reading without protection. The lease protects the load; it is not a
+  exists (for example, GC already collected it). Cache loaders treat that as
+  fatal and fail closed, just like a metadata error: they never read object
+  storage without the lease for the exact resolved commit (the SQL
+  prefix+tail hybrid degrades to an exact scan where it can; other readers
+  return the error). The error names the commit and prefix so a caller can
+  re-resolve or rebuild and retry. The lease protects the load; it is not a
   guarantee that an already-collected commit can still be read from L3.
 - Moving acquisition into the loader closes a race in the previous caller-side
   probe design: between "the entry is loaded, skip the lease" and the actual
@@ -660,6 +717,7 @@ triggers a fill does not wait for the write.
 | `lakesoul_index_cache_hits_total`, `lakesoul_index_cache_misses_total`, `lakesoul_index_cache_evictions_total` | L1, global | Existing shared index-cache counters |
 | `lakesoul_index_cache_hits_by_kind_total{kind="text\|vector\|unknown"}`, `lakesoul_index_cache_misses_by_kind_total`, `lakesoul_index_cache_evictions_by_kind_total` | L1, per kind | Kind parsed from the first key segment; legacy or unrecognized keys count as `unknown`. Evictions count capacity or replacement evictions, not explicit invalidations. |
 | `lakesoul_text_split_cache_hits_total`, `lakesoul_text_split_cache_misses_total` | Text L2 | L2 lookup hit/miss; not emitted when the cache is disabled or has no path; key mismatch, I/O `NotFound` and invalid files count as misses |
+| `lakesoul_text_split_live_mappings` | Text split mappings, process gauge | Split-bundle mmap count sampled at the last cached text shard open; 4096 mapping cap unchanged; retention is bounded by the L1 LRU and mapping cap, with no TTL cleanup |
 | `lakesoul_text_cache_fill_total{outcome="written\|existing\|retry\|busy\|fatal\|rejected\|dedup"}` | Text fill | One increment per fill outcome |
 | `lakesoul_text_cache_fill_bytes_total` | Text fill | Bytes written by admitted `written` fills only |
 
@@ -868,11 +926,15 @@ left over is deliberately uncached (U) and read from L3 on every query. Covered
 splits are either full (P∪S = all splits, across L1, L2 or both) or partial
 (P∪S non-empty, rest U; coverage below one eighth falls back to bypass). S
 splits use the existing 2Q fill and mmap reopen, and a fill invalidates only
-that split's L1 entry. Multi-split searches run independent split searches
-concurrently under the shared text blocking limit; this avoids the cached
-fan-out regression caused by per-split top-k truncation.
+that split's L1 entry. **Read-time composition (Phase 1.5, below)** replaces
+the earlier per-split search: a multi-split shard always composes one
+shard-wide `Index`/`Searcher` at read time, so no per-split top-k
+truncation/merge remains.
 
-Measured on T10 (64MiB target, plain BM25 queries, non-CDC shared tables):
+**Pre-composition Phase 1 measurements (historical, 2026-12-30).** These
+numbers were measured before read-time composition, when multi-split shards
+ran independent per-split searches. On T10 (64MiB target, plain BM25 queries,
+non-CDC shared tables):
 SciFact stayed at 1 split; TREC-COVID and T2Retrieval produced 2 splits; MS
 MARCO produced 12 splits (718.3MB total, +4.3% vs the single split, build
 122.3s) and mMARCO-zh 13 splits (802.5MB, +6.1%, build 324.4s). Every cached
@@ -911,12 +973,71 @@ benchmark) on single-split indexes, so they do not yet gain the multi-split /
 L2=1GiB behavior; dedicated ES/CDC work is deferred. Known Phase 1 boundaries
 also include: the largest-first greedy placement is not an optimal packing and
 can leave a larger U split than a better L2 subset would; split targets below
-1MiB make L2 payloads heap-loaded instead of mmap and are not recommended; a
-large mutation chain is not included in the view's L1 placement estimate; and
-explicit-syntax queries still use per-split local BM25 statistics. Internal
-design notes and detailed benchmark captures are kept with the development
-records outside the repository; this page summarizes the implementation,
-measurements and known boundaries.
+1MiB make L2 payloads heap-loaded instead of mmap and are not recommended; the
+planner reserves the loaded mutation chain's estimated heap on a view L1 miss,
+which consumes L1 placement budget and can reduce how many splits fit. Phase
+1.5 removes the per-split ranking boundary within a shard; explicit syntax
+across multiple hash buckets intentionally keeps shard-local statistics.
+Internal design notes and detailed benchmark captures are kept with the
+development records outside the repository; this page summarizes the
+implementation, measurements and known boundaries.
+
+**Phase 1.5: read-time shard composition (implemented 2026-12-31).** A
+multi-split shard now always composes all split segments into one shard-wide
+Tantivy `Index`/`Searcher` at read time; there is no environment switch or new
+user parameter, and the single-split path is unchanged. A multi-split split
+entry keeps only its immutable `SplitBundle` (no per-split `PreparedTextIndex`).
+For Full placement the shard view may retain one composed reader only when the
+planner's conservative L1 admission check fits: view base + loaded mutation
+chain's estimated heap + composed-reader estimate + all split-entry fixed
+estimates + the charged payloads of L1 splits and small (≤1 MiB) L2 splits
+counted twice (view + split entry). Otherwise the placement stays Full with
+cached split entries, but each query builds a transient composed reader and
+drops it. For a mutation-backed shard, on a view L1 miss the mutation chain is
+loaded first under the same lazy read lease and the planner reserves its actual
+`estimated_heap_bytes()`; a warm view L1 hit skips both the planner and the
+mutation-sidecar read. When retained, the reader is tied to the current bundle
+allocations: an L2 fill/reopen or an L1 eviction/reopen produces new bundles,
+and the next
+query rebuilds and replaces the reader, releasing the old reader and its
+mappings instead of serving a stale snapshot. For a retained reader, concurrent
+cold composed builds are serialized per view snapshot: one query builds while
+others wait and share that reader. Cold, Partial and Bypass placements, and
+placements whose reader was not admitted, use a per-query transient composed
+reader. Cache budgets, 2Q, P/S/U, commit admission and restart rules
+are unchanged. The shared payload remains conservatively double-counted, so
+memory is not under-counted, but tight L1 budgets may disable composed-reader
+caching.
+
+BM25 statistics and top-k are now shard-wide for every query syntax. Within one
+hash-bucket shard, the old per-split ranking/score drift is gone. On
+mutation-backed or exclusion-filtered shards, plain queries use
+live/exclusion-aware statistics, and explicit term/phrase/boolean/boost nodes
+also use caller-supplied or internally computed shard-wide live/exclusion-aware
+statistics; this removes pre-/post-compaction score drift for those nodes.
+Tantivy 0.26's `PhrasePrefixQuery` ignores the external
+`Bm25StatisticsProvider` and scores from the searcher, so short phrase-prefix
+BM25 still uses the shard-wide inclusive searcher corpus (hits are still
+mutation/exclusion filtered); rare short-prefix residuals also come from
+per-segment `max_expansions` and tie handling, not per-split BM25 statistics.
+Plain queries on SQL/Python/ES still use cross-shard global/live statistics
+(the direct multi-shard benchmark uses merged live statistics). Explicit syntax
+intentionally keeps shard-local statistics across multiple hash buckets (no
+cross-bucket global stats for explicit), so it can still differ from a single
+global index by design.
+
+Measured with reduced split targets to exercise multi-split composition:
+SciFact (5,183 docs, 39 splits at 128KiB), TREC-COVID (171,332 docs, 9 splits at
+8MiB), T2Retrieval (118,605 docs, 21 splits at 8MiB) and MS MARCO 1M (9 splits
+at 16MiB). Plain qrels match the single-index exact baseline. SciFact plain qrels are Recall@10
+0.7909 / DCG@10 0.6978 / nDCG@10 0.6611, and exact top-k recall is 0.9982 across
+2,100 plain+explicit queries; TREC-COVID plain nDCG@10 is 0.5710. Warm-cache
+QPS is ~942 on TREC-COVID versus 481 for its single-split baseline, ~551 on
+T2Retrieval and ~667 on MS MARCO 1M. The benchmark reports `recall_at_10`,
+`dcg_at_10`, `ndcg_at_10` (IDCG@10), `recall_at_100` and `mrr_at_10`.
+Cache-off and Partial placement remain slower for tiny splits because every
+query opens all segment readers. The 8.8M T10 matrix and the full four-entry
+matrix were not re-run with read-time composition.
 
 ### 9.4 What tests and benchmarks do and do not cover
 
@@ -928,8 +1049,15 @@ per-file CRC, fill-lock exclusivity and stale takeover, existing-file reuse,
 corrupt-file replacement, oversized L1 entries served without insertion, and
 L1/L2/fill metric counters. Phase 1 adds build-group coverage/CDC/mutation
 proofs, P/S/U planner invariants, per-split 2Q/fill and keyed L1 caches,
-multi-split exact-order parity against cache-off, concurrent split searches,
-and group-aware proof call sites. The `lakesoul-io` text unit and e2e suites
+multi-split exact-order parity against cache-off, and group-aware proof call
+sites. Phase 1.5 adds read-time composed-shard parity tests, reused composed
+readers and rebuild/release checks after L2 reopen or L1 eviction, and
+benchmark qrels/fidelity metrics. The hardening round adds explicit
+live/exclusion-aware statistics tests (including excluded primary keys),
+loaded mutation-heap planner accounting and composed-cache admission tests,
+concurrent cold composed-build sharing, and a
+warm view L1 hit reusing preloaded mutation state without re-reading the
+sidecar or re-acquiring a lease. The `lakesoul-io` text unit and e2e suites
 were run under default, cache-off, 1MiB/2GiB, 64KiB/2GiB, 500MiB/L2-off and
 16MiB/256MiB budgets; the DataFusion text suite was run under default,
 cache-off, 1MiB/2GiB, 500MiB/L2-off and 16MiB/256MiB, and also passes with a
@@ -941,7 +1069,8 @@ multi-query throughput or mixed vector+text benchmark for multi-split shards;
 64MiB vs 128MiB targets were not A/B tested on T10; mutation-heavy multi-split
 shards were not benchmarked; no multi-process shared-L2 measurement exists;
 keyed-container validation cost and lazy-lease QPS benefit were not measured
-separately; and Phase 2 lazy range reads are not implemented. See
+separately; the 8.8M T10 and full four-entry matrices were not re-run with
+read-time composition; and Phase 2 lazy range reads are not implemented. See
 [Benchmarks](benchmarks.md) for the complete tables, sampling and known issues.
 
 ## 10. Implementation boundaries and open limitations
@@ -974,11 +1103,21 @@ separately; and Phase 2 lazy range reads are not implemented. See
   concurrent with queries has a brief re-download window.
 - **L1 accounting is approximate, with a hard single-entry limit.**
   Prepared-reader estimates, mutation estimates and the fixed 128 KiB statistics
-  reservation are approximations; payload bytes follow the actual backing. An
+  reservation are approximations; payload bytes follow the actual backing.
+  Multi-split Full placements add the composed-reader estimate and conservatively
+  double-count shared payload (view + split entry) plus the loaded mutation
+  chain's estimated heap in the admission check; tight L1 budgets may therefore
+  keep split entries but disable composed-reader caching. An
   entry whose reported `memory_bytes()` exceeds the L1 budget is served to the
   current query but is not inserted, so it cannot evict resident entries or make
   the nominal budget meaningless; it reloads on every access and logs a warning
   (§4.2). Size L1 for hot shards, or split shards.
+- **Old-commit/L2-mapping retention has no TTL cleanup.** View/split L1 keys
+  include the commit; old commits are reclaimed only by the Moka LRU and the
+  4096-mapping cap. L2 eviction only unlinks files, so blocks pinned by live
+  mappings remain until the mapping drops. `lakesoul_text_split_live_mappings`
+  samples the mapping count at the last cached text shard open; there is no
+  per-commit/TTL cleanup or L2-eviction subscription.
 - **Uncacheable shards bypass the cache.** When no split fits the L2 half-budget
   and the shard's minimum heap footprint exceeds L1, the text loader calls the
   same direct loader as cache-off with unchanged lease handling; cache-on does
@@ -1010,10 +1149,12 @@ separately; and Phase 2 lazy range reads are not implemented. See
   uncached path. A process that exits immediately loses its L1 and any unfinished
   fills.
 - **Lease edge cases.** `acquire_lease_at` returns no lease when the resolved
-  commit is already gone; the loader continues without one. A pure-text Python
-  scan keeps its per-call runtime; text lease release is fire-and-forget with
-  TTL fallback, while vector commits keep pinned checked read leases. L1
-  residency does not pin leases, so warm queries do not block GC.
+  commit is already gone; cache loaders fail closed instead of continuing
+  without one (the SQL prefix+tail hybrid degrades to an exact scan where it
+  can). A pure-text Python scan keeps its per-call runtime; text lease release
+  is fire-and-forget with TTL fallback, while vector commits keep pinned
+  checked read leases. L1 residency does not pin leases, so warm queries do not
+  block GC.
 - **Legacy inputs.** The removed standalone text split cache directory is no
   longer read; a legacy `LAKESOUL_TEXT_SPLIT_CACHE_DIR` is warned about once and
   ignored, and `LAKESOUL_INDEX_SSD_DIR` is ignored. A file in the shared `text`

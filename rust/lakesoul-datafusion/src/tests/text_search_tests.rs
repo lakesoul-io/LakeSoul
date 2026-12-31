@@ -14389,6 +14389,152 @@ async fn unreadable_text_commit_is_pending_not_caught_up() {
     clean_table_dir(table_name);
 }
 
+/// A committed segment list that no query path can trust (a multi-part build
+/// missing a part) must keep its shard pending even under
+/// `rebuild_mode = "none"`, and the scheduled repair must replace the malformed
+/// layout instead of appending to it.
+///
+/// The remaining part still records every active data file, so a union-only
+/// coverage check reports the shard fully covered; the health gate and
+/// maintenance must not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_text_build_group_is_pending_in_rebuild_none_mode() {
+    use lakesoul_common::IndexKind;
+    use lakesoul_metadata::QueryType;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "text_target_health_truncated_group";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(text_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("1");
+    create_table_with_text_index_mode(
+        client.clone(),
+        table_name,
+        builder.build(),
+        &text_configs_with_management("none", 1.0),
+        Some("deferred"),
+    )
+    .await
+    .unwrap();
+    LakeSoulTable::for_name(table_name)
+        .await
+        .unwrap()
+        .execute_upsert(batch(&[(1, "apple pie"), (2, "banana bread")]))
+        .await
+        .unwrap();
+    assert!(catch_up_text_index(&client, table_name).await > 0);
+
+    let table_info = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    let catalog = client.index_catalog::<lakesoul_text::TextSplitEntry>(IndexKind::Text);
+    let prefix = catalog
+        .list_shards_under(&table_info.table_path)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("indexed text shard");
+    let view = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("resolved text commit");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "fixture starts from one build group"
+    );
+    let mut part0 = view.segments[0].clone();
+    assert!(
+        !part0.data_files.is_empty(),
+        "the fixture build must record its file coverage"
+    );
+    // Rewrite the commit as the first part of a two-part build group.  The
+    // published file list still contains every active file, while the second
+    // part is missing, so only group-aware validation can detect the gap.
+    part0.build_id = "truncated-build".to_string();
+    part0.part_index = 0;
+    part0.part_count = 2;
+    part0.num_docs = part0.num_docs.max(1);
+    part0.key_min = Some(0);
+    part0.key_max = Some(u64::MAX);
+    let truncated = serde_json::to_value(vec![part0]).unwrap();
+    {
+        let pool = client.pooled_client().lock().await.clone();
+        pool.execute(
+            "update index_commit set segments = $1 where commit_id = $2",
+            QueryType::RW,
+            &[&truncated, &view.commit_id],
+        )
+        .await
+        .unwrap();
+    }
+
+    let partition = client
+        .get_all_partition_info(&table_info.table_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition.partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.pending_shards > 0 && !health.is_caught_up(),
+        "a truncated build group must not satisfy the health gate in rebuild_mode=none: {health:?}"
+    );
+
+    let built =
+        crate::index_maintenance::build_pending_text_indices_for_table_target_with_options(
+            client.clone(),
+            table_info.clone(),
+            Default::default(),
+            "body".to_string(),
+            partition.partition_desc.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        built > 0,
+        "maintenance must repair a malformed build-group layout"
+    );
+    let repaired = catalog
+        .resolve(&prefix)
+        .await
+        .unwrap()
+        .expect("repaired text commit");
+    assert!(
+        lakesoul_text::text_split_groups_valid(&repaired.segments),
+        "repair must publish a valid build-group layout"
+    );
+    let health = crate::index_maintenance::text_target_health(
+        client.as_ref(),
+        &table_info,
+        "body",
+        &partition.partition_desc,
+    )
+    .await
+    .unwrap();
+    assert!(
+        health.is_caught_up(),
+        "the repaired shard must satisfy the health gate: {health:?}"
+    );
+
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+}
+
 /// A rebuild that loses its maintenance claim must remove the split objects it
 /// uploaded before publication.  The claim fence rejects the commit, so the
 /// new splits are unreferenced; leaving them behind would accumulate orphans

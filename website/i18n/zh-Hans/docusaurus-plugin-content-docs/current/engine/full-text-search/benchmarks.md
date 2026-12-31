@@ -5,11 +5,15 @@ sidebar_label: 性能基准
 
 # 文本索引 Benchmark
 
-LakeSoul 的全文检索基于 **倒排索引**（Tantivy），随数据写入增量维护。每次写入都会在数据文件之外生成不可变的索引 *delta*；compaction 将它们合并成新的 split，并清除被删除行的索引项。检索时先取每个 split 的 BM25 top-k，按主键合并候选，再对候选行的当前文本做**精确校验**后才返回。本文记录用于量化该行为的 benchmark 套件、在真实检索语料上的实测结果，以及每个实验的结论。
+LakeSoul 的全文检索基于 **倒排索引**（Tantivy），随数据写入增量维护。每次写入都会在数据文件之外生成不可变的索引 *delta*；compaction 将它们合并成新的 split，并清除被删除行的索引项。检索时先在读取阶段将一个多 split shard 的所有 split segment 合成为一个 shard 级 Tantivy `Index`/`Searcher`（单 split 路径不变），在该 shard 内按 shard 级 BM25 top-k 取候选；跨 shard 按主键合并候选，再对候选行的当前文本做**精确校验**后才返回。本文记录用于量化该行为的 benchmark 套件、在真实检索语料上的实测结果，以及每个实验的结论。
 
 > **版本说明**：T1–T7 是此前在本地 NVMe 上完成的场景矩阵（100K/2M 文档子集，32 核），用于分析更新、重建、分词器和 SQL/网关路径。2026-12 对查询主键列解析、构建删除路径和 bundle 上传做了优化，并按生产表路径重测了端到端 Python scan / DataFusion SQL（真实 MinIO，主表 1 shard，4-bucket 对照）；详见 [T8 端到端复测](#t8--2026-12-端到端复测python-scan--datafusion-sqlminio)。2026-12-26 进一步在真实 MinIO 上完成 [T9 数据集级四入口真实 CDC 复测](#t9--2026-12-数据集级四入口真实-cdc-复测minio)：五个数据集串行、真实 insert/update/delete CDC、四个入口（含 ES 网关）、CDC 后查询与文本索引 compaction，并修复 mutation-backed 查询的 live BM25 统计口径。T1–T7 的机器、数据规模和访问路径与 T8/T9 不同，绝对延迟不能直接横向比较；T8 的部分统计量/CDC 描述已被后续实现取代，见 T9-9。**T8/T9 的 QPS/延迟均在 2026-12 共享缓存改造前测得**，本文保留为缓存前基线；2026-12-29 新增 [T10 共享缓存 QPS 与命中率实测](#t10--2026-12-共享缓存-qps-与命中率实测minio-四入口)，在真实 MinIO 上按 L1=500MiB / L2=2GiB 四入口实测缓存 off/冷 L2/热 L2、QPS 与 L1/L2 命中率。T10 五数据集矩阵与 T10-5 的 SciFact 复测均为**历史缓存实现测量**（旧矩阵早于 keyed L2 container、lazy lease provider、L1 记账、commit 准入、后台清理/adopt，以及第二轮 per-kind/L2/fill 指标、Python/Daft 文本懒租约、跨进程 fill 锁与映射 L2 首次打开全量校验）；2026-12-30 已在**最终代码**上对五个数据集全部重跑缓存大小矩阵（见 [T10-6](#t10-6-最终代码五数据集缓存大小实测2026-12-30)），当前行为与结果以 T10-6 与[架构与缓存](architecture.md)为准。
 
 > **Phase 1 细粒度缓存（2026-12-30）**：下文 T10-6 是 Phase 1 之前的单 split 缓存基线。Phase 1 的多 split 写入、per-split L1/L2 缓存与 P/S/U 放置已在 T10 数据集上实测（SciFact 1 个 split，TREC-COVID/T2Retrieval 2 个，MS MARCO 12 个，mMARCO-zh 13 个）；结果与边界见[缓存设计 §9.3](cache-design.md#93-缓存粒度与后续方向)。该实测覆盖非 CDC 共享表上的 native、SQL 与 `pg_endpoint` 入口；ES/CDC 的多 split 优化留待后续，ES benchmark 表使用 CDC，因此仍保持单 split。下文 T10-6 各节中的“最终代码”均指 Phase 1 之前的单 split 缓存代码。
+
+> **读时 shard 合成（2026-12-31）**：多 split shard 现在始终在读取时合成为一个 shard 级 Tantivy `Index`/`Searcher`；没有环境开关或新用户参数，单 split 路径不变。所有查询语法的 BM25 统计量与 top-k 都以合成后的 shard 为边界，旧的 per-split 排名/分数漂移已消除。在 mutation-backed 或排除主键的 shard 上，普通查询使用 live/排除感知统计；显式语法的 term、phrase、boolean、boost 节点也使用调用方传入或内部计算的 shard 级 live/排除感知统计，消除了这些节点在 compaction 前后的分数漂移。Tantivy 0.26 仍有一个上游例外：`PhrasePrefixQuery` 忽略外部 `Bm25StatisticsProvider`，直接从 searcher 打分，因此短 phrase-prefix 的 BM25 仍使用 shard 级 inclusive searcher 语料（命中仍按 mutation/exclusion 过滤）；少量短前缀残余也来自 per-segment `max_expansions` 与并列截断，而非 per-split BM25 统计。SQL/Python/ES 的普通查询仍使用跨 shard 全局/live 统计，直接多 shard benchmark 使用合并后的跨 shard live 统计；跨多个 hash bucket 时显式语法按设计保留 shard-local 统计（显式语法没有跨 bucket 全局统计），因此仍可能与单一全局索引不同。Benchmark 现报告 `recall_at_10`、`dcg_at_10`、`ndcg_at_10`（IDCG@10）、`recall_at_100`、`mrr_at_10`。为覆盖多 split 合成，本轮使用了降低的 split target：SciFact（39 splits，128KiB target）exact top-k recall 为 0.9982，plain qrels 为 Recall@10 0.7909 / DCG@10 0.6978 / nDCG@10 0.6611，与单索引精确基线一致。热缓存 QPS（TREC-COVID/T2Retrieval 用 8MiB target，MS MARCO 1M 用 16MiB target）：TREC-COVID（171k 文档，9 splits）约 942（单 split 基线 481；plain nDCG@10 0.5710），T2Retrieval（118k，21 splits）约 551，MS MARCO 1M（9 splits）约 667。cache-off 与 Partial 放置对极小 split 仍更慢，因为每次查询都要打开全部 segment reader。T4/T5/T8/T9 也早于读时 shard 合成；文中关于按 split 取 top-k 合并、按 split 的 BM25 统计量或多 split 候选排序差异的表述均描述此前实现，作为历史证据保留。
+>
+> **composed reader 准入与 benchmark 守卫**：Full 放置只有在规划器的保守 L1 准入检查通过时才保留 composed reader：view 基础估算 + 已加载 mutation 链的估算堆占用 + composed reader 估算 + 全部 split entry 固定估算 + L1 split 与 ≤1MiB L2 split 的计费 payload 双份（view + split entry）。否则放置仍为 Full（split entry 继续缓存），但每个查询构建 transient composed reader 并在查询后释放。对 mutation-backed shard，在 view L1 miss 时，mutation 链先用同一懒读租约加载，规划器预留其实际 `estimated_heap_bytes()`；warm view L1 hit 跳过规划与 mutation 侧车读取（split entry 也命中 L1 时不取租约）。同一 view snapshot 上，保留 composed reader 时并发冷 composed 构建按 view snapshot 串行化：一个查询构建 reader，其余查询等待并共享它；未保留时每查询构建 transient reader。`--scenario search` 现在在存在活跃数据文件但 catalog 有 0 个 split 时快速失败，避免共享测试元数据库被其他测试清理后静默产生零命中结果。
 
 Benchmark 由一个自包含的 Rust 场景执行器
 （`rust/lakesoul-datafusion/benches/text_index_bench.rs`）实现，由
@@ -86,8 +90,8 @@ Benchmark 由一个自包含的 Rust 场景执行器
 
 ### 指标
 
-- **nDCG@10 / MRR@10 / Recall@100**：基于当前活跃行对应 qrels 的检索质量。
-- **Recall@10 vs 精确 BM25**：索引结果与「同一批活跃行上的精确单索引 BM25」的一致度；低于 100% 说明候选有损失，等于 100% 说明索引排序与精确 BM25 排序一致。
+- **qrels 质量**：`recall_at_10`、`dcg_at_10`（平均原始 DCG@10）、`ndcg_at_10`（IDCG@10）、`recall_at_100`、`mrr_at_10`，基于当前活跃行对应 qrels。未传 `--qrels` 时 aggregate 为 `0.0`；无判定相关性的 per-variant 组为 `null`。
+- **Recall@10 vs 精确 BM25 / exact top-k 保真**：索引结果与「同一批活跃行上的精确单索引 BM25」的一致度；低于 100% 说明候选有损失，等于 100% 说明索引排序与精确 BM25 排序一致。`--query-mode plain|explicit|both` 选择普通查询、确定性显式语法变体或两者。
 - **p50 / p95 / p99、QPS**：走生产 scan 路径的查询延迟与吞吐。
 - **构建/更新时间**：全新构建、单次增量索引维护、单次重建的墙钟时间；用 **docs/s** 归一化。
 - **峰值 RSS**：进程峰值内存（`VmHWM`）。
@@ -206,7 +210,7 @@ Benchmark 由一个自包含的 Rust 场景执行器
 | rebuilt | 200 | 100.0% | 82.4% | 16.7 ms | 64 | 11.3 ms |
 | fresh，关闭校验 | 100 | 100.0% | 82.4% | **2.6 ms** | 335 | — |
 
-- 在**任意**候选数下索引排序都与精确 BM25 一致（候选数取 10 时 recall@10 vs 精确 BM25 仍为 100%）：BM25 排序足够局部化，按 split 取 top-k 再合并即可复现。
+- 这次历史 T4 运行（早于读时 shard 合成，split 分别检索再合并）在**任意**候选数下索引排序都与精确 BM25 一致（候选数取 10 时 recall@10 vs 精确 BM25 仍为 100%）：当时按 split 取 top-k 再合并已足够接近。当前合成模型下，多 split shard 以 shard 级统计打分，排序不再依赖 per-split 合并顺序；见上方读时合成说明。
 - Recall@100 在约 100 个候选时饱和，正好是生产默认值；取 200 没有收益，延迟却多约 50%。
 - 校验每查询 3–6 ms（对扫描到的候选行重建一个内存小索引），但能让陈旧的索引项对客户端不可见；关闭后查询快 3 倍。只有在陈旧命中可接受时才应关闭。
 - 刚重建的索引检索**并不更快**（本例略慢）：一次重建的价值在于压缩 split、清除已删除条目的索引项，而不是加速查询。
@@ -226,7 +230,7 @@ Benchmark 由一个自包含的 Rust 场景执行器
 | 16 | 4.2 s | 24,049 | 41 MB | 16 | 0.314 | 82.4% | 67.9 ms | 14 |
 | 64 | 22.9 s | 4,371 | 45 MB | 64 | 0.319 | 82.4% | 236.8 ms | 4 |
 
-查询延迟几乎随 shard 数线性增长——每个 shard 都要检索、取候选并校验，候选预算还按 shard 数倍增（每 shard 100）。64 个 shard 时构建吞吐骤降，因为每个 shard 有独立 writer，Tantivy 的索引开销按 split 计。按 split 的 BM25 统计量还让合并排序略偏（nDCG 0.314–0.352 对单 shard 的 0.350）。shard 数按写入并行度取尽可能少；分片不是加速检索的手段。
+查询延迟几乎随 shard 数线性增长——每个 shard 都要检索、取候选并校验，候选预算还按 shard 数倍增（每 shard 100）。64 个 shard 时构建吞吐骤降，因为每个 shard 有独立 writer，Tantivy 的索引开销按 split 计。本次 T5 早于全局 live BM25 统计与读时 shard 合成：其 nDCG 波动（0.314–0.352 对单 shard 的 0.350）反映旧 per-shard/per-split 统计。当前模型下，每个 shard 内的多 split 合成 shard 级；普通查询合并跨 shard 全局/live 统计，显式语法在不同 hash bucket 之间按设计保留 shard 本地统计。shard 数按写入并行度取尽可能少；分片不是加速检索的手段。
 
 ![T5 Shard 数量](/img/text-benchmark/t5_msmarco_shards.png)
 
@@ -586,8 +590,8 @@ MS MARCO 的 ES 仅对 50 条中的前 20 条采样：同 20 条子集上 native
 - **native / SQL / `pg_endpoint` 三者逐查询一致**：在全部五个数据集的全部三阶段、同一阶段内，top-10 顺序与 top-100 集合均完全一致（SciFact 300/300、TREC-COVID 50/50、T2Retrieval 100/100、MS MARCO 50/50、mMARCO 50/50）；nDCG@10 与 top-1 均分一致，SQL 分数差为 0，pgwire 仅浮点末位差异（MS MARCO 实测 max 1.89e-6，mMARCO max 3.63e-6，SciFact/T2 约 3.7e-6，全部 ≤ 3.8e-6）。
 - **ES 与 native 的差异来自 BM25 实现/分词口径，且采样时须同子集比较**：SciFact/TREC-COVID/T2Retrieval 上两者 nDCG@10 可高可低（SciFact 0.6617 vs 0.6611，TREC-COVID 0.5594 vs 0.5696，T2Retrieval 0.5546 vs 0.5559）。按“整组 top-10 集合完全相等”的查询比例，三阶段为 52%–100%（TREC-COVID 26–28/50、T2Retrieval 80–81/100、SciFact 228–243/300、MS MARCO 20/20、mMARCO 16–17/20）；但这**不是**逐查询元素重合率：五数据集 top-10 元素重合率为 94.4%–100%（SciFact 97.6%–98.1%、TREC-COVID 94.4%–95.4%、T2Retrieval 97.9%–98.1%、MS MARCO 100%、mMARCO 97.5%–98.0%），top-100 元素重合率为 97.0%–98.6%（SciFact 98.6%、TREC-COVID 97.0%、T2Retrieval 98.3%–98.4%、MS MARCO 97.8%、mMARCO 97.8%）。因此“top-100 集合完全相等 0/20”等只是整组完全一致口径，不代表候选大量缺失。MS MARCO 的 ES 只跑 50 条中的前 20 条，不能把其 0.1546 与 50 条全量的 0.1947 直接比较：同为这 20 条子集时 native 为 0.1612/0.1621、ES 为 0.1546/0.1555，且 top-10 集合 20/20 完全相等、顺序完全一致 7/20（初始）与 6/20（CDC/compaction 后），top-100 元素重合 97.8%（1,956/2,000）。mMARCO 同样只跑前 20 条，该子集上 native/SQL/PG 与 ES 的 nDCG@10 **均为 0.0315**（全量 50 条 native 为 0.0852：前 20 条本身质量较低，不能拿 ES 的 0.0315 对比全量 0.0852）；ES 与 native 的 top-10 集合 16–17/20 完全相等、元素重合 97.5%–98.0%（196/200 初始、195/200 之后）、顺序完全一致 7–8/20，top-100 元素重合 97.8%（1,957/2,000 初始、1,955/2,000 之后），top-100 集合完全相等 0–1/20。**计分集差异**：8.84M 上 native/SQL/PG 只对前 10 条查询计分，ES 对 20 条均计分；T9-4 的 ES top1 均分与分数差按同 10 条重叠查询计算（ES 全 20 条 top1 均分为 29.42（MS MARCO）/41.67（mMARCO），不能与 native 的 10 条直接比较）。这些是网关 BM25 公式/IDF 与 tokenization 的实现差异，不是索引缺失或 CDC 可见性错误。
 - **CDC 后与 compaction 后的 ES 一致性**：修复后，在全部五个数据集上，ES 的 `after_upsert` 与 `after_compaction` 逐查询 top-10 顺序、top-100 集合、分数全部一致（SciFact 300/300、TREC-COVID 50/50、T2Retrieval 100/100、MS MARCO 20/20、mMARCO 20/20，分数差 0）。这是网关改用 live 统计的直接证据。
-- **CDC 后多 split 与 compaction 后单 split 的 native 差异**：SciFact、T2Retrieval 与 MS MARCO 在 `after_upsert` 与 `after_compaction` 之间逐查询完全一致（300/300、100/100、50/50）。TREC-COVID 有 10/50 条查询的 top-10 顺序变化（top-10 集合 49/50、top-100 集合 47/50 相同），nDCG@10 从 0.5677 变为 0.5681；mMARCO 的 top-10 与 top-100 **集合均 50/50 相同**、nDCG/top1 均分相同，但 top-10 顺序 49/50（唯一差异是两条文档并列 55.609318 分、tie 顺序不同），top-100 顺序 37/50（并列/微浮点差异，公共文档最大分差 7.6e-6）。TREC-COVID 的差异来自 CDC 后按 base/delta split 分别取候选后再按 live 统计全局重排，与 compaction 后单 split 全量排序存在候选预算相关的小幅差异；mMARCO 的差异仅是近乎相等分数的 tie 顺序，并无候选丢失。两者排序分数均与 live 语料一致，不是陈旧文档可见性错误（CDC 标记与哨兵全部通过）。ES 自身对候选做全量校验与重打分，两阶段完全一致。
-- **CDC 标记与哨兵**：三阶段、四入口、全部五个数据集的标记查询与哨兵验证均通过（T9-6）：旧 `zzold`/`zzdel` 不可见，新 `zznew`/`zzins` 可见且排第一，哨兵在初始阶段不可见、CDC 后与 compaction 后返回 top-100 全部属于 update+insert 文档（mMARCO 每类 4 个 marker，共 8 个旧 marker + 8 个新 marker、16 次标记查询；哨兵 expected=125,000，after/compaction 命中 100 且全部属于期望集合）。质量变化（如 TREC-COVID nDCG 0.5696 → 0.5677/0.5681）来自真实 CDC 语料变化与多 split 候选差异，不是标记/可见性失败。
+- **CDC 后多 split 与 compaction 后单 split 的 native 差异（读时合成前历史结果）**：SciFact、T2Retrieval 与 MS MARCO 在 `after_upsert` 与 `after_compaction` 之间逐查询完全一致（300/300、100/100、50/50）。TREC-COVID 有 10/50 条查询的 top-10 顺序变化（top-10 集合 49/50、top-100 集合 47/50 相同），nDCG@10 从 0.5677 变为 0.5681；mMARCO 的 top-10 与 top-100 **集合均 50/50 相同**、nDCG/top1 均分相同，但 top-10 顺序 49/50（唯一差异是两条文档并列 55.609318 分、tie 顺序不同），top-100 顺序 37/50（并列/微浮点差异，公共文档最大分差 7.6e-6）。当时 TREC-COVID 的差异来自 CDC 后按 base/delta split 分别取候选后再按 live 统计全局重排，与 compaction 后单 split 全量排序存在候选预算相关的小幅差异；读时合成后，同一 shard 内不再有 per-split 候选截断。mMARCO 的差异仅是近乎相等分数的 tie 顺序，并无候选丢失。两者排序分数均与 live 语料一致，不是陈旧文档可见性错误（CDC 标记与哨兵全部通过）。ES 自身对候选做全量校验与重打分，两阶段完全一致。
+- **CDC 标记与哨兵**：三阶段、四入口、全部五个数据集的标记查询与哨兵验证均通过（T9-6）：旧 `zzold`/`zzdel` 不可见，新 `zznew`/`zzins` 可见且排第一，哨兵在初始阶段不可见、CDC 后与 compaction 后返回 top-100 全部属于 update+insert 文档（mMARCO 每类 4 个 marker，共 8 个旧 marker + 8 个新 marker、16 次标记查询；哨兵 expected=125,000，after/compaction 命中 100 且全部属于期望集合）。质量变化（如 TREC-COVID nDCG 0.5696 → 0.5677/0.5681）来自真实 CDC 语料变化与读时合成前的多 split 候选差异，不是标记/可见性失败。
 
 **RSS（见 T9-5）**
 
@@ -604,14 +608,14 @@ MS MARCO 的 ES 仅对 50 条中的前 20 条采样：同 20 条子集上 native
 
 T9 期间发现并修复两处**只影响文本检索统计口径**的问题，未改 LakeSoul 表/快照/MOR/CDC/commit 语义，测量时也未新增缓存或维护进程：
 
-1. **native 默认路径**：`rust/lakesoul-io/src/text/search.rs` 中，mutation-backed 多 split 的 plain 查询在调用方未显式传入统计量时使用了 inclusive stats（把被 mutation 隐藏的 base 文档计入 corpus）；现改为默认使用 `live_stats_for_terms`。mutation-free 多 split 仍使用 inclusive stats（其本身即 live 语料），单 split 仍使用本地统计；显式语法查询保持原有分片本地 stats 语义。
+1. **native 默认路径**：`rust/lakesoul-io/src/text/search.rs` 中，mutation-backed 多 split 的 plain 查询在调用方未显式传入统计量时使用了 inclusive stats（把被 mutation 隐藏的 base 文档计入 corpus）；T9 时改为默认使用 `live_stats_for_terms`。当时 mutation-free 多 split 仍使用 inclusive stats（其本身即 live 语料），单 split 仍使用本地统计，显式语法查询保持分片本地 stats 语义；读时 shard 合成后，同一 shard 内的多 split 使用合成 searcher 的 shard 级统计；mutation-backed/排除 shard 上的 plain 与显式 provider-aware 节点（term/phrase/boolean/boost）都使用 live/排除感知统计，`PhrasePrefixQuery` 仍使用 searcher 语料；跨 bucket 的显式语法仍保留 shard-local 统计。
 2. **ES 网关全局重打分**：`rust/lakesoul-es-gateway/src/search.rs` 的候选校验/全局重打分原先调用 `shard_stats`（inclusive）；新增 `shard_live_stats` 包装并改用之，使网关与 SQL 执行器、native 默认路径使用同一 live 语料统计。
 3. **回归**：新增 `mutation_backed_multi_split_uses_live_statistics_by_default`（`lakesoul-io`），构造 base+delta 两 split 与 mutation 链（update/delete/new），断言默认路径与显式 live 统计逐 ID 分数一致、`shard_live_stats` 返回 live `num_docs`，且旧/删除文档被隐藏。修复前该测试报 `id 3: default score 0.6075201 != live BM25 score 0.4904281`；修复后通过。
 4. **端到端证据**：修复前 SciFact ES 在 `after_upsert` 的 nDCG@10 为 0.6657、top1 均分 32.49（与 `after_compaction` 的 0.6643/32.42 不一致）；修复后 `after_upsert` 与 `after_compaction` 完全一致（0.6643/32.42，top-10 300/300，分数差 0）。TREC-COVID、T2Retrieval、MS MARCO 与 mMARCO 同样在修复后达到两阶段完全一致（T9-4；mMARCO 20/20），native/SQL/PG 在同一阶段的 top-10 顺序逐查询一致（mMARCO 50/50）。
 
 #### T9-9 对 T8 口径的更正与边界
 
-- **统计量**：T8 中“按 shard 的 BM25 统计量”及其 4-bucket 质量差（0.660019 vs 1b 0.661084）是当时口径；T8 之后普通查询改为查询级统计（当前：mutation-backed 走 live，mutation-free 多 split 走 inclusive，单 split 走本地），2026-12 下旬三入口受控复测中 1b/4b 的 nDCG@10 均为 0.6611。T9 未重跑 4-bucket；T9 各表显式使用 1 bucket。
+- **统计量**：T8 中“按 shard 的 BM25 统计量”及其 4-bucket 质量差（0.660019 vs 1b 0.661084）是当时口径；T8 之后普通查询改为查询级统计（当前：mutation-backed/排除 shard 上的 plain 与显式 provider-aware 节点都使用 live/排除感知统计；mutation-free shard 内多 split 在读取时合成后使用 shard 级统计；跨 bucket 的显式语法按设计保留 shard-local 统计；mutation-free 单 split 保持本地统计；`PhrasePrefixQuery` 例外），2026-12 下旬三入口受控复测中 1b/4b 的 nDCG@10 均为 0.6611。T9 未重跑 4-bucket；T9 各表显式使用 1 bucket。
 - **CDC 维护**：T8 所述“CDC 写从完整活动快照重建受影响 shard”已过时；当前增量 CDC 使用 `cdc_delta` split + mutation 链，只有证明失效、链损坏、analyzer/header 变化或显式/auto compaction 才全量重建。T9 全部数据集均走增量 CDC 并验证标记/哨兵。
 - **谓词与 LIMIT**：T8 记录的“额外谓词在 LIMIT 后求值”已修复；残余谓词会在 LIMIT 前强制精确求值（T8 之后的查询门禁修复）。T9 未使用额外谓词，不覆盖该路径。
 - **快路径与 pending**：T8 的 index-only 快路径条件在后续查询门禁中已扩展（覆盖证明、mutation-backed、CDC 可见性证明、投影形状、pending-tail 等，见[架构](architecture.md#4-查询数据流)）；T9 查询均在维护追平后执行，未测 pending 期间行为。T9 观测到 CDC 后查询成本主要随 live 统计计算增长（native/SQL/PG 的 p50 几乎相同），compaction 后 mutation 为空、直接使用索引内统计而恢复；T9 未逐查询验证快路径命中，也未对“live 统计 vs 回表校验”做消融，因此不把 CDC 后延迟简单归因于“未走快路径”。SQL 的 pending-tail 行为不在 T9 覆盖范围。
@@ -991,15 +995,15 @@ python /home/zhibin/text_benchmarks/cache_bench/e2e/e2e_cache_bench.py run --dat
 
 ## 结论
 
-- **让索引累积 delta 即可，但 CDC 后应尽早 compaction。** 由于校验是精确的，陈旧索引项不会降低文本检索质量；生产默认 `auto@1.0` 不触发时无需为质量重建。但 T9 显示：CDC 增量后索引为 base+delta 多 split + mutation，普通查询必须计算 live BM25 统计（排除被隐藏文档并重算文档数/token 数/词项 df），p50/p99 明显高于单 split；显式 compaction 合并回单 split 后延迟恢复（TREC-COVID native p50 49.4 → 14.7 ms，T2Retrieval 26.9 → 7.3 ms，MS MARCO 30.5 → 1,408.8 → 30.7 ms；ES 网关对比见 T9-7）。
-- **重建/compaction 仍不是为了质量。** T9 中 CDC 后与 compaction 后 nDCG 基本不变（TREC-COVID 因多 split 候选差异仅 0.0004；MS MARCO 0.1947 → 0.1951）；它的收益是回收磁盘/清理墓碑并恢复单 split 快路径。T1–T7 的“不会让查询更快”只适用于当时无 CDC 增量维护的场景。
-- **真实 CDC 必须统一 live 统计口径。** mutation 链隐藏的 base 文档不能计入 BM25 的文档频率/平均长度；native 默认路径与 ES 网关全局重打分在 T9 中修复为使用 live 统计（mutation-free 多 split 保持 inclusive，单 split 保持本地，显式语法保持分片局部统计）。修复后 native/SQL/`pg_endpoint` 在同一阶段逐查询一致，ES 的 CDC 后与 compaction 后逐查询一致；详情与证据见 T9-8。
+- **让索引累积 delta 即可，但 CDC 后应尽早 compaction。** 由于校验是精确的，陈旧索引项不会降低文本检索质量；生产默认 `auto@1.0` 不触发时无需为质量重建。但 T9（测于读时 shard 合成前，当时 CDC 后为 base+delta 多 split 分别检索）显示：CDC 增量后索引为 base+delta 多 split + mutation，普通查询必须计算 live BM25 统计（排除被隐藏文档并重算文档数/token 数/词项 df），p50/p99 明显高于单 split；显式 compaction 合并回单 split 后延迟恢复（TREC-COVID native p50 49.4 → 14.7 ms，T2Retrieval 26.9 → 7.3 ms，MS MARCO 30.5 → 1,408.8 → 30.7 ms；ES 网关对比见 T9-7）。
+- **重建/compaction 仍不是为了质量。** T9 中 CDC 后与 compaction 后 nDCG 基本不变（TREC-COVID 因读时合成前的多 split 候选差异仅 0.0004；MS MARCO 0.1947 → 0.1951）；它的收益是回收磁盘/清理墓碑并恢复单 split 快路径。T1–T7 的“不会让查询更快”只适用于当时无 CDC 增量维护的场景。
+- **真实 CDC 必须统一 live 统计口径。** mutation 链隐藏的 base 文档不能计入 BM25 的文档频率/平均长度；native 默认路径与 ES 网关全局重打分在 T9 中修复为使用 live 统计（当前实现中，mutation-backed/排除 shard 上的 plain 与显式 provider-aware 节点都使用 live/排除感知统计；`PhrasePrefixQuery` 仍使用 searcher 语料；跨 bucket 的显式语法保留 shard-local 统计）。修复后 native/SQL/`pg_endpoint` 在同一阶段逐查询一致，ES 的 CDC 后与 compaction 后逐查询一致；详情与证据见 T9-8。
 - **分词器按语言选择。** 英文用 `en_stem`，中文必须用 `jieba`；除非需要短语查询或直接从索引读原文，否则关闭位置索引与原文存储。
-- **少用 shard，并区分统计范围。** 延迟随 shard 数近似线性增长；普通查询使用查询级统计（mutation-backed 走 live，mutation-free 多 split 走 inclusive，单 split 走本地），但多 split 候选预算仍会让排序与单 split 有细微差异（T9 的 TREC-COVID 为 10/50 条 top-10 顺序变化；SciFact、T2Retrieval、MS MARCO 无差异）。每个分区从 1 个 shard 起步，只有写入并行度需要时才增加。
+- **少用 shard，并区分统计范围。** 延迟随 shard 数近似线性增长，因为每个 shard 都要检索与校验；每个 shard 内的多 split 在读取时合成为 shard 级 searcher（旧的 per-split 排序漂移已消除），跨 hash bucket 时显式语法按设计保留 shard-local 统计，普通查询则合并跨 shard 全局/live 统计。T9 的 TREC-COVID 10/50 条 top-10 顺序变化等多 split 差异属于读时合成前的历史结果；SciFact、T2Retrieval、MS MARCO 无差异。每个分区从 1 个 shard 起步，只有写入并行度需要时才增加。
 - **候选数 100 是甜点。** Recall@100 在此饱和；更多候选只增延迟，在本文语料上无收益。
 - **端到端入口按实测选择。** 旧结论“scan 一定更快 / SQL 多约 100 ms”不成立：1 shard 下 Python 有序 scan 与 DataFusion SQL 同量级，4 bucket 时 SQL 更快（见 T8）。T9 进一步显示 native/SQL/`pg_endpoint` 在 CDC 全流程逐查询一致且延迟接近；ES 网关 `_search` 是端到端 HTTP 计价，主成本是候选回表校验/全局重打分（`_source` 本基准只请求 `source_id`），与 native/SQL/PG 的 ID-only QPS 非同等工作量；延迟随数据文件数增长（SciFact 约 77 ms/6 文件、T2Retrieval 约 940 ms/192–217 文件、8.8M 约 4.0–5.4 s/约 3,000 文件），适合兼容层而非最低延迟路径；当前网关没有 index-only 快路径，8.8M 按 20/50 条采样测量。
 - **查询语法决定小集质量。** 自然语言查询中的 `-`、`+`、括号、冒号、中间 `*` 应按普通文本分析；只有引号短语、独立 `AND/OR/NOT/TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^` 才走 QueryParser。修复后 SciFact/TREC-COVID 的 nDCG@10 从 0.6269/0.4399 恢复到 **0.6611/0.5702**，与 bm25s/Tantivy/Lucene 持平；T2Retrieval/mMARCO 与 bm25s/Lucene 剩余的约 0.005/0.011 差距来自 jieba 实现差异。
-- **热路径已去重。** 查询只对每个不可变 split 打开一次 reader 和主键列；构建对严格递增唯一主键流跳过逐文档删除，并通过流式 bundle 上传避免整索引内存副本。这些改动不改变索引格式、upsert/compaction 语义，详见 T8。
+- **热路径已去重。** 查询对每个不可变 split 只打开一次只读 bundle；多 split shard 在读取时合成为 shard 级 searcher（Full 放置且准入通过时复用缓存的 composed reader，否则每查询构建 transient reader），并缓存每 segment 的主键列；构建对严格递增唯一主键流跳过逐文档删除，并通过流式 bundle 上传避免整索引内存副本。这些改动不改变索引格式、upsert/compaction 语义，详见 T8。
 - **RSS 约束**：T9 测量时未新增缓存、未新增独立维护进程；2026-12 下旬受控 A/B 实测中并行维护最坏 +8.5%、三入口查询 ≤+1.4%，继续作为 RSS 不增证据；T9 给出真实 CDC 全流程的绝对峰值（T9-5）：MS MARCO shared 构建 2,997 MiB、初始维护 5,071 MiB、网关 5,996 MiB、PG server 6,215 MiB（主要来自 compaction 重建）。
 - **共享缓存（T10-6，最终代码）**：L1=500MiB、L2=2GiB 同时开启时，native/SQL/PG 在真实 MinIO 上显著受益——默认配置下 SciFact 提升 1.66–1.89×、TREC-COVID 2.32–5.04×、T2Retrieval 12.54–17.69×、MS MARCO 23.43–43.10×、mMARCO-zh 36.43–65.50×；最佳可缓存配置分别达到 1.70–1.90×、2.35–5.04×、12.64–17.81×、23.53–43.10×、36.69–65.50×。ES 在所有可缓存配置上均提升（默认 1.10×/1.51×/1.26×/3.22×/3.25×），旧 T10 的 L2-on 回退已由 PK locator predicate 稀疏回退修复；但 ES 仍需候选回表/校验，收益小于 ID-only 入口。两层都放不下 split 时，cache-on 与 off 同速（0.95–1.04×）；缓存收益需要某一层能保留 shard。T10-6 已在最终代码上重跑全部五个数据集；旧 T10/T10-5 数字是历史缓存构建结果。
 

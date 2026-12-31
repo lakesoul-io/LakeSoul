@@ -216,7 +216,7 @@ print(result.column("id").to_pylist())  # 分数最高者在前
 
 `text_search` 接受表或已配置的 scan。传入 scan 时会保留其分区裁剪与运行时配置——例如只检索某个 range 分区。主键与文本列总会被读取。它返回全局 top-`top_k` 的真实命中行，按 BM25 分数从高到低：每个 Daft task 先在所属 bucket 的索引上取候选集（按 `top_k` 加 over-fetch，避免校验剔除后结果不足），原生 reader 对候选按当前行做精确校验，随后在 Daft 中按分数全局排序并截断到 `top_k`。未指定 `with_score=True` 时分数列会被移除。
 
-普通 Daft 查询在每个 bucket 只有一个文本 shard 时会合并查询范围的 live BM25 统计量（否则使用原生默认值），因此在 mutation-backed shard 上跨 bucket 排序与 SQL/Python 一致；多 split 候选合并仍可能相对压缩后排序产生细微差异。
+普通 Daft 查询在每个 bucket 只有一个文本 shard 时会合并查询范围的 live BM25 统计量（否则使用原生默认值），因此在 mutation-backed shard 上跨 bucket 普通查询排序与 SQL/Python 一致。每个 bucket 内的多 split 在读取时合成为 shard 级 searcher，不再产生 per-split 排序漂移。在 mutation-backed 或排除主键的 shard 上，显式 term/phrase/boolean/boost 节点使用 live/排除感知统计；短 phrase-prefix BM25 仍使用 shard 级 inclusive searcher 语料（命中仍过滤）。跨 bucket 时显式语法按设计保留 shard 本地统计（无跨 bucket 全局统计），可能与单一全局索引不同。
 
 需要自行合并逻辑的调用方仍可使用带 `reader_options` 的 `scan.to_daft()`。
 
@@ -253,7 +253,7 @@ ORDER BY text_score(body, 'quick fox') DESC
 LIMIT 10;
 ```
 
-也可以直接 `ORDER BY score DESC`（引用投影别名）。普通查询使用跨 shard 的查询范围 live BM25 统计量，ES 兼容网关使用同一份全语料 live 统计量重新打分；显式 Tantivy 语法保留各 shard 本地统计量。多 split 候选合并仍可能相对压缩后排序产生细微差异。
+也可以直接 `ORDER BY score DESC`（引用投影别名）。普通查询使用跨 shard 的查询范围 live BM25 统计量，ES 兼容网关使用同一份全语料 live 统计量重新打分。单个 hash-bucket shard 内的全部 split 在读取时合成为一个 shard 级 searcher。在 mutation-backed 或排除主键的 shard 上，普通查询使用 live/排除感知统计，显式 term/phrase/boolean/boost 节点也使用调用方传入或内部计算的 shard 级 live/排除感知统计，消除这些节点在 compaction 前后的分数漂移。Tantivy 0.26 的 `PhrasePrefixQuery` 是上游例外：它忽略外部统计 provider，直接从 searcher 打分，因此短 phrase-prefix BM25 仍使用 shard 级 inclusive searcher 语料（命中仍过滤）。跨多个 bucket 时显式 Tantivy 语法按设计保留 shard 本地统计（无跨 bucket 全局统计），可能与单一全局索引不同。
 
 `text_match` 也可以用于没有文本索引的表，同样是全表扫描的精确谓词。多个 `text_match` 通过 `AND` 组合时，只有第一个会被下推为索引检索；其余仍会被精确求值。
 
@@ -272,15 +272,15 @@ LIMIT 10;
 
 - 每张表为每个文本列维护一份索引，路径为 `{table_path}/_text_index/{column}/{partition}/{bucket}/`。
 - shard 标识为 `(partition_desc, hash_bucket_id)`：不同 range 分区的文件不会合并到同一个 shard，因此分区表每个分区各有一份索引。
-- 一个 split 就是一份不可变的 Tantivy 索引，打包为单个对象（`{split_id}.split`）：Tantivy 文件之后紧跟 JSON footer，记录每个文件的偏移与 CRC。Reader 会把 split 物化到本地缓存后以只读方式打开。
-- 检索先收集各 split 的 BM25 top-k 并按主键合并（保留最高分）；reader 将候选主键注入为 `pk IN (...)` 过滤条件；随后校验阶段会在 merge-on-read 解析行版本、丢弃 CDC 删除墓碑之后，对每个候选的当前文本重新校验，最后返回结果。
+- 一个 split 就是一份不可变的 Tantivy 索引，打包为单个对象（`{split_id}.split`）：Tantivy 文件之后紧跟 JSON footer，记录每个文件的偏移与 CRC。Reader 通过 L1/L2 缓存中的只读 bundle 打开 split，不解包。
+- 检索先在一个多 split shard 内将全部 split segment 于读取时合成为一个 shard 级 Tantivy searcher（单 split 路径不变），由该 shard 计算 shard 级 BM25 top-k；跨 shard 的候选按主键合并（保留最高分）。reader 将候选主键注入为 `pk IN (...)` 过滤条件；随后校验阶段会在 merge-on-read 解析行版本、丢弃 CDC 删除墓碑之后，对每个候选的当前文本重新校验，最后返回结果。
 - 每个候选的 BM25 分数会随候选一起传递，并附加到通过校验的行上，因此 `text_search_scores` 与 Daft 排序使用的正是筛选候选时的同一份分数。
 - 索引维护在数据提交后异步执行：不阻塞、也不会导致数据写入失败；worker 构建或压缩失败时旧索引仍然可用，正确性不受影响，worker 会按退避重试。
 - 索引目录随数据生命周期：自动 GC 会删除被取代超过 `gc_grace_seconds` 的 generation，并保留 `gc_keep_generations` 个 generation。
 
 ## 限制
 
-- 变更（mutation-backed）shard 上的普通（非显式 Tantivy 语法）查询使用 live BM25 统计量：SQL 与多 bucket Python/Daft 查询合并查询范围的 live 统计量，原生有序扫描默认使用 shard live 统计量，ES 网关在候选召回与全语料重新打分时都使用 live 统计量。显式 Tantivy 语法保留各 shard 本地统计量。即使 live 统计量一致，多 split 候选合并仍可能相对压缩后排序产生细微差异。
+- 变更（mutation-backed）shard 上的普通（非显式 Tantivy 语法）查询使用 live BM25 统计量：SQL 与多 bucket Python/Daft 查询合并查询范围的 live 统计量，原生有序扫描默认使用 shard live 统计量，ES 网关在候选召回与全语料重新打分时都使用 live 统计量。单个 hash-bucket shard 内的全部 split 在读取时合成为一个 shard 级 searcher。在 mutation-backed 或排除主键的 shard 上，普通查询使用 live/排除感知统计，显式 term/phrase/boolean/boost 节点也使用调用方传入或内部计算的 shard 级 live/排除感知统计，消除这些节点在 compaction 前后的分数漂移。Tantivy 0.26 的 `PhrasePrefixQuery` 是上游例外：它忽略外部统计 provider，直接从 searcher 打分，因此短 phrase-prefix BM25 仍使用 shard 级 inclusive searcher 语料（命中仍过滤）；少量短前缀残余也来自 per-segment `max_expansions`/并列截断。跨多个 bucket 时显式语法按设计保留 shard 本地统计（无跨 bucket 全局统计），可能与单一全局索引不同。
 - SQL 中的 `text_score` 需要与 `text_match` 过滤条件和有限的 `LIMIT` 搭配；其他情形请通过 `text_search_scores` 或 Daft 的 `with_score=True` 读取分数。
 - 存在多个文本列时必须显式指定 `text_search_column`/`column`。
 - 短语查询需要 `with_positions=true`（默认）；关闭位置后仅支持词项/布尔查询。

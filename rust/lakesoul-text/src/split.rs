@@ -33,14 +33,16 @@ use object_store::ObjectStoreExt;
 use object_store::WriteMultipart;
 use object_store::path::Path as ObjectPath;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, Lock, META_LOCK, OwnedBytes, WatchCallback,
     WatchHandle,
 };
+use tantivy::index::SegmentId;
 use tantivy::merge_policy::NoMergePolicy;
-use tantivy::schema::TantivyDocument;
-use tantivy::{HasLen, Index, IndexWriter, Term};
+use tantivy::schema::{Schema, TantivyDocument};
+use tantivy::{HasLen, Index, IndexSettings, IndexWriter, Term};
 use tracing::{debug, info};
 
 use crate::TextError;
@@ -474,6 +476,33 @@ fn groups_cover_exactly_for(
         }
     }
     covered == active
+}
+
+/// Whether `splits` form a sequence of complete, well-formed build groups.
+///
+/// This checks the structural invariants shared by the coverage proofs without
+/// checking a particular active-file set: multi-part groups must cover
+/// `part_index = 0..part_count` contiguously, agree on data files, birth/clean
+/// and CDC identity, record strictly ordered primary-key bounds, and (for
+/// multi-part groups) record non-empty data-file coverage.  A legacy singleton
+/// split (`build_id` empty, written before coverage tracking) keeps its
+/// unknown-coverage semantics; every current build records the files it
+/// indexed, even when it publishes an empty split, so a non-legacy part with
+/// empty coverage is rejected.  An empty slice is not a valid shard layout.
+///
+/// Readiness/tail detection uses this to reject a truncated or inconsistent
+/// multi-part group before trusting the union of its parts' `data_files`.
+pub fn text_split_groups_valid(splits: &[TextSplitEntry]) -> bool {
+    if splits.is_empty() {
+        return false;
+    }
+    let Some(groups) = build_groups(splits) else {
+        return false;
+    };
+    groups.iter().all(|group| {
+        !group.data_files.is_empty()
+            || (group.parts.len() == 1 && group.split.build_id.is_empty())
+    })
 }
 
 /// Whether a shard's build groups exactly partition `active_files`, with every
@@ -1373,6 +1402,19 @@ unsafe impl stable_deref_trait::StableDeref for MmapBytes {}
 /// Number of currently live split-cache mappings in this process.
 static LIVE_CACHE_MAPPINGS: AtomicUsize = AtomicUsize::new(0);
 
+/// Number of split-bundle file mappings currently held by this process.
+///
+/// Exposed so cache accounting and observability can see when old commits or
+/// retained views are pinning L2 files through their mappings.
+pub fn live_cache_mappings() -> usize {
+    LIVE_CACHE_MAPPINGS.load(Ordering::Acquire)
+}
+
+/// Process-wide cap on live split-bundle mappings.
+pub fn cache_mapping_limit() -> usize {
+    CACHE_MAPPING_LIMIT
+}
+
 /// One live mapping slot.  Dropping it releases the slot for a future mapping.
 struct MappingPermit;
 
@@ -1749,6 +1791,16 @@ impl SplitBundle {
         }
     }
 
+    /// Whether both handles reference the same immutable bundle allocation.
+    ///
+    /// Clones of one cached bundle share the same `Arc` and payload.  A bundle
+    /// reopened after an L2 fill or L1 eviction reads the same immutable split
+    /// bytes into a new allocation, so pointer identity changes even though the
+    /// split content is unchanged.
+    pub fn shares_payload_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Verify one bundled file at most once per opened bundle.
     ///
     /// `from_bytes`/`from_cache_file` heap paths and the first L3 download call
@@ -1767,6 +1819,20 @@ impl SplitBundle {
         }
         region.verified.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// CRC-verified raw bytes of this bundle's `meta.json`.
+    ///
+    /// Read-time composition parses metadata directly from the bundle bytes
+    /// instead of opening a per-bundle [`Index`] only to read its metadata.
+    /// The access keeps the same lazy per-file CRC verification as
+    /// [`BundleDirectory`].
+    fn meta_json_bytes(&self) -> Result<&[u8]> {
+        let region = self.inner.files.get("meta.json").ok_or_else(|| {
+            TextError::Invalid("split bundle is missing meta.json".to_string())
+        })?;
+        self.ensure_region_verified("meta.json", region)?;
+        Ok(&self.inner.bytes.as_slice()[region.start..region.end])
     }
 
     /// Open the bundled Tantivy index without extracting it.
@@ -1983,6 +2049,414 @@ fn read_only_io_error() -> io::Error {
         io::ErrorKind::Unsupported,
         "text split bundles are read-only",
     )
+}
+
+/// One composed read-only Tantivy index plus the segment layout that built it.
+///
+/// `segments_per_bundle[i]` is the number of segments contributed by
+/// `bundles[i]`.  Combined segment ordinals follow the same concatenation, so
+/// segment ordinal `k` belongs to the bundle whose cumulative segment range
+/// contains `k`.  Mutation visibility and exclusion filters can therefore map a
+/// segment ordinal back to the owning split without re-reading bundle metadata.
+#[derive(Clone, Debug)]
+pub struct ComposedSplitIndex {
+    /// The composed read-only Tantivy index over all bundled segments.
+    pub index: Index,
+    /// Number of segments contributed by each input bundle, in input order.
+    pub segments_per_bundle: Vec<usize>,
+}
+
+/// Compose one or more immutable split bundles into one read-only Tantivy index
+/// over all their segments and report the segment layout.
+///
+/// The returned index is a single logical [`Index`] whose searcher spans every
+/// bundled segment, so BM25 document frequencies, average field norm and top-k
+/// selection are shard-wide for every query type.  This includes query types
+/// whose Tantivy implementation reads statistics directly from the searcher
+/// rather than from an external statistics provider (for example
+/// phrase-prefix queries).
+///
+/// Metadata is read directly from each bundle's CRC-verified `meta.json` bytes;
+/// no per-bundle [`Index`] is opened.  Segment readers are opened lazily by
+/// Tantivy when the caller creates a reader.  Every bundle must be a complete
+/// read-only Tantivy index and all bundles must agree on the schema and index
+/// settings.  Segment ids and non-`meta.json` file names must be unique across
+/// bundles; collisions are rejected with [`TextError::Invalid`].  No payload
+/// bytes are copied: the returned index keeps the `Arc`-backed [`SplitBundle`]s
+/// alive and serves each file as a zero-copy slice, with per-file CRC
+/// verification performed lazily on first access exactly like
+/// [`SplitBundle::open_index`].
+///
+/// Segment ordinals follow the order of `bundles`: a bundle's segments are
+/// appended in `meta.json` order, so for single-segment bundles segment `i`
+/// belongs to `bundles[i]`.
+pub fn compose_split_index_with_layout(
+    bundles: &[SplitBundle],
+) -> Result<ComposedSplitIndex> {
+    let directory = ComposedDirectory::new(bundles)?;
+    let segments_per_bundle = directory.segments_per_bundle().to_vec();
+    let index = Index::open(directory)?;
+    register_tokenizers(&index);
+    Ok(ComposedSplitIndex {
+        index,
+        segments_per_bundle,
+    })
+}
+
+/// Compose one or more immutable split bundles into one read-only Tantivy index
+/// over all their segments.
+///
+/// This is a convenience wrapper around [`compose_split_index_with_layout`]
+/// for callers that only need the composed [`Index`].
+pub fn compose_split_index(bundles: &[SplitBundle]) -> Result<Index> {
+    Ok(compose_split_index_with_layout(bundles)?.index)
+}
+
+/// Metadata of one bundle parsed directly from its `meta.json` bytes.
+struct ParsedBundleMeta {
+    /// Top-level metadata fields except `segments`, cloned as the template for
+    /// the combined `meta.json` of the first bundle.
+    meta: Map<String, Value>,
+    schema: Schema,
+    index_settings: IndexSettings,
+    /// Segment objects in `meta.json` order.
+    segments: Vec<Value>,
+    opstamp: u64,
+}
+
+/// Parse one bundle's `meta.json` without opening an [`Index`] for the bundle.
+fn parse_bundle_meta(
+    bundle: &SplitBundle,
+    bundle_index: usize,
+) -> Result<ParsedBundleMeta> {
+    let bytes = bundle.meta_json_bytes().map_err(|error| {
+        TextError::Invalid(format!(
+            "split bundle {bundle_index} meta.json cannot be read: {error}"
+        ))
+    })?;
+    let mut meta = match serde_json::from_slice::<Value>(bytes).map_err(|error| {
+        TextError::Invalid(format!(
+            "split bundle {bundle_index} has malformed meta.json: {error}"
+        ))
+    })? {
+        Value::Object(meta) => meta,
+        _ => {
+            return Err(TextError::Invalid(format!(
+                "split bundle {bundle_index} meta.json must be a JSON object"
+            )));
+        }
+    };
+    let schema = meta
+        .get("schema")
+        .ok_or_else(|| {
+            TextError::Invalid(format!(
+                "split bundle {bundle_index} meta.json is missing schema"
+            ))
+        })
+        .and_then(|schema| {
+            serde_json::from_value::<Schema>(schema.clone()).map_err(|error| {
+                TextError::Invalid(format!(
+                    "split bundle {bundle_index} meta.json has an invalid schema: {error}"
+                ))
+            })
+        })?;
+    let index_settings = match meta.get("index_settings") {
+        Some(settings) => serde_json::from_value::<IndexSettings>(settings.clone())
+            .map_err(|error| {
+                TextError::Invalid(format!(
+                    "split bundle {bundle_index} meta.json has invalid index settings: \
+                     {error}"
+                ))
+            })?,
+        // Tantivy defaults a missing index_settings block on deserialization.
+        None => IndexSettings::default(),
+    };
+    let opstamp = meta.get("opstamp").and_then(Value::as_u64).ok_or_else(|| {
+        TextError::Invalid(format!(
+            "split bundle {bundle_index} meta.json is missing a valid opstamp"
+        ))
+    })?;
+    let segments = match meta.remove("segments") {
+        Some(Value::Array(segments)) => segments,
+        Some(_) => {
+            return Err(TextError::Invalid(format!(
+                "split bundle {bundle_index} meta.json segments must be an array"
+            )));
+        }
+        None => {
+            return Err(TextError::Invalid(format!(
+                "split bundle {bundle_index} meta.json is missing segments"
+            )));
+        }
+    };
+    Ok(ParsedBundleMeta {
+        meta,
+        schema,
+        index_settings,
+        segments,
+        opstamp,
+    })
+}
+
+/// Validate segment ids from parsed `meta.json` segment objects and append the
+/// segment objects to `combined_segments`.
+fn collect_bundle_segments(
+    segments: &[Value],
+    bundle_index: usize,
+    seen: &mut HashSet<SegmentId>,
+    combined_segments: &mut Vec<Value>,
+) -> Result<()> {
+    for (segment_index, segment) in segments.iter().enumerate() {
+        let raw_id = segment
+            .get("segment_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                TextError::Invalid(format!(
+                    "split bundle {bundle_index} meta.json segment {segment_index} \
+                     is missing a string segment_id"
+                ))
+            })?;
+        let segment_id = SegmentId::from_uuid_string(raw_id).map_err(|error| {
+            TextError::Invalid(format!(
+                "split bundle {bundle_index} meta.json segment {segment_index} has \
+                 invalid segment_id '{raw_id}': {error}"
+            ))
+        })?;
+        if !seen.insert(segment_id) {
+            return Err(TextError::Invalid(format!(
+                "cannot compose split bundles with duplicate segment id '{raw_id}' \
+                 (bundle {bundle_index})"
+            )));
+        }
+        combined_segments.push(segment.clone());
+    }
+    Ok(())
+}
+
+/// Record non-`meta.json` files of one bundle, rejecting cross-bundle collisions.
+fn register_bundle_files(
+    bundle: &SplitBundle,
+    bundle_index: usize,
+    files: &mut HashMap<String, usize>,
+) -> Result<()> {
+    for name in bundle.inner.files.keys() {
+        if name == "meta.json" {
+            continue;
+        }
+        if let Some(existing) = files.insert(name.clone(), bundle_index) {
+            return Err(TextError::Invalid(format!(
+                "cannot compose split bundles: file '{name}' exists in both bundle \
+                 {existing} and bundle {bundle_index}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Read-only directory over several bundles plus a synthesized combined
+/// `meta.json`.
+///
+/// The directory state is shared through an `Arc` so Tantivy's internal
+/// directory clones are constant-time; cloning the file map and bundle vector
+/// per clone would otherwise add avoidable work while a reader is opened.
+#[derive(Clone)]
+struct ComposedDirectory {
+    inner: Arc<ComposedDirectoryInner>,
+}
+
+struct ComposedDirectoryInner {
+    bundles: Vec<SplitBundle>,
+    /// Non-`meta.json` file name -> owning bundle index in `bundles`.
+    files: HashMap<String, usize>,
+    /// Combined `meta.json` bytes covering every segment of every bundle.
+    meta_json: OwnedBytes,
+    /// Number of segments contributed by each input bundle, in input order.
+    segments_per_bundle: Vec<usize>,
+}
+
+impl fmt::Debug for ComposedDirectory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = &self.inner;
+        formatter
+            .debug_struct("ComposedDirectory")
+            .field("bundles", &inner.bundles.len())
+            .field("files", &inner.files)
+            .field("segments_per_bundle", &inner.segments_per_bundle)
+            .finish()
+    }
+}
+
+impl ComposedDirectory {
+    fn new(bundles: &[SplitBundle]) -> Result<Self> {
+        if bundles.is_empty() {
+            return Err(TextError::Invalid(
+                "cannot compose a text index from zero split bundles".to_string(),
+            ));
+        }
+
+        // Parse each bundle's meta.json directly from its verified bytes.  This
+        // avoids opening a per-bundle Index (which read and parsed the same
+        // meta.json twice) while keeping the same metadata validation.
+        let mut parsed_metas = Vec::with_capacity(bundles.len());
+        for (bundle_index, bundle) in bundles.iter().enumerate() {
+            parsed_metas.push(parse_bundle_meta(bundle, bundle_index)?);
+        }
+
+        let first_meta = &parsed_metas[0];
+        let mut combined_segments = Vec::new();
+        let mut segments_per_bundle = Vec::with_capacity(bundles.len());
+        let mut opstamp = 0u64;
+        let mut segment_ids: HashSet<SegmentId> = HashSet::new();
+        let mut files: HashMap<String, usize> = HashMap::new();
+        for (bundle_index, (bundle, parsed)) in
+            bundles.iter().zip(&parsed_metas).enumerate()
+        {
+            if parsed.schema != first_meta.schema {
+                return Err(TextError::Invalid(format!(
+                    "cannot compose split bundles with different schemas: bundle 0 \
+                     and bundle {bundle_index} differ"
+                )));
+            }
+            if parsed.index_settings != first_meta.index_settings {
+                return Err(TextError::Invalid(format!(
+                    "cannot compose split bundles with different index settings: \
+                     bundle 0 and bundle {bundle_index} differ"
+                )));
+            }
+            collect_bundle_segments(
+                &parsed.segments,
+                bundle_index,
+                &mut segment_ids,
+                &mut combined_segments,
+            )?;
+            segments_per_bundle.push(parsed.segments.len());
+            opstamp = opstamp.max(parsed.opstamp);
+            register_bundle_files(bundle, bundle_index, &mut files)?;
+        }
+
+        // Reuse the first bundle's metadata object and replace only the fields
+        // that are shard-wide; the optional commit payload is dropped.
+        let mut combined_meta = first_meta.meta.clone();
+        combined_meta.insert("segments".to_string(), Value::Array(combined_segments));
+        combined_meta.insert("opstamp".to_string(), Value::from(opstamp));
+        combined_meta.remove("payload");
+        let meta_json = OwnedBytes::new(serde_json::to_vec(&combined_meta)?);
+        Ok(Self {
+            inner: Arc::new(ComposedDirectoryInner {
+                bundles: bundles.to_vec(),
+                files,
+                meta_json,
+                segments_per_bundle,
+            }),
+        })
+    }
+
+    fn segments_per_bundle(&self) -> &[usize] {
+        &self.inner.segments_per_bundle
+    }
+
+    fn resolve_file(&self, name: &str) -> Option<(&SplitBundle, &BundleRegion)> {
+        let bundle_index = *self.inner.files.get(name)?;
+        let bundle = &self.inner.bundles[bundle_index];
+        let region = bundle.inner.files.get(name)?;
+        Some((bundle, region))
+    }
+
+    /// Resolve and CRC-verify one non-`meta.json` file on first access.
+    fn verified_file(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<(&SplitBundle, &BundleRegion), OpenReadError> {
+        let name = path.to_string_lossy();
+        let Some((bundle, region)) = self.resolve_file(name.as_ref()) else {
+            return Err(OpenReadError::FileDoesNotExist(path.to_path_buf()));
+        };
+        bundle
+            .ensure_region_verified(name.as_ref(), region)
+            .map_err(|error| {
+                OpenReadError::wrap_io_error(
+                    io::Error::new(io::ErrorKind::InvalidData, error.to_string()),
+                    path.to_path_buf(),
+                )
+            })?;
+        Ok((bundle, region))
+    }
+}
+
+impl Directory for ComposedDirectory {
+    fn get_file_handle(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<Arc<dyn FileHandle>, OpenReadError> {
+        if path.to_string_lossy() == "meta.json" {
+            return Ok(Arc::new(BundleFileHandle {
+                data: self.inner.meta_json.clone(),
+            }));
+        }
+        let (bundle, region) = self.verified_file(path)?;
+        let data = bundle.inner.bytes.slice(region.start..region.end);
+        Ok(Arc::new(BundleFileHandle { data }))
+    }
+
+    fn delete(&self, path: &Path) -> std::result::Result<(), DeleteError> {
+        let name = path.to_string_lossy();
+        if name == "meta.json" || self.inner.files.contains_key(name.as_ref()) {
+            return Err(DeleteError::IoError {
+                io_error: Arc::new(read_only_io_error()),
+                filepath: path.to_path_buf(),
+            });
+        }
+        Err(DeleteError::FileDoesNotExist(path.to_path_buf()))
+    }
+
+    fn exists(&self, path: &Path) -> std::result::Result<bool, OpenReadError> {
+        let name = path.to_string_lossy();
+        Ok(name == "meta.json" || self.inner.files.contains_key(name.as_ref()))
+    }
+
+    fn open_write(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<tantivy::directory::WritePtr, OpenWriteError> {
+        Err(OpenWriteError::IoError {
+            io_error: Arc::new(read_only_io_error()),
+            filepath: path.to_path_buf(),
+        })
+    }
+
+    fn atomic_read(&self, path: &Path) -> std::result::Result<Vec<u8>, OpenReadError> {
+        if path.to_string_lossy() == "meta.json" {
+            return Ok(self.inner.meta_json.as_slice().to_vec());
+        }
+        let (bundle, region) = self.verified_file(path)?;
+        Ok(bundle.inner.bytes.as_slice()[region.start..region.end].to_vec())
+    }
+
+    fn atomic_write(&self, _path: &Path, _data: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "composed text split indexes are read-only",
+        ))
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn acquire_lock(&self, lock: &Lock) -> std::result::Result<DirectoryLock, LockError> {
+        // Composed indexes are immutable and have no writer or GC.  Only the
+        // read-side `META_LOCK` acquired while opening segment readers is
+        // granted; writer and custom locks are refused.
+        if lock.filepath == META_LOCK.filepath {
+            Ok(DirectoryLock::from(Box::new(())))
+        } else {
+            Err(LockError::IoError(Arc::new(read_only_io_error())))
+        }
+    }
+
+    fn watch(&self, _watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        Ok(WatchHandle::empty())
+    }
 }
 
 #[cfg(test)]
@@ -3464,6 +3938,47 @@ mod tests {
     }
 
     #[test]
+    fn split_group_validity_accepts_complete_and_legacy_groups_only() {
+        assert!(
+            !text_split_groups_valid(&[]),
+            "an empty shard layout is not a valid group sequence"
+        );
+        assert!(text_split_groups_valid(&[legacy_split(&["a"], true, 1)]));
+        assert!(
+            text_split_groups_valid(&[legacy_split(&[], true, 1)]),
+            "a legacy singleton keeps its unknown-coverage semantics"
+        );
+        let mut non_legacy_empty = legacy_split(&[], true, 1);
+        non_legacy_empty.build_id = "single-build".to_string();
+        assert!(
+            !text_split_groups_valid(&[non_legacy_empty]),
+            "a current single-part build must record the files it indexed"
+        );
+
+        let part0 = group_part("build-1", 0, 2, &["a", "b"], Some((1, 10)));
+        let part1 = group_part("build-1", 1, 2, &["a", "b"], Some((11, 20)));
+        assert!(text_split_groups_valid(&[part0.clone(), part1.clone()]));
+        assert!(
+            !text_split_groups_valid(std::slice::from_ref(&part0)),
+            "a truncated multi-part build is not a valid layout"
+        );
+        let mut mismatched = part1;
+        mismatched.data_files = strings(&["a"]);
+        assert!(!text_split_groups_valid(&[part0.clone(), mismatched]));
+
+        let mut wrong_count = legacy_split(&["a"], true, 1);
+        wrong_count.part_count = 2;
+        assert!(!text_split_groups_valid(&[wrong_count]));
+
+        let empty_part0 = group_part("build-empty", 0, 2, &[], Some((1, 10)));
+        let empty_part1 = group_part("build-empty", 1, 2, &[], Some((11, 20)));
+        assert!(
+            !text_split_groups_valid(&[empty_part0, empty_part1]),
+            "multi-part groups must record non-empty data-file coverage"
+        );
+    }
+
+    #[test]
     fn multi_part_group_cover_requires_disjoint_clean_groups() {
         let base0 = at_birth(group_part("base", 0, 2, &["a", "b"], Some((1, 10))), 1);
         let base1 = at_birth(group_part("base", 1, 2, &["a", "b"], Some((11, 20))), 1);
@@ -4315,5 +4830,796 @@ mod tests {
         assert_eq!(grouped_value["part_count"], 2);
         assert_eq!(grouped_value["key_min"], 11);
         assert_eq!(grouped_value["key_max"], 20);
+    }
+}
+
+#[cfg(test)]
+mod compose_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
+    use object_store::path::Path as ObjectPath;
+    use tantivy::directory::OwnedBytes;
+    use tantivy::merge_policy::NoMergePolicy;
+    use tantivy::schema::TantivyDocument;
+    use tantivy::{Index, Term};
+
+    use super::*;
+    use crate::config::TextIndexConfig;
+    use crate::schema::TextSchema;
+    use crate::search::{PreparedTextIndex, TextHit};
+
+    fn text_config(tokenizer: &str, with_positions: bool) -> TextIndexConfig {
+        TextIndexConfig {
+            column_name: "body".to_string(),
+            tokenizer: tokenizer.to_string(),
+            with_positions,
+            stored: false,
+        }
+    }
+
+    fn default_config() -> TextIndexConfig {
+        text_config("default", true)
+    }
+
+    /// Build one production-shaped split bundle through `TextSplitWriter`.
+    async fn split_bundle(config: &TextIndexConfig, docs: &[(u64, &str)]) -> SplitBundle {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut writer = TextSplitWriter::new(
+            config,
+            DEFAULT_WRITER_MEMORY_BUDGET,
+            TextSplitMode::StrictlyIncreasing,
+        )
+        .unwrap();
+        for &(id, text) in docs {
+            writer.add_document(id, text).unwrap();
+        }
+        let entry = writer.finish(&store, "idx/body").await.unwrap();
+        let bytes = store
+            .get(&ObjectPath::from(format!("idx/body/{}", entry.filename)))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec();
+        SplitBundle::from_bytes(bytes).unwrap()
+    }
+
+    /// Build a bundle from a locally staged index with explicit commits and
+    /// deletes.  `NoMergePolicy` keeps every commit in its own segment so
+    /// multi-segment metadata and delete tombstones are exercised.
+    fn staged_bundle(
+        config: &TextIndexConfig,
+        batches: &[&[(u64, &str)]],
+        deletes: &[u64],
+    ) -> SplitBundle {
+        let dir = tempfile::tempdir().unwrap();
+        let text_schema = TextSchema::build(config);
+        let index = Index::create_in_dir(dir.path(), text_schema.schema.clone()).unwrap();
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for batch in batches {
+            for &(id, text) in batch.iter() {
+                let mut document = TantivyDocument::new();
+                document.add_u64(text_schema.pk_field, id);
+                document.add_text(text_schema.text_field, text);
+                writer.add_document(document).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+        for id in deletes {
+            writer.delete_term(Term::from_field_u64(text_schema.pk_field, *id));
+        }
+        if !deletes.is_empty() {
+            writer.commit().unwrap();
+        }
+        writer.wait_merging_threads().unwrap();
+        let staged_meta = index.load_metas().unwrap();
+        let num_docs = index.reader().unwrap().searcher().num_docs();
+        drop(index);
+        let files = collect_bundle_sources(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|source| {
+                let bytes = std::fs::read(&source.path).unwrap();
+                (source.name, bytes)
+            })
+            .collect::<Vec<_>>();
+        let bundle =
+            SplitBundle::from_bytes(build_bundle(&files, num_docs).unwrap()).unwrap();
+        assert_eq!(
+            bundle
+                .open_index()
+                .unwrap()
+                .load_metas()
+                .unwrap()
+                .segments
+                .len(),
+            staged_meta.segments.len()
+        );
+        bundle
+    }
+
+    fn bundle_files(bundle: &SplitBundle) -> Vec<(String, Vec<u8>)> {
+        let mut files = bundle
+            .inner
+            .files
+            .iter()
+            .map(|(name, region)| {
+                (
+                    name.clone(),
+                    bundle.inner.bytes.as_slice()[region.start..region.end].to_vec(),
+                )
+            })
+            .collect::<Vec<_>>();
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    }
+
+    fn rebuild_bundle(files: Vec<(String, Vec<u8>)>, num_docs: u64) -> SplitBundle {
+        SplitBundle::from_bytes(build_bundle(&files, num_docs).unwrap()).unwrap()
+    }
+
+    fn rewrite_meta(
+        bundle: &SplitBundle,
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) -> SplitBundle {
+        let mut mutate = Some(mutate);
+        let files = bundle_files(bundle)
+            .into_iter()
+            .map(|(name, bytes)| {
+                if name == "meta.json" {
+                    let mut meta: serde_json::Value =
+                        serde_json::from_slice(&bytes).unwrap();
+                    if let Some(mutate) = mutate.take() {
+                        mutate(&mut meta);
+                    }
+                    (name, serde_json::to_vec(&meta).unwrap())
+                } else {
+                    (name, bytes)
+                }
+            })
+            .collect::<Vec<_>>();
+        rebuild_bundle(files, bundle.num_docs())
+    }
+
+    fn assert_meta_rejected(
+        base: &SplitBundle,
+        label: &str,
+        expected: &str,
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) {
+        let malformed = rewrite_meta(base, mutate);
+        let error = compose_split_index(&[malformed]).unwrap_err();
+        assert!(
+            matches!(&error, TextError::Invalid(_)),
+            "{label}: expected TextError::Invalid, got {error}"
+        );
+        assert!(
+            error.to_string().contains(expected),
+            "{label}: expected {expected:?} in error: {error}"
+        );
+    }
+
+    fn add_extra_file(bundle: &SplitBundle, name: &str, bytes: &[u8]) -> SplitBundle {
+        let mut files = bundle_files(bundle);
+        files.push((name.to_string(), bytes.to_vec()));
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        rebuild_bundle(files, bundle.num_docs())
+    }
+
+    fn rewrite_meta_bytes(bundle: &SplitBundle, bytes: &[u8]) -> SplitBundle {
+        let files = bundle_files(bundle)
+            .into_iter()
+            .map(|(name, file_bytes)| {
+                if name == "meta.json" {
+                    (name, bytes.to_vec())
+                } else {
+                    (name, file_bytes)
+                }
+            })
+            .collect::<Vec<_>>();
+        rebuild_bundle(files, bundle.num_docs())
+    }
+
+    fn corrupt_bundle_file(bundle: &SplitBundle, name: &str) -> SplitBundle {
+        let region = bundle
+            .inner
+            .files
+            .get(name)
+            .unwrap_or_else(|| panic!("bundle has no file {name}"));
+        let mut bytes = bundle.as_bytes().to_vec();
+        bytes[region.start] ^= 0xff;
+        SplitBundle::from_bytes(bytes).unwrap()
+    }
+
+    /// A structurally impossible `SplitBundle` with no `meta.json`, used to
+    /// exercise the defensive missing-metadata branch directly.
+    fn bundle_without_meta() -> SplitBundle {
+        SplitBundle {
+            inner: Arc::new(BundleInner {
+                bytes: OwnedBytes::new(Vec::new()),
+                files: HashMap::new(),
+                num_docs: 0,
+                heap_payload_bytes: 0,
+            }),
+        }
+    }
+
+    /// Corpus with skewed per-split term frequencies and lengths.  Splits are
+    /// built from consecutive chunks of four documents.
+    fn parity_corpus() -> Vec<(u64, &'static str)> {
+        vec![
+            (1, "alpha"),
+            (2, "alpha alpha"),
+            (3, "alpha beta"),
+            (4, "alpha beta gamma"),
+            (5, "beta beta beta"),
+            (6, "delta epsilon zeta eta theta iota kappa lambda mu"),
+            (7, "gamma delta epsilon zeta eta theta"),
+            (8, "alpha beta games"),
+            (9, "alpha beta gamma delta"),
+            (10, "alpha beta gamut"),
+            (11, "beta gamma alpha"),
+            (12, "alpha gamma beta beta"),
+        ]
+    }
+
+    async fn parity_bundles(config: &TextIndexConfig) -> (Vec<SplitBundle>, SplitBundle) {
+        let docs = parity_corpus();
+        let mut bundles = Vec::new();
+        for chunk in docs.chunks(4) {
+            bundles.push(split_bundle(config, chunk).await);
+        }
+        let single = split_bundle(config, &docs).await;
+        (bundles, single)
+    }
+
+    fn close(left: f32, right: f32) -> bool {
+        (left - right).abs() <= 1e-5 * (1.0 + left.abs().max(right.abs()))
+    }
+
+    fn sorted_by_score(hits: &[TextHit]) -> Vec<TextHit> {
+        let mut sorted = hits.to_vec();
+        sorted.sort_by(|left, right| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        sorted
+    }
+
+    /// Compare a composed ranking with the single-index baseline.
+    ///
+    /// Scores of equal documents may tie: Tantivy breaks score ties by doc
+    /// address, which differs between one segment and several segments.  The
+    /// comparison therefore canonicalizes ties by primary key and requires
+    /// every id and its score to match; the raw output must still be ordered
+    /// by descending score in both indexes.
+    fn assert_same_ranking(label: &str, composed: &[TextHit], single: &[TextHit]) {
+        for (name, hits) in [("composed", composed), ("single", single)] {
+            assert!(
+                hits.windows(2).all(|pair| pair[0].score >= pair[1].score),
+                "{label}: {name} hits are not ordered by descending score: {hits:?}"
+            );
+        }
+        let composed_ranked = sorted_by_score(composed);
+        let single_ranked = sorted_by_score(single);
+        assert_eq!(
+            composed_ranked.len(),
+            single_ranked.len(),
+            "{label}: hit count differs: composed={composed:?} single={single:?}"
+        );
+        for (composed_hit, single_hit) in composed_ranked.iter().zip(&single_ranked) {
+            assert_eq!(
+                composed_hit.id, single_hit.id,
+                "{label}: ranking differs: composed={composed:?} single={single:?}"
+            );
+            assert!(
+                close(composed_hit.score, single_hit.score),
+                "{label}: score for id {} differs: composed={} single={}",
+                composed_hit.id,
+                composed_hit.score,
+                single_hit.score
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn composed_index_matches_single_index_for_every_query_type() {
+        let config = default_config();
+        let (bundles, single_bundle) = parity_bundles(&config).await;
+        let composed = compose_split_index_with_layout(&bundles).unwrap();
+        assert_eq!(
+            composed.segments_per_bundle,
+            vec![1; bundles.len()],
+            "each single-segment bundle must contribute exactly one segment"
+        );
+        let composed = PreparedTextIndex::open(&composed.index).unwrap();
+        let single_index = single_bundle.open_index().unwrap();
+        let single = PreparedTextIndex::open(&single_index).unwrap();
+
+        assert_eq!(composed.num_segments(), bundles.len());
+        assert_eq!(single.num_segments(), 1);
+
+        let top_k = 32;
+        for query in [
+            "alpha beta",
+            "alpha AND beta",
+            "alpha OR gamma",
+            "alpha^2 OR beta",
+            "\"alpha beta\"",
+            "\"alpha beta gam\"*",
+        ] {
+            let composed_hits = composed.search(query, top_k).unwrap();
+            let single_hits = single.search(query, top_k).unwrap();
+            assert!(!single_hits.is_empty(), "query {query:?} matched nothing");
+            assert_same_ranking(query, &composed_hits, &single_hits);
+        }
+
+        // Tantivy's phrase-prefix syntax places `*` outside the closing quote;
+        // it expands the final term, so `gamma`, `games` and `gamut` all
+        // match.  A plain phrase for `gam` would match none of this corpus.
+        let prefix_query = "\"alpha beta gam\"*";
+        let prefix_hits = composed.search(prefix_query, top_k).unwrap();
+        let mut prefix_ids = prefix_hits.iter().map(|hit| hit.id).collect::<Vec<_>>();
+        prefix_ids.sort_unstable();
+        assert_eq!(prefix_ids, vec![4, 8, 9, 10]);
+        assert_same_ranking(
+            prefix_query,
+            &prefix_hits,
+            &single.search(prefix_query, top_k).unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_top_k_uses_shard_wide_ranking() {
+        let config = default_config();
+        let (bundles, single_bundle) = parity_bundles(&config).await;
+        let composed_index = compose_split_index(&bundles).unwrap();
+        let composed = PreparedTextIndex::open(&composed_index).unwrap();
+        let single =
+            PreparedTextIndex::open(&single_bundle.open_index().unwrap()).unwrap();
+
+        let query = "beta";
+        let full_single = single.search(query, 32).unwrap();
+        assert!(full_single.len() > 3);
+        assert!(
+            full_single[2].score > full_single[3].score + 1e-4,
+            "the corpus must have an unambiguous top-3 boundary: {full_single:?}"
+        );
+        let composed_top = composed.search(query, 3).unwrap();
+        let single_top = single.search(query, 3).unwrap();
+        assert_eq!(composed_top.len(), 3);
+        assert_eq!(single_top.len(), 3);
+        for (composed_hit, single_hit) in composed_top.iter().zip(&single_top) {
+            assert_eq!(composed_hit.id, single_hit.id);
+            assert!(close(composed_hit.score, single_hit.score));
+        }
+        // The shard-wide top-3 draws documents from all three splits.
+        let chosen = composed_top.iter().map(|hit| hit.id).collect::<Vec<_>>();
+        assert_eq!(chosen, vec![5, 12, 3], "unexpected shard-wide top-3");
+    }
+
+    #[tokio::test]
+    async fn composed_statistics_are_shard_wide_not_per_split() {
+        let config = default_config();
+        let (bundles, single_bundle) = parity_bundles(&config).await;
+        let composed_index = compose_split_index(&bundles).unwrap();
+        let composed = PreparedTextIndex::open(&composed_index).unwrap();
+        let single =
+            PreparedTextIndex::open(&single_bundle.open_index().unwrap()).unwrap();
+
+        let terms = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        let composed_stats = composed.collect_stats(&terms).unwrap();
+        let single_stats = single.collect_stats(&terms).unwrap();
+        assert_eq!(
+            composed_stats, single_stats,
+            "composed inclusive corpus statistics must equal the single index"
+        );
+        assert_eq!(composed_stats.num_docs, 12);
+        assert_eq!(composed_stats.total_tokens, 43);
+        assert_eq!(composed_stats.doc_freq.get("alpha"), Some(&9));
+        assert_eq!(composed_stats.doc_freq.get("beta"), Some(&8));
+        assert_eq!(composed_stats.doc_freq.get("gamma"), Some(&5));
+
+        // Every split's local corpus differs from the shard-wide corpus
+        // (different document counts, average field norm and term frequencies).
+        for (bundle_index, bundle) in bundles.iter().enumerate() {
+            let local_index = bundle.open_index().unwrap();
+            let local = PreparedTextIndex::open(&local_index).unwrap();
+            let local_stats = local.collect_stats(&terms).unwrap();
+            assert_ne!(
+                local_stats, composed_stats,
+                "split {bundle_index} local statistics unexpectedly matched the shard"
+            );
+        }
+
+        // BM25 scores use those shard-wide statistics.  Search each split
+        // locally and verify that its local scores differ from the composed
+        // shard scores, for both a plain term and a phrase-prefix query (whose
+        // Tantivy weight reads the searcher and ignores an external provider).
+        for query in ["beta", "\"alpha beta gam\"*"] {
+            let expected = composed
+                .search(query, 32)
+                .unwrap()
+                .into_iter()
+                .map(|hit| (hit.id, hit.score))
+                .collect::<HashMap<_, _>>();
+            for (bundle_index, bundle) in bundles.iter().enumerate() {
+                let local =
+                    PreparedTextIndex::open(&bundle.open_index().unwrap()).unwrap();
+                let local_hits = local.search(query, 32).unwrap();
+                assert!(
+                    !local_hits.is_empty(),
+                    "query {query:?}: split {bundle_index} unexpectedly matched nothing"
+                );
+                assert!(
+                    local_hits.iter().all(|hit| expected.contains_key(&hit.id)),
+                    "query {query:?}: split {bundle_index} returned an id absent from the shard"
+                );
+                assert!(
+                    local_hits
+                        .iter()
+                        .any(|hit| !close(hit.score, expected[&hit.id])),
+                    "query {query:?}: split {bundle_index} local scores matched shard scores"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compose_rejects_incompatible_bundles_and_collisions() {
+        let config = default_config();
+        let base = split_bundle(&config, &[(1, "alpha beta")]).await;
+
+        let error = compose_split_index(&[]).unwrap_err();
+        assert!(matches!(error, TextError::Invalid(_)), "{error}");
+
+        // Positions disabled changes the Tantivy schema.
+        let no_positions_config = text_config("default", false);
+        let no_positions = split_bundle(&no_positions_config, &[(2, "alpha beta")]).await;
+        let error = compose_split_index(&[base.clone(), no_positions]).unwrap_err();
+        assert!(matches!(&error, TextError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("schema"), "{error}");
+
+        // Same schema, different IndexSettings.
+        let changed_settings = rewrite_meta(&base, |meta| {
+            meta["index_settings"]["docstore_blocksize"] = serde_json::json!(32_768);
+        });
+        let error = compose_split_index(&[base.clone(), changed_settings]).unwrap_err();
+        assert!(matches!(&error, TextError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("index settings"), "{error}");
+
+        // The same segment cannot be composed twice.
+        let error = compose_split_index(&[base.clone(), base.clone()]).unwrap_err();
+        assert!(matches!(&error, TextError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("segment"), "{error}");
+
+        // Distinct segments but a colliding non-meta file name (including
+        // optional files that are not part of any segment) are rejected.
+        let other = split_bundle(&config, &[(2, "alpha beta")]).await;
+        let first_with_extra = add_extra_file(&base, "shared.extra", b"from-first");
+        let second_with_extra = add_extra_file(&other, "shared.extra", b"from-second");
+        let error =
+            compose_split_index(&[first_with_extra, second_with_extra]).unwrap_err();
+        assert!(matches!(&error, TextError::Invalid(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("shared.extra"), "{message}");
+        assert!(message.contains("both"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn compose_preserves_multiple_segments_and_deletes() {
+        let config = default_config();
+        let multi = staged_bundle(
+            &config,
+            &[
+                &[(1, "alpha beta"), (2, "alpha gamma")],
+                &[(3, "alpha beta gamma")],
+            ],
+            &[1],
+        );
+        let clean = split_bundle(&config, &[(4, "alpha beta"), (5, "alpha delta")]).await;
+
+        let multi_meta = multi.open_index().unwrap().load_metas().unwrap();
+        let clean_meta = clean.open_index().unwrap().load_metas().unwrap();
+        assert!(
+            multi_meta.segments.len() >= 2,
+            "the staged bundle must contain several segments"
+        );
+        assert!(
+            multi_meta
+                .segments
+                .iter()
+                .any(|segment| segment.has_deletes())
+        );
+
+        let composed =
+            compose_split_index_with_layout(&[multi.clone(), clean.clone()]).unwrap();
+        assert_eq!(
+            composed.segments_per_bundle,
+            vec![multi_meta.segments.len(), clean_meta.segments.len()],
+            "layout must report each bundle's segment count in input order"
+        );
+        let composed_index = composed.index;
+        assert!(
+            composed_index
+                .writer::<TantivyDocument>(15_000_000)
+                .is_err(),
+            "the composed index must be read-only"
+        );
+        let composed_meta = composed_index.load_metas().unwrap();
+        let expected_segment_ids = multi_meta
+            .segments
+            .iter()
+            .chain(clean_meta.segments.iter())
+            .map(|segment| segment.id())
+            .collect::<Vec<_>>();
+        let actual_segment_ids = composed_meta
+            .segments
+            .iter()
+            .map(|segment| segment.id())
+            .collect::<Vec<_>>();
+        assert_eq!(actual_segment_ids, expected_segment_ids);
+        assert!(
+            composed_meta
+                .segments
+                .iter()
+                .any(|segment| segment.has_deletes())
+        );
+        assert_eq!(
+            composed_meta.opstamp,
+            multi_meta.opstamp.max(clean_meta.opstamp)
+        );
+        assert_eq!(composed_meta.payload, None);
+        assert_eq!(composed_meta.schema, multi_meta.schema);
+        assert_eq!(composed_meta.index_settings, multi_meta.index_settings);
+
+        let prepared = PreparedTextIndex::open(&composed_index).unwrap();
+        assert_eq!(prepared.num_segments(), expected_segment_ids.len());
+        let mut ids = prepared
+            .search("alpha", 32)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![2, 3, 4, 5], "deleted id 1 must stay hidden");
+        let mut phrase_ids = prepared
+            .search("\"alpha beta\"", 32)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>();
+        phrase_ids.sort_unstable();
+        assert_eq!(phrase_ids, vec![3, 4]);
+
+        let terms = vec![
+            "alpha".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+            "delta".to_string(),
+        ];
+        // Deleted doc 1 (in the multi-segment bundle's first segment) must be
+        // excluded by the alive bitset before the predicate runs.
+        let (live_docs, live_tokens) =
+            prepared.live_token_base_with_segment(&|_, _| true).unwrap();
+        assert_eq!((live_docs, live_tokens), (4, 9));
+        let live_doc_freq = prepared
+            .live_doc_freqs_with_segment(&terms, &|_, _| true)
+            .unwrap();
+        assert_eq!(live_doc_freq.get("alpha"), Some(&4));
+        assert_eq!(live_doc_freq.get("beta"), Some(&2));
+        assert_eq!(live_doc_freq.get("gamma"), Some(&2));
+        assert_eq!(live_doc_freq.get("delta"), Some(&1));
+        // Segment ordinal 0 is the first segment of `multi`: doc 1 was deleted
+        // and doc 2 ("alpha gamma") is the only live document in it.
+        assert_eq!(
+            prepared
+                .live_token_base_with_segment(&|segment, _| segment == 0)
+                .unwrap(),
+            (1, 2)
+        );
+        assert_eq!(
+            prepared
+                .live_doc_freqs_with_segment(&terms, &|segment, _| segment == 0)
+                .unwrap(),
+            HashMap::from([("alpha".to_string(), 1), ("gamma".to_string(), 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_directory_verifies_bundled_files_lazily() {
+        let config = default_config();
+        let bundle = split_bundle(&config, &[(1, "alpha beta gamma")]).await;
+        let term_start = bundle
+            .inner
+            .files
+            .iter()
+            .find_map(|(name, region)| name.ends_with(".term").then_some(region.start))
+            .expect("a split bundle contains a term dictionary");
+        let mut corrupted = bundle.as_bytes().to_vec();
+        // Flip a byte in the term dictionary payload without updating the
+        // bundle footer CRC: only the composed directory's lazy per-file
+        // verification can catch it.
+        corrupted[term_start] ^= 0xff;
+        let corrupted = SplitBundle::from_bytes(corrupted).unwrap();
+
+        // Metadata-only composition and index open succeed; file verification
+        // happens on first read.
+        let composed = compose_split_index(std::slice::from_ref(&corrupted)).unwrap();
+        let error = PreparedTextIndex::open(&composed)
+            .err()
+            .expect("a corrupted term dictionary must fail on first open");
+        assert!(
+            error.to_string().contains("checksum"),
+            "the composed directory must reject a corrupted bundled file: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_accepts_empty_and_single_bundles() {
+        let config = default_config();
+        let empty = split_bundle(&config, &[]).await;
+        let one = split_bundle(&config, &[(1, "alpha beta")]).await;
+        let empty_meta = empty.open_index().unwrap().load_metas().unwrap();
+        let empty_only =
+            compose_split_index_with_layout(std::slice::from_ref(&empty)).unwrap();
+        assert_eq!(
+            empty_only.segments_per_bundle,
+            vec![empty_meta.segments.len()]
+        );
+        let prepared_empty = PreparedTextIndex::open(&empty_only.index).unwrap();
+        assert!(prepared_empty.search("alpha", 10).unwrap().is_empty());
+
+        let composed = compose_split_index_with_layout(&[empty, one]).unwrap();
+        assert_eq!(
+            composed.segments_per_bundle,
+            vec![empty_meta.segments.len(), 1],
+            "layout must report the empty bundle's segment count and the single segment"
+        );
+        assert_eq!(
+            composed.segments_per_bundle.iter().sum::<usize>(),
+            composed.index.load_metas().unwrap().segments.len()
+        );
+        let prepared = PreparedTextIndex::open(&composed.index).unwrap();
+        let hits = prepared.search("alpha", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 1);
+
+        let single = split_bundle(&config, &[(2, "beta gamma")]).await;
+        let single_meta = single.open_index().unwrap().load_metas().unwrap();
+        let composed =
+            compose_split_index_with_layout(std::slice::from_ref(&single)).unwrap();
+        assert_eq!(
+            composed.segments_per_bundle,
+            vec![single_meta.segments.len()]
+        );
+        let prepared = PreparedTextIndex::open(&composed.index).unwrap();
+        assert_eq!(prepared.num_segments(), 1);
+        assert_eq!(prepared.search("gamma", 10).unwrap()[0].id, 2);
+    }
+
+    #[tokio::test]
+    async fn compose_synthesizes_combined_meta_with_max_opstamp_and_no_payload() {
+        let config = default_config();
+        let first = split_bundle(&config, &[(1, "alpha")]).await;
+        let second = split_bundle(&config, &[(2, "beta")]).await;
+        // The first meta carries a payload and a lower opstamp; the second has
+        // the highest opstamp.  The combined meta must keep the first bundle's
+        // template, use max(opstamp) and drop the payload.
+        let first = rewrite_meta(&first, |meta| {
+            meta["opstamp"] = serde_json::json!(3u64);
+            meta["payload"] = serde_json::json!("first commit payload");
+        });
+        let second = rewrite_meta(&second, |meta| {
+            meta["opstamp"] = serde_json::json!(9u64);
+        });
+        let composed = compose_split_index_with_layout(&[first, second]).unwrap();
+        assert_eq!(composed.segments_per_bundle, vec![1, 1]);
+        let meta = composed.index.load_metas().unwrap();
+        assert_eq!(meta.opstamp, 9);
+        assert_eq!(meta.payload, None);
+        assert_eq!(meta.segments.len(), 2);
+
+        let prepared = PreparedTextIndex::open(&composed.index).unwrap();
+        let mut ids = prepared
+            .search("alpha OR beta", 10)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn compose_rejects_missing_or_malformed_meta_and_duplicate_segments() {
+        let config = default_config();
+        let base = split_bundle(&config, &[(1, "alpha beta")]).await;
+
+        // A bundle without meta.json is rejected by the direct metadata reader.
+        let error = compose_split_index(&[bundle_without_meta()]).unwrap_err();
+        assert!(matches!(&error, TextError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("missing meta.json"), "{error}");
+
+        // Invalid JSON and non-object metadata are rejected.
+        for (label, expected, bytes) in [
+            (
+                "invalid json",
+                "malformed meta.json",
+                b"not meta json".as_slice(),
+            ),
+            ("non-object", "JSON object", b"[]".as_slice()),
+        ] {
+            let bad = rewrite_meta_bytes(&base, bytes);
+            let error = compose_split_index(&[bad]).unwrap_err();
+            assert!(
+                matches!(&error, TextError::Invalid(_)),
+                "{label}: expected TextError::Invalid, got {error}"
+            );
+            assert!(
+                error.to_string().contains(expected),
+                "{label}: expected {expected:?} in error: {error}"
+            );
+        }
+
+        // A meta.json whose CRC does not match is rejected before parsing.
+        let corrupt_meta = corrupt_bundle_file(&base, "meta.json");
+        let error = compose_split_index(&[corrupt_meta]).unwrap_err();
+        assert!(matches!(&error, TextError::Invalid(_)), "{error}");
+        assert!(error.to_string().contains("checksum"), "{error}");
+
+        // Required metadata fields and segment entries are validated.
+        assert_meta_rejected(&base, "missing schema", "missing schema", |meta| {
+            meta.as_object_mut().unwrap().remove("schema");
+        });
+        assert_meta_rejected(&base, "missing segments", "missing segments", |meta| {
+            meta.as_object_mut().unwrap().remove("segments");
+        });
+        assert_meta_rejected(&base, "missing opstamp", "opstamp", |meta| {
+            meta.as_object_mut().unwrap().remove("opstamp");
+        });
+        assert_meta_rejected(&base, "non-array segments", "segments", |meta| {
+            meta["segments"] = serde_json::json!({});
+        });
+        assert_meta_rejected(&base, "invalid segment id", "segment_id", |meta| {
+            meta["segments"][0]["segment_id"] = serde_json::json!("not-a-uuid");
+        });
+        assert_meta_rejected(&base, "missing segment id", "segment_id", |meta| {
+            meta["segments"][0] = serde_json::json!({"max_doc": 1});
+        });
+        assert_meta_rejected(&base, "invalid schema", "invalid schema", |meta| {
+            meta["schema"] = serde_json::json!("not a schema");
+        });
+        assert_meta_rejected(&base, "invalid index settings", "index settings", |meta| {
+            meta["index_settings"] = serde_json::json!("not settings");
+        });
+
+        // Duplicate segment ids across distinct bundles are rejected.
+        let base_meta: serde_json::Value =
+            serde_json::from_slice(base.meta_json_bytes().unwrap()).unwrap();
+        let base_segment_id = base_meta["segments"][0]["segment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let other = split_bundle(&config, &[(2, "alpha beta")]).await;
+        let duplicate_segment = rewrite_meta(&other, |meta| {
+            meta["segments"][0]["segment_id"] =
+                serde_json::Value::String(base_segment_id.clone());
+        });
+        let error = compose_split_index(&[base, duplicate_segment]).unwrap_err();
+        assert!(matches!(&error, TextError::Invalid(_)), "{error}");
+        assert!(
+            error.to_string().contains("duplicate segment id"),
+            "{error}"
+        );
     }
 }

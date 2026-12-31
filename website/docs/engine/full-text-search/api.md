@@ -213,9 +213,14 @@ rows = df.collect().to_arrow()
   dropped by verification.
 - Daft sorts candidates globally by BM25 score and truncates to `top_k`.
   Ordinary queries merge query-wide live BM25 statistics when each bucket has a
-  single text shard (otherwise native defaults apply); multi-split candidate
-  merging can still produce minor ordering differences versus post-compaction
-  ordering.
+  single text shard (otherwise native defaults apply). Within a bucket, splits
+  are composed shard-wide at read time, so multi-split no longer introduces
+  per-split ordering drift. On mutation-backed or exclusion-filtered shards,
+  explicit term/phrase/boolean/boost nodes use shard-wide live/exclusion-aware
+  statistics; short phrase-prefix BM25 remains on the shard-wide inclusive
+  searcher corpus (hits are still filtered). Across buckets, explicit syntax
+  intentionally keeps shard-local statistics and can differ from a single
+  global index by design (plain queries still use query-wide live statistics).
 - Primary key and searched text column are always returned; the score column is
   removed unless `with_score=True`.
 - Empty queries, a missing text index, an undeclared column, or multiple
@@ -352,7 +357,15 @@ let hits = prepared.search("quick fox", 10)?;
   `LAKESOUL_INDEX_SSD_BYTES` budget, shared with vector/PK); the key combines
   the store's `disk_identity()` with the full object path, and an L2 hit opens
   the cached file with `SplitBundle::from_cache_file`. The in-process L1 is
-  `lakesoul-io`'s shared Moka `CachedTextShard` cache; its key uses the
+  `lakesoul-io`'s shared Moka cache: a small shard view plus per-split keyed
+  entries. A multi-split entry holds only its immutable `SplitBundle`; a Full
+  placement caches one composed reader only when the planner's conservative L1
+  admission check fits, and rebuilds/releases it when an L2 fill/reopen or L1
+  eviction/reopen changes bundle allocations (otherwise Full placement keeps
+  cached split entries and each query builds a transient reader). For a retained
+  reader, concurrent cold composed builds are serialized per view snapshot and
+  share it; transient placements build a per-query reader. A
+  single-split entry keeps its prepared reader. L1 keys use the
   process-local `StoreCacheNamespace::token()` rather than the L2 disk identity.
   A text split is cached only if its cache file length
   (`20 + key.len() + split.file_size`) is at most half `LAKESOUL_INDEX_SSD_BYTES`
@@ -392,8 +405,13 @@ let hits = prepared.search("quick fox", 10)?;
 - Read leases are acquired lazily: `LakeSoulIOConfig::with_index_lease_provider`
   supplies an `IndexLeaseProvider` to the cache loader, which leases the exact
   resolved commit (`acquire_lease_at`) only on an L1 miss and holds it for the
-  load. L1 hits never acquire a lease; an L1 miss acquires one even when L2
-  then hits. The SQL executor, ES gateway and Python/Daft use this provider;
+  load. L1 hits never acquire a lease; an L1 miss acquires one even when the
+  split payloads then hit L2, because the loader may read the mutation sidecar
+  or fall back to L3. For a mutation-backed shard, on a view L1 miss, the
+  mutation chain is loaded first under this lease and the planner reserves its
+  actual `estimated_heap_bytes()`; a warm view L1 hit skips both the planner and
+  the mutation-sidecar read. The SQL executor, ES gateway and Python/Daft use
+  this provider;
   Python/Daft resolve text commits with `resolve_text_index_shards` (no lease),
   pass `CatalogTextLeaseProvider` via `with_index_lease_provider`, and compute
   cross-bucket stats through `shard_live_stats_leased`; `_text_global_stats` no
@@ -404,11 +422,19 @@ let hits = prepared.search("quick fox", 10)?;
 - `PreparedTextIndex::open(&index)` fixes a searcher snapshot and caches the
   primary-key fast-field column per segment; `search`/`search_with(query,
   top_k, analyzer)` reuse them.
+- `query_terms_for_statistics(query, analyzer)` extracts term leaves for
+  explicit and plain queries; `search_with_stats(...)` / `search_with_stats_filtered`
+  supply statistics to every provider-aware Tantivy node (term, phrase, boolean,
+  boost). Tantivy 0.26's `PhrasePrefixQuery` remains an exception and scores
+  from the searcher.
 - `search_index(&index, query, top_k)` and `search_index_with(..., analyzer)` are
   one-off compatibility entry points; they no longer reopen the PK column inside
   the hit loop.
 - `search_splits(&indexes, query, top_k_per_split, top_k)` searches each split
-  and calls `merge_hits` to keep the best score per key.
+  and calls `merge_hits` to keep the best score per key. This low-level helper
+  remains for callers holding separate indexes; production multi-split shard
+  queries compose one shard-wide searcher at read time instead of merging
+  per-split top-k.
 - `verify::matching_ids` / `matching_scores` evaluate current `(pk, Option<text>)`
   rows and return exact matches with scores. Plain OR queries reuse the analyzer
   for direct term matching; explicit Tantivy syntax or in-batch scores use a tiny
@@ -459,10 +485,19 @@ let hits = prepared.search("quick fox", 10)?;
   rows depend on shard count and exact verification.
 - BM25 statistics are corpus-wide for ordinary queries on mutation-backed
   shards: SQL and multi-bucket Python/Daft queries merge query-wide live
-  statistics, native ordered scans and the ES gateway use live statistics, and
-  explicit Tantivy syntax keeps per-shard local statistics. Multi-split
-  candidate merging can still introduce minor ordering differences versus
-  post-compaction ordering.
+  statistics, native ordered scans and the ES gateway use live statistics.
+  Within one hash-bucket shard, every query syntax uses shard-wide statistics
+  because all splits are composed into one searcher at read time; within a
+  shard, provider-aware explicit nodes (term, phrase, boolean, boost) use
+  live/exclusion-aware statistics on mutation-backed or exclusion-filtered
+  shards, removing pre-/post-compaction score drift for those nodes.
+  `PhrasePrefixQuery` remains an exception in Tantivy 0.26: it ignores the
+  external statistics provider and scores from the searcher, so short
+  phrase-prefix BM25 still uses the shard-wide inclusive searcher corpus (hits
+  are still mutation/exclusion filtered); rare short-prefix residuals also come
+  from per-segment `max_expansions`/ties. Across multiple hash buckets, explicit
+  Tantivy syntax intentionally keeps shard-local statistics and can differ from
+  a single global index by design.
 - No dedicated fast path is provided for `text_score` without `text_match` and a
   finite `LIMIT`; see [Text SQL reference](sql-reference.md).
 - `with_positions=false` disables phrase queries; `stored=false` means the index
@@ -477,17 +512,22 @@ let hits = prepared.search("quick fox", 10)?;
   query but never inserted, so it reloads on every access instead of evicting
   resident entries — and a shard bypasses the cache only when the P/S/U
   planner covers no split or less than one eighth of its bytes; partial
-  coverage pins/places the covered splits and only U splits read L3. Phase 1
-  multi-split builds default to a 64MiB target; MS MARCO's 12 splits are fully
+  coverage pins/places the covered splits and only U splits read L3. At the
+  pre-composition 64MiB-target Phase 1 baseline, MS MARCO's 12 splits are fully
   covered at L1=500MiB/L2=2GiB and L2=1GiB, while L1=500MiB/L2=0 pins eight and
   leaves four U (a partial speed-up). T10-6 (pre-Phase-1 cache-size sweep) measured default-budget native/
   SQL/PG gains of 1.66–1.89× (SciFact), 2.32–5.04× (TREC-COVID), 12.54–17.69×
   (T2Retrieval), 23.43–43.10× (MS MARCO) and 36.43–65.50× (mMARCO-zh), ES gains
   on every cacheable configuration (1.08–3.33×; default cold-L2 1.10–3.25×),
-  and 0.95–1.04× of off for uncacheable configurations; Phase 1
-  multi-split results are in
+  and 0.95–1.04× of off for uncacheable configurations. Pre-composition Phase 1
+  multi-split results are historical:
   [Cache design §9.3](cache-design.md#93-cache-granularity-and-future-directions)
   (MS MARCO native 53–54 QPS at L2=2GiB, 54.3 at L2=1GiB, 6.4 at L1=500MiB/L2=0).
+  After read-time shard composition (2026-12-31), warm-cache QPS is ~942 on
+  TREC-COVID (171k docs, 9 splits; single-split baseline 481), ~551 on
+  T2Retrieval (118k, 21 splits) and ~667 on MS MARCO 1M (9 splits); SciFact
+  (39 splits) exact top-k recall is 0.9982 and its plain qrels match the
+  single-index baseline (Recall@10 0.7909 / DCG@10 0.6978 / nDCG@10 0.6611).
   See
   [Benchmarks T10-6](benchmarks.md#t10-6--2026-12-30-final-code-five-dataset-cache-size-measurement).
   An older-commit query never evicts a newer cached entry; invalidate waits for
@@ -499,7 +539,10 @@ let hits = prepared.search("quick fox", 10)?;
   `SplitBundle` API can still verify mapped files lazily per file on first access. The
   `RetrievalSnapshot` boundary is not wired into a hybrid query plan; large
   mapped payloads are bounded to 4096 mappings per process and eviction only
-  unlinks files, so mappings/eviction do not exhaust the address space; L1
+  unlinks files, so mappings/eviction do not exhaust the address space;
+  `lakesoul_text_split_live_mappings` reports the mapping count sampled at the
+  last cached shard open, while old-commit/L2-mapping retention is bounded by
+  the L1 LRU and that cap and has no TTL cleanup; L1
   metrics have a per-kind dimension (text/vector/unknown) but no namespace
   dimension;
   Python/Daft use the lazy text lease provider while vector commits keep pinned

@@ -29,10 +29,28 @@ pub const SPLIT_ENTRY_FIXED_ESTIMATE_BYTES: u64 = 8 * 1024;
 /// descriptors, mutation bookkeeping and the 128KiB statistics reservation).
 pub const SHARD_VIEW_BASE_ESTIMATE_BYTES: u64 = 160 * 1024;
 
+/// Fixed cost of a prepared reader beyond its per-segment metadata.
+pub const PREPARED_READER_BASE_BYTES: usize = 4096;
+
+/// Estimated metadata cost of one segment reader.
+pub const PREPARED_SEGMENT_READER_BYTES: usize = 1024;
+
+/// L2 splits at or below this payload size are reopened into heap memory, so
+/// a retained composed reader must account for their payloads as L1 heap.
+pub const COMPOSED_HEAP_CACHE_MAX_SPLIT_BYTES: u64 = 1024 * 1024;
+
 /// Require at least this fraction of the shard's bytes to be covered before
 /// using a partial placement; smaller coverage is not worth the bookkeeping
 /// and only adds cache-state noise.
 pub const MIN_PARTIAL_COVERAGE_DIVISOR: u64 = 8;
+
+/// Estimated reader metadata charged to a view that retains the composed
+/// multi-split reader.  Most splits have one segment; the estimate mirrors the
+/// per-split reader accounting.
+pub fn composed_reader_estimate_bytes(splits: usize) -> usize {
+    PREPARED_READER_BASE_BYTES
+        .saturating_add(splits.saturating_mul(PREPARED_SEGMENT_READER_BYTES))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextShardPlacementMode {
@@ -52,6 +70,13 @@ pub struct TextShardPlacement {
     pub l2: Vec<usize>,
     /// `l1.len() + l2.len() == splits.len()`.
     pub mode: TextShardPlacementMode,
+    /// Whether the shard view may retain the composed multi-split reader.
+    ///
+    /// Only a Full placement can retain it, and only when the view's
+    /// conservative payload/reader charge fits the L1 budget together with the
+    /// split entries it anticipates.  Otherwise queries build a transient
+    /// composed reader and drop it after the query.
+    pub composed_cache: bool,
     /// Sum of `file_size` over covered splits.
     pub covered_bytes: u64,
     /// Sum of `file_size` over all splits.
@@ -93,6 +118,7 @@ impl TextShardPlacement {
             l1: Vec::new(),
             l2: Vec::new(),
             mode: TextShardPlacementMode::Bypass,
+            composed_cache: false,
             covered_bytes: 0,
             total_bytes,
         }
@@ -114,6 +140,12 @@ pub struct TextShardPlacementBudget {
     pub view_estimate_bytes: u64,
     /// Estimated fixed L1 bytes per cached split entry.
     pub split_fixed_bytes: u64,
+    /// Conservative heap reserve for the commit's mutation chain.
+    ///
+    /// The chain is loaded with the shard view; planning without this reserve
+    /// would pin splits whose entries plus view exceed the L1 budget as soon
+    /// as a mutation-backed commit is opened.
+    pub mutation_reserve_bytes: u64,
     /// Extra headroom kept out of the L1 budget (0 by default).
     pub l1_reserve_bytes: u64,
     /// Minimum fraction denominator for a partial placement.
@@ -130,6 +162,7 @@ impl TextShardPlacementBudget {
             view_estimate_bytes: SHARD_VIEW_BASE_ESTIMATE_BYTES
                 .saturating_add((split_count as u64).saturating_mul(256)),
             split_fixed_bytes: SPLIT_ENTRY_FIXED_ESTIMATE_BYTES,
+            mutation_reserve_bytes: 0,
             l1_reserve_bytes: 0,
             min_partial_coverage_divisor: MIN_PARTIAL_COVERAGE_DIVISOR,
         }
@@ -202,6 +235,7 @@ pub fn plan_text_shard_placement(
             let subtrahends = budget
                 .view_estimate_bytes
                 .saturating_add(l2_count.saturating_mul(fixed))
+                .saturating_add(budget.mutation_reserve_bytes)
                 .saturating_add(budget.l1_reserve_bytes);
             if capacity > subtrahends {
                 (capacity - subtrahends) as i128
@@ -253,10 +287,47 @@ pub fn plan_text_shard_placement(
     } else {
         TextShardPlacementMode::Partial
     };
+    // A Full placement retains the composed reader on the cached view.  Its
+    // payload charge is deliberately conservative: split entries also account
+    // for their own heap payloads, and the composed reader may outlive an
+    // evicted split entry.  Admit the composed cache only when the view plus
+    // the split entries it anticipates actually fit the L1 budget; otherwise
+    // keep the placement Full and build a transient reader per query instead
+    // of letting a double-charged view/split set thrash the cache.
+    let composed_cache = mode == TextShardPlacementMode::Full
+        && split_count > 1
+        && budget.l1_capacity.is_some_and(|capacity| {
+            let mut required = budget
+                .view_estimate_bytes
+                .saturating_add(budget.mutation_reserve_bytes)
+                .saturating_add(composed_reader_estimate_bytes(split_count) as u64);
+            let mut split_fixed_total = 0u64;
+            let mut split_payload_total = 0u64;
+            for (index, split) in splits.iter().enumerate() {
+                split_fixed_total = split_fixed_total.saturating_add(fixed);
+                if in_l1[index]
+                    || (in_l2[index]
+                        && split.file_size <= COMPOSED_HEAP_CACHE_MAX_SPLIT_BYTES)
+                {
+                    split_payload_total =
+                        split_payload_total.saturating_add(split.file_size);
+                }
+            }
+            // The view charges the composed payload and each cached split
+            // entry charges its own heap payload; the shared `Arc` means this
+            // is conservative by one payload copy, which is the point of the
+            // admission check.  Both copies are added so an admitted view is
+            // backed by real budget headroom.
+            required = required
+                .saturating_add(split_fixed_total)
+                .saturating_add(split_payload_total.saturating_mul(2));
+            required <= capacity
+        });
     TextShardPlacement {
         l1,
         l2,
         mode,
+        composed_cache,
         covered_bytes,
         total_bytes,
     }
@@ -318,6 +389,7 @@ mod tests {
         assert_eq!(plan.mode, TextShardPlacementMode::Partial);
         assert!(plan.l1.len() >= 7 && plan.l1.len() <= 8, "l1={:?}", plan.l1);
         assert!(plan.l2.is_empty());
+        assert!(!plan.composed_cache);
         assert_eq!(
             plan.l1.len() + plan.uncached(splits.len()).len(),
             splits.len()
@@ -344,6 +416,10 @@ mod tests {
         assert_eq!(plan.mode, TextShardPlacementMode::Full);
         assert_eq!(plan.l2.len(), 11);
         assert!(plan.l1.is_empty());
+        assert!(
+            plan.composed_cache,
+            "large L2 splits are mapped, so the composed reader fits L1"
+        );
     }
 
     #[test]
@@ -356,6 +432,10 @@ mod tests {
         assert_eq!(plan.mode, TextShardPlacementMode::Full);
         assert_eq!(plan.l2.len(), 4);
         assert_eq!(plan.l1.len(), 7);
+        assert!(
+            !plan.composed_cache,
+            "double-charged L1 payloads do not fit this L1 budget"
+        );
     }
 
     #[test]
@@ -408,6 +488,7 @@ mod tests {
         );
         assert_eq!(plan.mode, TextShardPlacementMode::Full);
         assert_eq!(plan.l1, vec![0]);
+        assert!(!plan.composed_cache, "single-split shards never compose");
     }
 
     #[test]
@@ -680,6 +761,69 @@ mod tests {
         assert_eq!(plan.mode, TextShardPlacementMode::Full);
         assert_eq!(plan.l2, vec![0, 1, 2]);
         assert!(plan.l1.is_empty());
+        assert!(
+            !plan.composed_cache,
+            "64KiB cannot hold the view, composed reader and L2 entries"
+        );
+    }
+
+    #[test]
+    fn mutation_reserve_reduces_l1_selection() {
+        let splits = sized_splits(&[10 * MIB; 2]);
+        let base = production_budget(None, 0, &splits);
+        let capacity = base.view_estimate_bytes + 2 * (base.split_fixed_bytes + 10 * MIB);
+        let mut budget = production_budget(Some(capacity), 0, &splits);
+        let plan = plan_text_shard_placement(&splits, &budget);
+        assert_eq!(plan.mode, TextShardPlacementMode::Full);
+        assert_eq!(plan.l1.len(), 2);
+
+        // Once the view must reserve mutation heap, only one split fits.
+        budget.mutation_reserve_bytes = 5 * MIB;
+        let plan = plan_text_shard_placement(&splits, &budget);
+        assert_eq!(plan.mode, TextShardPlacementMode::Partial);
+        assert_eq!(plan.l1.len(), 1);
+    }
+
+    #[test]
+    fn composed_cache_requires_headroom_for_double_charged_payload() {
+        let splits = sized_splits(&[20 * MIB; 2]);
+        let base = production_budget(None, 0, &splits);
+        let view = base.view_estimate_bytes;
+        let fixed = base.split_fixed_bytes;
+        let reader = composed_reader_estimate_bytes(splits.len()) as u64;
+        let payload = 2 * 20 * MIB;
+        // The planner itself only needs the view plus split entries.  The
+        // composed reader charges its payload again, so the view must not
+        // retain it without the extra headroom.
+        let split_only = view + 2 * fixed + payload;
+        let plan = plan_text_shard_placement(
+            &splits,
+            &production_budget(Some(split_only), 0, &splits),
+        );
+        assert_eq!(plan.mode, TextShardPlacementMode::Full);
+        assert!(!plan.composed_cache);
+
+        let with_reader = view + reader + 2 * fixed + 2 * payload;
+        let plan = plan_text_shard_placement(
+            &splits,
+            &production_budget(Some(with_reader), 0, &splits),
+        );
+        assert_eq!(plan.mode, TextShardPlacementMode::Full);
+        assert!(plan.composed_cache);
+
+        // Large L2 splits are mapped (zero heap payload), so a Full L2 shard
+        // needs only the view base, reader metadata and per-split entries.
+        let l2_splits = sized_splits(&[10 * MIB; 3]);
+        let l2_base = production_budget(None, 128 * MIB, &l2_splits);
+        let l2_capacity = l2_base.view_estimate_bytes
+            + composed_reader_estimate_bytes(l2_splits.len()) as u64
+            + 3 * l2_base.split_fixed_bytes;
+        let plan = plan_text_shard_placement(
+            &l2_splits,
+            &production_budget(Some(l2_capacity), 128 * MIB, &l2_splits),
+        );
+        assert_eq!(plan.mode, TextShardPlacementMode::Full);
+        assert!(plan.composed_cache);
     }
 
     #[test]

@@ -11,6 +11,13 @@
 //! between the probe and the actual load: a query that hits L1 never touches
 //! object storage, while a query that does load always holds a lease for the
 //! exact commit it is reading.
+//!
+//! When a provider is configured, cache loaders require a lease for the exact
+//! resolved commit.  A provider reports a commit that disappeared between
+//! resolution and load (for example after GC) with `Ok(None)`; loaders convert
+//! that into a fatal error and fail closed instead of reading an unleased,
+//! possibly reclaimed snapshot.  Only callers that deliberately run without a
+//! provider may load without a lease.
 
 use std::sync::Arc;
 
@@ -28,6 +35,11 @@ use crate::Result;
 pub trait IndexLeaseProvider: Send + Sync {
     /// Lease `index_prefix` at `commit_id` (plus generation/version for
     /// implementations that verify the resolved view is still present).
+    ///
+    /// A live resolved commit returns `Ok(Some(_))`; `Ok(None)` means the exact
+    /// commit is no longer present (for example after GC), and an error reports
+    /// a metadata failure.  Cache loaders treat both failure cases as fatal
+    /// rather than continuing without a lease.
     fn acquire<'a>(
         &'a self,
         index_prefix: &'a str,
