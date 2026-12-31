@@ -512,10 +512,16 @@ pub(crate) fn text_base_ready(
     active_files: &[String],
     cdc_column: Option<&str>,
 ) -> bool {
+    // Multi-split build groups record the same complete data-file set on
+    // every part; deduplicate it before passing the covered set to the
+    // group-aware proof (which expects each file exactly once).
+    let mut seen = HashSet::new();
     let covered: Vec<String> = view
         .segments
         .iter()
-        .flat_map(|split| split.data_files.iter().cloned())
+        .flat_map(|split| split.data_files.iter())
+        .filter(|file| seen.insert(file.as_str()))
+        .cloned()
         .collect();
     let active: HashSet<&str> = active_files.iter().map(String::as_str).collect();
     if covered.is_empty() || !covered.iter().all(|file| active.contains(file.as_str())) {
@@ -548,10 +554,16 @@ pub(crate) fn text_cdc_base_ready(
     let Some(column) = cdc_column else {
         return true;
     };
+    // Multi-split build groups record the same complete data-file set on
+    // every part; deduplicate it before passing the covered set to the
+    // group-aware proof (which expects each file exactly once).
+    let mut seen = HashSet::new();
     let covered: Vec<String> = view
         .segments
         .iter()
-        .flat_map(|split| split.data_files.iter().cloned())
+        .flat_map(|split| split.data_files.iter())
+        .filter(|file| seen.insert(file.as_str()))
+        .cloned()
         .collect();
     let active: HashSet<&str> = active_files.iter().map(String::as_str).collect();
     !covered.is_empty()
@@ -766,23 +778,36 @@ async fn build_text_shard(
     }
     // Compaction: once the accumulated delta history of a shard
     // outweighs its compacted base, rebuild it from all active files
-    // into a single fresh split.  The drift rule applies to both CDC and
-    // non-CDC shards; when a mutation chain exists, its distinct stale
+    // into a fresh build group (one split, or several when the ordered
+    // non-CDC builder rotates at the configured target).  The drift rule
+    // applies to both CDC and non-CDC shards; when a mutation chain exists,
+    // its distinct stale
     // keys are also compared with the live document count so that
     // delete-only and empty-text histories compact even though they add
     // no delta documents.
     //
-    // Analyzer changes, an unusable base proof, and a corrupt mutation
-    // chain force a rebuild.  CDC shards always repair an unusable proof
-    // because their query path fails closed; non-CDC shards repair one
-    // in auto mode (healing legacy overlapping chains and active-file
-    // rewrites), and always repair a corrupt chain because appending to
-    // it cannot restore a loadable chain.  A fresh shard is rebuilt by
-    // `plan_shard_build` regardless.
+    // Analyzer changes, an incomplete/malformed build-group layout, an
+    // unusable base proof, and a corrupt mutation chain force a rebuild.
+    // CDC shards always repair an unusable proof because their query path
+    // fails closed; non-CDC shards repair one in auto mode (healing legacy
+    // overlapping chains and active-file rewrites), and always repair a
+    // corrupt chain because appending to it cannot restore a loadable
+    // chain.  A malformed layout is rebuilt in every mode: appending to an
+    // incomplete group would only preserve the layout every query rejects.
+    // A fresh shard is rebuilt by `plan_shard_build` regardless.
     // The drift ratio comes from the commit already resolved above, so
     // the rebuild decision costs no extra metadata round trip; only the
     // mutation stale-key check reads the sidecar.
-    let mut proof_rebuild = false;
+    let layout_invalid = resolved
+        .as_ref()
+        .is_some_and(|view| !lakesoul_text::text_split_groups_valid(&view.segments));
+    if layout_invalid {
+        warn!(
+            index = %prefix,
+            "text index build groups are incomplete or malformed; rebuilding the shard"
+        );
+    }
+    let mut proof_rebuild = layout_invalid;
     let mut stale_rebuild = false;
     if !config_mismatch {
         match resolved.as_ref() {

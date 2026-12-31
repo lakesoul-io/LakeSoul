@@ -35,18 +35,21 @@ use futures::StreamExt;
 use lakesoul_common::IndexKind;
 use lakesoul_common::index::pending_shard_files;
 use lakesoul_io::index::Candidate;
-use lakesoul_io::index::IndexLease;
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::shard_index_prefix;
 use lakesoul_io::index::reader::{read_shard_batches, read_shard_batches_with_cdc};
+use lakesoul_io::index::{IndexLease, IndexLeaseProvider};
 use lakesoul_io::text::reader::{collect_pk_ids, collect_text_values};
 use lakesoul_io::text::search::{
-    search_resolved_shard_with_excluded, shard_live_stats, shard_live_stats_excluding,
+    search_resolved_shard_filtered, shard_live_stats_excluding_leased,
+    shard_live_stats_leased,
 };
 use lakesoul_io::vector::reader::extract_vector_batch;
 use lakesoul_io::vector::search::search_resolved_shard as search_vector_shard;
-use lakesoul_metadata::index_catalog::{IndexCommitView, VectorSegmentEntry};
+use lakesoul_metadata::index_catalog::{
+    IndexCatalog, IndexCommitView, VectorSegmentEntry,
+};
 use lakesoul_text::{
     CorpusStats, TextIndexConfig, TextSplitEntry, bm25_scores_with_terms, is_plain_query,
     matching_ids_with, matching_scores_with, query_terms, stats_for_rows, token_spans,
@@ -2339,6 +2342,27 @@ struct VectorShardOutcome {
 /// dozens of index files at once.
 const SHARD_CONCURRENCY: usize = 8;
 
+/// Pending tail files of one text shard and whether its build groups are
+/// structurally valid for index search.
+///
+/// [`pending_shard_files`] only unions the recorded file coverage. A truncated
+/// multi-part build still lists every data file on its remaining parts, so the
+/// union would look complete while documents stored in the missing parts are
+/// invisible.  Invalid layouts fail closed: the caller treats every shard file
+/// as pending and skips the index search, leaving an exact tail scan.
+fn text_shard_pending_files(
+    shard_files: &[String],
+    view: Option<&IndexCommitView<TextSplitEntry>>,
+) -> (bool, Vec<String>) {
+    match view {
+        Some(view) if lakesoul_text::text_split_groups_valid(&view.segments) => {
+            (true, pending_shard_files(shard_files, &view.segments))
+        }
+        Some(_) => (false, shard_files.to_vec()),
+        None => (true, shard_files.to_vec()),
+    }
+}
+
 /// Search every shard's text index and merge the candidate scores.
 ///
 /// Shards whose data files are not fully covered by the index commit also
@@ -2411,9 +2435,16 @@ async fn collect_candidates(
     };
     let shards = groups.len();
     let concurrency = shards.clamp(1, SHARD_CONCURRENCY);
+    let lease_provider: Arc<dyn IndexLeaseProvider> =
+        Arc::new(CatalogTextLeaseProvider {
+            catalog: catalog.clone(),
+            ttl: lease_ttl(),
+            owner: lease_owner(),
+        });
     let outcomes: Vec<Result<TextShardOutcome, EsError>> = futures::stream::iter(groups)
         .map(|(prefix, shard_files)| {
             let store = Arc::clone(&store);
+            let lease_provider = Arc::clone(&lease_provider);
             let catalog = &catalog;
             let query = query.as_str();
             let fallback_config = fallback_config.clone();
@@ -2434,11 +2465,17 @@ async fn collect_candidates(
                     .unwrap_or_else(|| fallback_config.clone());
                 // Files no segment covers: an untouched shard contributes
                 // all of them, a legacy commit (no coverage recorded) is
-                // skipped by the helper.
-                let pending = match &view {
-                    Some(view) => pending_shard_files(&shard_files, &view.segments),
-                    None => shard_files.clone(),
-                };
+                // skipped by the helper.  A malformed or truncated build group
+                // invalidates the whole commit's coverage view; scan every
+                // shard file exactly instead of trusting a partial group.
+                let (layout_ready, pending) =
+                    text_shard_pending_files(&shard_files, view.as_ref());
+                if !layout_ready {
+                    tracing::warn!(
+                        index = %prefix,
+                        "text index build groups are incomplete or malformed; scanning shard files exactly"
+                    );
+                }
                 let tail_started = Instant::now();
                 let mut tail_hits = Vec::new();
                 let mut tail_ids = HashSet::new();
@@ -2459,31 +2496,10 @@ async fn collect_candidates(
                 let tail_ms = tail_started.elapsed().as_secs_f64() * 1000.0;
                 let excluded = (!tail_ids.is_empty()).then_some(tail_ids);
                 let lease_started = Instant::now();
-                let mut lease = None;
+                let lease = None;
                 let mut hits = Vec::new();
                 let mut search_ms = 0.0;
-                if let Some(view) = &view {
-                    if !lakesoul_io::index::cache::is_loaded(
-                        IndexKind::Text,
-                        &prefix,
-                        view.commit_id,
-                    )
-                    .await
-                    {
-                        match catalog
-                            .acquire_lease(&prefix, lease_ttl(), &lease_owner())
-                            .await
-                        {
-                            Ok(Some(handle)) => lease = Some(IndexLease::new(handle)),
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::warn!(
-                                    index = %prefix,
-                                    "failed to lease text index: {error}"
-                                );
-                            }
-                        }
-                    }
+                if layout_ready && let Some(view) = &view {
                     let resolved = ResolvedIndex {
                         kind: IndexKind::Text,
                         index_prefix: prefix.clone(),
@@ -2496,35 +2512,56 @@ async fn collect_candidates(
                         mutation_head: view.mutation_head.clone(),
                         mutation_records: view.mutation_records,
                     };
-                    let search_started = Instant::now();
-                    hits = search_resolved_shard_with_excluded(
-                        &store,
-                        &resolved,
-                        query,
-                        top_k,
-                        analyzer,
-                        excluded.as_ref(),
-                    )
-                    .await
-                    .map_err(crate::error::internal)?;
-                    search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
+                    // Compute live shard statistics once and supply them to
+                    // the search collector; otherwise the collector computes
+                    // the same exclusion-aware statistics a second time.
+                    let mut shard_stats = None;
                     if !terms.is_empty() {
                         let lookup = match excluded.as_ref() {
                             Some(excluded) => {
-                                shard_live_stats_excluding(
-                                    &store, &resolved, &terms, excluded,
+                                shard_live_stats_excluding_leased(
+                                    &store,
+                                    &resolved,
+                                    &terms,
+                                    excluded,
+                                    Some(Arc::clone(&lease_provider)),
                                 )
                                 .await
                             }
-                            None => shard_live_stats(&store, &resolved, &terms).await,
+                            None => {
+                                shard_live_stats_leased(
+                                    &store,
+                                    &resolved,
+                                    &terms,
+                                    Some(Arc::clone(&lease_provider)),
+                                )
+                                .await
+                            }
                         };
                         match lookup {
-                            Ok(shard) => stats.merge(shard),
+                            Ok(shard) => shard_stats = Some(shard),
                             Err(error) => tracing::warn!(
                                 index = %prefix,
                                 "failed to collect text statistics: {error}"
                             ),
                         }
+                    }
+                    let search_started = Instant::now();
+                    hits = search_resolved_shard_filtered(
+                        &store,
+                        &resolved,
+                        query,
+                        top_k,
+                        analyzer,
+                        shard_stats.as_ref(),
+                        excluded.as_ref(),
+                        Some(Arc::clone(&lease_provider)),
+                    )
+                    .await
+                    .map_err(crate::error::internal)?;
+                    search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(shard_stats) = shard_stats {
+                        stats.merge(shard_stats);
                     }
                 }
                 let lease_ms = lease_started.elapsed().as_secs_f64() * 1000.0;
@@ -3117,6 +3154,39 @@ fn lease_ttl() -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// Lazily leases the exact resolved text commit before a cache loader reads
+/// object storage; cache hits never acquire a lease.
+struct CatalogTextLeaseProvider {
+    catalog: IndexCatalog<TextSplitEntry>,
+    ttl: Duration,
+    owner: String,
+}
+
+impl IndexLeaseProvider for CatalogTextLeaseProvider {
+    fn acquire<'a>(
+        &'a self,
+        index_prefix: &'a str,
+        commit_id: i64,
+        _generation: u64,
+        _version: u64,
+    ) -> futures::future::BoxFuture<'a, lakesoul_io::Result<Option<Arc<IndexLease>>>>
+    {
+        Box::pin(async move {
+            let handle = self
+                .catalog
+                .acquire_lease_at(index_prefix, commit_id, self.ttl, &self.owner)
+                .await
+                .map_err(|error| {
+                    rootcause::report!(
+                        "failed to lease text index at '{}': {error}",
+                        index_prefix
+                    )
+                })?;
+            Ok(handle.map(|handle| Arc::new(IndexLease::new(handle))))
+        })
+    }
+}
+
 fn lease_owner() -> String {
     format!(
         "{}:{}",
@@ -3214,6 +3284,82 @@ fn char_window_end(text: &str, offset: usize, max_chars: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_split_part(
+        build_id: &str,
+        part_index: u32,
+        part_count: u32,
+        files: &[&str],
+        key: Option<(u64, u64)>,
+    ) -> TextSplitEntry {
+        TextSplitEntry {
+            split_id: format!("{build_id}-{part_index}"),
+            filename: format!("{build_id}-{part_index}.split"),
+            data_files: files.iter().map(|file| (*file).to_string()).collect(),
+            num_docs: 1,
+            build_id: build_id.to_string(),
+            part_index,
+            part_count,
+            key_min: key.map(|(min, _)| min),
+            key_max: key.map(|(_, max)| max),
+            ..Default::default()
+        }
+    }
+
+    fn text_view(segments: Vec<TextSplitEntry>) -> IndexCommitView<TextSplitEntry> {
+        IndexCommitView {
+            shard_id: 1,
+            commit_id: 1,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments,
+            covered_files: None,
+            mutation_head: None,
+            mutation_records: 0,
+        }
+    }
+
+    #[test]
+    fn text_shard_pending_files_rejects_truncated_build_groups() {
+        let shard_files = vec![
+            "s3://bucket/a.parquet".to_string(),
+            "s3://bucket/b.parquet".to_string(),
+        ];
+        let part0 =
+            text_split_part("build-1", 0, 2, &["a.parquet", "b.parquet"], Some((1, 10)));
+        let part1 =
+            text_split_part("build-1", 1, 2, &["a.parquet", "b.parquet"], Some((11, 20)));
+
+        let complete = text_view(vec![part0.clone(), part1.clone()]);
+        assert_eq!(
+            text_shard_pending_files(&shard_files, Some(&complete)),
+            (true, Vec::new()),
+            "a complete group covering every file leaves no pending tail"
+        );
+
+        let truncated = text_view(vec![part0.clone()]);
+        assert_eq!(
+            text_shard_pending_files(&shard_files, Some(&truncated)),
+            (false, shard_files.clone()),
+            "a truncated group must fall back to scanning every shard file"
+        );
+
+        let mut mismatched = part1;
+        mismatched.data_files = vec!["a.parquet".to_string()];
+        let inconsistent = text_view(vec![part0, mismatched]);
+        assert_eq!(
+            text_shard_pending_files(&shard_files, Some(&inconsistent)),
+            (false, shard_files.clone()),
+            "parts disagreeing on coverage must fail closed"
+        );
+
+        assert_eq!(
+            text_shard_pending_files(&shard_files, None),
+            (true, shard_files),
+            "an unbuilt shard keeps its normal pending-tail behavior"
+        );
+    }
 
     #[test]
     fn compare_json_keeps_u64_precision() {

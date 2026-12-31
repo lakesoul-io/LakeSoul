@@ -31,6 +31,14 @@ pub enum TextError {
     #[error("{0}")]
     Invalid(String),
 
+    /// The cache file header is valid but belongs to a different cache key.
+    ///
+    /// Callers must not treat this as corruption of the requested entry: the
+    /// file at the hashed path may be a colliding or concurrently written
+    /// entry of another key, and removing it would be unsafe.
+    #[error("text split cache key does not match the requested key")]
+    CacheKeyMismatch,
+
     /// A strictly increasing split writer received a non-increasing key.
     #[error("text split keys must be strictly increasing: {current} follows {previous}")]
     NonIncreasingKey { current: u64, previous: u64 },

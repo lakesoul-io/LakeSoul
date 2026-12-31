@@ -713,11 +713,12 @@ pub async fn text_target_health_with_options(
 /// plus mutation-backed delta splits covering the commit's own file set.  CDC
 /// and non-CDC overlapping plain upserts share the mutation-backed shape.  A
 /// legacy or structurally unusable commit returns the full active file set so
-/// the builder performs a full rebuild; non-CDC shards only do that
-/// proactively in `auto` mode, while CDC shards must always repair the proof.
-/// A commit whose analyzer header differs from the current configuration is
-/// pending as a full shard rebuild even when every active file is already
-/// covered.
+/// the builder performs a full rebuild.  Non-CDC shards only repair a dirty or
+/// overlapping base proactively in `auto` mode, while CDC shards must always
+/// repair the proof; an incomplete or malformed build-group layout is repaired
+/// in every mode because every query path rejects it.  A commit whose analyzer
+/// header differs from the current configuration is pending as a full shard
+/// rebuild even when every active file is already covered.
 ///
 /// Even a fully covered mutation-backed shard is pending when its mutation
 /// chain cannot be loaded (sidecar missing, truncated, or structurally
@@ -768,18 +769,36 @@ async fn pending_for_text_column(
                     );
                     files.clone()
                 } else {
+                    // A truncated or malformed build group can still list every
+                    // active file on its remaining parts, so union coverage
+                    // alone would misreport it as caught up.  Every query path
+                    // rejects such a layout (exact fallback or error), so the
+                    // health gate and maintenance must repair it in every
+                    // rebuild mode.
+                    let layout_valid =
+                        lakesoul_text::text_split_groups_valid(&view.segments);
+                    if !layout_valid {
+                        warn!(
+                            index = %prefix,
+                            "text index build groups are incomplete or malformed; rebuilding the shard"
+                        );
+                    }
                     // CDC shards always repair a bad proof.  Non-CDC shards
-                    // repair one in auto mode: this heals legacy overlapping
-                    // chains and active-file rewrites, while `rebuild_mode =
-                    // none` keeps its append-only contract (a corrupt chain
-                    // is still healed below because appending cannot load it).
-                    let base_ready = if cdc_column.is_some() {
-                        crate::text_index::text_cdc_base_ready(&view, &files, cdc_column)
-                    } else if auto_rebuild {
-                        crate::text_index::text_base_ready(&view, &files, None)
-                    } else {
-                        true
-                    };
+                    // repair a dirty/overlapping base in auto mode: this heals
+                    // legacy overlapping chains and active-file rewrites,
+                    // while `rebuild_mode = none` keeps its append-only
+                    // contract (a corrupt chain is still healed below because
+                    // appending cannot load it).
+                    let base_ready = layout_valid
+                        && if cdc_column.is_some() {
+                            crate::text_index::text_cdc_base_ready(
+                                &view, &files, cdc_column,
+                            )
+                        } else if auto_rebuild {
+                            crate::text_index::text_base_ready(&view, &files, None)
+                        } else {
+                            true
+                        };
                     if !base_ready {
                         files.clone()
                     } else {

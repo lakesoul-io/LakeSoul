@@ -89,6 +89,11 @@ pub struct LakeSoulIOConfig {
     /// Leases held while this reader uses the resolved index shards; they
     /// are released when the config (and the reader) is dropped.
     pub(crate) index_leases: Vec<Arc<crate::index::IndexLease>>,
+    /// Optional lazy lease provider used by index cache loaders.  When set,
+    /// a cache miss acquires a lease for the exact resolved commit before
+    /// reading object storage; cache hits never acquire a lease.  It is a
+    /// process-local handle and is not part of any serialized option.
+    pub(crate) index_lease_provider: Option<Arc<dyn crate::index::IndexLeaseProvider>>,
     /// Names of range partition columns
     pub(crate) range_partitions: Vec<String>,
     /// Number of hash buckets for hash partitioning
@@ -273,6 +278,14 @@ impl LakeSoulIOConfig {
     /// Returns the leases held while the resolved shards are in use.
     pub fn index_leases(&self) -> &[Arc<crate::index::IndexLease>] {
         &self.index_leases
+    }
+
+    /// Lazy read-lease provider for index cache misses, if the caller
+    /// supplied one.
+    pub fn index_lease_provider(
+        &self,
+    ) -> Option<&Arc<dyn crate::index::IndexLeaseProvider>> {
+        self.index_lease_provider.as_ref()
     }
 
     /// Returns the range partition column names.
@@ -705,6 +718,18 @@ impl LakeSoulIOConfigBuilder {
         leases: Vec<Arc<crate::index::IndexLease>>,
     ) -> Self {
         self.config.index_leases = leases;
+        self
+    }
+
+    /// Supplies the lazy lease provider used by index cache loaders.
+    ///
+    /// `lakesoul-io` calls it only when a shard cache miss is about to read
+    /// object storage, and holds the returned lease for the load.
+    pub fn with_index_lease_provider(
+        mut self,
+        provider: Arc<dyn crate::index::IndexLeaseProvider>,
+    ) -> Self {
+        self.config.index_lease_provider = Some(provider);
         self
     }
 

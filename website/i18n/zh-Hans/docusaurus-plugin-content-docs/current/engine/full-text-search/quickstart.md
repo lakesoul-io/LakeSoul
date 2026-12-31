@@ -129,7 +129,7 @@ LIMIT 5;
 
 - 普通查询（非显式 Tantivy 语法）的跨 bucket 分数使用查询级 live BM25 统计；`text_score` 可以投影，SQL 宽投影只物化 top-k 行，不再因此强制逐候选回表。
 - `ORDER BY text_score DESC` 的未分区单主键查询可走 index-only、宽投影、mutation 覆盖或 pending-tail；带残余谓词（在 `LIMIT` 前求值）、按非 `text_score` 排序、仅过滤且 pending bucket、`LIMIT+OFFSET > 10,000` 或分区 SQL 会回退精确校验/扫描。
-- 普通查询把自然语言按分词器切分为词项后做 OR；自然语言中的 `-`、`+`、括号、冒号按普通标点处理。只有显式语法（引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^`）才走查询解析器；引号短语需要 `with_positions=true`，且显式语法查询仍按 shard 本地统计（不参与查询级 live 统计）。
+- 普通查询把自然语言按分词器切分为词项后做 OR；自然语言中的 `-`、`+`、括号、冒号按普通标点处理。只有显式语法（引号短语、独立 `AND`/`OR`/`NOT`/`TO`、词首一元 `+`/`-`、`text:` 字段前缀、词缀通配符、`~`/`^`）才走查询解析器；引号短语需要 `with_positions=true`。同一 hash-bucket shard 内的多 split 在读取时合成，显式语法使用 shard 级统计；跨多个 hash bucket 时仍按设计保留 shard 本地统计（不参与查询级 live 统计）。
 
 详见[文本 SQL 参考](sql-reference.md)与[架构](architecture.md)。
 
@@ -151,7 +151,7 @@ rows = (
 )
 ```
 
-排序模式会自动使用与 SQL `LIMIT` 相同的每 bucket 候选预算 `max(10 × limit, 100)`，返回按 BM25 降序（同分按主键升序）的全局 top-k；不显式请求 `text_search_scores=true` 时不会输出内部分数列。多 bucket 普通查询在每 bucket 恰一个文本 shard 时使用查询级 live BM25 统计，否则回落 native 默认；显式语法仍按 shard 本地统计。`columns=("id",)` 的 Python 有序 scan 在覆盖证明成立时可走窄快路径；payload 投影回退校验，且 Python 有序 scan 不实现 pending-tail、不扫描未覆盖的活动文件，索引未追平时请等待维护追平或改用 SQL 有序查询。
+排序模式会自动使用与 SQL `LIMIT` 相同的每 bucket 候选预算 `max(10 × limit, 100)`，返回按 BM25 降序（同分按主键升序）的全局 top-k；不显式请求 `text_search_scores=true` 时不会输出内部分数列。多 bucket 普通查询在每 bucket 恰一个文本 shard 时使用查询级 live BM25 统计，否则回落 native 默认；显式语法在 shard 内使用 shard 级统计（多 split 合成），跨 bucket 保留 shard 本地统计。`columns=("id",)` 的 Python 有序 scan 在覆盖证明成立时可走窄快路径；payload 投影回退校验，且 Python 有序 scan 不实现 pending-tail、不扫描未覆盖的活动文件，索引未追平时请等待维护追平或改用 SQL 有序查询。
 
 ```python
 # 低层候选模式：不排序，适合自定义合并

@@ -19,11 +19,15 @@ pub mod cache;
 pub mod candidate;
 pub mod commit;
 pub mod key;
+pub mod lease;
 pub mod mutation;
 pub mod options;
 pub mod prefix;
 pub mod reader;
+pub mod snapshot;
 pub mod ssd_cache;
+
+pub use lease::IndexLeaseProvider;
 
 /// A lease held by a reader while it loads or searches a resolved index.
 ///

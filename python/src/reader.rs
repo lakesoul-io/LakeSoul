@@ -13,11 +13,10 @@ use datafusion_common::DataFusionError;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{StreamExt, stream::SelectAll};
 use lakesoul_common::IndexKind;
-use lakesoul_common::misc::SecretMap;
 use lakesoul_io::{
     config::{LakeSoulIOConfigBuilder, OPTION_KEY_TEXT_SEARCH_GLOBAL_STATS},
-    index::IndexLease,
     index::commit::ResolvedIndex,
+    index::{IndexLease, IndexLeaseProvider},
     object_store_metrics::MonitoredObjectStore,
     reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader},
 };
@@ -33,6 +32,18 @@ use crate::install_module;
 
 /// Physical top-level columns per active data file, keyed by file URL.
 type FileExistColumns = HashMap<String, Vec<String>>;
+
+/// Resolved text shards plus the lazy lease provider for their cache loader
+/// (present only when at least one text shard was resolved).
+type ResolvedTextShards = (Vec<ResolvedIndex>, Option<Arc<dyn IndexLeaseProvider>>);
+
+/// Resolved shards for one reader/bucket: every resolved shard, the pinned
+/// vector read leases, and the lazy text lease provider.
+type ResolvedReaderShards = (
+    Vec<ResolvedIndex>,
+    Vec<Arc<IndexLease>>,
+    Option<Arc<dyn IndexLeaseProvider>>,
+);
 
 pub(crate) fn init(py: Python, parent: &Bound<PyModule>) -> PyResult<()> {
     let m = PyModule::new(py, "_reader")?;
@@ -73,9 +84,12 @@ async fn index_catalogs() -> Option<IndexCatalogs> {
         .clone()
 }
 
-/// Resolve the index commits of the shards behind `file_urls` and hold
-/// reader leases for them, so the native reader can search without any
+/// Resolve the vector index commits behind `file_urls` and pin them with
+/// checked reader leases, so the native reader can search without any
 /// catalog access of its own.
+///
+/// Text commits are resolved by `resolve_text_shards` and leased lazily by
+/// the text cache loader on an L1 miss instead of being pinned here.
 async fn resolve_vector_shards(
     file_urls: &[String],
     vector_columns: &[String],
@@ -296,6 +310,13 @@ fn validate_resolved_text_shards(
                      Run text index maintenance to rebuild it"
                 ));
             }
+            if !lakesoul_text::text_split_groups_valid(&segments) {
+                return Err(rootcause::report!(
+                    "text index for column '{column}' at '{prefix}' has incomplete or \
+                     malformed build groups; Python/Daft text scans cannot prove \
+                     completeness. Run text index maintenance to rebuild it"
+                ));
+            }
             let pending = lakesoul_common::index::pending_shard_files(&files, &segments);
             if !pending.is_empty() {
                 return Err(rootcause::report!(
@@ -311,45 +332,60 @@ fn validate_resolved_text_shards(
     Ok(())
 }
 
-/// Resolve and lease the text index commits of the shards behind `file_urls`.
+/// Resolve the text index commits of the shards behind `file_urls`.
+///
+/// Returns the resolved shards and, when there is at least one text shard, the
+/// lazy lease provider the text cache loader uses on an L1 miss.  No text read
+/// lease is acquired here; a missing catalog or an empty shard set yields no
+/// provider, and coverage validation below decides whether the scan can run.
 async fn resolve_text_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
     file_exist_cols: Option<&FileExistColumns>,
-) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
-    let Some(catalogs) = index_catalogs().await else {
-        return Err(rootcause::report!(
-            "text index metadata is unavailable; run text index maintenance and retry"
-        ));
+) -> Result<ResolvedTextShards> {
+    let (shards, lease_provider) = match index_catalogs().await {
+        Some(catalogs) => {
+            let shards = crate::index::resolve_text_index_shards(
+                &catalogs.text,
+                file_urls,
+                options,
+                |view| serde_json::to_value(&view.segments).ok(),
+            )
+            .await;
+            let lease_provider: Option<Arc<dyn IndexLeaseProvider>> = if shards.is_empty() {
+                None
+            } else {
+                Some(Arc::new(crate::index::CatalogTextLeaseProvider::new(
+                    catalogs.text.clone(),
+                )))
+            };
+            (shards, lease_provider)
+        }
+        None => (Vec::new(), None),
     };
-    let (shards, leases) = crate::index::resolve_index_shards(
-        IndexKind::Text,
-        &catalogs.text,
-        file_urls,
-        options,
-        |view| serde_json::to_value(&view.segments).ok(),
-    )
-    .await;
     validate_resolved_text_shards(file_urls, options, &shards, file_exist_cols)?;
-    Ok((shards, leases))
+    Ok((shards, lease_provider))
 }
 
 /// Resolve both kinds for a reader with actual vector requests.
+///
+/// Vector shards keep their pinned checked read leases; text shards return
+/// only a lazy lease provider (an L1 miss leases inside the cache loader).
 async fn resolve_all_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
     vector_columns: &[String],
     file_exist_cols: Option<&FileExistColumns>,
-) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
-    let (mut shards, mut leases) =
-        resolve_vector_shards(file_urls, vector_columns, options).await?;
+) -> Result<ResolvedReaderShards> {
+    let (mut shards, leases) = resolve_vector_shards(file_urls, vector_columns, options).await?;
+    let mut lease_provider = None;
     if !text_search_columns(options).is_empty() {
-        let (text_shards, text_leases) =
+        let (text_shards, text_lease_provider) =
             resolve_text_shards(file_urls, options, file_exist_cols).await?;
         shards.extend(text_shards);
-        leases.extend(text_leases);
+        lease_provider = text_lease_provider;
     }
-    Ok((shards, leases))
+    Ok((shards, leases, lease_provider))
 }
 
 fn resolve_reader_shards(
@@ -357,10 +393,11 @@ fn resolve_reader_shards(
     options: &Option<Vec<(String, String)>>,
     vector_columns: &[String],
     file_exist_cols: Option<&FileExistColumns>,
-) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
+) -> Result<ResolvedReaderShards> {
     // Process-wide catalogs own bb8 pools and connection drivers. Both kinds
-    // must initialize and use those drivers on the process-wide runtime,
-    // including text scans whose per-call runtime ends with an empty result.
+    // must resolve their metadata on the process-wide runtime, including text
+    // scans whose per-call runtime ends with an empty result; text cache
+    // misses lease later through the lazy provider.
     lakesoul_io::session::GLOBAL_RUNTIME.block_on(resolve_all_shards(
         file_urls,
         options,
@@ -369,14 +406,16 @@ fn resolve_reader_shards(
     ))
 }
 
-/// One hash bucket of a native reader scan: its files, partition values, and
-/// the resolved index shards/leases the bucket's readers use.
+/// One hash bucket of a native reader scan: its files, partition values, the
+/// resolved index shards, pinned vector leases, and the lazy text lease
+/// provider the bucket's readers use.
 struct ResolvedBucket {
     files: Vec<String>,
     primary_keys: Vec<String>,
     partition_info: Vec<(String, String)>,
     shards: Vec<ResolvedIndex>,
     leases: Vec<Arc<IndexLease>>,
+    lease_provider: Option<Arc<dyn IndexLeaseProvider>>,
 }
 
 /// Object store used to collect cross-bucket text statistics.
@@ -438,6 +477,9 @@ fn text_stats_store(
 /// already equal the query-wide statistics, and SQL keeps that path free of
 /// any extra statistics pass.  Statistics read errors propagate instead of
 /// silently scoring with local statistics.
+///
+/// Shard cache misses lease their exact resolved commit through the bucket's
+/// lazy lease provider; shards already resident in L1 acquire no lease.
 fn ordered_text_global_stats(
     buckets: &[ResolvedBucket],
     options: &Option<Vec<(String, String)>>,
@@ -505,21 +547,14 @@ fn ordered_text_global_stats(
     let Some(first_file) = buckets.iter().flat_map(|bucket| bucket.files.iter()).next() else {
         return Ok(None);
     };
-    let (store, mut store_options) = text_stats_store(first_file, object_store_options)?;
-    store_options
-        .entry("fs.s3a.path.style.access".to_string())
-        .or_insert_with(|| "true".to_string());
-    let identity = lakesoul_io::index::cache::store_identity(
-        &store,
-        Some(&SecretMap::from_map(store_options)),
-    );
+    let (store, _) = text_stats_store(first_file, object_store_options)?;
     let stats = lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
         let lookups = buckets.iter().map(|bucket| {
-            lakesoul_io::text::search::shard_live_stats_with_identity(
-                &identity,
+            lakesoul_io::text::search::shard_live_stats_leased(
                 &store,
                 &bucket.shards[0],
                 &terms,
+                bucket.lease_provider.clone(),
             )
         });
         let mut stats = CorpusStats::default();
@@ -543,6 +578,8 @@ fn ordered_text_global_stats(
 /// source computes the query-wide statistics once with this helper and passes
 /// them to every task through `text_search_global_stats`, so each task keeps
 /// the shared global BM25 contract without materializing rows through Python.
+/// Shard resolution returns a lazy text lease provider; no text read lease is
+/// pre-acquired here.
 #[pyfunction]
 #[pyo3(signature = (file_urls,primary_keys,partition_info,oss_conf,options=None,file_exist_cols=None))]
 fn _text_global_stats(
@@ -567,10 +604,10 @@ fn _text_global_stats(
         .zip(primary_keys)
         .zip(partition_info)
         .map(|((files, pks), part_info)| {
-            let (shards, leases) =
+            let (shards, leases, lease_provider) =
                 resolve_reader_shards(&files, &options, &[], file_exist_cols.as_ref()).map_err(
                     |error| {
-                        PyRuntimeError::new_err(format!("text statistics lease failed: {error}"))
+                        PyRuntimeError::new_err(format!("text shard resolution failed: {error}"))
                     },
                 )?;
             Ok(ResolvedBucket {
@@ -579,6 +616,7 @@ fn _text_global_stats(
                 partition_info: part_info,
                 shards,
                 leases,
+                lease_provider,
             })
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -634,22 +672,27 @@ fn _sync_reader(
     );
 
     let vector_columns = crate::index::vector_search_columns(&options);
-    // Keep the process-wide runtime entered while leases are resolved, the
-    // reader starts, and error paths drop partially constructed readers.
+    // Keep the process-wide runtime entered while index shards are resolved,
+    // the reader starts, and error paths drop partially constructed readers.
     let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
-    let (shards, leases) = resolve_reader_shards(
+    let (shards, leases, text_lease_provider) = resolve_reader_shards(
         &file_urls,
         &options,
         &vector_columns,
         file_exist_cols.as_ref(),
     )
-    .map_err(|error| PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}")))?;
+    .map_err(|error| PyRuntimeError::new_err(format!("index shard resolution failed: {error}")))?;
 
+    // `leases` carries only pinned vector read leases; text shards are leased
+    // lazily by the cache loader through the provider below.
     let checked_vector = leases.iter().any(|lease| lease.is_checked());
-    let config = builder
+    let mut builder = builder
         .with_resolved_index_shards(shards)
-        .with_index_leases(leases)
-        .build();
+        .with_index_leases(leases);
+    if let Some(provider) = &text_lease_provider {
+        builder = builder.with_index_lease_provider(provider.clone());
+    }
+    let config = builder.build();
 
     let reader = LakeSoulReader::new(config).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     let mut reader = if checked_vector {
@@ -660,8 +703,8 @@ fn _sync_reader(
     reader
         .start_blocked()
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    // The returned reader can outlive this call; drop it (and its index
-    // leases) while GLOBAL_RUNTIME is entered, regardless of lease kind.
+    // The returned reader can outlive this call; drop it (and its pinned
+    // index leases) while GLOBAL_RUNTIME is entered, regardless of lease kind.
     let reader: Box<dyn RecordBatchReader + Send> = Box::new(GlobalRuntimeSyncReader {
         reader: Some(reader),
     });
@@ -704,7 +747,7 @@ fn _one_reader(
     let vector_columns = crate::index::vector_search_columns(&options);
     let text_columns = text_search_columns(&options);
     // Enter the process-wide runtime for the whole multi-reader construction:
-    // if a later reader fails, earlier readers (which may hold text or vector
+    // if a later reader fails, earlier readers (which may hold pinned vector
     // index leases) drop in this error path and must be able to release them.
     let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
     let mut buckets = Vec::with_capacity(file_urls.len());
@@ -715,10 +758,10 @@ fn _one_reader(
         if !text_columns_possible_in_files(&files, &text_columns, file_exist_cols.as_ref()) {
             continue;
         }
-        let (shards, leases) =
+        let (shards, leases, lease_provider) =
             resolve_reader_shards(&files, &options, &vector_columns, file_exist_cols.as_ref())
                 .map_err(|error| {
-                    PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
+                    PyRuntimeError::new_err(format!("index shard resolution failed: {error}"))
                 })?;
         buckets.push(ResolvedBucket {
             files,
@@ -726,6 +769,7 @@ fn _one_reader(
             partition_info: part_info,
             shards,
             leases,
+            lease_provider,
         });
     }
     // An ordered text scan over several buckets must score every bucket with
@@ -745,22 +789,35 @@ fn _one_reader(
     };
     let mut readers = Vec::with_capacity(buckets.len());
     for bucket in buckets {
+        let ResolvedBucket {
+            files,
+            primary_keys,
+            partition_info,
+            shards,
+            leases,
+            lease_provider,
+        } = bucket;
         let builder = build_io_config_builder(
             batch_size,
             thread_num,
             schema.clone(),
             partition_schema.clone(),
-            bucket.files,
-            bucket.primary_keys,
-            &bucket.partition_info,
+            files,
+            primary_keys,
+            &partition_info,
             &oss_conf,
             filter.clone(),
             reader_options.clone(),
         );
-        let config = builder
-            .with_resolved_index_shards(bucket.shards)
-            .with_index_leases(bucket.leases)
-            .build();
+        // Vector shards keep their pinned checked leases; the text lazy lease
+        // provider lets the cache loader lease an L1 miss at its exact commit.
+        let mut builder = builder
+            .with_resolved_index_shards(shards)
+            .with_index_leases(leases);
+        if let Some(provider) = &lease_provider {
+            builder = builder.with_index_lease_provider(provider.clone());
+        }
+        let config = builder.build();
         readers
             .push(LakeSoulReader::new(config).map_err(|e| PyRuntimeError::new_err(e.to_string()))?);
     }
@@ -835,8 +892,9 @@ fn build_io_config_builder(
 }
 
 /// Wraps a synchronous native reader and drops it with the process-wide
-/// runtime entered, so any index leases held by the reader can schedule their
-/// PostgreSQL release even when Arrow/Python drops the reader outside Tokio.
+/// runtime entered, so any pinned vector index leases held by the reader can
+/// schedule their PostgreSQL release even when Arrow/Python drops the reader
+/// outside Tokio.
 struct GlobalRuntimeSyncReader {
     reader: Option<SyncSendableMutableLakeSoulReader>,
 }
@@ -880,8 +938,9 @@ impl OneReader {
         runtime: tokio::runtime::Runtime,
     ) -> Result<Self> {
         // Starting readers and dropping them on a `start()` error can release
-        // text or vector index leases; keep the process-wide runtime entered
-        // for the whole function, including error returns.
+        // pinned vector index leases; keep the process-wide runtime entered
+        // for the whole function, including error returns.  Text cache misses
+        // lease inside the loader and release before the load returns.
         let _cleanup_context = lakesoul_io::session::GLOBAL_RUNTIME.enter();
         let checked_vector = readers.iter().any(|reader| {
             reader
@@ -918,8 +977,9 @@ impl OneReader {
 impl Drop for OneReader {
     fn drop(&mut self) {
         // Drop the merged stream and all lease copies while the process-wide
-        // runtime is entered: streams may own reader configs with leases, and
-        // LeaseHandle::drop otherwise relies on TTL expiry outside Tokio.
+        // runtime is entered: streams may own reader configs with pinned
+        // vector leases, and LeaseHandle::drop otherwise relies on TTL expiry
+        // outside Tokio.
         let _entered = self.lease_runtime.enter();
         drop(std::mem::replace(&mut self.stream, SelectAll::new()));
         self.leases.clear();
@@ -942,5 +1002,103 @@ impl Iterator for OneReader {
 impl RecordBatchReader for OneReader {
     fn schema(&self) -> arrow_schema::SchemaRef {
         self.schema.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_part(
+        build_id: &str,
+        part_index: u32,
+        part_count: u32,
+        files: &[&str],
+        key: Option<(u64, u64)>,
+    ) -> TextSplitEntry {
+        TextSplitEntry {
+            split_id: format!("{build_id}-{part_index}"),
+            filename: format!("{build_id}-{part_index}.split"),
+            data_files: files.iter().map(|file| (*file).to_string()).collect(),
+            num_docs: 1,
+            file_size: 10,
+            build_id: build_id.to_string(),
+            part_index,
+            part_count,
+            key_min: key.map(|(min, _)| min),
+            key_max: key.map(|(_, max)| max),
+            ..Default::default()
+        }
+    }
+
+    fn shard_for(file_urls: &[String], entries: &[TextSplitEntry]) -> Vec<ResolvedIndex> {
+        let table_prefix = crate::index::derive_prefix_from_url(&file_urls[0]);
+        let prefixes = lakesoul_io::index::prefix::derive_index_prefixes(
+            std::slice::from_ref(&file_urls[0]),
+            &table_prefix,
+            IndexKind::Text,
+            "body",
+        );
+        let (prefix, _) = prefixes.into_iter().next().expect("text shard prefix");
+        vec![ResolvedIndex {
+            kind: IndexKind::Text,
+            index_prefix: prefix,
+            commit_id: 1,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments: serde_json::to_value(entries).unwrap(),
+            mutation_head: None,
+            mutation_records: 0,
+        }]
+    }
+
+    fn text_options() -> Option<Vec<(String, String)>> {
+        Some(vec![
+            ("text_search_column".to_string(), "body".to_string()),
+            ("text_search_query".to_string(), "apple".to_string()),
+        ])
+    }
+
+    #[test]
+    fn resolved_text_shards_reject_truncated_build_groups() {
+        let file_urls = vec!["file:///tmp/lakesoul-text-test/part-abcdef_0001.parquet".to_string()];
+        let part0 = text_part("build-1", 0, 2, &[&file_urls[0]], Some((1, 10)));
+        let part1 = text_part("build-1", 1, 2, &[&file_urls[0]], Some((11, 20)));
+
+        validate_resolved_text_shards(
+            &file_urls,
+            &text_options(),
+            &shard_for(&file_urls, &[part0.clone(), part1.clone()]),
+            None,
+        )
+        .expect("a complete group with full coverage is accepted");
+
+        let error = validate_resolved_text_shards(
+            &file_urls,
+            &text_options(),
+            &shard_for(&file_urls, std::slice::from_ref(&part0)),
+            None,
+        )
+        .expect_err("a truncated multi-part group must not be trusted");
+        let message = format!("{error}");
+        assert!(
+            message.contains("incomplete or malformed build groups"),
+            "unexpected validation error: {message}"
+        );
+
+        let mut mismatched = part1;
+        mismatched.data_files = vec!["file:///tmp/other.parquet".to_string()];
+        let error = validate_resolved_text_shards(
+            &file_urls,
+            &text_options(),
+            &shard_for(&file_urls, &[part0, mismatched]),
+            None,
+        )
+        .expect_err("parts disagreeing on coverage must not be trusted");
+        assert!(
+            format!("{error}").contains("incomplete or malformed build groups"),
+            "unexpected validation error: {error}"
+        );
     }
 }

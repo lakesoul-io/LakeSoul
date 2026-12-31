@@ -5,18 +5,22 @@
 //!
 //! The caller-side reader passes `{kind}_search_*` options; this module
 //! resolves the index commits behind the data files from the metadata
-//! catalog and holds reader leases for them, so the native reader can search
-//! without any catalog access of its own.
+//! catalog.  Vector commits are pinned with checked reader leases for the
+//! reader's lifetime; text commits are leased lazily by
+//! `CatalogTextLeaseProvider` inside the text cache loader only on an L1
+//! miss, so L1 hits acquire no lease and never touch object storage.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use lakesoul_common::IndexKind;
 use lakesoul_io::config::LakeSoulIOConfigBuilder;
-use lakesoul_io::index::IndexLease;
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::options::requests_for_kind;
-use lakesoul_metadata::index_catalog::{CatalogSegment, IndexCatalog, IndexCommitView};
+use lakesoul_io::index::{IndexLease, IndexLeaseProvider};
+use lakesoul_metadata::index_catalog::{IndexCatalog, IndexCommitView};
+use lakesoul_text::TextSplitEntry;
 
 /// Find an option by key in the reader option list.
 pub(crate) fn option_value<'a>(
@@ -48,6 +52,46 @@ pub(crate) fn lease_owner() -> String {
         std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string()),
         std::process::id()
     )
+}
+
+/// Lazily leases the exact resolved text commit before the text cache loader
+/// reads object storage.  Cache hits never call this provider, so a warm
+/// Python/Daft text query acquires no PostgreSQL read lease.
+pub(crate) struct CatalogTextLeaseProvider {
+    catalog: IndexCatalog<TextSplitEntry>,
+    ttl: Duration,
+    owner: String,
+}
+
+impl CatalogTextLeaseProvider {
+    pub(crate) fn new(catalog: IndexCatalog<TextSplitEntry>) -> Self {
+        Self {
+            catalog,
+            ttl: lease_ttl(),
+            owner: lease_owner(),
+        }
+    }
+}
+
+impl IndexLeaseProvider for CatalogTextLeaseProvider {
+    fn acquire<'a>(
+        &'a self,
+        index_prefix: &'a str,
+        commit_id: i64,
+        _generation: u64,
+        _version: u64,
+    ) -> BoxFuture<'a, lakesoul_io::Result<Option<Arc<IndexLease>>>> {
+        Box::pin(async move {
+            let handle = self
+                .catalog
+                .acquire_lease_at(index_prefix, commit_id, self.ttl, &self.owner)
+                .await
+                .map_err(|error| {
+                    rootcause::report!("failed to lease text index at '{}': {error}", index_prefix)
+                })?;
+            Ok(handle.map(|handle| Arc::new(IndexLease::new(handle))))
+        })
+    }
 }
 
 /// Parent directory of a data file URL, scheme preserved.
@@ -232,19 +276,23 @@ where
     unreachable!("bounded vector pin attempts return on their final iteration")
 }
 
-/// Legacy generic resolver, retained unchanged for Text. Vector readers use
-/// `resolve_pinned_vector_shards` so lease failure cannot inject stale views.
-pub(crate) async fn resolve_index_shards<S, C>(
-    kind: IndexKind,
-    catalog: &IndexCatalog<S>,
+/// Resolve the text index commits of the shards behind `file_urls`.
+///
+/// Resolving a shard is metadata-only: no text read lease is acquired here.
+/// The text cache loader calls `CatalogTextLeaseProvider` only when a shard's
+/// L1 entry misses, pinning the exact resolved commit for the load; an L1 hit
+/// acquires no lease.  Vector commits use `resolve_pinned_vector_shards`,
+/// which keeps pinning a checked read lease for the reader's lifetime.
+pub(crate) async fn resolve_text_index_shards<C>(
+    catalog: &IndexCatalog<TextSplitEntry>,
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
     to_segments: C,
-) -> (Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)
+) -> Vec<ResolvedIndex>
 where
-    S: CatalogSegment,
-    C: Fn(&IndexCommitView<S>) -> Option<serde_json::Value>,
+    C: Fn(&IndexCommitView<TextSplitEntry>) -> Option<serde_json::Value>,
 {
+    let kind = IndexKind::Text;
     let column_key = format!("{}_column", kind.option_prefix());
     let query_key = format!("{}_query", kind.option_prefix());
     let requests_key = format!("{}_requests", kind.option_prefix());
@@ -272,10 +320,10 @@ where
         columns.push(column.to_string());
     }
     if columns.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let Some(first) = file_urls.first() else {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     };
     let table_prefix = derive_prefix_from_url(first);
     let mut prefixes = Vec::new();
@@ -293,11 +341,13 @@ where
     }
     let mut seen = std::collections::HashSet::new();
     let mut shards = Vec::with_capacity(prefixes.len());
-    let mut leases = Vec::with_capacity(prefixes.len());
     for index_prefix in prefixes {
         if !seen.insert(index_prefix.clone()) {
             continue;
         }
+        // A missing commit (or a failed lookup) skips the shard, matching
+        // the previous resolver behavior; the reader's coverage validation
+        // turns a missing required shard into an explicit maintenance error.
         let view = match catalog.resolve_cached(&index_prefix).await {
             Ok(Some(view)) => view,
             Ok(None) => continue,
@@ -306,16 +356,6 @@ where
                 continue;
             }
         };
-        match catalog
-            .acquire_lease(&index_prefix, lease_ttl(), &lease_owner())
-            .await
-        {
-            Ok(Some(handle)) => leases.push(Arc::new(IndexLease::new(handle))),
-            Ok(None) => {}
-            Err(error) => {
-                log::warn!("failed to lease {kind} index at '{index_prefix}': {error}");
-            }
-        }
         let Some(segments) = to_segments(&view) else {
             log::warn!("failed to serialize {kind} index segments at '{index_prefix}'");
             continue;
@@ -332,7 +372,7 @@ where
             mutation_records: view.mutation_records,
         });
     }
-    (shards, leases)
+    shards
 }
 
 #[cfg(test)]

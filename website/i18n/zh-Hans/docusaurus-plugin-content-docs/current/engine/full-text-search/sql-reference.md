@@ -30,7 +30,7 @@ ORDER BY text_score(body, 'lakehouse') DESC
 LIMIT 10;
 ```
 
-规划器识别这个模式，向文本索引请求全局 top-k。索引路径需要有限的 `LIMIT`；`text_score` 可以直接出现在 `SELECT`/`ORDER BY` 中，也可以用别名排序。普通查询（非显式 Tantivy 语法）的跨 bucket 分数使用查询级 live BM25 统计；显式语法仍按 shard 本地统计。
+规划器识别这个模式，向文本索引请求全局 top-k。索引路径需要有限的 `LIMIT`；`text_score` 可以直接出现在 `SELECT`/`ORDER BY` 中，也可以用别名排序。普通查询（非显式 Tantivy 语法）的跨 bucket 分数使用查询级 live BM25 统计；显式语法在 shard 内使用 shard 级统计（多 split 合成），在 mutation-backed/排除 shard 上 provider-aware 显式节点也使用 live/排除感知统计（`PhrasePrefixQuery` 例外），跨 bucket 按设计保留 shard 本地统计（无跨 bucket 全局统计）。
 
 只过滤、不排序时也可以使用 `text_score`：
 
@@ -69,7 +69,7 @@ WHERE text_match(body, 'lakehouse');
   - mutation-backed 覆盖：合法 mutation 链（CDC 增量 `base + cdc_delta` 或非 CDC 重叠 upsert），collector 在 top-k 前按链过滤陈旧项；CDC 还需 `text_index_cdc_proof_ready`（当前 change column 的完整证明；全删除的覆盖空 split 有效）；
   - pending-tail：存在未覆盖活动文件时，已覆盖前缀走索引、尾部精确扫描；尾部触及的主键（CDC 含墓碑）在 top-k 前从索引前缀排除（上限 10,000）；超过上限或证明不成立时整查询回退精确扫描。
 - **回退与边界**：非 `text_score` 排序（如 `ORDER BY id`）、仅过滤（无 `ORDER BY`）且涉及 pending bucket、`LIMIT + OFFSET > 10,000`、SQL 分区查询（走精确校验路径）、残余谓词、无法映射到文件列的宽投影、legacy 重叠多 split 且无 mutation 链、CDC 证明不匹配/时间旅行不一致时，走精确扫描/校验。仅过滤且 bucket 健康时可走候选路径，但不保证顺序。
-- **统计与排序**：普通查询（非显式 Tantivy 语法）的跨 shard 分数使用查询级 live BM25 统计；原生有序 scan 与 ES 网关在 mutation-backed shard 上默认使用 live 统计（clean 多 split 合并 inclusive、单 clean split 本地即全局）；显式 Tantivy 语法/查询期 analyzer 覆盖仍按 shard 本地统计（已知边界）。快路径的 tie 截断顺序不保证与全量精确排序相同；set/tie-aware/recall 与 nDCG 保持一致。
+- **统计与排序**：普通查询（非显式 Tantivy 语法）的跨 shard 分数使用查询级 live BM25 统计；原生有序 scan 与 ES 网关在 mutation-backed shard 上默认使用 live 统计，mutation-free shard 使用合成后的 shard 级统计。单个 hash-bucket shard 内的多 split 在读取时合成为一个 shard 级 searcher；在 mutation-backed 或排除主键的 shard 上，plain 与显式 term/phrase/boolean/boost 节点使用调用方传入或内部计算的 shard 级 live/排除感知统计，消除这些节点在 compaction 前后的分数漂移；`PhrasePrefixQuery` 仍从 shard 级 inclusive searcher 语料打分（命中仍按 mutation/exclusion 过滤）；少量短前缀残余也来自 per-segment `max_expansions`/并列截断。显式 Tantivy 语法/查询期 analyzer 覆盖跨多个 hash bucket 时按设计保留 shard 本地统计（无跨 bucket 全局统计），因此可能与单一全局索引不同。快路径的 tie 截断顺序不保证与全量精确排序相同；set/tie-aware/recall 与 nDCG 保持一致。
 - **Python 与 Daft**：Python 有序 scan 仅 PK/分数窄投影可走 index-only，payload 投影回退校验；pending-tail 与宽投影 top-k 物化不在 Python native 路径中，Python 有序 scan 只基于已解析索引 shard 的候选、不扫描未覆盖的活动文件，索引未追平时请等维护追平或使用 SQL 有序查询。Daft `text_search` 仍是每 bucket `max(3 × top_k, 16)` 候选 + 校验 + 全局排序，普通查询使用查询级 live 统计（多 bucket 由 Python 层合并，单 bucket 或某 bucket 非单 shard 时回落 native 默认），且不走 pending-tail/宽投影快路径。
 - 分区表上的 SQL scan 会物化分区列并尊重投影，但 SQL 分区文本查询走精确校验路径；Python 有序 scan 在投影仅为 PK/分数且分区 shard 覆盖成立时可按分区走快路径。
 - `SELECT *` 不包含分数列；需要分数时显式投影 `text_score(...)` 或 `__lakesoul_text_score`（Python scan）。

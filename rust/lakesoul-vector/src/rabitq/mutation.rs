@@ -100,6 +100,16 @@ impl MutationState {
         self.entries.len()
     }
 
+    /// Approximate heap retained by the sorted key/revision table.
+    ///
+    /// Used by cache accounting so a heavily mutated CDC shard is charged for
+    /// the mutation chain it keeps alive, not only for its prepared readers.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.entries
+            .len()
+            .saturating_mul(std::mem::size_of::<(IndexKey, u64)>())
+    }
+
     /// Latest delete/upsert revision of `key`, if any.
     pub fn latest_revision(&self, key: &IndexKey) -> Option<u64> {
         self.entries

@@ -107,7 +107,17 @@ semantics of a distributed search engine. Ordering therefore no longer
 depends on the number of hash buckets: measured on the same 20K-document
 corpus, the one-bucket and four-bucket configurations return identical
 nDCG@10 and Recall@100. Queries with explicit syntax (phrases, `AND`/`OR`)
-keep Tantivy's per-shard scoring.
+keep shard-local BM25 statistics (no cross-bucket global statistics for
+explicit syntax). Within a hash-bucket shard, a multi-split shard is composed
+into one shard-wide searcher at read time. On mutation-backed or
+exclusion-filtered shards, plain queries and provider-aware explicit nodes
+(term, phrase, boolean, boost) use live/exclusion-aware statistics;
+`PhrasePrefixQuery` remains an exception in Tantivy 0.26 that scores from the
+shard-wide inclusive searcher corpus (hits are still mutation/exclusion
+filtered). Across multiple hash buckets, explicit syntax remains shard-local
+by design and can differ from a single global index. Plain queries still use
+corpus-wide live statistics for candidate retrieval and rescoring, and the
+gateway computes one score per matching row against the merged numbers.
 
 When verification under-fills the requested `size` (stale candidates consumed
 the per-shard budget), the search retries with a four-times larger candidate
