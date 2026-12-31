@@ -17,11 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = [
-  "pytest>=8",
-  "pytest-asyncio>=0.24",
-  "ruff>=0.6",
-]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]
 
 [project.scripts]
 lakesoul-mcp = "lakesoul_mcp.__main__:main"
