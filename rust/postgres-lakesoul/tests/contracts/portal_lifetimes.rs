@@ -10,7 +10,9 @@
 //! `CLOSE CURSOR` tag of `CLOSE ALL`. An error hides what follows it up to
 //! `Sync`, so `Describe` and `Execute` of a missing portal are probed apart.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use tokio_postgres::types::Type;
+use tokio_postgres::{Client, Row};
 
 use crate::pipeline_wire::Wire;
 use crate::support::{self, Harness};
@@ -513,4 +515,152 @@ async fn empty_statements_can_run_again(h: &Harness) -> Result<()> {
         expect(statement, &wire.finish().await?, "3 Z(T)")?;
     }
     expect_query(&mut wire, "ROLLBACK", "C(ROLLBACK) Z(I)").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_table_function_survives_replan() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            standalone_table_function_matches_postgres(h).await?;
+            savepoint_rollback_pages_table_function_matches_postgres(h).await
+        })
+    })
+    .await
+}
+
+fn int_rows(rows: &[Row]) -> Result<Vec<i64>> {
+    rows.iter()
+        .map(|row| match *row.columns()[0].type_() {
+            Type::INT4 => Ok(i64::from(row.get::<_, i32>(0))),
+            Type::INT8 => Ok(row.get::<_, i64>(0)),
+            ref other => bail!("unexpected column type {other}"),
+        })
+        .collect()
+}
+
+/// A named prepared `generate_series` statement works on its first Execute
+/// with and without an intervening `SET` that forces replanning, and a second
+/// Bind/Execute of the same statement returns the same rows as PostgreSQL 18.
+async fn standalone_table_function_matches_postgres(h: &Harness) -> Result<()> {
+    const SERIES: &str = "SELECT * FROM generate_series(1, 3)";
+
+    async fn run_client(client: &Client, with_set: bool) -> Result<(Vec<i64>, Vec<i64>)> {
+        let stmt = client.prepare(SERIES).await?;
+        if with_set {
+            client.simple_query("SET statement_timeout = '60s'").await?;
+        }
+        let first = int_rows(&client.query(&stmt, &[]).await?)?;
+        let second = int_rows(&client.query(&stmt, &[]).await?)?;
+        Ok((first, second))
+    }
+
+    for with_set in [false, true] {
+        let lake = h.connect_lake().await?;
+        let reference = h.connect_reference().await?;
+        let lake_rows = run_client(&lake, with_set).await?;
+        let ref_rows = run_client(&reference, with_set).await?;
+        ensure!(
+            lake_rows == ref_rows && lake_rows == (vec![1, 2, 3], vec![1, 2, 3]),
+            "with_set={with_set}: lake={lake_rows:?}, pg18={ref_rows:?}"
+        );
+
+        let mut wire = Wire::connect(h).await?;
+        wire.parse("s", SERIES);
+        expect("parse", &wire.finish().await?, "1 Z(I)")?;
+        if with_set {
+            expect_query(&mut wire, "SET statement_timeout = '60s'", "C(SET) Z(I)")
+                .await?;
+        }
+        for (label, portal) in [("first execute", "p"), ("second execute", "p2")] {
+            wire.bind(portal, "s", &[]).execute(portal, 0);
+            expect(
+                &format!("with_set={with_set} {label}"),
+                &wire.finish().await?,
+                "2 D(1) D(2) D(3) C(SELECT 3) Z(I)",
+            )?;
+        }
+        expect_slots(h, &format!("standalone with_set={with_set}"), 0.0).await?;
+    }
+    Ok(())
+}
+
+/// `BEGIN` -> Parse -> `SAVEPOINT` -> `ROLLBACK TO` -> Bind -> one-row
+/// Execute fetches all rows without duplicates or omissions, keeps the
+/// transaction usable, and leaves an already-suspended portal undisturbed if
+/// another `SET` arrives mid-fetch.
+async fn savepoint_rollback_pages_table_function_matches_postgres(
+    h: &Harness,
+) -> Result<()> {
+    const SERIES: &str = "SELECT * FROM generate_series(1, 3)";
+
+    async fn run_paged(client: &mut Client) -> Result<(Vec<Vec<i64>>, i64)> {
+        let mut tx = client.transaction().await?;
+        let stmt = tx.prepare(SERIES).await?;
+        let sp = tx.savepoint("sp").await?;
+        sp.rollback().await?;
+        let portal = tx.bind(&stmt, &[]).await?;
+        let page1 = int_rows(&tx.query_portal(&portal, 1).await?)?;
+        let page2 = int_rows(&tx.query_portal(&portal, 1).await?)?;
+        let rest = int_rows(&tx.query_portal(&portal, 0).await?)?;
+        let probe = int_rows(&tx.query("SELECT 1", &[]).await?)?;
+        ensure!(probe.len() == 1, "expected one probe row, got {probe:?}");
+        tx.commit().await?;
+        Ok((vec![page1, page2, rest], probe[0]))
+    }
+
+    let mut lake = h.connect_lake().await?;
+    let mut reference = h.connect_reference().await?;
+    let lake_result = run_paged(&mut lake).await?;
+    let ref_result = run_paged(&mut reference).await?;
+    ensure!(
+        lake_result == ref_result && lake_result == (vec![vec![1], vec![2], vec![3]], 1),
+        "savepoint paged: lake={lake_result:?}, pg18={ref_result:?}"
+    );
+
+    let mut wire = Wire::connect(h).await?;
+    expect_query(&mut wire, "BEGIN", "C(BEGIN) Z(T)").await?;
+    wire.parse("s", SERIES);
+    expect("parse", &wire.finish().await?, "1 Z(T)")?;
+    expect_query(&mut wire, "SAVEPOINT sp", "C(SAVEPOINT) Z(T)").await?;
+    expect_query(&mut wire, "ROLLBACK TO sp", ROLLED_BACK).await?;
+    wire.bind("p", "s", &[]).execute("p", 1);
+    expect(
+        "first page after ROLLBACK TO",
+        &wire.finish().await?,
+        "2 D(1) s Z(T)",
+    )?;
+    expect_slots(h, "first page suspended", 1.0).await?;
+    expect(
+        "second page",
+        &wire.execute("p", 1).finish().await?,
+        "D(2) s Z(T)",
+    )?;
+    expect(
+        "final page",
+        &wire.execute("p", 0).finish().await?,
+        "D(3) C(SELECT 1) Z(T)",
+    )?;
+    expect_slots(h, "after draining first portal", 0.0).await?;
+    expect_query(&mut wire, "SELECT 1", "T D(1) C(SELECT 1) Z(T)").await?;
+
+    // A `SET` while a portal is already suspended must not replan or restart it.
+    wire.bind("p2", "s", &[]).execute("p2", 1);
+    expect(
+        "start second portal",
+        &wire.finish().await?,
+        "2 D(1) s Z(T)",
+    )?;
+    expect_query(&mut wire, "SET statement_timeout = '60s'", "C(SET) Z(T)").await?;
+    expect(
+        "resume after SET",
+        &wire.execute("p2", 1).finish().await?,
+        "D(2) s Z(T)",
+    )?;
+    expect(
+        "drain after SET",
+        &wire.execute("p2", 0).finish().await?,
+        "D(3) C(SELECT 1) Z(T)",
+    )?;
+    expect_slots(h, "after draining second portal", 0.0).await?;
+    expect_query(&mut wire, "COMMIT", "C(COMMIT) Z(I)").await
 }

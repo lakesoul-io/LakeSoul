@@ -1796,6 +1796,157 @@ async fn an_interrupted_replan_releases_its_portal_and_slot() {
     );
 }
 
+/// Replanning after a session setting change must succeed for scans that do
+/// not correspond to a catalog table (table functions, recursive CTE work
+/// tables, `information_schema`), while still reporting `42P01` when an actual
+/// bound table in the same query was dropped.
+#[tokio::test]
+async fn replan_allows_non_catalog_scans_and_rejects_dropped_tables() {
+    let factory = test_factory().await;
+    let mut client = MockClient::new();
+    let state = attach_session_with_limits(
+        &factory,
+        &mut client,
+        "user_a",
+        Limits {
+            max_queries_per_user: 1,
+            ..Limits::default()
+        },
+    )
+    .await;
+    let router = LakeSoulQueryRouter::new();
+
+    let non_catalog_cases: &[(&str, &str, Vec<&str>)] = &[
+        (
+            "gs",
+            "SELECT * FROM generate_series(1, 3)",
+            vec!["1", "2", "3"],
+        ),
+        ("rng", "SELECT * FROM range(1, 4)", vec!["1", "2", "3"]),
+        (
+            "rcte",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+            vec!["1", "2", "3"],
+        ),
+        (
+            "infoschema",
+            "SELECT count(*) >= 0 FROM information_schema.tables",
+            vec!["t"],
+        ),
+    ];
+
+    for (stmt_name, sql, expected) in non_catalog_cases {
+        <LakeSoulQueryRouter as ExtendedQueryHandler>::on_parse(
+            &router,
+            &mut client,
+            Parse::new(Some((*stmt_name).to_string()), (*sql).to_string(), vec![]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("parse {stmt_name}: {e:?}"));
+        <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
+            &router,
+            &mut client,
+            Query::new("SET statement_timeout = '60s'".to_string()),
+        )
+        .await
+        .expect("SET statement_timeout");
+
+        for portal_name in [format!("{stmt_name}_p1"), format!("{stmt_name}_p2")] {
+            <LakeSoulQueryRouter as ExtendedQueryHandler>::on_bind(
+                &router,
+                &mut client,
+                Bind::new(
+                    Some(portal_name.clone()),
+                    Some((*stmt_name).to_string()),
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("bind {portal_name}: {e:?}"));
+            let before = sent_data_rows(&client);
+            <LakeSoulQueryRouter as ExtendedQueryHandler>::on_execute(
+                &router,
+                &mut client,
+                Execute::new(Some(portal_name.clone()), 0),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("execute {portal_name}: {e:?}"));
+            let rows: Vec<Vec<Option<String>>> = client
+                .sent_messages()
+                .iter()
+                .filter_map(|message| match message {
+                    PgWireBackendMessage::DataRow(row) => Some(decode_text_row(row)),
+                    _ => None,
+                })
+                .skip(before)
+                .collect();
+            let expected_rows: Vec<Vec<Option<String>>> = expected
+                .iter()
+                .map(|value| vec![Some((*value).to_string())])
+                .collect();
+            assert_eq!(rows, expected_rows, "unexpected rows for {portal_name}");
+        }
+    }
+
+    // A query joining a table function with an actual table still reports 42P01
+    // when that bound table is dropped.
+    <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
+        &router,
+        &mut client,
+        Query::new("CREATE TEMP TABLE replan_joined (id INT)".to_string()),
+    )
+    .await
+    .expect("create temp table");
+    <LakeSoulQueryRouter as ExtendedQueryHandler>::on_parse(
+        &router,
+        &mut client,
+        Parse::new(
+            Some("joined".to_string()),
+            "SELECT g.value, t.id FROM generate_series(1, 2) AS g(value) JOIN replan_joined t ON true".to_string(),
+            vec![],
+        ),
+    )
+    .await
+    .expect("parse joined");
+    <LakeSoulQueryRouter as ExtendedQueryHandler>::on_bind(
+        &router,
+        &mut client,
+        Bind::new(
+            Some("p_joined".to_string()),
+            Some("joined".to_string()),
+            vec![],
+            vec![],
+            vec![],
+        ),
+    )
+    .await
+    .expect("bind joined");
+    <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
+        &router,
+        &mut client,
+        Query::new("DROP TABLE replan_joined".to_string()),
+    )
+    .await
+    .expect("drop temp table");
+
+    let error = <LakeSoulQueryRouter as ExtendedQueryHandler>::on_execute(
+        &router,
+        &mut client,
+        Execute::new(Some("p_joined".to_string()), 0),
+    )
+    .await
+    .expect_err("dropped bound table must fail to replan");
+    assert!(
+        matches!(error, PgWireError::UserError(ref info) if info.code == "42P01"),
+        "unexpected error: {error:?}"
+    );
+    assert!(client.portal_store().get_portal("p_joined").is_none());
+    assert!(!state.cancellation.cancel());
+    assert!(state.cancellation.begin_statement(None, None).is_ok());
+}
+
 /// A suspended portal still holds rows, so it keeps the statement's slot: a
 /// client cannot park results and run more statements than its limit allows.
 #[tokio::test]

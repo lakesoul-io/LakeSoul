@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use crate::auth::DomainAccess;
 use async_trait::async_trait;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, SchemaError};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
@@ -1756,16 +1755,12 @@ impl LakeSoulQueryRouter {
             return Ok(());
         }
         let (sql, planned) = &statement.statement;
-        // A table this plan bound may have been dropped by this connection's
-        // own `DROP TABLE`: replanning would then fail as a generic catalog
-        // resolution error (`XX000`), while PostgreSQL reports `42P01` for a
-        // relation that no longer exists. Report the missing binding before
-        // planning again, so same-connection DDL behaves like PostgreSQL.
-        if let Some((_, plan)) = planned
-            && let Some(table) = missing_bound_table(&state.session.context, plan)
-        {
-            return Err(undefined_relation(&table));
-        }
+        // Replanning runs through the real parser under `run_under_limit`,
+        // whose `map_statement_error` turns a missing-relation catalog error
+        // into `42P01`. Non-catalog scans (table functions, recursive CTE work
+        // tables, virtual `information_schema`) therefore replan directly
+        // without false `42P01` failures, while dropped bound tables still
+        // report `42P01`.
         // Capture the version before planning: if a peer publishes a new view
         // while the replacement plan is being built, recording the post-plan
         // version would hide that change from the next Execute.
@@ -1825,40 +1820,6 @@ impl LakeSoulQueryRouter {
     }
 }
 
-/// The first table a stale plan scans that this connection's catalog no
-/// longer holds.
-///
-/// Only called before replanning a portal whose plan predates a session
-/// generation change. A same-connection `DROP TABLE` bumps that generation, so
-/// a scan bound before the drop is reported as `42P01` at `Execute`, as
-/// PostgreSQL does, instead of the generic catalog-resolution `XX000`.
-fn missing_bound_table(context: &SessionContext, plan: &LogicalPlan) -> Option<String> {
-    let state = context.state();
-    let catalog_options = &state.config_options().catalog;
-    let mut missing = None;
-    let _ = plan.apply(|node| {
-        if missing.is_some() {
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        if let LogicalPlan::TableScan(scan) = node {
-            let resolved = scan.table_name.clone().resolve(
-                &catalog_options.default_catalog,
-                &catalog_options.default_schema,
-            );
-            let exists = state
-                .catalog_list()
-                .catalog(resolved.catalog.as_ref())
-                .and_then(|catalog| catalog.schema(resolved.schema.as_ref()))
-                .is_some_and(|schema| schema.table_exist(resolved.table.as_ref()));
-            if !exists {
-                missing = Some(resolved.table.to_string());
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    missing
-}
-
 /// A plan's result columns as the client sees them: names and PostgreSQL
 /// types, mapped exactly as `Describe` maps them. Arrow-level differences the
 /// client cannot observe (`Utf8` vs `Utf8View`, nullability) do not count.
@@ -1882,15 +1843,6 @@ fn changed_result_type() -> PgWireError {
         "ERROR".to_string(),
         "0A000".to_string(),
         "cached plan must not change result type".to_string(),
-    )))
-}
-
-/// PostgreSQL `undefined_table` for a binding the catalog lost.
-fn undefined_relation(name: &str) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        "42P01".to_string(),
-        format!("relation \"{name}\" does not exist"),
     )))
 }
 
