@@ -2118,7 +2118,7 @@ fn analyze_external_join(
     let mut payloads = payloads;
     // The left primary keys are materialized by the layout itself; selecting
     // one does not widen the payloads.
-    payloads.drop_carried_left(&left.primary_keys);
+    payloads.drop_carried_left(&left.primary_keys, request.derived);
     // The external layout carries the left primary keys under their source
     // names, so a right payload may not reuse any of them.
     let mut reserved = join_keys.clone();
@@ -2289,7 +2289,7 @@ fn analyze_outer_join(
     if lookup {
         // The lookup layout materializes the left primary keys itself, so
         // selecting one does not widen the payloads.
-        payloads.drop_carried_left(&left.primary_keys);
+        payloads.drop_carried_left(&left.primary_keys, request.derived);
     }
     // A pruned left join may keep only left columns: with no right payload
     // and a right side keyed by the join keys, the result is exactly the left
@@ -2525,44 +2525,6 @@ fn render_pair_conditions(
         parts.push(format!("left_value {} right_value", compare_op_sql(op),));
     }
     Ok(Some(parts.join(" AND ")))
-}
-
-/// Rebind a compact pair filter's `left_value` / `right_value` identifiers
-/// to the wide frame aliases after a derived step widens its payloads.
-pub(crate) fn bind_compact_pair_filter(
-    filter: &str,
-    left: &JoinOutputColumn,
-    right: &JoinOutputColumn,
-) -> String {
-    let left_alias = wide_pair_alias(left);
-    let right_alias = wide_pair_alias(right);
-    let mut out =
-        String::with_capacity(filter.len() + left_alias.len() + right_alias.len());
-    let mut index = 0;
-    while index < filter.len() {
-        let ch = filter[index..].chars().next().expect("index in bounds");
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            let start = index;
-            index += ch.len_utf8();
-            while index < filter.len() {
-                let next = filter[index..].chars().next().expect("index in bounds");
-                if next.is_ascii_alphanumeric() || next == '_' {
-                    index += next.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            match &filter[start..index] {
-                "left_value" => out.push_str(&left_alias),
-                "right_value" => out.push_str(&right_alias),
-                ident => out.push_str(ident),
-            }
-            continue;
-        }
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
 }
 
 /// Render non-equality pair conditions over a wide join's output columns,
@@ -2985,10 +2947,12 @@ struct JoinPayloads {
 impl JoinPayloads {
     /// Drop the left payloads the layout carries by itself (a lookup or
     /// external join materializes the left primary keys), so a statement that
-    /// selects them does not widen or duplicate them.  A sole carried key is
-    /// kept only when there is no other payload left to keep the output
+    /// selects them does not widen or duplicate them.  A derived step also
+    /// drops a sole carried key; a direct top-level lookup keeps the compact
+    /// one-payload-per-side shape its target schema expects.  A sole carried
+    /// key is kept when there is no other payload left to keep the output
     /// non-empty.
-    fn drop_carried_left(&mut self, carried: &[String]) {
+    fn drop_carried_left(&mut self, carried: &[String], derived: bool) {
         let dropped = self
             .output_columns
             .iter()
@@ -2996,7 +2960,13 @@ impl JoinPayloads {
                 column.side == JoinSide::Left && carried.contains(&column.column)
             })
             .count();
-        if dropped == 0 || (dropped == self.left_count && self.right_count == 0) {
+        if dropped == 0 {
+            return;
+        }
+        if self.left_count == 1 && !derived {
+            return;
+        }
+        if dropped == self.left_count && self.right_count == 0 {
             return;
         }
         self.output_columns.retain(|column| {

@@ -51,7 +51,7 @@ use crate::runtime::{
     array_agg_groups_mv_schema_for, bool_agg_groups_mv_schema_for,
     computed_agg_mv_schema_for, cross_join_view_schema_for, decode_data_type,
     distinct_agg_groups_mv_schema_for, encode_data_type, fanout_mv_schema_for,
-    full_join_view_schema_with_keys, grouping_sets_mv_schema_for,
+    full_join_view_schema_with_keys, grouping_sets_mv_schema_for, join_side_alias,
     join_view_schema_with_keys, keyed_join_output_primary_keys,
     keyed_join_view_schema_with_keys, left_aggregate_mv_schema_with_outputs,
     left_join_view_schema_with_keys, lookup_chain_mv_schema_for,
@@ -74,7 +74,7 @@ use crate::runtime::{
 };
 use crate::sql::{
     AnalyzeRequest, DerivedSource, UnsupportedShape, analyze_select,
-    bind_compact_pair_filter, check_wide_output_names, definition_hash, peel, plan_label,
+    check_wide_output_names, definition_hash, peel, plan_label,
     uniquify_wide_output_names,
 };
 use crate::table::{
@@ -521,11 +521,17 @@ fn widen_derived_join(
             ..
         } => {
             if let Some(filter) = pair_filter.as_mut() {
-                *filter = bind_compact_pair_filter(
-                    filter,
-                    &output_columns[0],
-                    &output_columns[1],
-                );
+                let mapping = HashMap::from([
+                    (
+                        "left_value".to_string(),
+                        join_side_alias(JoinSide::Left, &output_columns[0].name),
+                    ),
+                    (
+                        "right_value".to_string(),
+                        join_side_alias(JoinSide::Right, &output_columns[1].name),
+                    ),
+                ]);
+                *filter = rewrite_filter_columns(filter, &mapping);
             }
         }
         _ => {}
@@ -1358,6 +1364,7 @@ fn join_output_mapping_fields(
     output_columns: &[JoinOutputColumn],
     left_value: &str,
     lookup: bool,
+    left_primary_keys: &[String],
     inner: bool,
     subplan: &LogicalPlan,
 ) -> Result<Vec<DerivedFieldMapping>> {
@@ -1410,7 +1417,10 @@ fn join_output_mapping_fields(
                     // right-only FULL JOIN row leaves it NULL).
                     Some(join_keys[index].clone())
                 } else if output_columns.is_empty() {
-                    if lookup && field.source != left_value {
+                    if lookup
+                        && field.source != left_value
+                        && left_primary_keys.contains(&field.source)
+                    {
                         // The compact lookup layout stores the left primary
                         // keys separately under their own source names.
                         Some(field.source.clone())
@@ -1424,9 +1434,10 @@ fn join_output_mapping_fields(
                     let found = find_output(JoinSide::Left, &field.source, &field.output);
                     if found.is_some() {
                         found
-                    } else if lookup {
+                    } else if lookup && left_primary_keys.contains(&field.source) {
                         // A lookup join carries the left primary keys itself,
-                        // under their source column names.
+                        // under their source column names.  Do not fall back
+                        // to a same-named payload from the right side.
                         Some(field.source.clone())
                     } else {
                         None
@@ -1959,6 +1970,7 @@ fn derived_output_mapping(
             output_columns,
             "",
             false,
+            &[],
             true,
             subplan,
         )?;
@@ -1979,6 +1991,31 @@ fn derived_output_mapping(
             output_columns,
             "",
             false,
+            &[],
+            false,
+            subplan,
+        )?;
+        return Ok(DerivedOutputMapping::from_fields(fields));
+    }
+    if let ViewSpec::LookupJoin {
+        left_table_id,
+        join_keys,
+        right_keys,
+        key_exprs,
+        output_columns,
+        left_value,
+        ..
+    } = spec
+    {
+        let left = find_table(tables, left_table_id)?;
+        let fields = join_output_mapping_fields(
+            join_keys,
+            right_keys,
+            key_exprs,
+            output_columns,
+            left_value,
+            true,
+            &left.primary_keys,
             false,
             subplan,
         )?;
@@ -1991,24 +2028,16 @@ fn derived_output_mapping(
         output_columns,
         left_value,
         ..
-    }
-    | ViewSpec::LookupJoin {
-        join_keys,
-        right_keys,
-        key_exprs,
-        output_columns,
-        left_value,
-        ..
     } = spec
     {
-        let lookup = matches!(spec, ViewSpec::LookupJoin { .. });
         let fields = join_output_mapping_fields(
             join_keys,
             right_keys,
             key_exprs,
             output_columns,
             left_value,
-            lookup,
+            false,
+            &[],
             false,
             subplan,
         )?;
@@ -2022,6 +2051,7 @@ fn derived_output_mapping(
             output_columns,
             "",
             false,
+            &[],
             true,
             subplan,
         )?;

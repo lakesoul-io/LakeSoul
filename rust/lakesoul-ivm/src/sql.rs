@@ -47,9 +47,7 @@ mod windows;
 use self::aggregates::*;
 use self::fanout::*;
 use self::joins::*;
-pub(crate) use self::joins::{
-    bind_compact_pair_filter, check_wide_output_names, uniquify_wide_output_names,
-};
+pub(crate) use self::joins::{check_wide_output_names, uniquify_wide_output_names};
 use self::multi_join::*;
 use self::rows::*;
 pub(crate) use self::set_ops::restore_set_operation_joins;
