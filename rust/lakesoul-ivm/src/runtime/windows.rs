@@ -816,19 +816,20 @@ fn multi_window_affected_cte(view: &MultiWindowView) -> String {
         .source
         .primary_keys
         .iter()
-        .map(|key| format!("m.{}", quote_ident(key)))
+        .map(|key| format!("{STORED_ALIAS}.{}", quote_ident(key)))
         .collect::<Vec<_>>()
         .join(", ");
     let mut parts = vec![format!("select distinct {pks} from delta")];
     for group in &view.windows {
         if group.partition_keys.is_empty() {
             // A global window depends on every row.
-            parts.push(format!("select distinct {mv_pks} from mv m"));
+            parts.push(format!("select distinct {mv_pks} from mv {STORED_ALIAS}"));
             continue;
         }
-        let condition = key_join_condition_null_safe("m", "d", &group.partition_keys);
+        let condition =
+            key_join_condition_null_safe(STORED_ALIAS, "d", &group.partition_keys);
         parts.push(format!(
-            "select distinct {mv_pks} from mv m \
+            "select distinct {mv_pks} from mv {STORED_ALIAS} \
              where exists (select 1 from delta d where {condition})"
         ));
     }
@@ -842,18 +843,19 @@ fn multi_window_refresh_sql(view: &MultiWindowView, epoch: i64) -> String {
     let columns = quoted_list(&multi_window_output_columns(view));
     let affected = multi_window_affected_cte(view);
     let computed = multi_window_computed_cte(view, "src");
-    let pk_match_computed = key_join_condition("c", "a", &view.source.primary_keys);
-    let pk_match_mv = key_join_condition("mv", "a", &view.source.primary_keys);
+    let pk_match_computed =
+        key_join_condition(RECOMPUTED_ALIAS, "a", &view.source.primary_keys);
+    let pk_match_mv = key_join_condition(STORED_ALIAS, "a", &view.source.primary_keys);
     format!(
         "with {affected}, {computed}, \
          already as (select distinct {pks} from mv \
                      where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
-         inserts as (select c.*, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from computed c \
+         inserts as (select {RECOMPUTED_ALIAS}.*, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
+                     from computed {RECOMPUTED_ALIAS} \
                      where exists (select 1 from affected a where {pk_match_computed}) \
                        and not exists (select 1 from already a where {pk_match_computed})), \
          deletes as (select {columns}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch} \
+                     from mv {STORED_ALIAS} where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch} \
                        and exists (select 1 from affected a where {pk_match_mv})) \
          select * from deletes union all select * from inserts \
          order by {pks}, \"rowKinds\""
@@ -1618,7 +1620,7 @@ fn window_refresh_sql(view: &WindowView, epoch: i64) -> String {
     let columns = quoted_list(&names);
     let computed_columns = names
         .iter()
-        .map(|column| format!("c.{}", quote_ident(column)))
+        .map(|column| format!("{RECOMPUTED_ALIAS}.{}", quote_ident(column)))
         .collect::<Vec<_>>()
         .join(", ");
     let key_columns = distinct_keys(
@@ -1628,19 +1630,20 @@ fn window_refresh_sql(view: &WindowView, epoch: i64) -> String {
     );
     let computed_key_select = key_columns
         .iter()
-        .map(|key| format!("c.{}", quote_ident(key)))
+        .map(|key| format!("{RECOMPUTED_ALIAS}.{}", quote_ident(key)))
         .collect::<Vec<_>>()
         .join(", ");
     let active_key_select = key_columns
         .iter()
-        .map(|key| format!("active.{}", quote_ident(key)))
+        .map(|key| format!("{STORED_ALIAS}.{}", quote_ident(key)))
         .collect::<Vec<_>>()
         .join(", ");
     let part_match_computed =
-        key_join_condition_null_safe("c", "a", &view.partition_keys);
-    let pk_match_computed = key_join_condition("c", "a", &view.source.primary_keys);
+        key_join_condition_null_safe(RECOMPUTED_ALIAS, "a", &view.partition_keys);
+    let pk_match_computed =
+        key_join_condition(RECOMPUTED_ALIAS, "a", &view.source.primary_keys);
     let part_match_active =
-        key_join_condition_null_safe("active", "a", &view.partition_keys);
+        key_join_condition_null_safe(STORED_ALIAS, "a", &view.partition_keys);
     // A global window has no `affected` CTE: every active row is deleted and
     // every computed row is inserted.
     let keyed = !view.partition_keys.is_empty();
@@ -1659,7 +1662,7 @@ fn window_refresh_sql(view: &WindowView, epoch: i64) -> String {
     let computed_payloads = view
         .payload_columns
         .iter()
-        .map(|column| format!("c.{}", quote_ident(column)))
+        .map(|column| format!("{RECOMPUTED_ALIAS}.{}", quote_ident(column)))
         .collect::<Vec<_>>()
         .join(", ");
     let computed_payloads_select = if view.payload_columns.is_empty() {
@@ -1688,11 +1691,11 @@ fn window_refresh_sql(view: &WindowView, epoch: i64) -> String {
          inserts as (select {computed_key_select}, \
                             {computed_payloads_select}{computed_columns}, \
                             'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from computed c \
+                     from computed {RECOMPUTED_ALIAS} \
                      {computed_where}not exists (select 1 from already a where {pk_match_computed})), \
          deletes as (select {active_key_select}, {payloads_select}{columns}, \
                             'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from active \
+                     from active {STORED_ALIAS} \
                      {active_where}) \
          select * from deletes union all select * from inserts \
          order by {pks}, \"rowKinds\"",
@@ -1815,13 +1818,14 @@ fn top_k_refresh_sql(view: &TopKView, epoch: i64) -> String {
     let group_match_computed = if view.group_keys.is_empty() {
         "1 = 1".to_string()
     } else {
-        key_join_condition_null_safe("c", "a", &view.group_keys)
+        key_join_condition_null_safe(RECOMPUTED_ALIAS, "a", &view.group_keys)
     };
-    let pk_match_computed = key_join_condition("c", "a", &view.source.primary_keys);
+    let pk_match_computed =
+        key_join_condition(RECOMPUTED_ALIAS, "a", &view.source.primary_keys);
     let group_match_active = if view.group_keys.is_empty() {
         "1 = 1".to_string()
     } else {
-        key_join_condition_null_safe("active", "a", &view.group_keys)
+        key_join_condition_null_safe(STORED_ALIAS, "a", &view.group_keys)
     };
     format!(
         "with {affected}, {computed}, \
@@ -1830,12 +1834,12 @@ fn top_k_refresh_sql(view: &TopKView, epoch: i64) -> String {
          active as (select * from mv \
                     where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
          inserts as (select {output}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from computed c \
-                     where c.{rank} > {offset} and c.{rank} <= {bound} \
+                     from computed {RECOMPUTED_ALIAS} \
+                     where {RECOMPUTED_ALIAS}.{rank} > {offset} and {RECOMPUTED_ALIAS}.{rank} <= {bound} \
                        and exists (select 1 from affected a where {group_match_computed}) \
                        and not exists (select 1 from already a where {pk_match_computed})), \
          deletes as (select {output}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from active \
+                     from active {STORED_ALIAS} \
                      where exists (select 1 from affected a where {group_match_active})) \
          select * from deletes union all select * from inserts \
          order by {pks}, \"rowKinds\"",

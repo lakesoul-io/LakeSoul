@@ -981,12 +981,16 @@ impl IvmRuntime {
                         .primary_keys
                         .iter()
                         .map(|key| {
-                            format!("m.{} = d.{}", quote_ident(key), quote_ident(key))
+                            format!(
+                                "{STORED_ALIAS}.{} = d.{}",
+                                quote_ident(key),
+                                quote_ident(key)
+                            )
                         })
                         .collect::<Vec<_>>()
                         .join(" AND ");
                     let sql = format!(
-                        "SELECT m.* FROM __ivm_mv_scan m \
+                        "SELECT {STORED_ALIAS}.* FROM __ivm_mv_scan {STORED_ALIAS} \
                          WHERE ({failure}) OR EXISTS ( \
                              SELECT 1 FROM __ivm_delta_keys d WHERE {key_condition})"
                     );

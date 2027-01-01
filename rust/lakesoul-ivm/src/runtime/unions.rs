@@ -362,18 +362,18 @@ fn union_distinct_delta_ctes(
             let old_table = format!("old{index}");
             let old_filter = format!(
                 "{}{}",
-                source_delete_filter(&old_table, change),
+                source_delete_filter(OLD_SOURCE_ALIAS, change),
                 filter_clause(filter),
             );
             let pk_match =
-                key_join_condition(&old_table, &new_table, &table.primary_keys);
+                key_join_condition(OLD_SOURCE_ALIAS, &new_table, &table.primary_keys);
             ctes.push(format!(
-                "d{index} as (select {cols}, count(1) as dcount from \
+                "d{index} as (select {cols}, count(1) as __ivm_dcount from \
                  (select {projection} from {new_table} where {new_filter}) p{index} \
                  group by {cols} \
                  union all \
-                 select {cols}, -count(1) as dcount from \
-                 (select {projection} from {old_table} where {old_filter} \
+                 select {cols}, -count(1) as __ivm_dcount from \
+                 (select {projection} from {old_table} {OLD_SOURCE_ALIAS} where {old_filter} \
                     and exists (select 1 from {new_table} where {pk_match})) o{index} \
                  group by {cols})",
             ));
@@ -382,15 +382,15 @@ fn union_distinct_delta_ctes(
                 Some(_) => {
                     let retract = source_retract_condition(&new_table, change);
                     ctes.push(format!(
-                        "d{index} as (select {cols}, sum(dcount) as dcount from \
+                        "d{index} as (select {cols}, sum(__ivm_dcount) as __ivm_dcount from \
                          (select {projection}, \
-                                 case when {retract} then -1 else 1 end as dcount \
+                                 case when {retract} then -1 else 1 end as __ivm_dcount \
                           from {new_table}{}) p{index} group by {cols})",
                         filter_where(filter),
                     ));
                 }
                 None => ctes.push(format!(
-                    "d{index} as (select {cols}, count(1) as dcount from \
+                    "d{index} as (select {cols}, count(1) as __ivm_dcount from \
                      (select {projection} from {new_table}{}) p{index} \
                      group by {cols})",
                     filter_where(filter),
@@ -473,25 +473,25 @@ fn union_distinct_refresh_sql(
         .join(", ");
     let mv_columns = columns
         .iter()
-        .map(|column| format!("mv.{}", quote_ident(column)))
+        .map(|column| format!("{STORED_ALIAS}.{}", quote_ident(column)))
         .collect::<Vec<_>>()
         .join(", ");
     let counts_to_active = key_join_condition_null_safe("c", "a", &columns);
-    let mv_to_counts = key_join_condition_null_safe("mv", "c", &columns);
+    let mv_to_counts = key_join_condition_null_safe(STORED_ALIAS, "c", &columns);
     let kinds = IVM_ROW_KINDS_COLUMN;
     let epoch_column = IVM_EPOCH_COLUMN;
     Ok(format!(
         "with {ctes}, \
-         counts as (select {cols}, sum(dcount) as dcount from ({delta}) delta \
+         counts as (select {cols}, sum(__ivm_dcount) as __ivm_dcount from ({delta}) delta \
                     group by {cols}), \
          active as (select * from mv where \"{kinds}\" = 'insert' \
                     and \"{epoch_column}\" <> {epoch}), \
          merged as (select {merged_columns}, \
-                    coalesce(a.{count}, 0) + c.dcount as {count} \
+                    coalesce(a.{count}, 0) + c.__ivm_dcount as {count} \
                     from counts c left join active a on {counts_to_active}), \
-         deletes as (select {mv_columns}, mv.{count}, 'delete' as \"{kinds}\", \
+         deletes as (select {mv_columns}, {STORED_ALIAS}.{count}, 'delete' as \"{kinds}\", \
                      {epoch} as \"{epoch_column}\" \
-                     from mv where \"{kinds}\" = 'insert' \
+                     from mv {STORED_ALIAS} where \"{kinds}\" = 'insert' \
                        and exists (select 1 from counts c where {mv_to_counts})), \
          inserts as (select {cols}, {count}, 'insert' as \"{kinds}\", \
                      {epoch} as \"{epoch_column}\" \
@@ -523,7 +523,7 @@ fn union_distinct_rebuild_sql(view: &UnionDistinctView, epoch: i64) -> Result<St
                 filter_clause(filter),
             );
             parts.push(format!(
-                "select {cols}, count(1) as dcount from \
+                "select {cols}, count(1) as __ivm_dcount from \
                  (select {projection} from {table_name}{where_clause}) p{index} \
                  group by {cols}"
             ));
@@ -534,15 +534,15 @@ fn union_distinct_rebuild_sql(view: &UnionDistinctView, epoch: i64) -> Result<St
                 Some(_) => {
                     let retract = source_retract_condition(&table_name, change);
                     parts.push(format!(
-                        "select {cols}, sum(dcount) as dcount from \
+                        "select {cols}, sum(__ivm_dcount) as __ivm_dcount from \
                          (select {projection}, \
-                                 case when {retract} then -1 else 1 end as dcount \
+                                 case when {retract} then -1 else 1 end as __ivm_dcount \
                           from {table_name}{}) p{index} group by {cols}",
                         filter_where(filter),
                     ));
                 }
                 None => parts.push(format!(
-                    "select {cols}, count(1) as dcount from \
+                    "select {cols}, count(1) as __ivm_dcount from \
                      (select {projection} from {table_name}{}) p{index} \
                      group by {cols}",
                     filter_where(filter),
@@ -554,9 +554,9 @@ fn union_distinct_rebuild_sql(view: &UnionDistinctView, epoch: i64) -> Result<St
     let epoch_column = IVM_EPOCH_COLUMN;
     Ok(format!(
         "with totals as ({totals}), \
-         counts as (select {cols}, sum(dcount) as dcount from totals group by {cols}) \
-         select {cols}, dcount as {count}, 'insert' as \"{kinds}\", \
-         {epoch} as \"{epoch_column}\" from counts where dcount >= 1",
+         counts as (select {cols}, sum(__ivm_dcount) as __ivm_dcount from totals group by {cols}) \
+         select {cols}, __ivm_dcount as {count}, 'insert' as \"{kinds}\", \
+         {epoch} as \"{epoch_column}\" from counts where __ivm_dcount >= 1",
         totals = parts.join(" union all "),
     ))
 }
