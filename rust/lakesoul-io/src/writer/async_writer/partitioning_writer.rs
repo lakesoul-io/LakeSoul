@@ -16,18 +16,19 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
-use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow::array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use arrow::row::{RowConverter, SortField};
 use arrow_schema::SortOptions;
 use datafusion_common::DataFusionError;
 use datafusion_execution::{
-    SendableRecordBatchStream, TaskContext, memory_pool::MemoryLimit,
+    SendableRecordBatchStream, TaskContext,
+    memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation},
 };
 use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalSortExpr, expressions::Column,
@@ -45,8 +46,9 @@ use futures::StreamExt;
 use rootcause::{Report, bail, report};
 use tokio::{
     sync::{
-        Notify, Semaphore,
+        Notify, OwnedSemaphorePermit, Semaphore,
         mpsc::{Receiver, Sender, channel},
+        watch,
     },
     task::JoinHandle,
 };
@@ -71,6 +73,316 @@ const INCREMENTAL_INDEX_COLUMN: &str = "__self_incremental_index__";
 /// bucket sort.  Small pools therefore run fewer bucket flushes at once
 /// instead of slicing the pool into slices too small for a spilling merge.
 const MIN_SORT_CONCURRENCY_BYTES: usize = 32 * 1024 * 1024;
+
+/// State shared by every partitioning writer that uses the same memory pool.
+///
+/// Pending windows are charged against one pool-wide budget derived from the
+/// pool's own finite capacity so parallel writers cannot collectively starve
+/// a sort.  A writer's configured `pool_size` can tighten its own window
+/// budget, but it never changes the shared capacity contract.  Flush requests
+/// are delivered to individual pending windows so one waiter's backpressure
+/// does not flush every bucket of every writer.
+struct SharedPoolState {
+    pending_used: AtomicUsize,
+    pending_limit: AtomicUsize,
+    finite_pool_limit: Option<usize>,
+    sort_reserve: AtomicUsize,
+    sort_concurrency: usize,
+    sort_gate: Option<Arc<Semaphore>>,
+    flush_completions: watch::Sender<u64>,
+    active_flushes: AtomicUsize,
+    windows: Mutex<HashMap<u64, Weak<PendingWindowHandle>>>,
+    next_window_id: AtomicU64,
+}
+
+impl SharedPoolState {
+    fn new(pool_limit: Option<usize>, sort_reserve: usize) -> Self {
+        let (flush_completions, _) = watch::channel(0u64);
+        // Pending windows keep 3/4 of the pool after sort reserves, so each
+        // concurrent sort needs 4x its minimum workspace in pool capacity to
+        // leave at least MIN_SORT_CONCURRENCY_BYTES of headroom per sort.
+        let sort_gate = pool_limit.map(|limit| {
+            Arc::new(Semaphore::new(
+                (limit / (4 * MIN_SORT_CONCURRENCY_BYTES)).max(1),
+            ))
+        });
+        let sort_concurrency = sort_gate
+            .as_ref()
+            .map(|gate| gate.available_permits())
+            .unwrap_or(0);
+        let state = Self {
+            pending_used: AtomicUsize::new(0),
+            pending_limit: AtomicUsize::new(usize::MAX),
+            finite_pool_limit: pool_limit,
+            sort_reserve: AtomicUsize::new(sort_reserve),
+            sort_concurrency,
+            sort_gate,
+            flush_completions,
+            active_flushes: AtomicUsize::new(0),
+            windows: Mutex::new(HashMap::new()),
+            next_window_id: AtomicU64::new(1),
+        };
+        state.recompute_pending_limit();
+        state
+    }
+
+    fn update_budget(&self, sort_reserve: usize) {
+        let previous = self.sort_reserve.fetch_max(sort_reserve, Ordering::SeqCst);
+        if sort_reserve > previous {
+            self.recompute_pending_limit();
+        }
+    }
+
+    fn recompute_pending_limit(&self) {
+        let pending_limit = match self.finite_pool_limit {
+            None => usize::MAX,
+            Some(pool_limit) => pending_limit_for(
+                pool_limit,
+                self.sort_reserve.load(Ordering::SeqCst),
+                self.sort_concurrency,
+            ),
+        };
+        self.pending_limit.store(pending_limit, Ordering::SeqCst);
+    }
+
+    fn finite_pool_limit(&self) -> Option<usize> {
+        self.finite_pool_limit
+    }
+
+    fn sort_gate(&self) -> Option<Arc<Semaphore>> {
+        self.sort_gate.clone()
+    }
+
+    fn pending_limit(&self) -> usize {
+        self.pending_limit.load(Ordering::SeqCst)
+    }
+
+    fn pending_used(&self) -> usize {
+        self.pending_used.load(Ordering::SeqCst)
+    }
+
+    fn try_charge(&self, bytes: usize) -> bool {
+        let limit = self.pending_limit();
+        if limit == usize::MAX {
+            self.pending_used.fetch_add(bytes, Ordering::SeqCst);
+            return true;
+        }
+        if bytes > limit {
+            // An indivisible row can exceed the whole pending budget. Admit
+            // it only when no other pending window is charged.
+            return self
+                .pending_used
+                .compare_exchange(0, bytes, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        }
+        let mut current = self.pending_used.load(Ordering::SeqCst);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self.pending_used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.pending_used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+    }
+
+    fn notify_completion(&self) {
+        self.flush_completions
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    fn subscribe_flush_completions(&self) -> watch::Receiver<u64> {
+        self.flush_completions.subscribe()
+    }
+
+    fn active_flushes(&self) -> usize {
+        self.active_flushes.load(Ordering::SeqCst)
+    }
+
+    fn begin_flush(self: &Arc<Self>) -> ActiveFlushGuard {
+        self.active_flushes.fetch_add(1, Ordering::SeqCst);
+        ActiveFlushGuard {
+            shared: Arc::clone(self),
+        }
+    }
+
+    fn register_window(self: &Arc<Self>) -> Arc<PendingWindowHandle> {
+        let id = self.next_window_id.fetch_add(1, Ordering::SeqCst);
+        let handle = Arc::new(PendingWindowHandle::new(id));
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        windows.retain(|_, window| window.strong_count() > 0);
+        windows.insert(id, Arc::downgrade(&handle));
+        handle
+    }
+
+    fn unregister_window(&self, id: u64) {
+        let mut windows = self
+            .windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        windows.remove(&id);
+    }
+
+    /// Ask enough other pending windows to flush to cover `needed_bytes`.
+    /// Returns true when some reclamation was requested or is already in
+    /// flight for enough pending bytes, so the caller should wait and retry.
+    fn request_reclamation(&self, requester_id: u64, needed_bytes: usize) -> bool {
+        if needed_bytes == 0 {
+            return false;
+        }
+        let handles = {
+            let mut windows = self
+                .windows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            windows.retain(|_, window| window.strong_count() > 0);
+            windows
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|handle| handle.id != requester_id)
+                .collect::<Vec<_>>()
+        };
+        let mut candidates = handles
+            .into_iter()
+            .filter_map(|handle| {
+                let bytes = handle.pending_bytes.load(Ordering::SeqCst);
+                (bytes > 0).then_some((bytes, handle))
+            })
+            .collect::<Vec<_>>();
+        let reclaimable: usize = candidates.iter().map(|(bytes, _)| *bytes).sum();
+        if reclaimable < needed_bytes {
+            return false;
+        }
+        candidates.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        let mut covered = 0usize;
+        let mut waiting = false;
+        for (bytes, handle) in candidates {
+            if handle.flush_requested.load(Ordering::SeqCst) {
+                covered = covered.saturating_add(bytes);
+                waiting = true;
+                continue;
+            }
+            if covered >= needed_bytes {
+                break;
+            }
+            if handle.request_flush() {
+                covered = covered.saturating_add(bytes);
+                waiting = true;
+            }
+        }
+        waiting
+    }
+}
+
+fn pending_limit_for(
+    pool_limit: usize,
+    sort_reserve: usize,
+    sort_concurrency: usize,
+) -> usize {
+    let concurrency = sort_concurrency.max(1);
+    let reserved = sort_reserve.saturating_mul(concurrency);
+    let available = if reserved >= pool_limit {
+        pool_limit / 2
+    } else {
+        pool_limit - reserved
+    };
+    ((available as u128 * 3 / 4) as usize).max(1)
+}
+
+struct PendingWindowHandle {
+    id: u64,
+    pending_bytes: AtomicUsize,
+    flush_requested: AtomicBool,
+    flush_requests: watch::Sender<u64>,
+}
+
+impl PendingWindowHandle {
+    fn new(id: u64) -> Self {
+        let (flush_requests, _) = watch::channel(0u64);
+        Self {
+            id,
+            pending_bytes: AtomicUsize::new(0),
+            flush_requested: AtomicBool::new(false),
+            flush_requests,
+        }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.flush_requests.subscribe()
+    }
+
+    fn set_pending(&self, bytes: usize) {
+        self.pending_bytes.store(bytes, Ordering::SeqCst);
+        if bytes == 0 {
+            self.flush_requested.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn clear(&self) {
+        self.pending_bytes.store(0, Ordering::SeqCst);
+        self.flush_requested.store(false, Ordering::SeqCst);
+    }
+
+    fn request_flush(&self) -> bool {
+        if self.flush_requested.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.flush_requests
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        true
+    }
+}
+
+struct ActiveFlushGuard {
+    shared: Arc<SharedPoolState>,
+}
+
+impl Drop for ActiveFlushGuard {
+    fn drop(&mut self) {
+        self.shared.active_flushes.fetch_sub(1, Ordering::SeqCst);
+        self.shared.notify_completion();
+    }
+}
+
+static SHARED_POOL_STATES: LazyLock<Mutex<HashMap<usize, Weak<SharedPoolState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn shared_pool_state(
+    pool: &Arc<dyn MemoryPool>,
+    pool_limit: Option<usize>,
+    sort_reserve: usize,
+) -> Arc<SharedPoolState> {
+    let key = Arc::as_ptr(pool) as *const () as usize;
+    let mut states = SHARED_POOL_STATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    states.retain(|_, state| state.strong_count() > 0);
+    if let Some(state) = states.get(&key).and_then(Weak::upgrade) {
+        state.update_budget(sort_reserve);
+        return state;
+    }
+    let state = Arc::new(SharedPoolState::new(pool_limit, sort_reserve));
+    states.insert(key, Arc::downgrade(&state));
+    state
+}
 
 /// A spawned task that aborts when dropped, like `SpawnedTask`, with an
 /// explicit abort-and-join path for the worker error cleanup.
@@ -162,14 +474,23 @@ struct BucketWriterParams {
     /// Ordering inside one bucket: range, primary keys, aux sort columns.
     sort_columns: Vec<(String, SortOptions)>,
     rolling_rows: usize,
-    rolling_bytes: u64,
+    /// Effective byte limit for one bucket window: the smaller of the
+    /// configured rolling threshold and the bucket's share of the pool.
+    byte_limit: Option<u64>,
+    /// Actual finite capacity reported by the memory pool, when known. A
+    /// configured `pool_size` does not make an opaque external pool known.
+    actual_pool_limit: Option<usize>,
+    /// Sorter merge workspace reserved by this session's sort configuration.
+    sort_reserve: usize,
     physical_format: PhysicalFormat,
     bucket_count: usize,
     bucket_columns: Vec<String>,
     stable_sort: bool,
-    /// Limits concurrent bucket sorts and writes so small shared memory pools
-    /// can still hold one spilling sort's merge workspace.
-    sort_gate: Arc<Semaphore>,
+    /// Shared memory pool used by both pending bucket windows and sorts.
+    memory_pool: Arc<dyn MemoryPool>,
+    /// Pool-wide pending budget and flush coordination for all writers using
+    /// `memory_pool`.
+    shared: Arc<SharedPoolState>,
     /// Published before the input channel closes so a dropped or aborted
     /// writer discards queued batches instead of flushing them on EOF.
     cancel: Arc<Cancellation>,
@@ -225,20 +546,31 @@ impl PartitioningAsyncWriter {
     }
 }
 
-fn sort_concurrency(io_session: &LakeSoulIOSession, bucket_count: usize) -> usize {
-    let bucket_count = bucket_count.max(1);
-    let limit = match io_session
+fn actual_pool_memory_limit(io_session: &LakeSoulIOSession) -> Option<usize> {
+    match io_session
         .task_ctx()
         .runtime_env()
         .memory_pool
         .memory_limit()
     {
         MemoryLimit::Finite(bytes) => Some(bytes),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => {
-            io_session.io_config().pool_size()
-        }
-    };
-    match limit {
+        MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+    }
+}
+
+fn writer_pool_memory_limit(io_session: &LakeSoulIOSession) -> Option<usize> {
+    match (
+        actual_pool_memory_limit(io_session),
+        io_session.io_config().pool_size(),
+    ) {
+        (Some(pool), Some(configured)) => Some(pool.min(configured)),
+        (pool, configured) => pool.or(configured),
+    }
+}
+
+fn writer_sort_concurrency(pool_limit: Option<usize>, bucket_count: usize) -> usize {
+    let bucket_count = bucket_count.max(1);
+    match pool_limit {
         Some(bytes) if bytes > 0 => (bytes / MIN_SORT_CONCURRENCY_BYTES)
             .max(1)
             .min(bucket_count),
@@ -340,7 +672,34 @@ fn build_params(
     writer_io_config.target_schema = IOSchema(uniform_schema(writer_schema.clone()));
     let io_config_builder = LakeSoulIOConfigBuilder::from(writer_io_config.clone());
     let (rolling_rows, rolling_bytes) = rolling_settings(&io_config);
-    let sort_gate = Arc::new(Semaphore::new(sort_concurrency(io_session, bucket_count)));
+    let memory_pool = io_session.task_ctx().memory_pool().clone();
+    let actual_pool_limit = actual_pool_memory_limit(io_session);
+    let writer_pool_limit = writer_pool_memory_limit(io_session);
+    let sort_reserve = io_session
+        .config()
+        .options()
+        .execution
+        .sort_spill_reservation_bytes;
+    // The shared budget follows the pool's own finite capacity. A writer's
+    // configured pool_size can only tighten its own local budget; folding
+    // unrelated writer configurations into shared min/max values would let
+    // one small configuration collapse the budget for every writer.
+    let shared = shared_pool_state(&memory_pool, actual_pool_limit, sort_reserve);
+    let shared_pending_limit = shared.pending_limit();
+    let local_concurrency = writer_sort_concurrency(writer_pool_limit, bucket_count);
+    let local_pending_limit = match writer_pool_limit {
+        Some(limit) => pending_limit_for(limit, sort_reserve, local_concurrency),
+        None => usize::MAX,
+    };
+    let total_pending_limit = shared_pending_limit.min(local_pending_limit);
+    let pending_budget = (total_pending_limit != usize::MAX)
+        .then(|| (total_pending_limit / bucket_count.max(1)).max(1) as u64);
+    let byte_limit = match (rolling_bytes > 0, pending_budget) {
+        (true, Some(budget)) => Some(rolling_bytes.min(budget)),
+        (true, None) => Some(rolling_bytes),
+        (false, Some(budget)) => Some(budget),
+        (false, None) => None,
+    };
     Ok(BucketWriterParams {
         sort_schema,
         writer_schema,
@@ -351,12 +710,15 @@ fn build_params(
         data_projection,
         sort_columns,
         rolling_rows,
-        rolling_bytes,
+        byte_limit,
+        actual_pool_limit,
+        sort_reserve,
         physical_format,
         bucket_count,
         bucket_columns,
         stable_sort,
-        sort_gate,
+        memory_pool,
+        shared,
         cancel,
     })
 }
@@ -578,22 +940,424 @@ async fn route_batch(
     Ok(())
 }
 
+enum PendingReserveError {
+    Budget,
+    Allocation(DataFusionError),
+}
+
+struct PendingBatch {
+    batch: RecordBatch,
+    bytes: usize,
+}
+
+struct FlushCharge {
+    shared: Arc<SharedPoolState>,
+    reservation: MemoryReservation,
+    bytes: usize,
+}
+
+impl FlushCharge {
+    fn release_bytes(&mut self, bytes: usize) {
+        let bytes = bytes.min(self.bytes);
+        if bytes == 0 {
+            return;
+        }
+        self.reservation.shrink(bytes);
+        self.shared.release(bytes);
+        self.bytes -= bytes;
+    }
+
+    fn free(&mut self) {
+        if self.bytes > 0 {
+            self.reservation.free();
+            self.shared.release(self.bytes);
+            self.bytes = 0;
+        } else {
+            self.reservation.free();
+        }
+    }
+}
+
+impl Drop for FlushCharge {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+struct BucketWindow {
+    batches: Vec<PendingBatch>,
+    rows: usize,
+    bytes: u64,
+    /// Cumulative uncharged bytes retained by disproportionate slices.
+    retained_excess: usize,
+    shared: Arc<SharedPoolState>,
+    reservation: MemoryReservation,
+    handle: Arc<PendingWindowHandle>,
+}
+
+impl BucketWindow {
+    fn new(
+        pool: &Arc<dyn MemoryPool>,
+        shared: Arc<SharedPoolState>,
+        bucket: usize,
+        handle: Arc<PendingWindowHandle>,
+    ) -> Self {
+        let reservation =
+            MemoryConsumer::new(format!("PartitioningWriterPending[{bucket}]"))
+                .register(pool);
+        Self {
+            batches: Vec::new(),
+            rows: 0,
+            bytes: 0,
+            retained_excess: 0,
+            shared,
+            reservation,
+            handle,
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.handle.id
+    }
+
+    fn is_empty(&self) -> bool {
+        self.batches.is_empty()
+    }
+
+    fn try_reserve(&self, bytes: u64) -> std::result::Result<(), PendingReserveError> {
+        let bytes = usize::try_from(bytes).map_err(|_| {
+            PendingReserveError::Allocation(DataFusionError::ResourcesExhausted(format!(
+                "partitioning writer chunk of {bytes} bytes exceeds addressable memory"
+            )))
+        })?;
+        if !self.shared.try_charge(bytes) {
+            return Err(PendingReserveError::Budget);
+        }
+        match self.reservation.try_grow(bytes) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.shared.release(bytes);
+                Err(PendingReserveError::Allocation(error))
+            }
+        }
+    }
+
+    fn push(
+        &mut self,
+        batch: RecordBatch,
+        rows: usize,
+        bytes: u64,
+        retained_excess: usize,
+    ) {
+        let bytes = usize::try_from(bytes).expect("reserved bytes fit in usize");
+        self.batches.push(PendingBatch { batch, bytes });
+        self.rows += rows;
+        self.bytes += bytes as u64;
+        self.retained_excess += retained_excess;
+        self.handle
+            .set_pending(usize::try_from(self.bytes).unwrap_or(usize::MAX));
+    }
+
+    fn take_for_flush(&mut self) -> Option<(Vec<PendingBatch>, FlushCharge)> {
+        if self.batches.is_empty() {
+            return None;
+        }
+        self.handle.clear();
+        let batches = std::mem::take(&mut self.batches);
+        let bytes = usize::try_from(self.bytes).expect("window bytes fit in usize");
+        self.bytes = 0;
+        self.rows = 0;
+        self.retained_excess = 0;
+        let reservation = self.reservation.split(bytes);
+        Some((
+            batches,
+            FlushCharge {
+                shared: Arc::clone(&self.shared),
+                reservation,
+                bytes,
+            },
+        ))
+    }
+}
+
+impl Drop for BucketWindow {
+    fn drop(&mut self) {
+        let bytes = usize::try_from(self.bytes).unwrap_or(0);
+        self.reservation.free();
+        if bytes > 0 {
+            self.shared.release(bytes);
+            self.bytes = 0;
+            self.shared.notify_completion();
+        }
+        self.handle.clear();
+        self.shared.unregister_window(self.handle.id);
+    }
+}
+
+/// Maximum cumulative backing-buffer excess one pending window may retain
+/// without compacting the incoming batch.
+const MAX_PENDING_RETAINED_EXCESS: usize = 32 * 1024;
+/// Maximum wait without progress for a pool whose capacity is unknown.
+const UNKNOWN_LIMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn batch_buffer_memory_size(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|array| array.get_buffer_memory_size())
+        .sum()
+}
+
+/// A zero-copy Arrow slice keeps the whole source buffer alive. Compact slices
+/// whose backing buffers would pin substantially more memory than the pending
+/// window reserves for them, bounding the cumulative uncharged excess.
+fn compact_batch_if_needed(
+    batch: RecordBatch,
+    accumulated_excess: usize,
+) -> Result<(RecordBatch, usize)> {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return Ok((batch, 0));
+    }
+    let logical = get_batch_memory_size(&batch)?;
+    let retained = batch_buffer_memory_size(&batch);
+    if retained <= logical.saturating_mul(2) {
+        return Ok((batch, 0));
+    }
+    let excess = retained - logical;
+    let remaining = MAX_PENDING_RETAINED_EXCESS.saturating_sub(accumulated_excess);
+    if excess <= remaining {
+        return Ok((batch, excess));
+    }
+    let Ok(rows) = u32::try_from(rows) else {
+        return Ok((batch, excess));
+    };
+    let indices = arrow::array::UInt32Array::from_iter_values(0..rows);
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            arrow::compute::take(column.as_ref(), &indices, None)
+                .map_err(|error| report!("compact partitioning writer slice: {error}"))
+        })
+        .collect::<std::result::Result<Vec<_>, Report>>()?;
+    let compacted = RecordBatch::try_new(batch.schema(), columns)
+        .map_err(|error| report!("compact partitioning writer slice: {error}"))?;
+    let compacted_logical = get_batch_memory_size(&compacted)?;
+    let compacted_retained = batch_buffer_memory_size(&compacted);
+    let compacted_excess = if compacted_retained > compacted_logical.saturating_mul(2) {
+        compacted_retained - compacted_logical
+    } else {
+        0
+    };
+    Ok((compacted, compacted_excess))
+}
+
+struct BucketState {
+    bucket: usize,
+    window: BucketWindow,
+    outputs: Vec<FlushOutput>,
+    metrics: Vec<Arc<Metric>>,
+    range_splitter: RangeSplitter,
+    flush_completions: watch::Receiver<u64>,
+}
+
+impl BucketState {
+    fn try_new(bucket: usize, params: &BucketWriterParams) -> Result<Self> {
+        let range_splitter = RangeSplitter::try_new(
+            &params.writer_schema,
+            params.range_partitions.as_slice(),
+        )?;
+        let handle = params.shared.register_window();
+        Ok(Self {
+            bucket,
+            window: BucketWindow::new(
+                &params.memory_pool,
+                Arc::clone(&params.shared),
+                bucket,
+                handle,
+            ),
+            outputs: Vec::new(),
+            metrics: Vec::new(),
+            range_splitter,
+            flush_completions: params.shared.subscribe_flush_completions(),
+        })
+    }
+
+    async fn flush(
+        &mut self,
+        params: &BucketWriterParams,
+        io_session: &Arc<LakeSoulIOSession>,
+    ) -> Result<()> {
+        if self.window.is_empty() {
+            return Ok(());
+        }
+        let (window_outputs, window_metrics) = flush_window(
+            self.bucket,
+            &mut self.window,
+            params,
+            io_session,
+            &mut self.range_splitter,
+        )
+        .await?;
+        self.outputs.extend(window_outputs);
+        self.metrics.extend(window_metrics);
+        Ok(())
+    }
+
+    async fn wait_for_flush(&mut self, params: &BucketWriterParams) -> Result<()> {
+        if params.cancel.is_cancelled() {
+            bail!("partitioning writer cancelled");
+        }
+        tokio::select! {
+            biased;
+            _ = params.cancel.wait() => bail!("partitioning writer cancelled"),
+            changed = self.flush_completions.changed() => {
+                if changed.is_err() {
+                    bail!("partitioning writer flush notifications closed");
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+        Ok(())
+    }
+
+    async fn reserve(
+        &mut self,
+        bytes: u64,
+        params: &BucketWriterParams,
+        io_session: &Arc<LakeSoulIOSession>,
+    ) -> Result<()> {
+        let mut unknown_wait_started = None;
+        let mut last_reserved = None;
+        loop {
+            if params.cancel.is_cancelled() {
+                bail!("partitioning writer cancelled");
+            }
+            match self.window.try_reserve(bytes) {
+                Ok(()) => return Ok(()),
+                Err(PendingReserveError::Budget) => {
+                    if !self.window.is_empty() {
+                        self.flush(params, io_session).await?;
+                        unknown_wait_started = None;
+                        continue;
+                    }
+                    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+                    let limit = params.shared.pending_limit();
+                    let deficit = params
+                        .shared
+                        .pending_used()
+                        .saturating_add(bytes)
+                        .saturating_sub(limit);
+                    if deficit > 0 {
+                        let _ =
+                            params.shared.request_reclamation(self.window.id(), deficit);
+                    }
+                    self.wait_for_flush(params).await?;
+                    unknown_wait_started = None;
+                }
+                Err(PendingReserveError::Allocation(error)) => {
+                    if !self.window.is_empty() {
+                        self.flush(params, io_session).await?;
+                        unknown_wait_started = None;
+                        continue;
+                    }
+                    let bytes_usize = usize::try_from(bytes).ok();
+                    if let (Some(limit), Some(bytes_usize)) =
+                        (params.actual_pool_limit, bytes_usize)
+                        && bytes_usize > limit
+                    {
+                        bail!(
+                            "partitioning writer chunk of {bytes} bytes exceeds memory pool limit {limit}"
+                        );
+                    }
+                    let reserved_now = params.memory_pool.reserved();
+                    if let Some(bytes_usize) = bytes_usize {
+                        if let Some(limit) = params.shared.finite_pool_limit() {
+                            let required = reserved_now.saturating_add(bytes_usize);
+                            if required > limit {
+                                let _ = params.shared.request_reclamation(
+                                    self.window.id(),
+                                    required - limit,
+                                );
+                            }
+                        } else if params.shared.pending_used() >= bytes_usize {
+                            let _ = params
+                                .shared
+                                .request_reclamation(self.window.id(), bytes_usize);
+                        }
+                    }
+                    if params.actual_pool_limit.is_none() {
+                        let local_progress = params.shared.active_flushes() > 0
+                            || params.shared.pending_used() > 0;
+                        if local_progress
+                            || last_reserved.is_some_and(|last| reserved_now < last)
+                        {
+                            unknown_wait_started = None;
+                        } else {
+                            let started = *unknown_wait_started
+                                .get_or_insert_with(std::time::Instant::now);
+                            if started.elapsed() >= UNKNOWN_LIMIT_WAIT {
+                                return Err(report!(
+                                    "partitioning writer could not reserve {bytes} bytes from a memory pool with an unknown limit within {UNKNOWN_LIMIT_WAIT:?}: {error}"
+                                ));
+                            }
+                        }
+                    }
+                    last_reserved = Some(reserved_now);
+                    self.wait_for_flush(params).await?;
+                }
+            }
+        }
+    }
+
+    async fn push(
+        &mut self,
+        batch: RecordBatch,
+        params: &BucketWriterParams,
+        io_session: &Arc<LakeSoulIOSession>,
+    ) -> Result<()> {
+        let (batch, retained_excess) =
+            compact_batch_if_needed(batch, self.window.retained_excess)?;
+        let bytes = get_batch_memory_size(&batch)? as u64;
+        let rows = batch.num_rows();
+        if !self.window.is_empty()
+            && window_full(params, self.window.rows, self.window.bytes, rows, bytes)
+        {
+            self.flush(params, io_session).await?;
+        }
+        self.reserve(bytes, params, io_session).await?;
+        self.window.push(batch, rows, bytes, retained_excess);
+        if window_full(params, self.window.rows, self.window.bytes, 0, 0) {
+            self.flush(params, io_session).await?;
+        }
+        Ok(())
+    }
+}
+
 async fn bucket_worker(
     bucket: usize,
     mut input: Receiver<std::result::Result<RecordBatch, DataFusionError>>,
     params: Arc<BucketWriterParams>,
     io_session: Arc<LakeSoulIOSession>,
 ) -> Result<WriterOutcome> {
-    let mut pending = Vec::new();
-    let mut pending_rows = 0usize;
-    let mut pending_bytes = 0u64;
-    let mut outputs = Vec::new();
-    let mut metrics = Vec::new();
-    let mut range_splitter = RangeSplitter::try_new(
-        &params.writer_schema,
-        params.range_partitions.as_slice(),
-    )?;
-    while let Some(item) = input.recv().await {
+    let mut state = BucketState::try_new(bucket, &params)?;
+    let mut flush_requests = state.window.handle.subscribe();
+    loop {
+        let item = tokio::select! {
+            biased;
+            changed = flush_requests.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                state.flush(&params, &io_session).await?;
+                continue;
+            }
+            item = input.recv() => item,
+        };
+        let Some(item) = item else {
+            break;
+        };
         let batch = match item {
             Ok(batch) => batch,
             Err(error) => return Err(report!("bucket {bucket} input: {error}")),
@@ -604,94 +1368,22 @@ async fn bucket_worker(
         let bytes = get_batch_memory_size(&batch)? as u64;
         let chunk_rows = bucket_chunk_rows(&params, &batch, bytes);
         if chunk_rows >= batch.num_rows() {
-            if window_full(
-                &params,
-                pending_rows,
-                pending_bytes,
-                batch.num_rows(),
-                bytes,
-            ) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
-            pending_rows += batch.num_rows();
-            pending_bytes += bytes;
-            pending.push(batch);
-            if window_full(&params, pending_rows, pending_bytes, 0, 0) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
+            state.push(batch, &params, &io_session).await?;
             continue;
         }
-
         let mut offset = 0;
         while offset < batch.num_rows() {
             let length = chunk_rows.min(batch.num_rows() - offset);
             let slice = batch.slice(offset, length);
-            let slice_bytes = get_batch_memory_size(&slice)? as u64;
-            if window_full(&params, pending_rows, pending_bytes, length, slice_bytes) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
-            pending_rows += length;
-            pending_bytes += slice_bytes;
-            pending.push(slice);
+            state.push(slice, &params, &io_session).await?;
             offset += length;
-            if window_full(&params, pending_rows, pending_bytes, 0, 0) {
-                let (window_outputs, window_metrics) = flush_window(
-                    bucket,
-                    std::mem::take(&mut pending),
-                    &params,
-                    &io_session,
-                    &mut range_splitter,
-                )
-                .await?;
-                outputs.extend(window_outputs);
-                metrics.extend(window_metrics);
-                pending_rows = 0;
-                pending_bytes = 0;
-            }
         }
     }
-
-    if !pending.is_empty() {
-        let (window_outputs, window_metrics) =
-            flush_window(bucket, pending, &params, &io_session, &mut range_splitter)
-                .await?;
-        outputs.extend(window_outputs);
-        metrics.extend(window_metrics);
-    }
-    Ok(WriterOutcome { outputs, metrics })
+    state.flush(&params, &io_session).await?;
+    Ok(WriterOutcome {
+        outputs: state.outputs,
+        metrics: state.metrics,
+    })
 }
 
 fn window_full(
@@ -702,8 +1394,9 @@ fn window_full(
     add_bytes: u64,
 ) -> bool {
     (params.rolling_rows > 0 && rows.saturating_add(add_rows) >= params.rolling_rows)
-        || (params.rolling_bytes > 0
-            && bytes.saturating_add(add_bytes) >= params.rolling_bytes)
+        || params
+            .byte_limit
+            .is_some_and(|limit| bytes.saturating_add(add_bytes) >= limit)
 }
 
 fn bucket_chunk_rows(
@@ -716,8 +1409,10 @@ fn bucket_chunk_rows(
     if params.rolling_rows > 0 {
         limit = limit.min(params.rolling_rows);
     }
-    if params.rolling_bytes > 0 && rows > 0 {
-        let rows_by_bytes = ((params.rolling_bytes as u128).saturating_mul(rows as u128)
+    if let Some(byte_limit) = params.byte_limit
+        && rows > 0
+    {
+        let rows_by_bytes = ((byte_limit as u128).saturating_mul(rows as u128)
             / bytes.max(1) as u128)
             .max(1) as usize;
         limit = limit.min(rows_by_bytes);
@@ -787,27 +1482,109 @@ impl RangeSplitter {
     }
 }
 
+async fn wait_for_progress(
+    shared: &SharedPoolState,
+    cancel: &Cancellation,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!("partitioning writer cancelled");
+    }
+    let mut completions = shared.subscribe_flush_completions();
+    tokio::select! {
+        biased;
+        _ = cancel.wait() => bail!("partitioning writer cancelled"),
+        changed = completions.changed() => {
+            if changed.is_err() {
+                bail!("partitioning writer flush notifications closed");
+            }
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+    }
+    Ok(())
+}
+
+/// Acquire a sort permit only after pending sibling windows have released
+/// enough memory for this sort's merge reserve and next input batch.  The
+/// permit is dropped before waiting for reclamation so sibling flushes can
+/// make progress.
+async fn acquire_sort_slot(
+    params: &BucketWriterParams,
+    max_batch: usize,
+    window_id: u64,
+) -> Result<Option<OwnedSemaphorePermit>> {
+    let Some(gate) = params.shared.sort_gate() else {
+        return Ok(None);
+    };
+    let finite_limit = params.shared.finite_pool_limit();
+    loop {
+        if params.cancel.is_cancelled() {
+            bail!("partitioning writer cancelled");
+        }
+        if let Some(limit) = finite_limit {
+            let required = params
+                .memory_pool
+                .reserved()
+                .saturating_add(params.sort_reserve)
+                .saturating_add(max_batch);
+            if required > limit {
+                let deficit = required - limit;
+                if params.shared.request_reclamation(window_id, deficit) {
+                    wait_for_progress(&params.shared, &params.cancel).await?;
+                    continue;
+                }
+            }
+        }
+        let permit = Arc::clone(&gate)
+            .acquire_owned()
+            .await
+            .map_err(|error| report!("acquire bucket sort slot: {error}"))?;
+        if let Some(limit) = finite_limit {
+            let required = params
+                .memory_pool
+                .reserved()
+                .saturating_add(params.sort_reserve)
+                .saturating_add(max_batch);
+            if required > limit {
+                let deficit = required - limit;
+                if params.shared.request_reclamation(window_id, deficit) {
+                    drop(permit);
+                    wait_for_progress(&params.shared, &params.cancel).await?;
+                    continue;
+                }
+            }
+        }
+        return Ok(Some(permit));
+    }
+}
+
 async fn flush_window(
     bucket: usize,
-    batches: Vec<RecordBatch>,
+    window: &mut BucketWindow,
     params: &BucketWriterParams,
     io_session: &Arc<LakeSoulIOSession>,
     range_splitter: &mut RangeSplitter,
 ) -> Result<(Vec<FlushOutput>, Vec<Arc<Metric>>)> {
-    if batches.is_empty() {
+    if window.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let _sort_slot = params
-        .sort_gate
-        .acquire()
-        .await
-        .map_err(|error| report!("acquire bucket sort slot: {error}"))?;
+    if params.cancel.is_cancelled() {
+        bail!("partitioning writer cancelled");
+    }
+    let window_id = window.id();
+    let Some((batches, mut charge)) = window.take_for_flush() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let _active_flush = params.shared.begin_flush();
     let mut writers: HashMap<String, SendableWriter> = HashMap::new();
     let mut metrics = Vec::new();
     let result: Result<()> = async {
         if params.sort_columns.is_empty() {
-            for batch in batches {
+            for PendingBatch { batch, bytes } in batches {
+                if params.cancel.is_cancelled() {
+                    bail!("partitioning writer cancelled");
+                }
                 if batch.num_rows() == 0 {
+                    charge.release_bytes(bytes);
                     continue;
                 }
                 let batch = project_batch(&batch, &params.output_indices)?;
@@ -820,12 +1597,21 @@ async fn flush_window(
                     &mut writers,
                 )
                 .await?;
+                charge.release_bytes(bytes);
             }
             return Ok(());
         }
+        let max_batch = batches.iter().map(|batch| batch.bytes).max().unwrap_or(0);
+        let sort_slot = acquire_sort_slot(params, max_batch, window_id).await?;
+        if params.cancel.is_cancelled() {
+            bail!("partitioning writer cancelled");
+        }
         let sort_ctx = io_session.task_ctx();
-        let (sort_exec, mut stream) = execute_sort(params, batches, &sort_ctx)?;
+        let (sort_exec, mut stream) = execute_sort(params, batches, charge, &sort_ctx)?;
         while let Some(batch) = stream.next().await {
+            if params.cancel.is_cancelled() {
+                bail!("partitioning writer cancelled");
+            }
             let batch = batch.map_err(|error| report!("bucket sort stream: {error}"))?;
             if batch.num_rows() == 0 {
                 continue;
@@ -842,10 +1628,11 @@ async fn flush_window(
             .await?;
         }
         drop(stream);
+        drop(sort_slot);
         if let Some(ms) = sort_exec.metrics() {
             metrics.extend(ms.iter().cloned());
         }
-        Ok::<(), Report>(())
+        Ok(())
     }
     .await;
     if let Err(error) = result {
@@ -853,6 +1640,12 @@ async fn flush_window(
             let _ = writer.abort_and_close().await;
         }
         return Err(error);
+    }
+    if params.cancel.is_cancelled() {
+        for (_, writer) in writers {
+            let _ = writer.abort_and_close().await;
+        }
+        bail!("partitioning writer cancelled");
     }
 
     let mut outputs = Vec::new();
@@ -877,15 +1670,20 @@ async fn flush_window(
 /// Using a streaming source instead of `MemorySourceConfig` lets the sorter's
 /// memory reservation copy and spill batches as they are consumed, and frees
 /// the window's input buffers while the merge stream runs.
-#[derive(Debug)]
 struct BucketBatchesExec {
     schema: SchemaRef,
-    batches: Mutex<Vec<RecordBatch>>,
+    batches: Mutex<Option<(Vec<PendingBatch>, FlushCharge)>>,
     properties: Arc<PlanProperties>,
 }
 
+impl std::fmt::Debug for BucketBatchesExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BucketBatchesExec")
+    }
+}
+
 impl BucketBatchesExec {
-    fn new(schema: SchemaRef, batches: Vec<RecordBatch>) -> Self {
+    fn new(schema: SchemaRef, batches: Vec<PendingBatch>, charge: FlushCharge) -> Self {
         Self {
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema.clone()),
@@ -894,7 +1692,7 @@ impl BucketBatchesExec {
                 Boundedness::Bounded,
             )),
             schema,
-            batches: Mutex::new(batches),
+            batches: Mutex::new(Some((batches, charge))),
         }
     }
 }
@@ -975,14 +1773,30 @@ impl ExecutionPlan for BucketBatchesExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> std::result::Result<SendableRecordBatchStream, DataFusionError> {
-        let batches = std::mem::take(
-            &mut *self
-                .batches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        let state = self
+            .batches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some((batches, charge)) = state else {
+            let stream = futures::stream::empty::<
+                std::result::Result<RecordBatch, DataFusionError>,
+            >();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                stream,
+            )));
+        };
+        let stream = futures::stream::unfold(
+            (batches.into_iter(), charge),
+            |(mut batches, mut charge)| async move {
+                let PendingBatch { batch, bytes } = batches.next()?;
+                // The sorter immediately reserves memory for this batch and
+                // its sorted copy; hand the pending charge over as it does.
+                charge.release_bytes(bytes);
+                Some((Ok::<RecordBatch, DataFusionError>(batch), (batches, charge)))
+            },
         );
-        let stream =
-            futures::stream::iter(batches.into_iter().map(Ok::<_, DataFusionError>));
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema.clone(),
             stream,
@@ -992,7 +1806,8 @@ impl ExecutionPlan for BucketBatchesExec {
 
 fn execute_sort(
     params: &BucketWriterParams,
-    batches: Vec<RecordBatch>,
+    batches: Vec<PendingBatch>,
+    charge: FlushCharge,
     task_ctx: &Arc<TaskContext>,
 ) -> Result<(
     Arc<SortExec>,
@@ -1012,7 +1827,11 @@ fn execute_sort(
         .collect::<Result<Vec<_>>>()?;
     let ordering = LexOrdering::new(sort_exprs)
         .ok_or_else(|| report!("partitioning writer has empty sort expressions"))?;
-    let input = Arc::new(BucketBatchesExec::new(params.sort_schema.clone(), batches));
+    let input = Arc::new(BucketBatchesExec::new(
+        params.sort_schema.clone(),
+        batches,
+        charge,
+    ));
     let sort_exec = Arc::new(SortExec::new(ordering, input));
     let stream = sort_exec
         .execute(0, Arc::clone(task_ctx))
@@ -1139,7 +1958,7 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         self.sender.take();
         let span = tracing::info_span!("partitioning writer flush");
         let _guard = span.enter();
-        match task.join().await {
+        let result = match task.join().await {
             Ok(Ok(outcome)) => {
                 self.metrics = MetricsSet::new();
                 for metric in outcome.metrics {
@@ -1150,7 +1969,9 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
             }
             Ok(Err(error)) => Err(error),
             Err(error) => Err(report!("partitioning writer task failed: {error}")),
-        }
+        };
+        self.buffered_size = 0;
+        result
     }
 
     async fn abort(&mut self) -> Result<()> {
@@ -1161,11 +1982,13 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         // router can observe EOF and flush pending rows before the flag is set.
         self.cancel.cancel();
         self.sender.take();
-        match task.join().await {
+        let result = match task.join().await {
             Ok(Ok(_)) | Ok(Err(_)) => Ok(()),
             Err(error) if error.is_cancelled() => Ok(()),
             Err(error) => Err(report!("partitioning writer task failed: {error}")),
-        }
+        };
+        self.buffered_size = 0;
+        result
     }
 
     async fn close(self: Box<Self>) -> Result<()> {
