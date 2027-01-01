@@ -2118,9 +2118,24 @@ fn analyze_external_join(
     let mut payloads = payloads;
     // The left primary keys are materialized by the layout itself; selecting
     // one does not widen the payloads.
-    payloads.drop_carried_left(&left.primary_keys);
-    uniquify_wide_output_names(&mut payloads.output_columns, &join_keys);
-    check_wide_output_names(&payloads.output_columns, &join_keys)?;
+    payloads.drop_carried_left(&left.primary_keys, request.derived);
+    // The external layout carries the left primary keys under their source
+    // names, so a right payload may not reuse any of them.
+    let mut reserved = join_keys.clone();
+    reserved.extend(left.primary_keys.iter().cloned());
+    uniquify_wide_output_names(&mut payloads.output_columns, &reserved);
+    check_wide_output_names(&payloads.output_columns, &reserved)?;
+    if let Some(column) = payloads
+        .output_columns
+        .iter()
+        .find(|column| column.name.starts_with("__ivm_"))
+    {
+        return Err(external_shape_error(format!(
+            "external join payload {} was renamed to {} because it collides with a \
+             carried key; add a distinct SQL alias",
+            column.column, column.name
+        )));
+    }
     let right_keys = if join_keys == right_keys {
         Vec::new()
     } else {
@@ -2274,7 +2289,7 @@ fn analyze_outer_join(
     if lookup {
         // The lookup layout materializes the left primary keys itself, so
         // selecting one does not widen the payloads.
-        payloads.drop_carried_left(&left.primary_keys);
+        payloads.drop_carried_left(&left.primary_keys, request.derived);
     }
     // A pruned left join may keep only left columns: with no right payload
     // and a right side keyed by the join keys, the result is exactly the left
@@ -2329,8 +2344,14 @@ fn analyze_outer_join(
             "a {kind} needs at least one column from each side"
         )));
     }
+    // The lookup layout carries the left primary keys under their source
+    // names, so a right payload may not reuse any of them.
+    let mut reserved = key_names.clone();
+    if lookup {
+        reserved.extend(left.primary_keys.iter().cloned());
+    }
     let (left_value, right_value, output_columns, payload_names) =
-        compact_or_wide(payloads, &key_names, kind)?;
+        compact_or_wide(payloads, &reserved, kind)?;
     if lookup {
         // The right side is keyed by the join keys, so its keys are a
         // non-nullable primary key: a NULL left key never matches and the
@@ -2924,13 +2945,14 @@ struct JoinPayloads {
 }
 
 impl JoinPayloads {
-    /// Drop the left payloads the layout carries by itself (a lookup join
-    /// materializes the left primary keys), so a statement that selects them
-    /// stays compact. The drop keeps at least one left payload.
-    fn drop_carried_left(&mut self, carried: &[String]) {
-        if self.left_count < 2 {
-            return;
-        }
+    /// Drop the left payloads the layout carries by itself (a lookup or
+    /// external join materializes the left primary keys), so a statement that
+    /// selects them does not widen or duplicate them.  A derived step also
+    /// drops a sole carried key; a direct top-level lookup keeps the compact
+    /// one-payload-per-side shape its target schema expects.  A sole carried
+    /// key is kept when there is no other payload left to keep the output
+    /// non-empty.
+    fn drop_carried_left(&mut self, carried: &[String], derived: bool) {
         let dropped = self
             .output_columns
             .iter()
@@ -2939,6 +2961,12 @@ impl JoinPayloads {
             })
             .count();
         if dropped == 0 {
+            return;
+        }
+        if self.left_count == 1 && !derived {
+            return;
+        }
+        if dropped == self.left_count && self.right_count == 0 {
             return;
         }
         self.output_columns.retain(|column| {
@@ -3191,15 +3219,16 @@ fn compact_payload_names(
     }
 }
 
-/// Give same-named wide payloads distinct physical columns by side, keeping
-/// the first occurrence under its select name.  The mapping still resolves
-/// each projection field by its source side and column.
-fn uniquify_wide_output_names(
+/// Give wide payloads distinct physical columns, keeping the first available
+/// select name.  `reserved` names (join keys and separately carried keys) are
+/// already taken, so a payload whose name collides with one is renamed by
+/// side.  The mapping still resolves each projection field by its source side
+/// and column.
+pub(crate) fn uniquify_wide_output_names(
     output_columns: &mut [JoinOutputColumn],
     reserved: &[String],
 ) {
-    let reserved_names: HashSet<&str> = reserved.iter().map(String::as_str).collect();
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: HashSet<String> = reserved.iter().cloned().collect();
     for column in output_columns.iter_mut() {
         if used.insert(column.name.clone()) {
             continue;
@@ -3211,7 +3240,7 @@ fn uniquify_wide_output_names(
         let base = format!("__ivm_{side}_{}", column.name);
         let mut candidate = base.clone();
         let mut suffix = 1;
-        while used.contains(&candidate) || reserved_names.contains(candidate.as_str()) {
+        while used.contains(&candidate) {
             candidate = format!("{base}_{suffix}");
             suffix += 1;
         }
@@ -3220,12 +3249,12 @@ fn uniquify_wide_output_names(
     }
 }
 
-/// The wide output names must be unique and must not shadow the join keys.
-fn check_wide_output_names(
+/// The wide output names must be unique and must not shadow reserved names.
+pub(crate) fn check_wide_output_names(
     output_columns: &[JoinOutputColumn],
-    join_keys: &[String],
+    reserved: &[String],
 ) -> Result<()> {
-    let mut names = join_keys.to_vec();
+    let mut names = reserved.to_vec();
     for column in output_columns {
         if names.contains(&column.name) {
             return Err(unsupported(format!(
@@ -4139,6 +4168,96 @@ mod tests {
             panic!("expected a lookup join spec");
         };
         assert!(output_columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wide_external_join_collision_reports_alias_diagnostic() {
+        for unique_keys in [Vec::new(), vec!["g".to_string()]] {
+            let left = source_table("f");
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, false),
+                Field::new("g", DataType::Utf8, false),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let external = crate::external::ExternalSourceSpec {
+                database: "default".to_string(),
+                name: "d".to_string(),
+                schema,
+                unique_keys: unique_keys.clone(),
+                kind: "test".to_string(),
+                fingerprint: "test".to_string(),
+            };
+            let right = external.ivm_table();
+            let ctx = SessionContext::new();
+            let left_mem = MemTable::try_new(left.schema.clone(), vec![vec![]]).unwrap();
+            let right_mem =
+                MemTable::try_new(right.schema.clone(), vec![vec![]]).unwrap();
+            ctx.register_table("f", Arc::new(left_mem)).unwrap();
+            ctx.register_table("d", Arc::new(right_mem)).unwrap();
+            let plan = ctx
+                .sql("select f.v, d.k from f left join d on f.g = d.g")
+                .await
+                .unwrap()
+                .logical_plan()
+                .clone();
+            let plan = crate::sql::normalize_quantified_comparisons(&plan).unwrap();
+            let plan = crate::sql::restore_set_operation_joins(&plan).unwrap();
+            let optimized = ctx.state().optimize(&plan).unwrap();
+            let tables =
+                HashMap::from([("f".to_string(), left), ("d".to_string(), right)]);
+            let mut request = request();
+            request
+                .external_sources
+                .insert(external.table_id(), external);
+            let error = analyze_select(&optimized, &tables, &request).unwrap_err();
+            assert!(
+                error.to_string().contains("add a distinct SQL alias"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wide_lookup_reserves_carried_left_keys() {
+        // The left primary key `k` is carried outside the payload columns, so
+        // a right payload named `k` must be renamed even without an alias.
+        let left = source_table("a");
+        let mut right = source_table("b");
+        right.schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("bg", DataType::Utf8, false),
+            Field::new("w", DataType::Int64, false),
+        ]));
+        right.primary_keys = vec!["bg".to_string()];
+        let analyzed = analyze_multi(
+            "select a.k, a.v, b.k, b.w from a left join b on a.g = b.bg",
+            vec![left, right],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
+        };
+        assert_eq!(
+            output_columns,
+            vec![
+                JoinOutputColumn {
+                    side: JoinSide::Left,
+                    column: "v".to_string(),
+                    name: "v".to_string(),
+                },
+                JoinOutputColumn {
+                    side: JoinSide::Right,
+                    column: "k".to_string(),
+                    name: "__ivm_right_k".to_string(),
+                },
+                JoinOutputColumn {
+                    side: JoinSide::Right,
+                    column: "w".to_string(),
+                    name: "w".to_string(),
+                },
+            ]
+        );
     }
 
     #[tokio::test]

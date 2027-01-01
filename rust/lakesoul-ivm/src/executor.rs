@@ -51,7 +51,7 @@ use crate::runtime::{
     array_agg_groups_mv_schema_for, bool_agg_groups_mv_schema_for,
     computed_agg_mv_schema_for, cross_join_view_schema_for, decode_data_type,
     distinct_agg_groups_mv_schema_for, encode_data_type, fanout_mv_schema_for,
-    full_join_view_schema_with_keys, grouping_sets_mv_schema_for,
+    full_join_view_schema_with_keys, grouping_sets_mv_schema_for, join_side_alias,
     join_view_schema_with_keys, keyed_join_output_primary_keys,
     keyed_join_view_schema_with_keys, left_aggregate_mv_schema_with_outputs,
     left_join_view_schema_with_keys, lookup_chain_mv_schema_for,
@@ -73,8 +73,9 @@ use crate::runtime::{
     wide_outer_join_view_schema_with_keys, window_columns_mv_schema_for_with_payload,
 };
 use crate::sql::{
-    AnalyzeRequest, DerivedSource, UnsupportedShape, analyze_select, definition_hash,
-    peel, plan_label,
+    AnalyzeRequest, DerivedSource, UnsupportedShape, analyze_select,
+    check_wide_output_names, definition_hash, peel, plan_label,
+    uniquify_wide_output_names,
 };
 use crate::table::{
     IvmTable, IvmTableOptions, create_ivm_table, internal_file_format,
@@ -128,6 +129,10 @@ struct CachedDerived {
     table: IvmTable,
     view_id: String,
     mapping: Vec<(String, String)>,
+    /// The materialized step's spec when cached under a spec key, so reuse
+    /// can check that its side/column bindings resolve fields to the same
+    /// physical columns instead of capturing another side's same-named one.
+    spec: Option<ViewSpec>,
 }
 
 /// The identity of a multi-aggregate shape that several derived steps can
@@ -422,7 +427,28 @@ fn plan_key(plan: &LogicalPlan) -> String {
 /// the compact shape is widened to one named output column per payload.  A
 /// payload the select list renamed keeps that name (the analyzer recorded it
 /// in `payload_names`), because the consuming plan references it.
-fn widen_derived_join(spec: &mut ViewSpec) {
+fn widen_derived_join(
+    spec: &mut ViewSpec,
+    tables: &HashMap<String, IvmTable>,
+) -> Result<()> {
+    let mut reserved = match spec {
+        ViewSpec::Join { join_keys, .. }
+        | ViewSpec::LookupJoin { join_keys, .. }
+        | ViewSpec::LeftJoin { join_keys, .. }
+        | ViewSpec::FullJoin { join_keys, .. } => join_keys.clone(),
+        ViewSpec::CrossJoin { .. } => Vec::new(),
+        _ => return Ok(()),
+    };
+    if let ViewSpec::LookupJoin { left_table_id, .. } = spec {
+        // The lookup layout carries the left primary keys outside the payload
+        // columns, under their source names.
+        reserved.extend(
+            find_table(tables, left_table_id)?
+                .primary_keys
+                .iter()
+                .cloned(),
+        );
+    }
     let (output_columns, left_value, right_value, payload_names) = match spec {
         ViewSpec::Join {
             output_columns,
@@ -459,10 +485,10 @@ fn widen_derived_join(spec: &mut ViewSpec) {
             payload_names,
             ..
         } => (output_columns, left_value, right_value, payload_names),
-        _ => return,
+        _ => return Ok(()),
     };
     if !output_columns.is_empty() {
-        return;
+        return Ok(());
     }
     let names = if payload_names.len() == 2 {
         (payload_names[0].clone(), payload_names[1].clone())
@@ -481,6 +507,36 @@ fn widen_derived_join(spec: &mut ViewSpec) {
             name: names.1,
         },
     ];
+    uniquify_wide_output_names(output_columns, &reserved);
+    check_wide_output_names(output_columns, &reserved)?;
+    match spec {
+        ViewSpec::Join {
+            output_columns,
+            pair_filter,
+            ..
+        }
+        | ViewSpec::CrossJoin {
+            output_columns,
+            pair_filter,
+            ..
+        } => {
+            if let Some(filter) = pair_filter.as_mut() {
+                let mapping = HashMap::from([
+                    (
+                        "left_value".to_string(),
+                        join_side_alias(JoinSide::Left, &output_columns[0].name),
+                    ),
+                    (
+                        "right_value".to_string(),
+                        join_side_alias(JoinSide::Right, &output_columns[1].name),
+                    ),
+                ]);
+                *filter = rewrite_filter_columns(filter, &mapping);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Whether a table's primary key is exactly the lookup key set.
@@ -1308,6 +1364,7 @@ fn join_output_mapping_fields(
     output_columns: &[JoinOutputColumn],
     left_value: &str,
     lookup: bool,
+    left_primary_keys: &[String],
     inner: bool,
     subplan: &LogicalPlan,
 ) -> Result<Vec<DerivedFieldMapping>> {
@@ -1360,7 +1417,10 @@ fn join_output_mapping_fields(
                     // right-only FULL JOIN row leaves it NULL).
                     Some(join_keys[index].clone())
                 } else if output_columns.is_empty() {
-                    if lookup && field.source != left_value {
+                    if lookup
+                        && field.source != left_value
+                        && left_primary_keys.contains(&field.source)
+                    {
                         // The compact lookup layout stores the left primary
                         // keys separately under their own source names.
                         Some(field.source.clone())
@@ -1374,12 +1434,13 @@ fn join_output_mapping_fields(
                     let found = find_output(JoinSide::Left, &field.source, &field.output);
                     if found.is_some() {
                         found
-                    } else if lookup {
+                    } else if lookup && left_primary_keys.contains(&field.source) {
                         // A lookup join carries the left primary keys itself,
-                        // under their source column names.
+                        // under their source column names.  Do not fall back
+                        // to a same-named payload from the right side.
                         Some(field.source.clone())
                     } else {
-                        Some(field.output.clone())
+                        None
                     }
                 }
             }
@@ -1404,10 +1465,7 @@ fn join_output_mapping_fields(
                 } else if output_columns.is_empty() {
                     Some("right_value".to_string())
                 } else {
-                    Some(
-                        find_output(JoinSide::Right, &field.source, &field.output)
-                            .unwrap_or_else(|| field.output.clone()),
-                    )
+                    find_output(JoinSide::Right, &field.source, &field.output)
                 }
             }
             None => {
@@ -1912,6 +1970,7 @@ fn derived_output_mapping(
             output_columns,
             "",
             false,
+            &[],
             true,
             subplan,
         )?;
@@ -1932,6 +1991,31 @@ fn derived_output_mapping(
             output_columns,
             "",
             false,
+            &[],
+            false,
+            subplan,
+        )?;
+        return Ok(DerivedOutputMapping::from_fields(fields));
+    }
+    if let ViewSpec::LookupJoin {
+        left_table_id,
+        join_keys,
+        right_keys,
+        key_exprs,
+        output_columns,
+        left_value,
+        ..
+    } = spec
+    {
+        let left = find_table(tables, left_table_id)?;
+        let fields = join_output_mapping_fields(
+            join_keys,
+            right_keys,
+            key_exprs,
+            output_columns,
+            left_value,
+            true,
+            &left.primary_keys,
             false,
             subplan,
         )?;
@@ -1944,25 +2028,31 @@ fn derived_output_mapping(
         output_columns,
         left_value,
         ..
-    }
-    | ViewSpec::LookupJoin {
-        join_keys,
-        right_keys,
-        key_exprs,
-        output_columns,
-        left_value,
-        ..
     } = spec
     {
-        let lookup = matches!(spec, ViewSpec::LookupJoin { .. });
         let fields = join_output_mapping_fields(
             join_keys,
             right_keys,
             key_exprs,
             output_columns,
             left_value,
-            lookup,
             false,
+            &[],
+            false,
+            subplan,
+        )?;
+        return Ok(DerivedOutputMapping::from_fields(fields));
+    }
+    if let ViewSpec::CrossJoin { output_columns, .. } = spec {
+        let fields = join_output_mapping_fields(
+            &[],
+            &[],
+            &JoinKeyExprs::default(),
+            output_columns,
+            "",
+            false,
+            &[],
+            true,
             subplan,
         )?;
         return Ok(DerivedOutputMapping::from_fields(fields));
@@ -3698,6 +3788,7 @@ impl IvmSqlExecutor {
                                     table: table.clone(),
                                     view_id: view_id.clone(),
                                     mapping: mapping.clone(),
+                                    spec: None,
                                 },
                             );
                             (table, view_id, mapping, true)
@@ -3797,7 +3888,7 @@ impl IvmSqlExecutor {
         // A compact join names its payloads left_value / right_value; the
         // derived view widens them to the subplan's column names so the
         // rewritten plan resolves its columns.
-        widen_derived_join(&mut spec);
+        widen_derived_join(&mut spec, tables)?;
         let mut adopt_state_from = None;
         if let Some(fused) = self
             .fuse_multi_lookup(&spec, tables, deferred, caches)
@@ -3824,15 +3915,31 @@ impl IvmSqlExecutor {
                 .and_then(|key| caches.derived.get(key).cloned())
         });
         if let Some(step) = cached {
-            let mapping = derived_output_mapping(&spec, subplan, tables)?.rename;
-            if mapping
-                .iter()
-                .all(|(_, column)| step.table.schema.field_with_name(column).is_ok())
+            let mapping = derived_output_mapping(&spec, subplan, tables)?;
+            // Structural reuse is only safe when the cached step's side and
+            // source bindings resolve every field to the same physical column
+            // this spec expects.  Otherwise a right payload could bind to a
+            // same-named column from the cached step's left side.
+            let compatible = match step.spec.as_ref() {
+                Some(step_spec) => {
+                    let cached_mapping =
+                        derived_output_mapping(step_spec, subplan, tables)?;
+                    cached_mapping.positional == mapping.positional
+                        && cached_mapping.rename == mapping.rename
+                }
+                None => true,
+            };
+            if compatible
+                && mapping
+                    .rename
+                    .iter()
+                    .all(|(_, column)| step.table.schema.field_with_name(column).is_ok())
             {
-                return Ok((step.table, step.view_id, mapping));
+                return Ok((step.table, step.view_id, mapping.rename));
             }
-            // The cached step does not expose this context's columns;
-            // fall through and materialize a dedicated one.
+            // The cached step does not expose these columns with compatible
+            // side/column bindings; fall through and materialize a dedicated
+            // one.
         }
         // The materialized columns must cover every subplan output field
         // (the replacement projection renames them back).
@@ -3992,6 +4099,7 @@ impl IvmSqlExecutor {
                 table: table.clone(),
                 view_id: view_id.clone(),
                 mapping: mapping.clone(),
+                spec: Some(spec.clone()),
             },
         );
         if let Some(key) = &dedup_key {
@@ -3999,6 +4107,7 @@ impl IvmSqlExecutor {
                 table: table.clone(),
                 view_id: view_id.clone(),
                 mapping: mapping.clone(),
+                spec: Some(spec.clone()),
             });
         }
         Ok((table, view_id, mapping))
