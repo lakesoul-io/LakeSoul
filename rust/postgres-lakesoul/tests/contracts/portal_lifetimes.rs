@@ -514,3 +514,196 @@ async fn empty_statements_can_run_again(h: &Harness) -> Result<()> {
     }
     expect_query(&mut wire, "ROLLBACK", "C(ROLLBACK) Z(I)").await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_deallocate_clears_prepared_statements() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            deallocate_all_clears_named_statements_only(h).await?;
+            deallocate_named_matches_postgres_identifiers(h).await?;
+            deallocate_in_transactions_and_discard(h).await
+        })
+    })
+    .await
+}
+
+/// `DEALLOCATE ALL` drops every named statement (including empty ones and the
+/// statement running it) over simple and extended protocol, while keeping the
+/// unnamed statement and open portals alive.
+async fn deallocate_all_clears_named_statements_only(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    wire.parse("", "SELECT 1")
+        .parse("rows", ROWS)
+        .parse("empty", "")
+        .parse("d_all", "DEALLOCATE ALL");
+    expect("prepare", &wire.finish().await?, "1 1 1 1 Z(I)")?;
+
+    expect_query(&mut wire, "BEGIN", "C(BEGIN) Z(T)").await?;
+    wire.bind("paged", "rows", &[]).execute("paged", 1);
+    expect("open portal", &wire.finish().await?, "2 D(1) s Z(T)")?;
+    expect_slots(h, "before extended DEALLOCATE ALL", 1.0).await?;
+
+    wire.bind("run", "d_all", &[]).execute("run", 0);
+    expect(
+        "extended DEALLOCATE ALL",
+        &wire.finish().await?,
+        "2 C(DEALLOCATE ALL) Z(T)",
+    )?;
+    expect_slots(h, "portal still suspended", 1.0).await?;
+    expect(
+        "unnamed statement survives",
+        &wire.describe_statement("").finish().await?,
+        "t T Z(T)",
+    )?;
+    expect(
+        "open portal keeps fetching",
+        &wire.execute("paged", 1).finish().await?,
+        "D(2) s Z(T)",
+    )?;
+    for statement in ["rows", "empty", "d_all"] {
+        expect(
+            &format!("Describe {statement:?}"),
+            &wire.describe_statement(statement).finish().await?,
+            "E(26000) Z(E)",
+        )?;
+        expect_query(&mut wire, "ROLLBACK", "C(ROLLBACK) Z(I)").await?;
+        expect(
+            &format!("Bind {statement:?} after ROLLBACK"),
+            &wire.bind("", statement, &[]).finish().await?,
+            "E(26000) Z(I)",
+        )?;
+        if statement != "d_all" {
+            expect_query(&mut wire, "BEGIN", "C(BEGIN) Z(T)").await?;
+        }
+    }
+    expect_slots(h, "after ROLLBACK", 0.0).await?;
+
+    wire.parse("s1", "SELECT 1").parse("s2", "SELECT 2");
+    expect("reprepare", &wire.finish().await?, "1 1 Z(I)")?;
+    expect_query(
+        &mut wire,
+        "DEALLOCATE PREPARE ALL",
+        "C(DEALLOCATE ALL) Z(I)",
+    )
+    .await?;
+    for statement in ["s1", "s2"] {
+        expect(
+            &format!("after DEALLOCATE PREPARE ALL {statement:?}"),
+            &wire.bind("", statement, &[]).finish().await?,
+            "E(26000) Z(I)",
+        )?;
+    }
+    Ok(())
+}
+
+/// `DEALLOCATE name` removes only that statement, folds unquoted names, keeps
+/// quoted case, treats `"ALL"` as a name and reports `26000` when missing.
+async fn deallocate_named_matches_postgres_identifiers(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    wire.parse("s1", "SELECT 1")
+        .parse("Mixed", "SELECT 2")
+        .parse("ALL", "SELECT 3")
+        .parse("keep", "SELECT 4");
+    expect("prepare", &wire.finish().await?, "1 1 1 1 Z(I)")?;
+
+    expect_query(&mut wire, "DEALLOCATE S1", "C(DEALLOCATE) Z(I)").await?;
+    expect(
+        "s1 gone",
+        &wire.bind("", "s1", &[]).finish().await?,
+        "E(26000) Z(I)",
+    )?;
+    expect_query(&mut wire, "DEALLOCATE Mixed", "E(26000) Z(I)").await?;
+    expect_query(
+        &mut wire,
+        "DEALLOCATE PREPARE \"Mixed\"",
+        "C(DEALLOCATE) Z(I)",
+    )
+    .await?;
+    expect(
+        "Mixed gone",
+        &wire.bind("", "Mixed", &[]).finish().await?,
+        "E(26000) Z(I)",
+    )?;
+    expect_query(&mut wire, "DEALLOCATE \"ALL\"", "C(DEALLOCATE) Z(I)").await?;
+    expect(
+        "quoted ALL gone",
+        &wire.bind("", "ALL", &[]).finish().await?,
+        "E(26000) Z(I)",
+    )?;
+    expect_query(&mut wire, "DEALLOCATE \"ALL\"", "E(26000) Z(I)").await?;
+    wire.bind("", "keep", &[]).execute("", 0);
+    expect(
+        "unrelated statement stays",
+        &wire.finish().await?,
+        "2 D(4) C(SELECT 1) Z(I)",
+    )?;
+    expect_query(&mut wire, "DEALLOCATE ALL", "C(DEALLOCATE ALL) Z(I)").await
+}
+
+/// `DEALLOCATE` runs in read-only blocks and is rejected in failed blocks
+/// without clearing statements; `DISCARD ALL` also clears named statements.
+async fn deallocate_in_transactions_and_discard(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    wire.parse("ro", "SELECT 1");
+    expect("prepare ro", &wire.finish().await?, "1 Z(I)")?;
+    expect_query(&mut wire, "BEGIN READ ONLY", "C(BEGIN) Z(T)").await?;
+    expect_query(&mut wire, "DEALLOCATE ALL", "C(DEALLOCATE ALL) Z(T)").await?;
+    expect_query(&mut wire, "ROLLBACK", "C(ROLLBACK) Z(I)").await?;
+    expect(
+        "non-transactional deallocate survives rollback",
+        &wire.bind("", "ro", &[]).finish().await?,
+        "E(26000) Z(I)",
+    )?;
+
+    wire.parse("keep", "SELECT 1")
+        .parse("d_ext", "DEALLOCATE ALL");
+    expect("prepare failed-tx", &wire.finish().await?, "1 1 Z(I)")?;
+    expect_query(&mut wire, "BEGIN", "C(BEGIN) Z(T)").await?;
+    expect_query(&mut wire, "SAVEPOINT s", "C(SAVEPOINT) Z(T)").await?;
+    expect_query(
+        &mut wire,
+        "SELECT missing_column FROM pk_items",
+        "E(42703) Z(E)",
+    )
+    .await?;
+    for sql in ["DEALLOCATE ALL", "DEALLOCATE keep"] {
+        expect_query(&mut wire, sql, "E(25P02) Z(E)").await?;
+    }
+    wire.bind("", "d_ext", &[]).execute("", 0);
+    expect(
+        "extended DEALLOCATE in failed block",
+        &wire.finish().await?,
+        "2 E(25P02) Z(E)",
+    )?;
+    expect_query(&mut wire, "ROLLBACK TO s", ROLLED_BACK).await?;
+    wire.bind("", "keep", &[]).execute("", 0);
+    expect(
+        "statement kept after refused DEALLOCATE",
+        &wire.finish().await?,
+        "2 D(1) C(SELECT 1) Z(T)",
+    )?;
+    expect_query(&mut wire, "ROLLBACK", "C(ROLLBACK) Z(I)").await?;
+
+    wire.parse("", "SELECT 1")
+        .parse("disc", "SELECT 2")
+        .parse("d_disc", "DISCARD ALL");
+    expect("prepare discard", &wire.finish().await?, "1 1 1 Z(I)")?;
+    wire.bind("", "d_disc", &[]).execute("", 0);
+    expect(
+        "DISCARD ALL",
+        &wire.finish().await?,
+        "2 C(DISCARD ALL) Z(I)",
+    )?;
+    for statement in ["disc", "d_disc"] {
+        expect(
+            &format!("after DISCARD ALL {statement:?}"),
+            &wire.describe_statement(statement).finish().await?,
+            "E(26000) Z(I)",
+        )?;
+    }
+    expect(
+        "unnamed survives extended DISCARD ALL",
+        &wire.describe_statement("").finish().await?,
+        "t T Z(I)",
+    )
+}

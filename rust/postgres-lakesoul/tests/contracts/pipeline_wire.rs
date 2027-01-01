@@ -113,6 +113,12 @@ impl Wire {
         self.queue(b'D', &body)
     }
 
+    pub(super) fn describe_statement(&mut self, statement: &str) -> &mut Self {
+        let mut body = vec![b'S'];
+        put_text(&mut body, statement);
+        self.queue(b'D', &body)
+    }
+
     /// `Close` of a portal (`P`) or a prepared statement (`S`).
     pub(super) fn close(&mut self, target: u8, name: &str) -> &mut Self {
         let mut body = vec![target];
