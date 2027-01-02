@@ -57,9 +57,12 @@
 //!   after `TIME`). A single-statement `RESET TIME ZONE` is rewritten to
 //!   `RESET timezone` before parsing ([`rewrite_reset_time_zone`]); in a
 //!   multi-statement batch the unrewritten form remains a syntax error.
-//! * `DISCARD ALL` restores every setting the server tracks and closes
-//!   server-side cursors, matching PostgreSQL's `CLOSE ALL` component. SQL
-//!   `PREPARE` is still refused and this server has no `DEALLOCATE`.
+//! * `DISCARD ALL` restores every setting the server tracks, closes
+//!   server-side cursors and portals (`CLOSE ALL`), and deallocates named
+//!   prepared statements (`DEALLOCATE ALL`). SQL `PREPARE` is still refused.
+//! * `DEALLOCATE [PREPARE] { name | ALL }` drops protocol-prepared statements
+//!   from pgwire's store and the connection's per-statement tracking, leaving
+//!   the unnamed statement and open portals alone.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -81,11 +84,11 @@ use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use lakesoul_common::misc::TimeZone;
 use parking_lot::Mutex;
-use pgwire::api::ClientInfo;
-use pgwire::api::Type;
 use pgwire::api::results::{
     DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag,
 };
+use pgwire::api::store::PortalStore;
+use pgwire::api::{ClientInfo, DEFAULT_NAME, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 
@@ -197,6 +200,29 @@ impl SettingsGeneration {
     pub(crate) fn forget(&self, statement: &str) {
         self.planned_at.lock().remove(statement);
         self.acl_at.lock().remove(statement);
+    }
+
+    /// Drops tracking for every named prepared statement, returning the removed
+    /// names. The unnamed statement (`DEFAULT_NAME`) stays.
+    pub(crate) fn forget_named(&self) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.planned_at.lock().retain(|name, _| {
+            if name == DEFAULT_NAME {
+                true
+            } else {
+                removed.push(name.clone());
+                false
+            }
+        });
+        self.acl_at.lock().retain(|name, _| {
+            if name == DEFAULT_NAME {
+                true
+            } else {
+                removed.push(name.clone());
+                false
+            }
+        });
+        removed
     }
 }
 
@@ -828,6 +854,7 @@ impl SessionSettingsHook {
                 let defaults = session_defaults(client)?;
                 defaults.restore_all(context, &settings, client.metadata_mut())?;
                 crate::cursor::close_all(client);
+                deallocate_all(client);
                 Ok(Response::Execution(Tag::new("DISCARD ALL")))
             }
             other => Err(feature_not_supported(format!(
@@ -835,6 +862,32 @@ impl SessionSettingsHook {
                  DISCARD ALL only"
             ))),
         }
+    }
+
+    /// `DEALLOCATE [PREPARE] { name | ALL }`.
+    fn handle_deallocate(
+        name: &Ident,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        if is_deallocate_all(name) {
+            deallocate_all(client);
+            return Ok(Response::Execution(Tag::new("DEALLOCATE ALL")));
+        }
+        let target = deallocate_target(name)?;
+        if target == DEFAULT_NAME
+            || client.portal_store().get_statement(&target).is_none()
+        {
+            return Err(user_error(
+                "26000",
+                format!("prepared statement \"{target}\" does not exist"),
+            ));
+        }
+        client.portal_store().rm_statement(&target);
+        if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+            session.settings.forget(&target);
+            session.cancellation.forget_statement(&target);
+        }
+        Ok(Response::Execution(Tag::new("DEALLOCATE")))
     }
 
     /// Response for statements claimed at Parse time.
@@ -977,6 +1030,9 @@ impl QueryHook for SessionSettingsHook {
                 Statement::Discard { object_type } => {
                     Some(Self::handle_discard(object_type, session_context, client).await)
                 }
+                Statement::Deallocate { name, .. } => {
+                    Some(Self::handle_deallocate(name, client))
+                }
                 _ => None,
             }
         })
@@ -994,6 +1050,14 @@ impl QueryHook for SessionSettingsHook {
                 // the assignment is applied in `handle_extended_query`.
                 Statement::Set(_) => None,
                 Statement::Reset(_) => Some(Ok(Self::placeholder_plan())),
+                Statement::Deallocate { name, .. } => {
+                    if !is_deallocate_all(name)
+                        && let Err(error) = deallocate_target(name)
+                    {
+                        return Some(Err(error));
+                    }
+                    Some(Ok(Self::placeholder_plan()))
+                }
                 // `Describe` reads the plan the statement was parsed into, so a
                 // `SHOW` this hook answers must be claimed here as well: the
                 // upstream placeholder would describe a generic `show`/`TEXT`
@@ -1023,6 +1087,43 @@ impl QueryHook for SessionSettingsHook {
             self.handle_simple_query(statement, session_context, client)
                 .await
         })
+    }
+}
+
+/// `DEALLOCATE ALL`, which `DISCARD ALL` also includes: drops every named
+/// prepared statement from pgwire's store and the connection's per-statement
+/// tracking, leaving the unnamed statement and open portals alone.
+fn deallocate_all(client: &mut dyn HookClient) {
+    let Some(session) = client.session_extensions().get::<ConnectionSession>() else {
+        return;
+    };
+    for name in session.settings.forget_named() {
+        client.portal_store().rm_statement(&name);
+    }
+    for name in session.cancellation.forget_named_statements() {
+        client.portal_store().rm_statement(&name);
+    }
+}
+
+/// True when `name` is the unquoted `ALL` keyword of `DEALLOCATE ALL`.
+/// A quoted `"ALL"` targets a prepared statement named `ALL` instead.
+fn is_deallocate_all(name: &Ident) -> bool {
+    name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all")
+}
+
+/// Normalizes a prepared statement identifier as PostgreSQL does: unquoted
+/// names fold ASCII letters to lower case while quoted names keep exact case.
+fn deallocate_target(name: &Ident) -> PgWireResult<String> {
+    if name.quote_style.is_some() {
+        if name.value.is_empty() {
+            return Err(user_error(
+                "42601",
+                "zero-length delimited identifier at or near \"\"\"\"".to_string(),
+            ));
+        }
+        Ok(name.value.clone())
+    } else {
+        Ok(name.value.to_ascii_lowercase())
     }
 }
 
@@ -2304,5 +2405,23 @@ mod tests {
 
         settings.forget("stmt");
         assert!(settings.needs_replan("stmt"));
+    }
+
+    #[test]
+    fn forget_named_keeps_the_unnamed_statement() {
+        let settings = SettingsGeneration::default();
+        settings.record(DEFAULT_NAME);
+        settings.record_acl(DEFAULT_NAME, 1);
+        settings.record("first");
+        settings.record_acl("first", 1);
+        settings.record_acl("acl_only", 2);
+
+        let mut removed = settings.forget_named();
+        removed.sort();
+        removed.dedup();
+        assert_eq!(removed, vec!["acl_only".to_string(), "first".to_string()]);
+        assert!(settings.tracks(DEFAULT_NAME));
+        assert!(!settings.tracks("first"));
+        assert!(!settings.tracks("acl_only"));
     }
 }

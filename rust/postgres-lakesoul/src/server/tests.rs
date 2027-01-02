@@ -4071,6 +4071,146 @@ async fn discard_all_is_refused_inside_a_block_only() {
     .expect("DISCARD ALL still runs outside a block");
 }
 
+/// `DEALLOCATE`, `DEALLOCATE ALL` and `DISCARD ALL` drop named statements from
+/// pgwire's store and the connection's per-statement maps while keeping the
+/// unnamed statement intact.
+#[tokio::test]
+async fn deallocate_and_discard_clear_named_statements_and_tracking() {
+    let factory = test_factory().await;
+    let router = LakeSoulQueryRouter::new();
+    let mut client = MockClient::new();
+    attach_session(&factory, &mut client, "user_a").await;
+    let state = super::connection_session(&client).expect("session");
+    let some = |name: &str| Some(name.to_string());
+
+    for (name, sql) in [
+        (None, "select 1"),
+        (some("first"), "select 1"),
+        (some("second"), "select 2"),
+        (some("empty"), ""),
+        (some("Mixed"), "select 3"),
+    ] {
+        router
+            .on_parse(&mut client, Parse::new(name, sql.to_string(), vec![]))
+            .await
+            .expect("parse");
+    }
+    for name in [
+        pgwire::api::DEFAULT_NAME,
+        "first",
+        "second",
+        "empty",
+        "Mixed",
+    ] {
+        assert!(
+            client.portal_store().get_statement(name).is_some(),
+            "before {name}"
+        );
+        assert!(state.settings.tracks(name), "before {name}");
+        assert!(state.cancellation.has_statement(name), "before {name}");
+    }
+
+    router
+        .on_query(&mut client, Query::new("DEALLOCATE FIRST".to_string()))
+        .await
+        .expect("DEALLOCATE FIRST");
+    assert!(client.portal_store().get_statement("first").is_none());
+    assert!(!state.settings.tracks("first"));
+    assert!(!state.cancellation.has_statement("first"));
+    assert!(client.portal_store().get_statement("second").is_some());
+
+    let missing = router
+        .on_query(&mut client, Query::new("DEALLOCATE Mixed".to_string()))
+        .await
+        .expect_err("unquoted Mixed folds to lower case");
+    assert_eq!(user_error_code(&missing), "26000");
+
+    let empty_parse = router
+        .on_parse(
+            &mut client,
+            Parse::new(some("empty_ident"), "DEALLOCATE \"\"".to_string(), vec![]),
+        )
+        .await
+        .expect_err("empty quoted identifier must fail at Parse");
+    assert_eq!(user_error_code(&empty_parse), "42601");
+
+    let empty_query = router
+        .on_query(&mut client, Query::new("DEALLOCATE \"\"".to_string()))
+        .await
+        .expect_err("empty quoted identifier must fail in simple query");
+    assert_eq!(user_error_code(&empty_query), "42601");
+
+    let unnamed = router
+        .on_query(
+            &mut client,
+            Query::new(format!("DEALLOCATE \"{}\"", pgwire::api::DEFAULT_NAME)),
+        )
+        .await
+        .expect_err("internal default name must not address unnamed statement");
+    assert_eq!(user_error_code(&unnamed), "26000");
+    assert!(
+        client
+            .portal_store()
+            .get_statement(pgwire::api::DEFAULT_NAME)
+            .is_some()
+    );
+    assert!(state.settings.tracks(pgwire::api::DEFAULT_NAME));
+    assert!(state.cancellation.has_statement(pgwire::api::DEFAULT_NAME));
+
+    router
+        .on_query(&mut client, Query::new("DEALLOCATE \"Mixed\"".to_string()))
+        .await
+        .expect("quoted Mixed matches exact case");
+    assert!(client.portal_store().get_statement("Mixed").is_none());
+
+    router
+        .on_query(&mut client, Query::new("DEALLOCATE ALL".to_string()))
+        .await
+        .expect("DEALLOCATE ALL");
+    for name in ["first", "second", "empty", "Mixed"] {
+        assert!(
+            client.portal_store().get_statement(name).is_none(),
+            "{name}"
+        );
+        assert!(!state.settings.tracks(name), "{name}");
+        assert!(!state.cancellation.has_statement(name), "{name}");
+    }
+    assert!(
+        client
+            .portal_store()
+            .get_statement(pgwire::api::DEFAULT_NAME)
+            .is_some()
+    );
+    assert!(state.settings.tracks(pgwire::api::DEFAULT_NAME));
+    assert!(state.cancellation.has_statement(pgwire::api::DEFAULT_NAME));
+
+    router
+        .on_parse(
+            &mut client,
+            Parse::new(some("after_discard"), "select 4".to_string(), vec![]),
+        )
+        .await
+        .expect("parse before discard");
+    router
+        .on_query(&mut client, Query::new("DISCARD ALL".to_string()))
+        .await
+        .expect("DISCARD ALL");
+    assert!(
+        client
+            .portal_store()
+            .get_statement("after_discard")
+            .is_none()
+    );
+    assert!(!state.settings.tracks("after_discard"));
+    assert!(!state.cancellation.has_statement("after_discard"));
+    assert!(
+        client
+            .portal_store()
+            .get_statement(pgwire::api::DEFAULT_NAME)
+            .is_some()
+    );
+}
+
 /// `COMMIT` in a failed block publishes nothing: it is answered with the
 /// `ROLLBACK` tag and ends the transaction.
 #[tokio::test]

@@ -49,9 +49,9 @@ use async_trait::async_trait;
 use datafusion_postgres::pgwire;
 use futures::Stream;
 use parking_lot::Mutex;
-use pgwire::api::ClientInfo;
 use pgwire::api::cancel::CancelHandler;
 use pgwire::api::results::{QueryResponse, Response, SendableRowStream};
+use pgwire::api::{ClientInfo, DEFAULT_NAME};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::Message as _;
 use pgwire::messages::cancel::CancelRequest;
@@ -795,6 +795,23 @@ impl QueryCancellation {
     /// should report under its identity again.
     pub fn forget_statement(&self, statement: &str) {
         self.statements.lock().remove(statement);
+    }
+
+    /// Forgets every named prepared statement, returning the removed names.
+    ///
+    /// The unnamed statement (`DEFAULT_NAME`) stays, matching PostgreSQL's
+    /// `DEALLOCATE ALL`.
+    pub fn forget_named_statements(&self) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.statements.lock().retain(|name, _| {
+            if name == DEFAULT_NAME {
+                true
+            } else {
+                removed.push(name.clone());
+                false
+            }
+        });
+        removed
     }
 
     /// Forgets every portal: SQL `CLOSE ALL` closes cursors and named portals

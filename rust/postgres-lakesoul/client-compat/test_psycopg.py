@@ -426,6 +426,54 @@ def test_pipeline_sync_ends_a_transaction(connector, table_factory):
         assert peer.execute(select).fetchall() == [(1,)]
 
 
+def test_psycopg3_rollback_after_prepared_write_and_failed_batch(
+    connector, table_factory
+):
+    """psycopg 3 runs `DEALLOCATE ALL` on rollback after preparing statements;
+    rollback must clear prepared state cleanly without raising `0A000`."""
+    from psycopg.errors import UniqueViolation
+
+    table = table_factory("id int primary key", "client_rollback_dealloc")
+    insert = f"INSERT INTO {table} VALUES (%s)"
+    select = f"SELECT id FROM {table} ORDER BY id"
+
+    with (
+        closing(connector("psycopg3", autocommit=True)) as reader,
+        closing(connector("psycopg3", autocommit=False)) as writer,
+    ):
+        # Single prepared write followed by rollback.
+        writer.execute(insert, (7,), prepare=True)
+        writer.rollback()
+        assert reader.execute(select).fetchall() == []
+        assert writer.execute("SELECT 1").fetchone() == (1,)
+        writer.rollback()
+
+        # Re-preparing the same statement on the same connection works and commits.
+        writer.execute(insert, (7,), prepare=True)
+        writer.commit()
+        assert reader.execute(select).fetchall() == [(7,)]
+
+        # Failed executemany batch in a transaction followed by rollback.
+        with pytest.raises(UniqueViolation):
+            with writer.cursor() as cursor:
+                cursor.executemany(insert, [(8,), (7,), (9,)])
+        writer.rollback()
+        assert reader.execute(select).fetchall() == [(7,)]
+        assert writer.execute("SELECT 1").fetchone() == (1,)
+        writer.rollback()
+
+        # Pipeline-mode rollback issues DEALLOCATE ALL through extended query.
+        with writer.pipeline():
+            writer.execute(insert, (10,), prepare=True)
+            writer.rollback()
+        assert reader.execute(select).fetchall() == [(7,)]
+
+        # Re-prepare and commit once more to verify clean connection reuse.
+        writer.execute(insert, (8,), prepare=True)
+        writer.commit()
+        assert reader.execute(select).fetchall() == [(7,), (8,)]
+
+
 def test_catalog_introspection(driver, connector, table_factory):
     table = table_factory("id bigint primary key, name text", "client_catalog")
     with closing(connector(driver)) as connection:

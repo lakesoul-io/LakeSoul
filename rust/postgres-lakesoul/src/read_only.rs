@@ -493,10 +493,10 @@ struct ReadOnlyStatementGuard;
 
 impl ReadOnlyStatementGuard {
     /// Statements the server accepts: queries, `DESCRIBE <table>`,
-    /// session-local `SET`/`SHOW`, `RESET`/`DISCARD ALL` and transaction
-    /// control. Cursors are claimed by [`crate::cursor::CancellableCursorHook`];
-    /// `EXPLAIN` is allowed only for a query, so `EXPLAIN INSERT` is rejected
-    /// like the statement it wraps.
+    /// session-local `SET`/`SHOW`, `RESET`/`DISCARD ALL`/`DEALLOCATE` and
+    /// transaction control. Cursors are claimed by
+    /// [`crate::cursor::CancellableCursorHook`]; `EXPLAIN` is allowed only for
+    /// a query, so `EXPLAIN INSERT` is rejected like the statement it wraps.
     fn allow(statement: &Statement) -> bool {
         match statement {
             Statement::Query(query) => !query_selects_into(query),
@@ -521,6 +521,7 @@ impl ReadOnlyStatementGuard {
             | Statement::Commit { .. }
             | Statement::Rollback { .. }
             | Statement::Close { .. }
+            | Statement::Deallocate { .. }
             // Session settings can be restored; `SessionSettingsHook` applies
             // them (and refuses the untracked parameter / `DISCARD` variants
             // with their own SQLSTATE).
@@ -733,6 +734,7 @@ mod tests {
         "REVOKE SELECT ON t FROM u",
         "PREPARE p AS SELECT 1",
         "EXPLAIN INSERT INTO t VALUES (1)",
+        "EXPLAIN DEALLOCATE ALL",
         "BEGIN ISOLATION LEVEL REPEATABLE READ",
         "START TRANSACTION ISOLATION LEVEL SERIALIZABLE",
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
@@ -757,6 +759,9 @@ mod tests {
         "RESET timezone",
         "RESET statement_timeout",
         "DISCARD ALL",
+        "DEALLOCATE ALL",
+        "DEALLOCATE PREPARE ALL",
+        "DEALLOCATE s",
         "SHOW server_version",
         "BEGIN",
         "BEGIN TRANSACTION READ ONLY",
