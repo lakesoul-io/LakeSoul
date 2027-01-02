@@ -28,6 +28,7 @@ use crate::Result;
 pub enum ServerBackend {
     Adbc,
     ExternalFile,
+    Iceberg,
 }
 
 impl ServerBackend {
@@ -35,6 +36,7 @@ impl ServerBackend {
         match value.trim().to_ascii_lowercase().as_str() {
             "adbc" => Some(Self::Adbc),
             "external_file" => Some(Self::ExternalFile),
+            "iceberg" => Some(Self::Iceberg),
             _ => None,
         }
     }
@@ -43,6 +45,7 @@ impl ServerBackend {
         match self {
             Self::Adbc => "adbc",
             Self::ExternalFile => "external_file",
+            Self::Iceberg => "iceberg",
         }
     }
 }
@@ -136,7 +139,7 @@ impl FederationMetadata {
             let backend = ServerBackend::parse(&backend_name).ok_or_else(|| {
                 report!(
                     "federation server {name} has unknown backend {backend_name:?}; \
-                     supported backends: adbc, external_file"
+                     supported backends: adbc, external_file, iceberg"
                 )
             })?;
             let driver: String = row.get(2);

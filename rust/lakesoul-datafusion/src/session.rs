@@ -34,6 +34,9 @@ use datafusion_distributed::{
     ScaleUpLeafNodeEvent, ScaleUpLeafNodeEventResponse, SessionStateBuilderExt,
     WorkerResolver,
 };
+use datafusion_distributed_iceberg::{
+    LazyIcebergDataSource, iceberg_desired_task_count, iceberg_scale_up,
+};
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
 use lakesoul_io::object_store::{register_hdfs_object_store, register_s3_object_store};
 use lakesoul_io::object_store_metrics::MonitoredObjectStore;
@@ -950,8 +953,18 @@ impl LakeSoulSessionFactory {
                 .with_distributed_desired_task_count_handler(
                     input_distribution_single_task,
                 )
-                .with_distributed_scale_up_leaf_node_handler(
-                    lazy_scan_scale_up_leaf_node,
+                .with_distributed_scale_up_leaf_node_handler(lazy_scan_scale_up_leaf_node)
+                // Read-only Iceberg FDW scans: let the distributed planner
+                // scale and feed Iceberg file tasks exactly like the other
+                // distributed scan leaves.
+                .with_distributed_desired_task_count_handler(iceberg_desired_task_count)
+                .with_distributed_scale_up_leaf_node_handler(iceberg_scale_up)
+                .with_distributed_work_unit_feed(
+                    |plan: &datafusion::datasource::source::DataSourceExec| {
+                        plan.data_source()
+                            .downcast_ref::<LazyIcebergDataSource>()
+                            .map(LazyIcebergDataSource::feed)
+                    },
                 );
             if dist.locality.is_some() {
                 // Custom routing runs before every builtin; it defers

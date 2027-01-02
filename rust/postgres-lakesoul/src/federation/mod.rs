@@ -17,6 +17,7 @@ use datafusion::common::TableReference;
 use lakesoul_datafusion::federation::external_file::{
     ExternalFileStoreConfig, ExternalFileTableProvider,
 };
+use lakesoul_datafusion::federation::iceberg::iceberg_table_provider;
 use lakesoul_datafusion::federation::{
     FederationPool, clear_pools, open_pool, register_pool, table_provider,
 };
@@ -177,7 +178,7 @@ impl FederationRuntime {
     /// `PUBLIC` mapping applies when the creator has none.  This is
     /// definer-rights access; callers must already have refused RBAC
     /// enforcement (the IVM entry does).
-    pub fn provider_for_refresh(
+    pub async fn provider_for_refresh(
         &self,
         database: &str,
         name: &str,
@@ -186,6 +187,7 @@ impl FederationRuntime {
             return Ok(None);
         };
         self.provider(database, &table.creator, name, Some(&table.domain), None)
+            .await
     }
 
     /// Foreign table names visible to one connection. `acl == None` keeps the
@@ -262,7 +264,7 @@ impl FederationRuntime {
         self.state.read().data.servers.get(name).cloned()
     }
 
-    pub fn provider(
+    pub async fn provider(
         &self,
         database: &str,
         user: &str,
@@ -297,6 +299,23 @@ impl FederationRuntime {
                 };
             (table, server, mapping, mapping_user)
         };
+        if server.backend == ServerBackend::Iceberg {
+            let provider = iceberg_table_provider(
+                &server.options,
+                &table.options,
+                Arc::clone(&table.schema),
+                &table.local_name,
+            )
+            .await
+            .map_err(|error| {
+                rootcause::report!(
+                    "configure iceberg foreign table {}.{}: {error}",
+                    table.local_schema,
+                    table.local_name
+                )
+            })?;
+            return Ok(Some(provider));
+        }
         if server.backend == ServerBackend::ExternalFile {
             let store_config = ExternalFileStoreConfig::from_options(&server.options)
                 .map_err(|error| {

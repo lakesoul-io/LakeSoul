@@ -418,4 +418,4 @@ connections still work while new ones cannot authenticate.
 - [Workspace and RBAC](../../operations/workspace-and-rbac.md)
 - [Operations](operations.md)
 - [Detached queries](detached-queries.md)
-- [Federation](federation.md)
+- [Federation](federation/index.md)
