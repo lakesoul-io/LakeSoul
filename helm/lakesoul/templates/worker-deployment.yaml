@@ -3,6 +3,8 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 
 SPDX-License-Identifier: Apache-2.0
 */}}
+{{- $workerProfile := fromYaml (include "lakesoul-pg.workerProfile" .) -}}
+{{- $workerAdmission := default dict $workerProfile.admission -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -44,11 +46,27 @@ spec:
           command: ["/app/lakesoul", "worker"]
           args:
             - --worker-threads
-            - {{ .Values.worker.threads | quote }}
+            - {{ $workerProfile.threads | quote }}
             - --memory-limit
-            - {{ .Values.worker.execution.memoryLimit | quote }}
+            - {{ $workerProfile.execution.memoryLimit | quote }}
             - --vortex-decode-budget
-            - {{ .Values.worker.execution.vortexDecodeBudget | quote }}
+            - {{ $workerProfile.execution.vortexDecodeBudget | quote }}
+            {{- if hasKey $workerAdmission "softMaxActiveTasks" }}
+            - --soft-max-active-tasks
+            - {{ $workerAdmission.softMaxActiveTasks | quote }}
+            {{- end }}
+            {{- if hasKey $workerAdmission "hardMaxActiveTasks" }}
+            - --hard-max-active-tasks
+            - {{ $workerAdmission.hardMaxActiveTasks | quote }}
+            {{- end }}
+            {{- if hasKey $workerAdmission "queueSize" }}
+            - --admission-queue-size
+            - {{ $workerAdmission.queueSize | quote }}
+            {{- end }}
+            {{- if hasKey $workerAdmission "waitTimeoutSecs" }}
+            - --admission-wait-timeout-secs
+            - {{ $workerAdmission.waitTimeoutSecs | quote }}
+            {{- end }}
             {{- range .Values.worker.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -66,7 +84,7 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           resources:
-            {{- toYaml .Values.worker.resources | nindent 12 }}
+            {{- toYaml $workerProfile.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

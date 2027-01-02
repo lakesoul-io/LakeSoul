@@ -79,7 +79,10 @@ os.environ.setdefault("AWS_REGION", "us-east-1")
 ROUNDS = int(os.environ.get("E2E_ROUNDS", "12"))
 BATCH_ROWS = 100
 MIRROR_LAG_INITIAL_ROUNDS = 8
-WORKER_PORT = int(os.environ.get("E2E_WORKER_PORT", "50151"))
+# Worker ports must stay below Linux's default ephemeral range
+# (32768-60999): outbound connections pick local ports from that range, so a
+# fixed port inside it can fail to bind with EADDRINUSE on a busy runner.
+WORKER_PORT = int(os.environ.get("E2E_WORKER_PORT", "25151"))
 WORKER_METRICS_PORT = int(os.environ.get("E2E_WORKER_METRICS_PORT", "19191"))
 TIMEOUT = int(os.environ.get("E2E_TIMEOUT_SECONDS", "180"))
 
@@ -191,15 +194,30 @@ def psql(sql: str) -> str:
     return result.stdout.strip()
 
 
-def wait_port(host: str, port: int, timeout: float = 30.0) -> None:
+def wait_port(
+    host: str,
+    port: int,
+    timeout: float = 30.0,
+    process: subprocess.Popen | None = None,
+    log_name: str = "worker",
+) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if process is not None and process.poll() is not None:
+            tail = "\n".join(read_log(log_name).splitlines()[-80:])
+            raise RuntimeError(
+                f"process exited rc={process.returncode} before port "
+                f"{host}:{port} opened\n--- {log_name}.log (last 80 lines) ---\n{tail}"
+            )
         try:
             with socket.create_connection((host, port), timeout=1):
                 return
         except OSError:
             time.sleep(0.2)
-    raise RuntimeError(f"port {host}:{port} did not open")
+    tail = "\n".join(read_log(log_name).splitlines()[-80:])
+    raise RuntimeError(
+        f"port {host}:{port} did not open\n--- {log_name}.log (last 80 lines) ---\n{tail}"
+    )
 
 
 def start_process(command: list[str], name: str) -> tuple[subprocess.Popen, object]:
@@ -1231,7 +1249,7 @@ def run() -> None:
             ],
             "worker",
         )
-        wait_port("127.0.0.1", WORKER_PORT)
+        wait_port("127.0.0.1", WORKER_PORT, process=worker, log_name="worker")
 
         maintenance, maintenance_log = start_process(
             [

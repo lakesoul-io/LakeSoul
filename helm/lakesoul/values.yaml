@@ -10,10 +10,10 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  # Use the image built by `nix build .#image`. The chart never changes the
-  # tag for you; use an immutable digest or a release tag in production.
-  repository: lakesoul-k8s
-  tag: dev
+  # Published by .github/workflows/lakesoul-image.yml. The chart never changes
+  # the tag for you; use an immutable digest or a release tag in production.
+  repository: ghcr.io/lakesoul-io/lakesoul
+  tag: latest
   pullPolicy: IfNotPresent
   pullSecrets: []
 
@@ -55,6 +55,15 @@ worker:
   replicas: 2
   service:
     port: 50051
+  # Optional size preset: 4c8g, 8c16g, or 16c32g. When set, the profile below
+  # supplies resources, threads, execution budgets, and admission limits as one
+  # unit; leave empty to use the explicit worker.* fields (including the
+  # admission defaults) below.
+  profile: ""
+  # Optional partial overrides applied after profile selection (or after the
+  # explicit worker.* fields when profile is empty). Only keys present are
+  # deep-merged; the effective soft/hard pair is validated after merging.
+  overrides: {}
   resources:
     requests:
       cpu: 500m
@@ -66,6 +75,12 @@ worker:
   execution:
     memoryLimit: 4Gi
     vortexDecodeBudget: 1Gi
+  admission: {}
+  # Global queue policy: set admission.queueSize / admission.waitTimeoutSecs
+  # here to override the defaults. When a profile is selected, unset fields
+  # default to queueSize=128 and waitTimeoutSecs=60. When no profile is
+  # selected, unset fields are not passed on the CLI, preserving the worker
+  # defaults (queueSize=256, waitTimeoutSecs=60) and existing extraEnv/extraArgs.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -75,6 +90,63 @@ worker:
   scratch:
     storageClass: ""
     size: 40Gi
+
+# Size-based worker presets. The presets keep requests and limits equal
+# (Guaranteed Pods), and derive the admission thresholds from CPU count:
+#   worker_threads       = CPU
+#   memory_limit         = Memory * 50%
+#   vortex_decode_budget = Memory * 12.5%
+#   soft                 = CPU * 4
+#   hard                 = CPU * 8
+# admission_queue_size and admission_wait_timeout_secs are shared across sizes.
+# The 4c8g preset was locally exercised with TPC-H SF10 mixed/MER/write
+# workloads; 8c16g and 16c32g follow the same scaling formula.
+workerProfiles:
+  "4c8g":
+    resources:
+      requests:
+        cpu: "4"
+        memory: 8Gi
+      limits:
+        cpu: "4"
+        memory: 8Gi
+    threads: 4
+    execution:
+      memoryLimit: 4Gi
+      vortexDecodeBudget: 1Gi
+    admission:
+      softMaxActiveTasks: 16
+      hardMaxActiveTasks: 32
+  "8c16g":
+    resources:
+      requests:
+        cpu: "8"
+        memory: 16Gi
+      limits:
+        cpu: "8"
+        memory: 16Gi
+    threads: 8
+    execution:
+      memoryLimit: 8Gi
+      vortexDecodeBudget: 2Gi
+    admission:
+      softMaxActiveTasks: 32
+      hardMaxActiveTasks: 64
+  "16c32g":
+    resources:
+      requests:
+        cpu: "16"
+        memory: 32Gi
+      limits:
+        cpu: "16"
+        memory: 32Gi
+    threads: 16
+    execution:
+      memoryLimit: 16Gi
+      vortexDecodeBudget: 4Gi
+    admission:
+      softMaxActiveTasks: 64
+      hardMaxActiveTasks: 128
 
 # Metadata PostgreSQL. In production use metadata.existingSecret with the keys
 # pg-url, pg-username and pg-password. The in-cluster StatefulSet below is for

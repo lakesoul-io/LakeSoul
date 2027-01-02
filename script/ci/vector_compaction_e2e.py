@@ -80,10 +80,12 @@ VECTOR_REPORT_RE = re.compile(
 )
 
 # Dedicated worker/metrics ports so the vector scenarios can run alongside the
-# text e2e (50161-50163) without colliding.
-NONCDC_COMPACT_1_PORTS = (50164, 19194)
-NONCDC_COMPACT_2_PORTS = (50166, 19196)
-CDC_COMPACT_PORTS = (50165, 19195)
+# text e2e (25161-25163) without colliding. Worker ports stay below Linux's
+# default ephemeral range (32768-60999) so outbound connections cannot grab
+# them and make the worker fail to bind with EADDRINUSE.
+NONCDC_COMPACT_1_PORTS = (25164, 19194)
+NONCDC_COMPACT_2_PORTS = (25166, 19196)
+CDC_COMPACT_PORTS = (25165, 19195)
 
 
 def log(msg: str) -> None:

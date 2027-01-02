@@ -150,6 +150,10 @@ integers. For a hard limit only, explicitly set the soft limit to zero or its
 default of 32 will still apply. Setting both limits to zero disables task
 count limits and leaves worker memory monitoring enabled.
 
+#### Helm worker profiles
+
+See [Deploy with Helm](helm.md) for installation, worker sizing and admission settings.
+
 #### How tasks are counted
 
 Each worker counts independently. One query can run several stages with

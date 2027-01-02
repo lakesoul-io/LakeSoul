@@ -1,0 +1,260 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "coordinator": {
+      "type": "object",
+      "properties": {
+        "replicas": {
+          "type": "integer",
+          "enum": [1],
+          "description": "Phase one has no coordinator leader election."
+        }
+      }
+    },
+    "worker": {
+      "type": "object",
+      "properties": {
+        "replicas": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "profile": {
+          "type": "string",
+          "enum": ["", "4c8g", "8c16g", "16c32g"],
+          "description": "Select a complete worker size preset from workerProfiles; empty uses explicit worker.* fields."
+        },
+        "threads": { "type": "integer", "minimum": 2 },
+        "resources": { "type": "object" },
+        "execution": {
+          "type": "object",
+          "required": ["memoryLimit", "vortexDecodeBudget"],
+          "properties": {
+            "memoryLimit": { "type": "string" },
+            "vortexDecodeBudget": { "type": "string" }
+          }
+        },
+        "admission": { "$ref": "#/definitions/globalAdmission" },
+        "overrides": { "$ref": "#/definitions/workerOverrides" }
+      }
+    },
+    "workerProfiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Size-based worker presets selected as one unit by worker.profile.",
+      "properties": {
+        "4c8g": { "$ref": "#/definitions/workerProfile" },
+        "8c16g": { "$ref": "#/definitions/workerProfile" },
+        "16c32g": { "$ref": "#/definitions/workerProfile" }
+      }
+    },
+    "subscriptions": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["runner", "coordinator"]
+        },
+        "runner": {
+          "type": "object",
+          "properties": {
+            "replicas": {
+              "type": "integer",
+              "enum": [1],
+              "description": "The subscription lease is not yet an HA protocol."
+            }
+          }
+        }
+      }
+    },
+    "warehouse": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["s3", "pvc"]
+        }
+      }
+    },
+    "indexMaintenance": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["runner", "coordinator", "off"]
+        },
+        "runner": {
+          "type": "object",
+          "properties": {
+            "replicas": {
+              "type": "integer",
+              "enum": [1],
+              "description": "The maintenance lease makes one runner the active builder."
+            }
+          }
+        }
+      }
+    },
+    "backgroundMaintenance": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable in exactly one release that shares the metadata database; the coordinator has no cross-cluster lease."
+        },
+        "replicas": {
+          "type": "integer",
+          "enum": [1],
+          "description": "The compaction coordinator is a single runner."
+        },
+        "compactionPeriodSeconds": { "type": "integer", "minimum": 1 },
+        "cleanPeriodSeconds": { "type": "integer", "minimum": 1 },
+        "executionTimeoutSeconds": { "type": "integer", "minimum": 1 },
+        "historyRetentionSeconds": { "type": "integer", "minimum": 1 },
+        "discardRetentionSeconds": { "type": "integer", "minimum": 1 },
+        "includeMirrorNamespace": { "type": "boolean" },
+        "mirrorNamespace": { "type": "string" },
+        "l0FileNumLimit": { "type": "integer", "minimum": 1 },
+        "threads": { "type": "integer", "minimum": 2 },
+        "cache": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClassName": { "type": "string" },
+            "size": { "type": "string" },
+            "accessModes": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "path": { "type": "string" }
+          }
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "jwt": { "type": "boolean" },
+        "rbac": { "type": "boolean" }
+      },
+      "if": {
+        "properties": {
+          "rbac": { "const": true }
+        }
+      },
+      "then": {
+        "properties": {
+          "jwt": { "const": true }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "admission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["softMaxActiveTasks", "hardMaxActiveTasks"],
+      "properties": {
+        "softMaxActiveTasks": { "type": "integer", "minimum": 0 },
+        "hardMaxActiveTasks": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "globalAdmission": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "queueSize": { "type": "integer", "minimum": 0 },
+        "waitTimeoutSecs": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "workerProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resources", "threads", "execution", "admission"],
+      "properties": {
+        "resources": {
+          "type": "object",
+          "required": ["requests", "limits"],
+          "properties": {
+            "requests": {
+              "type": "object",
+              "required": ["cpu", "memory"],
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "required": ["cpu", "memory"],
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            }
+          }
+        },
+        "threads": { "type": "integer", "minimum": 2 },
+        "execution": {
+          "type": "object",
+          "required": ["memoryLimit", "vortexDecodeBudget"],
+          "properties": {
+            "memoryLimit": { "type": "string" },
+            "vortexDecodeBudget": { "type": "string" }
+          }
+        },
+        "admission": { "$ref": "#/definitions/admission" }
+      }
+    },
+    "admissionOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "softMaxActiveTasks": { "type": "integer", "minimum": 0 },
+        "hardMaxActiveTasks": { "type": "integer", "minimum": 0 },
+        "queueSize": { "type": "integer", "minimum": 0 },
+        "waitTimeoutSecs": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "workerOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Partial overrides deep-merged after profile selection (or explicit worker.* fields).",
+      "properties": {
+        "threads": { "type": "integer", "minimum": 2 },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            }
+          }
+        },
+        "execution": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "memoryLimit": { "type": "string" },
+            "vortexDecodeBudget": { "type": "string" }
+          }
+        },
+        "admission": { "$ref": "#/definitions/admissionOverrides" }
+      }
+    }
+  }
+}

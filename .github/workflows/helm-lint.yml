@@ -8,14 +8,14 @@ on:
   push:
     paths:
       - ".github/workflows/helm-lint.yml"
-      - "rust/postgres-lakesoul/helm/**"
+      - "helm/**"
     branches:
       - main
       - "release/**"
   pull_request:
     paths:
       - ".github/workflows/helm-lint.yml"
-      - "rust/postgres-lakesoul/helm/**"
+      - "helm/**"
     branches:
       - main
       - "release/**"
@@ -41,7 +41,7 @@ jobs:
           version: v3.16.4
       - name: Lint
         run: |
-          helm lint rust/postgres-lakesoul/helm/lakesoul-pg \
+          helm lint helm/lakesoul \
             --set metadata.url='jdbc:postgresql://metadata:5432/lakesoul?stringtype=unspecified' \
             --set metadata.username=lakesoul \
             --set metadata.password=secret \
@@ -49,11 +49,11 @@ jobs:
             --set warehouse.s3.bucket=bucket \
             --set warehouse.s3.accessKeyId=key \
             --set warehouse.s3.secretAccessKey=secret
-          helm lint rust/postgres-lakesoul/helm/lakesoul-pg \
-            -f rust/postgres-lakesoul/helm/lakesoul-pg/values-dev.yaml
+          helm lint helm/lakesoul \
+            -f helm/lakesoul/values-dev.yaml
       - name: Render production values
         run: |
-          helm template lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+          helm template lakesoul helm/lakesoul \
             --namespace lakesoul --kube-version 1.29.0 \
             --set metadata.url='jdbc:postgresql://metadata:5432/lakesoul?stringtype=unspecified' \
             --set metadata.username=lakesoul \
@@ -65,7 +65,7 @@ jobs:
             > /tmp/lakesoul-production.yaml
       - name: Render development values
         run: |
-          helm template lakesoul rust/postgres-lakesoul/helm/lakesoul-pg \
+          helm template lakesoul helm/lakesoul \
             --namespace lakesoul --kube-version 1.29.0 \
-            -f rust/postgres-lakesoul/helm/lakesoul-pg/values-dev.yaml \
+            -f helm/lakesoul/values-dev.yaml \
             > /tmp/lakesoul-dev.yaml

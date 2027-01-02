@@ -365,7 +365,7 @@ def start_worker_and_maintenance(
     worker_port: int | None = None, metrics_port: int | None = None
 ):
     if worker_port is None:
-        worker_port = int(os.environ.get("E2E_WORKER_PORT", "50163"))
+        worker_port = int(os.environ.get("E2E_WORKER_PORT", "25163"))
     if metrics_port is None:
         metrics_port = int(os.environ.get("E2E_WORKER_METRICS_PORT", "19193"))
     worker_cmd = [
@@ -391,7 +391,12 @@ def start_worker_and_maintenance(
         rc.SECRET_KEY,
     ]
     worker, h1 = rc.start_process(worker_cmd, "worker")
-    rc.wait_port("127.0.0.1", worker_port)
+    try:
+        rc.wait_port("127.0.0.1", worker_port, process=worker, log_name="worker")
+    except BaseException:
+        rc.stop_process(worker)
+        h1.close()
+        raise
     maint_cmd = [
         rc.MAINTENANCE_BIN,
         "background_maintenance",
@@ -567,7 +572,7 @@ def scenario_non_cdc(catalog: LakeSoulCatalog, mirrors: dict):
     )
 
     seed_mirror(catalog, table)
-    worker, h1, maintenance, h2 = start_worker_and_maintenance(50161, 19191)
+    worker, h1, maintenance, h2 = start_worker_and_maintenance(25161, 19191)
     try:
         wait_compaction(table_id, 1, worker, maintenance)
         deadline = time.time() + 60
@@ -865,7 +870,7 @@ def scenario_cdc(catalog: LakeSoulCatalog, mirrors: dict):
     )
 
     seed_mirror(catalog, table)
-    worker, h1, maintenance, h2 = start_worker_and_maintenance(50162, 19192)
+    worker, h1, maintenance, h2 = start_worker_and_maintenance(25162, 19192)
     try:
         wait_compaction(table_id, 1, worker, maintenance)
         deadline = time.time() + 60

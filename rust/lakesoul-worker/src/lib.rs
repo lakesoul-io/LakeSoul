@@ -20,16 +20,95 @@ use clap::{CommandFactory, FromArgMatches, Parser};
 use lakesoul_common::misc::JiffTime;
 use lakesoul_datafusion::cli::{CoreArgs, IvmArgs};
 use lakesoul_datafusion::distributed::{
-    DISTRIBUTED_PROTOCOL_VERSION, LakeSoulWorkerOptions, MemoryMonitorConfig,
-    MemoryStatusMonitor, WorkerAdmissionConfig, set_ivm_worker_options,
-    spawn_lakesoul_worker,
+    AdmissionStats, DISTRIBUTED_PROTOCOL_VERSION, LakeSoulWorkerOptions,
+    MemoryMonitorConfig, MemoryStatusMonitor, Worker, WorkerAdmissionConfig,
+    lakesoul_worker, serve_lakesoul_worker, set_ivm_worker_options,
 };
 use lakesoul_datafusion::session::{ExecutionMemoryArgs, parse_memory_limit};
 use lakesoul_observability::{
     LogFormat, MemorySamplingArgs, PrometheusMetricsConfig, TracingConfig, allocator,
     init_tracing, install_prometheus_metrics, spawn_reload_on_sighup,
 };
+use metrics::{Counter, Gauge, counter, describe_counter, describe_gauge, gauge};
+use tokio::sync::watch;
 use tracing::info;
+
+const ADMISSION_ACTIVE_TASKS: &str = "lakesoul_worker_admission_active_tasks";
+const ADMISSION_QUEUED_TASKS: &str = "lakesoul_worker_admission_queued_tasks";
+const ADMISSION_PEAK_ACTIVE_TASKS: &str = "lakesoul_worker_admission_peak_active_tasks";
+const ADMISSION_REJECTED_TOTAL: &str = "lakesoul_worker_admission_rejected_total";
+const ADMISSION_METRICS_INTERVAL: Duration = Duration::from_millis(500);
+
+struct AdmissionMetrics {
+    active_tasks: Gauge,
+    queued_tasks: Gauge,
+    peak_active_tasks: Gauge,
+    rejected_total: Counter,
+}
+
+impl AdmissionMetrics {
+    fn new() -> Self {
+        describe_gauge!(
+            ADMISSION_ACTIVE_TASKS,
+            "Active task slots currently admitted by the worker"
+        );
+        describe_gauge!(
+            ADMISSION_QUEUED_TASKS,
+            "Task keys currently waiting in the worker admission queue"
+        );
+        describe_gauge!(
+            ADMISSION_PEAK_ACTIVE_TASKS,
+            "Highest number of simultaneously active task slots observed since worker start"
+        );
+        describe_counter!(
+            ADMISSION_REJECTED_TOTAL,
+            "Task admission requests rejected because the queue was full, the wait timed out, or the hard limit was reached"
+        );
+        let active_tasks = gauge!(ADMISSION_ACTIVE_TASKS);
+        active_tasks.set(0.0);
+        let queued_tasks = gauge!(ADMISSION_QUEUED_TASKS);
+        queued_tasks.set(0.0);
+        let peak_active_tasks = gauge!(ADMISSION_PEAK_ACTIVE_TASKS);
+        peak_active_tasks.set(0.0);
+        let rejected_total = counter!(ADMISSION_REJECTED_TOTAL);
+        rejected_total.absolute(0);
+        Self {
+            active_tasks,
+            queued_tasks,
+            peak_active_tasks,
+            rejected_total,
+        }
+    }
+
+    fn update(&self, stats: AdmissionStats) {
+        self.active_tasks.set(stats.active_tasks as f64);
+        self.queued_tasks.set(stats.queued_tasks as f64);
+        self.peak_active_tasks.set(stats.peak_active_tasks as f64);
+        self.rejected_total.absolute(stats.rejected_total);
+    }
+}
+
+fn spawn_admission_metrics(
+    worker: Worker,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let metrics = AdmissionMetrics::new();
+    if let Some(stats) = worker.admission_stats() {
+        metrics.update(stats);
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(ADMISSION_METRICS_INTERVAL) => {
+                    if let Some(stats) = worker.admission_stats() {
+                        metrics.update(stats);
+                    }
+                }
+            }
+        }
+    })
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -297,6 +376,13 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
                 "IVM refresh options"
             );
             set_ivm_worker_options(ivm_options);
+            info!(
+                soft_max_active_tasks = admission.soft_max_active_tasks,
+                hard_max_active_tasks = admission.hard_max_active_tasks,
+                admission_queue_size = admission.queue_size,
+                admission_wait_timeout_secs = admission.admission_wait_timeout.as_secs(),
+                "worker admission configured"
+            );
             let options = LakeSoulWorkerOptions {
                 core_args: core,
                 memory_pool,
@@ -306,7 +392,13 @@ fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> 
             };
             let addr: SocketAddr = format!("{bind}:{port}").parse()?;
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            spawn_lakesoul_worker(&options, listener).await?;
+            let worker = lakesoul_worker(&options)?;
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let metrics_task = spawn_admission_metrics(worker.clone(), shutdown_rx);
+            let result = serve_lakesoul_worker(worker, listener).await;
+            let _ = shutdown_tx.send(true);
+            let _ = metrics_task.await;
+            result?;
             Ok(())
         })
 }
@@ -454,5 +546,58 @@ mod tests {
                 "{arg}"
             );
         }
+    }
+
+    #[test]
+    fn admission_metrics_export_active_queued_rejected_and_peak() {
+        let recorder =
+            metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let metrics = AdmissionMetrics::new();
+            metrics.update(AdmissionStats {
+                active_tasks: 5,
+                queued_tasks: 3,
+                peak_active_tasks: 8,
+                rejected_total: 2,
+            });
+            let rendered = handle.render();
+            assert!(
+                rendered.contains("lakesoul_worker_admission_active_tasks 5"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("lakesoul_worker_admission_queued_tasks 3"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("lakesoul_worker_admission_peak_active_tasks 8"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("lakesoul_worker_admission_rejected_total 2"),
+                "{rendered}"
+            );
+
+            metrics.update(AdmissionStats {
+                active_tasks: 1,
+                queued_tasks: 0,
+                peak_active_tasks: 8,
+                rejected_total: 5,
+            });
+            let rendered = handle.render();
+            assert!(
+                rendered.contains("lakesoul_worker_admission_active_tasks 1"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("lakesoul_worker_admission_queued_tasks 0"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("lakesoul_worker_admission_rejected_total 5"),
+                "{rendered}"
+            );
+        });
     }
 }

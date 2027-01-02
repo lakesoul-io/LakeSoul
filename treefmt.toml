@@ -73,7 +73,7 @@ includes = ["*.yml", "*.yaml"]
 excludes = [
   "rust/postgres-lakesoul/benchmark/k8s/jobs/console-job.yaml",
   # Helm templates contain Go actions and are not plain YAML.
-  "rust/postgres-lakesoul/helm/**",
+  "helm/**",
 ]
 
 # JSON ─────────────────────────────────────────────────

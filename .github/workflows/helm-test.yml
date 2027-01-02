@@ -1,0 +1,154 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Helm chart test
+
+on:
+  push:
+    paths:
+      - ".github/workflows/helm-test.yml"
+      - "helm/**"
+    branches:
+      - main
+      - "release/**"
+  pull_request:
+    paths:
+      - ".github/workflows/helm-test.yml"
+      - "helm/**"
+    branches:
+      - main
+      - "release/**"
+  workflow_run:
+    # Run the daily chart regression after the scheduled LakeSoul Endpoint
+    # Image build succeeds, using the dev-<commit-sha> image from that build.
+    workflows:
+      - "LakeSoul Endpoint Image"
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main')) && 'active' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}
+
+jobs:
+  kind-smoke:
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'schedule') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the image build commit
+        if: github.event_name == 'workflow_run'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Check out repository
+        if: github.event_name != 'workflow_run'
+        uses: actions/checkout@v5
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+
+      - name: Install kind
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/kind" \
+            https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64
+          chmod +x "${RUNNER_TEMP}/kind"
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+          if ! command -v kubectl >/dev/null 2>&1; then
+            curl -fsSL -o "${RUNNER_TEMP}/kubectl" \
+              https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl
+            chmod +x "${RUNNER_TEMP}/kubectl"
+          fi
+
+      - name: Create kind cluster
+        run: |
+          set -euo pipefail
+          kind create cluster --name lakesoul-helm-test --wait 180s
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and load test images
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_run" ]]; then
+            if [[ "$(git rev-parse HEAD)" != "${WORKFLOW_RUN_HEAD_SHA}" ]]; then
+              echo "checked-out commit does not match the image build commit" >&2
+              exit 1
+            fi
+            image_tag="dev-${WORKFLOW_RUN_HEAD_SHA}"
+          else
+            image_tag="dev-latest"
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lakesoul:${image_tag}"
+          echo "IMAGE=${image}" >> "${GITHUB_ENV}"
+          echo "Using image ${image}"
+          docker pull "${image}"
+          docker pull postgres:18
+          kind load docker-image --name lakesoul-helm-test "${image}" postgres:18
+
+      - name: Install chart in kind
+        run: |
+          set -euo pipefail
+          image="${IMAGE}"
+          kubectl create namespace lakesoul-helm-test
+          helm install lakesoul helm/lakesoul \
+            --namespace lakesoul-helm-test \
+            --values helm/lakesoul/values-dev.yaml \
+            --set "image.repository=${image%:*}" \
+            --set "image.tag=${image##*:}" \
+            --set image.pullPolicy=IfNotPresent \
+            --wait \
+            --timeout 5m
+
+      - name: Run chart connection test
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if helm test lakesoul --namespace lakesoul-helm-test --timeout 2m; then
+              helm status lakesoul --namespace lakesoul-helm-test --output json |
+                jq -e 'any(.hooks[]?;
+                  .name == "lakesoul-lakesoul-test-connection" and
+                  .last_run.phase == "Succeeded")' >/dev/null || {
+                    echo "The chart connection test has no successful run" >&2
+                    exit 1
+                  }
+              exit 0
+            fi
+            echo "helm test failed on attempt ${attempt}; retrying in 5s" >&2
+            sleep 5
+          done
+          echo "helm test failed after retries" >&2
+          exit 1
+
+      - name: Dump pods and logs on failure
+        if: failure()
+        run: |
+          set +e
+          kubectl get pods --namespace lakesoul-helm-test -o wide
+          kubectl describe pods --namespace lakesoul-helm-test
+          kubectl describe statefulsets --namespace lakesoul-helm-test
+          while read -r pod; do
+            [[ -n "${pod}" ]] || continue
+            echo "=== pod/${pod} ==="
+            kubectl logs --namespace lakesoul-helm-test "${pod}" --all-containers=true --tail=100
+            kubectl logs --namespace lakesoul-helm-test "${pod}" --all-containers=true --previous --tail=100
+          done < <(kubectl get pods --namespace lakesoul-helm-test -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
