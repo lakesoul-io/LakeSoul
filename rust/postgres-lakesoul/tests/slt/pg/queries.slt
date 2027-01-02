@@ -60,6 +60,22 @@ WITH grouped AS (SELECT id, COUNT(*) AS n FROM items GROUP BY id) SELECT id, n F
 2 1
 NULL 1
 
+# Quoted and nested multi-use CTEs are materialized once, so both references
+# see the same random() value.
+query T
+WITH "t" AS (SELECT random() AS x)
+SELECT a.x = b.x AS same FROM "t" a CROSS JOIN "t" b
+----
+t
+
+query T
+SELECT * FROM (
+  WITH t AS (SELECT random() AS x)
+  SELECT a.x = b.x AS same FROM t a CROSS JOIN t b
+) s
+----
+t
+
 query I
 SELECT i.id FROM items i WHERE EXISTS (SELECT 1 FROM items j WHERE j.id = i.id AND j.val = 20) ORDER BY i.id
 ----
